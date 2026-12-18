@@ -57,8 +57,6 @@
 /* huaqin add for SD card bringup by liufurong at 20190201 start */
 #ifdef CONFIG_MMC_SDHCI_MSM_BH201
 #include "../host/sdhci.h"
-#else
-#define SDHCI_TIMEOUT_CONTROL	0x2E
 #endif
 /* huaqin add for SD card bringup by liufurong at 20190201 end */
 
@@ -1232,18 +1230,16 @@ static int mmc_mrq_prep(struct mmc_host *host, struct mmc_request *mrq)
 static int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 {
 	int err;
-	#ifdef CONFIG_MMC_SDHCI_MSM_BH201
-	struct sdhci_host * host_sdhci = mmc_priv(host);
+
+	/*
+	 * Both callers complete failed starts. Keep one hold through retries
+	 * until mmc_wait_for_req_done() or mmc_finalize_areq() releases it.
+	 */
 	mmc_retune_hold(host);
-	//Add by ZhaoZiqiang for timeout controller register setting debug begin
-	if (sdhci_readb(host_sdhci, SDHCI_TIMEOUT_CONTROL)!= 0xE)
-	{
-		pr_debug("TEST_print: host reg SDHCI_TIMEOUT_CONTROL is 0x%X\n", sdhci_readb(host_sdhci, SDHCI_TIMEOUT_CONTROL));
+	if (mmc_card_removed(host->card)) {
+		err = -ENOMEDIUM;
+		goto fail;
 	}
-	//Add by ZhaoZiqiang for timeout controller register setting debug end
-	#endif
-	if (mmc_card_removed(host->card))
-		return -ENOMEDIUM;
 
 	mmc_mrq_pr_debug(host, mrq);
 
@@ -1251,7 +1247,7 @@ static int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 
 	err = mmc_mrq_prep(host, mrq);
 	if (err)
-		return err;
+		goto fail;
 
 	mmc_host_clk_hold(host);
 	led_trigger_event(host->led, LED_FULL);
@@ -1264,6 +1260,11 @@ static int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 	__mmc_start_request(host, mrq);
 
 	return 0;
+
+fail:
+	/* A retry bypasses preparation and assumes the clock is held. */
+	mrq->cmd->retries = 0;
+	return err;
 }
 
 static int mmc_cmdq_check_retune(struct mmc_host *host)
@@ -1968,13 +1969,17 @@ struct mmc_async_req *mmc_start_areq(struct mmc_host *host,
 		start_err = __mmc_start_data_req(host, areq->mrq);
 	}
 
-	/* Postprocess the old request at this point */
-	if (host->areq)
+	/* A failed start already undid pre_req() on the previous call. */
+	if (host->areq && host->areq->mrq->done)
 		mmc_post_req(host, host->areq->mrq, 0);
 
 	/* Cancel a prepared request if it was not started. */
-	if ((status != MMC_BLK_SUCCESS || start_err) && areq)
+	if ((status != MMC_BLK_SUCCESS || start_err) && areq) {
 		mmc_post_req(host, areq->mrq, -EINVAL);
+		/* Only the synthetic completion remains to be finalized. */
+		if (start_err)
+			areq->mrq->done = NULL;
+	}
 
 	if (status != MMC_BLK_SUCCESS)
 		host->areq = NULL;
