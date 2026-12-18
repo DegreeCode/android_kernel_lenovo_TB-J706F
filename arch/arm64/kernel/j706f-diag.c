@@ -16,32 +16,46 @@
 #include "j706f-diag.h"
 #include "j706f-handoff.h"
 
-static u8 diag_fdt[4096] __initdata __aligned(8);
+static u8 diag_fdt[DIAG_TREE_SIZE] __initdata __aligned(8);
 static struct timer_list deadline;
 
 static void diag_reset(struct timer_list *timer)
 {
-	pr_emerg("J706F-DIAG-v2 DEADLINE\n");
+	pr_emerg(DIAG_TAG "DEADLINE\n");
 	emergency_restart();
 }
 
 static int __init diag_deadline(void)
 {
-	timer_setup(&deadline, diag_reset, 0);
+	timer_setup(&deadline, diag_reset, TIMER_PINNED);
 	mod_timer(&deadline, jiffies + 10 * HZ);
 	return 0;
 }
-core_initcall(diag_deadline);
+/* Arm the boot CPU timer before bringing up any secondary interfaces. */
+early_initcall(diag_deadline);
 
 static int __init diag_report(void)
 {
 	const struct cpu_cacheinfo *ci = get_cpu_cacheinfo(0);
+#ifdef CONFIG_TB_J706F_RAM_SMP
+	unsigned int cpu, mapped = 0;
+#endif
 
 	/* Record only the alignment remainder, never a full kernel address. */
-	pr_info("J706F-DIAG-v2 IMAGE-MOD-2M=%#lx\n",
+	pr_info(DIAG_TAG "IMAGE-MOD-2M=%#lx\n",
 		(unsigned long)(__pa_symbol(_text) % MIN_KIMG_ALIGN));
-	pr_info("J706F-DIAG-v2 CACHE levels=%u leaves=%u mapped=%u\n",
+	pr_info(DIAG_TAG "CACHE levels=%u leaves=%u mapped=%u\n",
 		ci->num_levels, ci->num_leaves, ci->cpu_map_populated);
+#ifdef CONFIG_TB_J706F_RAM_SMP
+	for_each_online_cpu(cpu) {
+		const struct cpu_cacheinfo *other = get_cpu_cacheinfo(cpu);
+
+		if (other->cpu_map_populated && other->num_levels == ci->num_levels &&
+		    other->num_leaves == ci->num_leaves)
+			mapped++;
+	}
+	pr_info(DIAG_TAG "SMP online=%u mapped=%u\n", num_online_cpus(), mapped);
+#endif
 	return 0;
 }
 late_initcall_sync(diag_report);
@@ -57,8 +71,8 @@ void __init j706f_diag_handoff(void *dt, int size)
 		     !IS_ENABLED(CONFIG_INITRAMFS_FORCE));
 
 	if (size > 0 && !diag_build_tree(dt, size, __pa_symbol(_text),
-					 __pa_symbol(_end), __dtb_j706f_diag_begin,
-					 __dtb_j706f_virt_begin, diag_fdt, sizeof(diag_fdt))) {
+					 __pa_symbol(_end), DIAG_ROW,
+					 DIAG_VIRT, diag_fdt, sizeof(diag_fdt))) {
 		/* The original fixmap covers at least the packed replacement. */
 		memcpy(dt, diag_fdt, fdt_totalsize(diag_fdt));
 		memzero_explicit(diag_fdt, sizeof(diag_fdt));

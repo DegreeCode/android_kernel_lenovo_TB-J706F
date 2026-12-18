@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-virt.dts"
+
+&{/cpus} {
+	cpu@1 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <1>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+
+	cpu@2 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <2>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+
+	cpu@3 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <3>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+
+	cpu@4 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <4>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+
+	cpu@5 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <5>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+
+	cpu@6 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <6>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+
+	cpu@7 {
+		device_type = "cpu";
+		compatible = "arm,armv8";
+		reg = <7>;
+		enable-method = "psci";
+		next-level-cache = <&l2>;
+	};
+};

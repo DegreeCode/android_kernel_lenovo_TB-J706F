@@ -791,7 +791,7 @@ static int __init psci_1_0_init(const struct device_node *np)
 		return err;
 
 	/*
-	 * The one-CPU Pearl RAM test only needs PSCI reset. Leave firmware
+	 * The Pearl RAM tests use CPU_ON or SYSTEM_RESET. Leave firmware
 	 * suspend coordination untouched when there are no suspend users.
 	 */
 	if (IS_ENABLED(CONFIG_TB_J706F_RAM_DIAG) &&

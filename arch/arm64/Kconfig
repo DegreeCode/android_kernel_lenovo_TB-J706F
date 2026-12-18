@@ -457,6 +457,16 @@ config TB_J706F_RAM_DIAG
 	  for a normal kernel. It uses a built-in initramfs and restarts
 	  after a short selftest, without starting Android.
 
+config TB_J706F_RAM_SMP
+	bool "Exercise all eight CPU interfaces in the Pearl RAM test"
+	depends on TB_J706F_RAM_DIAG && NR_CPUS = 8
+	depends on !CPU_IDLE && !HOTPLUG_CPU && !SUSPEND
+	help
+	  This optional variant uses all eight CPU nodes after checking
+	  their affinity values. It tests per-CPU execution and timer
+	  wakeups, then returns via PSCI. No performance or voltage
+	  changes are requested. Keep this off in the single CPU test.
+
 menu "Kernel Features"
 
 menu "ARM errata workarounds via the alternatives framework"

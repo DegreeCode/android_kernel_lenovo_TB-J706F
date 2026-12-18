@@ -42,15 +42,21 @@ def check_cpio(blob, init):
         offset = (offset + size + 3) & ~3
 
 
-def check(out):
+def check(out, profile):
     release = (out/'include/config/kernel.release').read_text().strip()
     require(re.fullmatch(r'6\.18\.\d+-j706f-ramdiag', release), 'release mismatch')
     config = (out/'.config').read_bytes()
     lines = config.decode().splitlines()
     wanted = Path(__file__).resolve().parents[3]/'arch/arm64/configs/tb-j706f-diagnostic.config'
-    for line in wanted.read_text().splitlines():
-        if line.startswith('CONFIG_'):
-            require(lines.count(line) == 1, 'missing configuration ' + line)
+    smp = profile == 'smp'
+    configs = [wanted]
+    if smp:
+        configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
+    requested = {line.split('=', 1)[0]: line for config_file in configs
+                 for line in config_file.read_text().splitlines() if line.startswith('CONFIG_')}
+    for line in requested.values():
+        require(lines.count(line) == 1, 'missing configuration ' + line)
+    require(('CONFIG_TB_J706F_RAM_SMP=y' in lines) == smp, 'wrong CPU profile')
     disabled = '''
         BLOCK MODULES NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -88,8 +94,12 @@ def check(out):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init)
+    tag = b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+    require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
+    require((tag + b'CPU-TIMERS-8-PASS' in init) == smp, 'CPU check mismatch')
+    suffix = '-smp' if smp else ''
     for name in ['diag', 'virt']:
-        dtb = (out/f'arch/arm64/kernel/j706f-{name}.dtb').read_bytes()
+        dtb = (out/f'arch/arm64/kernel/j706f-{name}{suffix}.dtb').read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
     symbols = {line.split()[-1] for line in (out/'System.map').read_text().splitlines() if line}
     require({'j706f_diag_handoff', 'ramoops_probe', 'psci_sys_reset', 'diag_reset'} <= symbols,
@@ -98,11 +108,13 @@ def check(out):
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
     require({'ttynull_open', 'diag_report'} <= symbols, 'console or diagnosis missing')
-    print(f'PASS {release}, {len(disabled)} excluded features, four-entry static initramfs')
+    print(f'PASS {release} {profile}, {len(disabled)} excluded features, four-entry static initramfs')
     print(f'Image.gz {len(compressed)} bytes, sha256 {hashlib.sha256(compressed).hexdigest()}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    check(parser.parse_args().out)
+    parser.add_argument('--profile', choices=('single', 'smp'), default='single')
+    args = parser.parse_args()
+    check(args.out, args.profile)

@@ -27,7 +27,8 @@ def validate_kernel(raw):
             'expected a non-EFI 4 KiB little-endian arm64 kernel with zero text offset')
     require(len(raw) <= span and ROW_OFFSET + PAD + span <= 16 * 1024 * 1024,
             'image footprint too large for this diagnostic profile')
-    require(b'-j706f-ramdiag' in raw and b'J706F-DIAG-v2' in raw, 'wrong diagnostic build')
+    tags = [t for t in (b'J706F-DIAG-v2 ', b'J706F-DIAG-v3 ') if t in raw]
+    require(b'-j706f-ramdiag' in raw and len(tags) == 1, 'wrong diagnostic build')
     return span
 
 

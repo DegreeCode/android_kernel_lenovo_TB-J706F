@@ -7,7 +7,11 @@ mkdir -p "$out/diag"
 cd "$out"
 release=$(cat include/config/kernel.release)
 [[ "$release" =~ ^6\.18\.[0-9]+-j706f-ramdiag$ ]]
-clang --target=aarch64-linux-gnu -fuse-ld=lld -ffreestanding -fno-builtin \
+flags=()
+if grep -Fxq CONFIG_TB_J706F_RAM_SMP=y .config; then
+    flags+=(-DDIAG_SMP)
+fi
+clang "${flags[@]}" --target=aarch64-linux-gnu -fuse-ld=lld -ffreestanding -fno-builtin \
     -fno-stack-protector -fno-pie -static -nostdlib -Os -Wall -Werror \
     -Wl,--build-id=none,-s,-z,max-page-size=4096 -Iusr/include \
     "-DDIAG_RELEASE=\"$release\"" "$here/init.c" -o diag/init

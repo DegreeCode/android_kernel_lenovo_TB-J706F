@@ -12,7 +12,7 @@ import subprocess as sp
 import tempfile
 import time
 
-from row_image import unwrap
+from row_image import unwrap, wrap
 
 parser = argparse.ArgumentParser()
 parser.add_argument('kernel', type=Path, help='ROW diagnostic Image-row.gz')
@@ -23,10 +23,16 @@ work = args.work.resolve()
 work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
+image = unwrap(gzip.decompress(kernel.read_bytes()))
+smp = b'J706F-DIAG-v3 ' in image
+tag = b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
-markers = [('J706F-DIAG-v2 ' + s).encode() for s in required]
+if smp:
+    required[:0] = ['SMP online=8 mapped=8']
+    required.insert(-2, 'CPU-TIMERS-8-PASS')
+markers = [tag + s.encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
-        '-accel', 'tcg', '-m', '128M', '-smp', '1', '-nodefaults',
+        '-accel', 'tcg', '-m', '128M', '-smp', '8' if smp else '1', '-nodefaults',
         '-no-user-config', '-display', 'none', '-nic', 'none']
 
 
@@ -35,19 +41,20 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def run(mode, extra):
+def run(mode, extra, payload=kernel):
     # No disks. Capture the QEMU RAM buffer after a guest-initiated reset.
     log = work / (mode + '.log')
     ram = work / (mode + '.ram')
     ram.unlink(missing_ok=True)
-    cmd = base + ['-kernel', str(kernel), '-serial', 'stdio',
+    cmd = base + ['-kernel', str(payload), '-serial', 'stdio',
                   '-no-reboot', '-no-shutdown', '-qmp', 'unix:qmp,server=on,wait=off'] + extra
     with tempfile.TemporaryDirectory(dir=work) as tmp, log.open('wb') as out:
+        start_time = time.monotonic()
         proc = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, cwd=tmp)
         try:
             with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(20)
-                limit = time.monotonic() + 30
+                sock.settimeout(35)
+                limit = time.monotonic() + 45
                 for _ in range(500):
                     try:
                         sock.connect(str(Path(tmp)/'qmp'))
@@ -88,31 +95,67 @@ def run(mode, extra):
                 proc.wait()
     text = log.read_bytes()
     data = ram.read_bytes()
-    if mode == 'reject':
+    if mode.startswith('reject-'):
         check(not any(m in text or m in data for m in markers), 'unexpected startup')
-        print('PASS rejected changed memory layout before PID 1')
+        check(not text and not any(data), 'unexpected output on rejection')
+        print(f'PASS {mode} reset before PID 1')
         return
     check(len(data) == 0x40000, 'unexpected ramoops size')
     sig, cursor, count = struct.unpack_from('<III', data)
     check(sig == 0x43474244 and 0 < count == cursor < len(data)-12, 'ramoops header')
+    if mode == 'deadline':
+        # In interrupt context the asynchronous UART can still have pending
+        # bytes when PSCI resets the CPUs. The tablet only has the RAM log.
+        check(time.monotonic() - start_time >= 9.5, 'emergency restart occurred too soon')
+        check(data[12:12+count].count(tag + b'DEADLINE') == 1, 'missing RAM deadline')
+        check(text.count(tag + b'DEADLINE') <= 1, 'duplicate serial deadline')
+        for buf in [text, data[12:12+count]]:
+            check(b'Run /init as init process' in buf, 'fixture did not start')
+            check(tag + b'START' not in buf and tag + b'PASS' not in buf,
+                  'normal PID 1 unexpectedly ran')
+            check(b'Kernel panic' not in buf and b'BUG:' not in buf, 'fixture panicked')
+        print('PASS VM-only stalled PID 1 forced emergency reset')
+        return
     for buf in [text, data[12:12+count]]:
         check(all(buf.count(m) == 1 for m in markers), 'missing/duplicate marker in ' + mode)
         check([buf.index(m) for m in markers] == sorted(buf.index(m) for m in markers), 'order')
-        for token in (b'Kernel panic', b'WARNING: CPU:', b'BUG:', b'J706F-DIAG-v2 FAIL',
+        for token in (b'Kernel panic', b'WARNING: CPU:', b'BUG:', tag + b'FAIL',
                       b'Kernel image misaligned', b'failed to set PC mode',
                       b'Unable to detect cache hierarchy', b'unable to open an initial console',
                       b'DEADLINE', b'RESET-FAILED', b'UNTRUSTED', b'/dev/vda', b'VFS: Mounted root'):
             check(token not in buf, 'unexpected ' + repr(token))
-    check(b'J706F-DIAG-v2 IMAGE-MOD-2M=0x0\r\n' in text or
-          b'J706F-DIAG-v2 IMAGE-MOD-2M=0x0\n' in text, 'physical kernel alignment')
-    check(b'J706F-DIAG-v2 CACHE levels=2 leaves=3 mapped=1' in text, 'virt cache map')
+    check(tag + b'IMAGE-MOD-2M=0x0\r\n' in text or
+          tag + b'IMAGE-MOD-2M=0x0\n' in text, 'physical kernel alignment')
+    check(tag + b'CACHE levels=2 leaves=3 mapped=1' in text, 'virt cache map')
     check(b'RAM diagnostic preserving firmware suspend mode' in text, 'PSCI mode policy')
     check(b'Run /init as init process' in text and b'reboot: Restarting system' in text,
           'missing init/reboot messages')
     print(f'PASS {mode}: init, timer, normal restart and console RAM ({count} bytes)')
 
 
-image = unwrap(gzip.decompress(kernel.read_bytes()))
+def stalled_init():
+    # Make an ephemeral VM-only copy. Never modify the input or publish this image.
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        fixture = Path(tmp)/'stall'
+        source = Path(__file__).resolve().with_name('deadline.S')
+        sp.run(['clang', '--target=aarch64-linux-gnu', '-fuse-ld=lld', '-static',
+                '-nostdlib', '-Wl,--build-id=none,-s,-z,max-page-size=4096',
+                source, '-o', fixture], check=True)
+        archive = cpio.read_bytes()
+        at = archive.index(b'init\0')
+        header = at - 110
+        check(archive[header:header+6] == b'070701', 'init cpio header')
+        size = int(archive[header+54:header+62], 16)
+        start = (at + 5 + 3) & ~3
+        check(archive[start:start+4] == b'\x7fELF', 'init ELF offset')
+        code = fixture.read_bytes()
+        check(0 < len(code) <= size, 'test ELF size')
+        modified = archive[:start] + code.ljust(size, b'\0') + archive[start+size:]
+        copy = Path(tmp)/'timeout.gz'
+        copy.write_bytes(gzip.compress(wrap(image.replace(archive, modified)), mtime=0))
+        run('deadline', [], copy)
+
+
 check(image.count(cpio.read_bytes()) == 1, 'internal and external initramfs mismatch')
 sp.run(base + ['-machine', 'dumpdtb=virt.dtb'], cwd=work, check=True, stderr=sp.DEVNULL)
 run('normal', ['-initrd', str(cpio)])
@@ -120,4 +163,7 @@ run('normal', ['-initrd', str(cpio)])
 run('override', ['-initrd', str(work/'bad.cpio'), '-append',
                  'init=/UNTRUSTED rdinit=/UNTRUSTED root=/dev/vda panic=0'])
 # The 128 MiB fixture is required. A different RAM size must be refused.
-run('reject', ['-m', '160M'])
+run('reject-memory', ['-m', '160M'])
+if smp:
+    run('reject-cpus', ['-smp', '4'])
+stalled_init()

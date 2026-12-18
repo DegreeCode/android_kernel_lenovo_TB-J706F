@@ -9,9 +9,9 @@
 
 _Alignas(8) static unsigned char original[2097152];
 _Alignas(8) static unsigned char fixture[2097152];
-_Alignas(8) static unsigned char pearl[4096];
-_Alignas(8) static unsigned char virt[4096];
-_Alignas(8) static unsigned char out[4096];
+_Alignas(8) static unsigned char pearl[DIAG_TREE_SIZE];
+_Alignas(8) static unsigned char virt[DIAG_TREE_SIZE];
+_Alignas(8) static unsigned char out[DIAG_TREE_SIZE];
 
 static void load(const char *name, void *data, size_t capacity)
 {
@@ -52,9 +52,8 @@ static void stock(unsigned int id)
 	assert(!fdt_add_mem_rsv(fixture, 0x84f00000, 0x10000));
 }
 
-static void check_caches(const void *dt, int last)
+static int check_caches(const void *dt, int node, int last)
 {
-	int node = fdt_path_offset(dt, "/cpus/cpu@0");
 	int len;
 	const fdt32_t *next;
 
@@ -70,6 +69,33 @@ static void check_caches(const void *dt, int last)
 	}
 	assert(!fdt_getprop(dt, node, "next-level-cache", &len));
 	assert(len == -FDT_ERR_NOTFOUND);
+	return node;
+}
+
+static void check_topology(const void *dt, bool row)
+{
+	int node, shared = -1;
+	unsigned int seen = 0;
+#ifdef CONFIG_TB_J706F_RAM_SMP
+	const unsigned int count = 8;
+#else
+	const unsigned int count = 1;
+#endif
+
+	assert(diag_cpu_map(dt, row));
+	fdt_for_each_subnode(node, dt, fdt_path_offset(dt, "/cpus")) {
+		char path[32];
+		int last;
+
+		snprintf(path, sizeof(path), "/cpus/cpu@%x", row ? seen << 8 : seen);
+		assert(node == fdt_path_offset(dt, path));
+		last = check_caches(dt, node, row ? 3 : 2);
+		if (shared < 0)
+			shared = last;
+		assert(last == shared);
+		seen++;
+	}
+	assert(node == -FDT_ERR_NOTFOUND && seen == count);
 }
 
 int main(int argc, char **argv)
@@ -94,7 +120,7 @@ int main(int argc, char **argv)
 	assert(convert(0x80080000, 0x81000000) < 0);
 	stock(34);
 	assert(!convert(0x80200000, 0x81000000));
-	check_caches(out, 3);
+	check_topology(out, true);
 	assert(!fdt_check_full(out, fdt_totalsize(out)));
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-ramdiag"));
 	assert(!fdt_get_mem_rsv(out, fdt_num_mem_rsv(out) - 1, &addr, &size));
@@ -120,9 +146,28 @@ int main(int argc, char **argv)
 		assert(convert(0x80080000, 0x81000000) < 0);
 	}
 
+#ifdef CONFIG_TB_J706F_RAM_SMP
+	for (unsigned int i = 1; i < 8; i++) {
+		char path[32];
+
+		snprintf(path, sizeof(path), "/cpus/cpu@%x", i << 8);
+		stock(34);
+		node = fdt_path_offset(fixture, path);
+		assert(node > 0 && !fdt_setprop_u64(fixture, node, "reg", 0));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		stock(34);
+		node = fdt_path_offset(fixture, path);
+		assert(!fdt_setprop_string(fixture, node, "status", "disabled"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		stock(34);
+		node = fdt_path_offset(fixture, path);
+		assert(!fdt_setprop_string(fixture, node, "enable-method", "spin-table"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+	}
+#endif
 	load(argv[4], fixture, sizeof(fixture));
 	assert(!convert(0x40200000, 0x41000000));
-	check_caches(out, 2);
+	check_topology(out, false);
 	assert(!fdt_node_check_compatible(out, 0, "linux,dummy-virt"));
 	assert(fdt_path_offset(out, "/pl011@9000000") > 0);
 	assert(convert(0x80080000, 0x81000000) < 0);

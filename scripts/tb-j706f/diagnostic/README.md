@@ -20,6 +20,14 @@ python3 -B "$diag/test-vm.py" "$out/arch/arm64/boot/Image-row.gz" \
     "$out/diag.cpio" "$out/vm"
 ```
 
+The default profile uses CPU 0. To test all eight CPU interfaces, pass
+`smp` as a second argument to `build.sh` with a fresh output directory.
+Run the same VM command with that output. It detects the profile.
+The VM tests an untrusted external ramdisk and command line, a rejected
+memory layout and an emergency reset with a stalled PID 1. Only the
+temporary VM copy contains the stalled program. It never enters the
+packaged image. The SMP profile also rejects a four-CPU fixture.
+
 Keep the diagnostic output separate. Normal builds have
 CONFIG_TB_J706F_RAM_DIAG disabled. A dedicated configuration removes the
 block layer and loadable modules, forces a fixed command line and uses the
@@ -50,8 +58,12 @@ The QEMU path has distinct checks, addresses, serial output and PSCI
 conduit. The native test exercises the tablet path with a merged DTB and
 the firmware-provided identity and memory fields modeled separately.
 
-The board exposes CPU 0's L2 and L3 cache links. The QEMU fixture has
-a single unified L2 above the split L1. The diagnostic adds a ttynull
+The tablet uses a private L2 per core and a shared L3. The QEMU fixture
+uses a shared unified L2 above the split L1. Before issuing PSCI CPU_ON,
+the SMP profile validates each CPU's affinity and enable method. The
+tablet uses affinity IDs in steps of 0x100. The virtual IDs step by one.
+PID 1 verifies CPU affinity before and after a short timed sleep on every
+core, ending on CPU 0. The diagnostic adds a ttynull
 console for standard file descriptors while kernel logs still go to
 ramoops and, on virt, PL011. With CPU idle, suspend and CPU hotplug
 disabled, this profile leaves PSCI suspend coordination as firmware set
@@ -59,14 +71,16 @@ it. The normal Android kernel retains the existing PSCI policy.
 
 No matching tree means no normal boot path. The early rejection path
 attempts a firmware reset if a supported PSCI conduit is present.
-A software timer requests an emergency restart ten seconds after its
-core initcall. The kernel panic timeout is three seconds. None of these
+The boot CPU arms a pinned ten-second timer before secondary CPU
+startup. It requests an emergency restart if the diagnostic stalls. The kernel panic timeout is three seconds. None of these
 can recover a hang before their prerequisites are available.
 
 The only diagnostic output on the tablet is the existing 256 KiB
 ramoops console window at 0xfff40000. This can replace its previous log.
-Read only the J706F-DIAG-v2 markers from console-ramoops-0 on the next
-normal boot. Verify IMAGE-MOD-2M is zero, CACHE reports three levels
+On the next normal boot read only the matching markers from
+console-ramoops-0. Expect `J706F-DIAG-v2` for the single CPU and
+`J706F-DIAG-v3` for SMP. In SMP mode require both
+`SMP online=8 mapped=8` and `CPU-TIMERS-8-PASS`. Verify IMAGE-MOD-2M is zero, CACHE reports three levels
 and four mapped leaves on the tablet, and CONSOLE-PASS precedes
 PID1-ARM64-RAM and TIMER-PASS. PASS-RESTART records the request, not proof of a successful
 return. A missing marker is inconclusive. Do not infer a successful boot

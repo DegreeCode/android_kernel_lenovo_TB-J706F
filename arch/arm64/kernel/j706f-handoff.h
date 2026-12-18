@@ -3,6 +3,8 @@
 #ifndef J706F_HANDOFF_H
 #define J706F_HANDOFF_H
 
+#define DIAG_TREE_SIZE 8192
+
 static inline bool diag_string(const void *dt, const char *node,
 			       const char *key, const char *want)
 {
@@ -62,10 +64,49 @@ static inline bool diag_reservations(const void *dt)
 	return node == -FDT_ERR_NOTFOUND;
 }
 
+/* Never issue PSCI CPU_ON to unverified affinity IDs. */
+static inline bool diag_cpu_map(const void *dt, bool row)
+{
+#ifdef CONFIG_TB_J706F_RAM_SMP
+	const char * const paths[] = {
+		"/cpus/cpu@0", "/cpus/cpu@100", "/cpus/cpu@200", "/cpus/cpu@300",
+		"/cpus/cpu@400", "/cpus/cpu@500", "/cpus/cpu@600", "/cpus/cpu@700"
+	};
+	const char * const virt_paths[] = {
+		"/cpus/cpu@0", "/cpus/cpu@1", "/cpus/cpu@2", "/cpus/cpu@3",
+		"/cpus/cpu@4", "/cpus/cpu@5", "/cpus/cpu@6", "/cpus/cpu@7"
+	};
+	unsigned int i;
+
+	if (!MATCH_CELLS(dt, "/cpus", "#address-cells", row ? 2 : 1) ||
+	    !MATCH_CELLS(dt, "/cpus", "#size-cells", 0))
+		return false;
+	for (i = 0; i < 8; i++) {
+		const char *path = row ? paths[i] : virt_paths[i];
+		int node = fdt_path_offset(dt, path);
+		int len;
+
+		if (node < 0 || !diag_string(dt, path, "device_type", "cpu") ||
+		    !diag_string(dt, path, "enable-method", "psci"))
+			return false;
+		if (fdt_getprop(dt, node, "status", &len)) {
+			if (!diag_string(dt, path, "status", "okay"))
+				return false;
+		} else if (len != -FDT_ERR_NOTFOUND) {
+			return false;
+		}
+		if (row ? !MATCH_CELLS(dt, path, "reg", 0, i << 8) :
+			  !MATCH_CELLS(dt, path, "reg", i))
+			return false;
+	}
+#endif
+	return true;
+}
+
 static inline bool diag_pearl(const void *dt)
 {
 	return !fdt_node_check_compatible(dt, 0, "qcom,sdmmagpiep-idp") &&
-		diag_reservations(dt) &&
+		diag_reservations(dt) && diag_cpu_map(dt, true) &&
 		MATCH_CELLS(dt, "/", "qcom,msm-id", 366, 0) &&
 		MATCH_CELLS(dt, "/", "qcom,board-id", 34, 0) &&
 		MATCH_CELLS(dt, "/cpus/cpu@0", "reg", 0, 0) &&
@@ -86,7 +127,7 @@ static inline bool diag_pearl(const void *dt)
 static inline bool diag_virt(const void *dt)
 {
 	return diag_string(dt, "/", "compatible", "linux,dummy-virt") &&
-		diag_string(dt, "/psci", "method", "hvc") &&
+		diag_string(dt, "/psci", "method", "hvc") && diag_cpu_map(dt, false) &&
 		MATCH_CELLS(dt, "/memory", "reg", 0, 0x40000000, 0, 0x08000000) &&
 		MATCH_CELLS(dt, "/intc@8000000", "reg",
 			    0, 0x8000000, 0, 0x10000, 0, 0x80a0000, 0, 0xf60000);

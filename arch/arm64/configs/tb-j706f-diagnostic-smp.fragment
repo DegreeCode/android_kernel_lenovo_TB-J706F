@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Only for the isolated RAM test with all eight validated CPU interfaces.
+CONFIG_TB_J706F_RAM_SMP=y
+CONFIG_NR_CPUS=8
+CONFIG_CMDLINE="rdinit=/init maxcpus=8 nr_cpus=8 panic=3 console=ttyAMA0,115200 console=ttynull"
