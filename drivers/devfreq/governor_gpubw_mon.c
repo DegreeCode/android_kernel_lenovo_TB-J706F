@@ -236,6 +236,9 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				priv->bus.total_time = 0;
 				priv->bus.gpu_time = 0;
 				priv->bus.ram_time = 0;
+				/* Drop wait cycles from the old sample. */
+				if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
+					priv->bus.ram_wait = 0;
 			}
 		}
 		break;

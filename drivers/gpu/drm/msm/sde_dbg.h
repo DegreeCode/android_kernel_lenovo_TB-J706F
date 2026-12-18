@@ -61,12 +61,18 @@ enum sde_dbg_dump_context {
 #define SDE_EVTLOG_DEFAULT_ENABLE 0
 #endif
 
+/* With debugfs absent a disabled event log cannot be enabled at runtime. */
+#define SDE_EVTLOG_COMPILED_OUT (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) && \
+	!IS_ENABLED(CONFIG_DRM_SDE_EVTLOG_DEBUG) && \
+	!IS_ENABLED(CONFIG_DEBUG_FS))
+
 /*
  * evtlog will print this number of entries when it is called through
  * sysfs node or panic. This prevents kernel log from evtlog message
- * flood.
+ * flood. Retain a minimal valid log object for dump setup and teardown
+ * when event capture is compiled out.
  */
-#define SDE_EVTLOG_PRINT_ENTRY	256
+#define SDE_EVTLOG_PRINT_ENTRY	(SDE_EVTLOG_COMPILED_OUT ? 1 : 256)
 
 /*
  * evtlog keeps this number of entries in memory for debug purpose. This
@@ -111,29 +117,29 @@ struct sde_dbg_evtlog {
 
 extern struct sde_dbg_evtlog *sde_dbg_base_evtlog;
 
+#define SDE_EVT32_LOG(flag, ...) do { \
+	if (!SDE_EVTLOG_COMPILED_OUT) \
+		sde_evtlog_log(sde_dbg_base_evtlog, __func__, __LINE__, \
+			flag, ##__VA_ARGS__, SDE_EVTLOG_DATA_LIMITER); \
+} while (0)
+
 /**
  * SDE_EVT32 - Write a list of 32bit values to the event log, default area
  * ... - variable arguments
  */
-#define SDE_EVT32(...) sde_evtlog_log(sde_dbg_base_evtlog, __func__, \
-		__LINE__, SDE_EVTLOG_ALWAYS, ##__VA_ARGS__, \
-		SDE_EVTLOG_DATA_LIMITER)
+#define SDE_EVT32(...) SDE_EVT32_LOG(SDE_EVTLOG_ALWAYS, ##__VA_ARGS__)
 
 /**
  * SDE_EVT32_VERBOSE - Write a list of 32bit values for verbose event logging
  * ... - variable arguments
  */
-#define SDE_EVT32_VERBOSE(...) sde_evtlog_log(sde_dbg_base_evtlog, __func__, \
-		__LINE__, SDE_EVTLOG_VERBOSE, ##__VA_ARGS__, \
-		SDE_EVTLOG_DATA_LIMITER)
+#define SDE_EVT32_VERBOSE(...) SDE_EVT32_LOG(SDE_EVTLOG_VERBOSE, ##__VA_ARGS__)
 
 /**
  * SDE_EVT32_IRQ - Write a list of 32bit values to the event log, IRQ area
  * ... - variable arguments
  */
-#define SDE_EVT32_IRQ(...) sde_evtlog_log(sde_dbg_base_evtlog, __func__, \
-		__LINE__, SDE_EVTLOG_IRQ, ##__VA_ARGS__, \
-		SDE_EVTLOG_DATA_LIMITER)
+#define SDE_EVT32_IRQ(...) SDE_EVT32_LOG(SDE_EVTLOG_IRQ, ##__VA_ARGS__)
 
 /**
  * SDE_DBG_DUMP - trigger dumping of all sde_dbg facilities

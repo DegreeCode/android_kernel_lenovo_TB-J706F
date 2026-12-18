@@ -167,11 +167,25 @@ struct sde_hw_scaler3_lut_cfg {
 
 u32 *sde_hw_util_get_log_mask_ptr(void);
 
+/* The SDE write mask can only be changed through debugfs. */
+#if defined(CONFIG_TB_J706F_OPTIMIZED) && !defined(CONFIG_DEBUG_FS)
+static inline void sde_reg_write(struct sde_hw_blk_reg_map *c, u32 reg_off,
+		u32 val, const char *name)
+{
+	writel_relaxed(val, c->base_off + c->blk_off + reg_off);
+}
+
+static inline int sde_reg_read(struct sde_hw_blk_reg_map *c, u32 reg_off)
+{
+	return readl_relaxed(c->base_off + c->blk_off + reg_off);
+}
+#else
 void sde_reg_write(struct sde_hw_blk_reg_map *c,
 		u32 reg_off,
 		u32 val,
 		const char *name);
 int sde_reg_read(struct sde_hw_blk_reg_map *c, u32 reg_off);
+#endif
 
 #define SDE_REG_WRITE(c, off, val) sde_reg_write(c, off, val, #off)
 #define SDE_REG_READ(c, off) sde_reg_read(c, off)

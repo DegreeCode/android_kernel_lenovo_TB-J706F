@@ -905,6 +905,16 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	gpu_profile = &pwrscale->gpu_profile;
 	profile = &pwrscale->gpu_profile.profile;
 
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+	/* Serialize suspend, resume and notify even under heavy GPU load. */
+	pwrscale->devfreq_wq = alloc_ordered_workqueue("kgsl_devfreq_wq",
+			WQ_FREEZABLE | WQ_MEM_RECLAIM | WQ_HIGHPRI);
+	if (!pwrscale->devfreq_wq) {
+		pwrscale->enabled = false;
+		return -ENOMEM;
+	}
+#endif
+
 	pwr->nb.notifier_call = opp_notify;
 
 	dev_pm_opp_register_notifier(dev, &pwr->nb);
@@ -982,6 +992,13 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 			governor, pwrscale->gpu_profile.private_data);
 	if (IS_ERR(devfreq)) {
 		device->pwrscale.enabled = false;
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+		dev_pm_opp_unregister_notifier(dev, &pwr->nb);
+		kfree(kgsl_midframe);
+		kgsl_midframe = NULL;
+		destroy_workqueue(pwrscale->devfreq_wq);
+		pwrscale->devfreq_wq = NULL;
+#endif
 		return PTR_ERR(devfreq);
 	}
 
@@ -1006,7 +1023,9 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	ret = sysfs_create_link(&device->dev->kobj,
 			&devfreq->dev.kobj, "devfreq");
 
+#ifndef CONFIG_TB_J706F_OPTIMIZED
 	pwrscale->devfreq_wq = create_freezable_workqueue("kgsl_devfreq_wq");
+#endif
 	INIT_WORK(&pwrscale->devfreq_suspend_ws, do_devfreq_suspend);
 	INIT_WORK(&pwrscale->devfreq_resume_ws, do_devfreq_resume);
 	INIT_WORK(&pwrscale->devfreq_notify_ws, do_devfreq_notify);

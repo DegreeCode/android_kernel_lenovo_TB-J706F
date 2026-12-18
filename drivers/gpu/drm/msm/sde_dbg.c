@@ -4047,7 +4047,10 @@ void sde_dbg_dump(enum sde_dbg_dump_context dump_mode, const char *name, ...)
 	struct sde_dbg_reg_base **blk_arr;
 	u32 blk_len;
 
-	if (!sde_evtlog_is_enabled(sde_dbg_base.evtlog, SDE_EVTLOG_ALWAYS))
+	/* Keep fault dumps and panic handling without event capture. */
+	if (!sde_dbg_base.evtlog || (!SDE_EVTLOG_COMPILED_OUT &&
+			!sde_evtlog_is_enabled(sde_dbg_base.evtlog,
+					SDE_EVTLOG_ALWAYS)))
 		return;
 
 	if ((dump_mode == SDE_DBG_DUMP_IRQ_CTX) &&

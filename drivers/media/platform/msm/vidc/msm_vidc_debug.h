@@ -105,8 +105,22 @@ struct dentry *msm_vidc_debugfs_init_core(struct msm_vidc_core *core,
 struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 		struct dentry *parent);
 void msm_vidc_debugfs_deinit_inst(struct msm_vidc_inst *inst);
-void msm_vidc_debugfs_update(struct msm_vidc_inst *inst,
+void msm_vidc_debugfs_update_stats(struct msm_vidc_inst *inst,
 		enum msm_vidc_debugfs_event e);
+
+static inline void msm_vidc_debugfs_update(struct msm_vidc_inst *inst,
+		enum msm_vidc_debugfs_event e)
+{
+	/* Debugfs exposes the counts even when profiling is off. */
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) &&
+			!IS_ENABLED(CONFIG_DEBUG_FS) &&
+			likely(!(READ_ONCE(msm_vidc_debug) & VIDC_PROF)) &&
+			(unsigned int)e <= MSM_VIDC_DEBUGFS_EVENT_FBD)
+		return;
+
+	msm_vidc_debugfs_update_stats(inst, e);
+}
+
 int msm_vidc_check_ratelimit(void);
 
 static inline char *get_debug_level_str(int level)
