@@ -1760,8 +1760,15 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 	u8				intf = w_index & 0xFF;
 	u16				w_value = le16_to_cpu(ctrl->wValue);
 	u16				w_length = le16_to_cpu(ctrl->wLength);
+	u16				host_length = w_length;
 	struct usb_function		*f = NULL;
 	u8				endp;
+
+	if (w_length > USB_COMP_EP0_BUFSIZ) {
+		if (!(ctrl->bRequestType & USB_DIR_IN))
+			goto done;
+		w_length = USB_COMP_EP0_BUFSIZ;
+	}
 
 	/* partial re-init of the response message; the function or the
 	 * gadget might need to intercept e.g. a control-OUT completion
@@ -2064,6 +2071,9 @@ unknown:
 				if (w_index != 0x5 || (w_value >> 8))
 					break;
 				interface = w_value & 0xFF;
+				if (interface >= MAX_CONFIG_INTERFACES ||
+				    !os_desc_cfg->interface[interface])
+					break;
 				buf[6] = w_index;
 				count = count_ext_prop(os_desc_cfg,
 					interface);
@@ -2085,6 +2095,14 @@ unknown:
 			}
 			goto check_value;
 		}
+
+		/*
+		 * A function must see the host's actual length to decide
+		 * whether to send a terminating zero-length packet.  Stall
+		 * requests that cannot be delegated within the EP0 buffer.
+		 */
+		if (host_length > USB_COMP_EP0_BUFSIZ)
+			goto done;
 
 		VDBG(cdev,
 			"non-core control req%02x.%02x v%04x i%04x l%d\n",
@@ -2162,7 +2180,7 @@ check_value:
 	if (value >= 0 && value != USB_GADGET_DELAYED_STATUS) {
 		req->length = value;
 		req->context = cdev;
-		req->zero = value < w_length;
+		req->zero = value < host_length;
 		value = composite_ep0_queue(cdev, req, GFP_ATOMIC);
 		if (value < 0) {
 			DBG(cdev, "ep_queue --> %d\n", value);
@@ -2302,7 +2320,7 @@ int composite_dev_prepare(struct usb_composite_driver *composite,
 	if (!cdev->req)
 		return -ENOMEM;
 
-	cdev->req->buf = kmalloc(USB_COMP_EP0_BUFSIZ, GFP_KERNEL);
+	cdev->req->buf = kzalloc(USB_COMP_EP0_BUFSIZ, GFP_KERNEL);
 	if (!cdev->req->buf)
 		goto fail;
 

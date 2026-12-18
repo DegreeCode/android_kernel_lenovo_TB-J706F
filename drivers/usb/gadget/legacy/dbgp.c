@@ -136,7 +136,7 @@ static int dbgp_enable_ep_req(struct usb_ep *ep)
 		goto fail_1;
 	}
 
-	req->buf = kmalloc(DBGP_REQ_LEN, GFP_KERNEL);
+	req->buf = kzalloc(DBGP_REQ_LEN, GFP_KERNEL);
 	if (!req->buf) {
 		err = -ENOMEM;
 		stp = 2;
@@ -287,7 +287,7 @@ static int dbgp_bind(struct usb_gadget *gadget,
 		goto fail;
 	}
 
-	dbgp.req->buf = kmalloc(DBGP_REQ_EP0_LEN, GFP_KERNEL);
+	dbgp.req->buf = kzalloc(DBGP_REQ_EP0_LEN, GFP_KERNEL);
 	if (!dbgp.req->buf) {
 		err = -ENOMEM;
 		stp = 2;
@@ -344,6 +344,12 @@ static int dbgp_setup(struct usb_gadget *gadget,
 	void *data = NULL;
 	u16 len = 0;
 
+	if (length > DBGP_REQ_EP0_LEN) {
+		if (!(ctrl->bRequestType & USB_DIR_IN))
+			return err;
+		length = DBGP_REQ_EP0_LEN;
+	}
+
 	if (request == USB_REQ_GET_DESCRIPTOR) {
 		switch (value>>8) {
 		case USB_DT_DEVICE:
@@ -379,7 +385,8 @@ static int dbgp_setup(struct usb_gadget *gadget,
 		goto fail;
 
 	req->length = min(length, len);
-	req->zero = len < req->length;
+	req->zero = (ctrl->bRequestType & USB_DIR_IN) &&
+		    req->length < le16_to_cpu(ctrl->wLength);
 	if (data && req->length)
 		memcpy(req->buf, data, req->length);
 

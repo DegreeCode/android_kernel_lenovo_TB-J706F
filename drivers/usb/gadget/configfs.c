@@ -1616,6 +1616,11 @@ static int android_setup(struct usb_gadget *gadget,
 		schedule_work(&gi->work);
 	}
 	spin_unlock_irqrestore(&cdev->lock, flags);
+
+	/* Only the composite core may handle oversized descriptor reads. */
+	if (le16_to_cpu(c->wLength) > USB_COMP_EP0_BUFSIZ)
+		return composite_setup(gadget, c);
+
 	list_for_each_entry(fi, &gi->available_func, cfs_list) {
 		if (fi != NULL && fi->f != NULL && fi->f->setup != NULL) {
 			value = fi->f->setup(fi->f, c);
