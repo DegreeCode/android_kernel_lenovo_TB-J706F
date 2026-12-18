@@ -1176,9 +1176,17 @@ static void usb_bam_sysmem_iommu_unmap(struct device *dev,
 	}
 }
 
+/* Only the USB path tracks the memory type for DMA unmapping. */
+struct tmc_etr_usb_bam {
+	struct tmc_etr_bam_data bam;
+	enum usb_pipe_mem_type mem_type;
+};
+
 static int tmc_etr_fill_usb_bam_data(struct tmc_drvdata *drvdata)
 {
 	struct tmc_etr_bam_data *bamdata = drvdata->bamdata;
+	struct tmc_etr_usb_bam *usb = container_of(bamdata,
+						  struct tmc_etr_usb_bam, bam);
 	dma_addr_t data_fifo_iova, desc_fifo_iova;
 	int ret;
 
@@ -1187,13 +1195,13 @@ static int tmc_etr_fill_usb_bam_data(struct tmc_drvdata *drvdata)
 				    &bamdata->src_pipe_idx,
 				    &bamdata->desc_fifo,
 				    &bamdata->data_fifo,
-				    &bamdata->mem_type);
+				    &usb->mem_type);
 
 	if (!(bamdata->props.options & SPS_BAM_SMMU_EN))
 		return 0;
 
-	dev_dbg(drvdata->dev, "mem_type:%d\n", bamdata->mem_type);
-	if (bamdata->mem_type == OCI_MEM) {
+	dev_dbg(drvdata->dev, "mem_type:%d\n", usb->mem_type);
+	if (usb->mem_type == OCI_MEM) {
 		data_fifo_iova = dma_map_resource(drvdata->dev,
 			bamdata->data_fifo.phys_base, bamdata->data_fifo.size,
 			DMA_BIDIRECTIONAL, 0);
@@ -1212,7 +1220,7 @@ static int tmc_etr_fill_usb_bam_data(struct tmc_drvdata *drvdata)
 			__func__, &(bamdata->desc_fifo.phys_base),
 			&desc_fifo_iova, bamdata->desc_fifo.size);
 		bamdata->desc_fifo.iova = desc_fifo_iova;
-	} else if (bamdata->mem_type == SYSTEM_MEM) {
+	} else if (usb->mem_type == SYSTEM_MEM) {
 
 		if (!bamdata->data_fifo.phys_base || !bamdata->data_fifo.size ||
 				!bamdata->desc_fifo.phys_base ||
@@ -1244,9 +1252,11 @@ static int tmc_etr_fill_usb_bam_data(struct tmc_drvdata *drvdata)
 static void tmc_etr_unmap_usb_bam_data(struct tmc_drvdata *drvdata)
 {
 	struct tmc_etr_bam_data *bamdata = drvdata->bamdata;
+	struct tmc_etr_usb_bam *usb = container_of(bamdata,
+						  struct tmc_etr_usb_bam, bam);
 
 	if ((bamdata->props.options & SPS_BAM_SMMU_EN) &&
-			bamdata->mem_type == SYSTEM_MEM) {
+			usb->mem_type == SYSTEM_MEM) {
 		usb_bam_sysmem_iommu_unmap(drvdata->dev, &bamdata->data_fifo,
 								false);
 		usb_bam_sysmem_iommu_unmap(drvdata->dev, &bamdata->desc_fifo,
@@ -1526,10 +1536,12 @@ int tmc_etr_bam_init(struct amba_device *adev,
 	struct device *dev = &adev->dev;
 	struct resource res;
 	struct tmc_etr_bam_data *bamdata;
+	struct tmc_etr_usb_bam *usb;
 
-	bamdata = devm_kzalloc(dev, sizeof(*bamdata), GFP_KERNEL);
-	if (!bamdata)
+	usb = devm_kzalloc(dev, sizeof(*usb), GFP_KERNEL);
+	if (!usb)
 		return -ENOMEM;
+	bamdata = &usb->bam;
 	drvdata->bamdata = bamdata;
 
 	ret = of_address_to_resource(adev->dev.of_node, 1, &res);
