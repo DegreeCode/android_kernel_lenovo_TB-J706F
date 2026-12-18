@@ -26,6 +26,13 @@
 			compatible = "arm,armv8";
 			reg = <0>;
 			enable-method = "psci";
+			next-level-cache = <&l2>;
+
+			l2: l2-cache {
+				compatible = "cache";
+				cache-level = <2>;
+				cache-unified;
+			};
 		};
 	};
 

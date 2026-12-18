@@ -24,3 +24,4 @@ gcc -O2 -Wall -o "$out/diag/gen_init_cpio" usr/gen_init_cpio.c
 bash "$here/ramdisk.sh" "$out"
 "${kmake[@]}" Image.gz
 python3 -B "$here/check.py" "$out"
+python3 -B "$here/row_image.py" "$out"

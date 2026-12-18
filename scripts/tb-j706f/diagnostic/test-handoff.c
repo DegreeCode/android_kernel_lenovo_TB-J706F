@@ -52,6 +52,26 @@ static void stock(unsigned int id)
 	assert(!fdt_add_mem_rsv(fixture, 0x84f00000, 0x10000));
 }
 
+static void check_caches(const void *dt, int last)
+{
+	int node = fdt_path_offset(dt, "/cpus/cpu@0");
+	int len;
+	const fdt32_t *next;
+
+	assert(node >= 0);
+	for (int level = 2; level <= last; level++) {
+		next = fdt_getprop(dt, node, "next-level-cache", &len);
+		assert(next && len == sizeof(*next));
+		node = fdt_node_offset_by_phandle(dt, fdt32_to_cpu(*next));
+		assert(node >= 0 && !fdt_node_check_compatible(dt, node, "cache"));
+		assert(fdt_getprop(dt, node, "cache-unified", &len) && !len);
+		next = fdt_getprop(dt, node, "cache-level", &len);
+		assert(next && len == sizeof(*next) && fdt32_to_cpu(*next) == (unsigned int)level);
+	}
+	assert(!fdt_getprop(dt, node, "next-level-cache", &len));
+	assert(len == -FDT_ERR_NOTFOUND);
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t addr, size;
@@ -73,7 +93,8 @@ int main(int argc, char **argv)
 	assert(!fdt_open_into(original, fixture, sizeof(fixture)));
 	assert(convert(0x80080000, 0x81000000) < 0);
 	stock(34);
-	assert(!convert(0x80080000, 0x81000000));
+	assert(!convert(0x80200000, 0x81000000));
+	check_caches(out, 3);
 	assert(!fdt_check_full(out, fdt_totalsize(out)));
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-ramdiag"));
 	assert(!fdt_get_mem_rsv(out, fdt_num_mem_rsv(out) - 1, &addr, &size));
@@ -100,7 +121,8 @@ int main(int argc, char **argv)
 	}
 
 	load(argv[4], fixture, sizeof(fixture));
-	assert(!convert(0x40080000, 0x41000000));
+	assert(!convert(0x40200000, 0x41000000));
+	check_caches(out, 2);
 	assert(!fdt_node_check_compatible(out, 0, "linux,dummy-virt"));
 	assert(fdt_path_offset(out, "/pl011@9000000") > 0);
 	assert(convert(0x80080000, 0x81000000) < 0);

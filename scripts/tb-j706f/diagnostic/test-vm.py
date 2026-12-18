@@ -12,8 +12,10 @@ import subprocess as sp
 import tempfile
 import time
 
+from row_image import unwrap
+
 parser = argparse.ArgumentParser()
-parser.add_argument('kernel', type=Path, help='diagnostic Image.gz')
+parser.add_argument('kernel', type=Path, help='ROW diagnostic Image-row.gz')
 parser.add_argument('initramfs', type=Path, help='external cpio in boot.img')
 parser.add_argument('work', type=Path)
 args = parser.parse_args()
@@ -21,8 +23,8 @@ work = args.work.resolve()
 work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
-required = ['START', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
-markers = [('J706F-DIAG-v1 ' + s).encode() for s in required]
+required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
+markers = [('J706F-DIAG-v2 ' + s).encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
         '-accel', 'tcg', '-m', '128M', '-smp', '1', '-nodefaults',
         '-no-user-config', '-display', 'none', '-nic', 'none']
@@ -96,15 +98,21 @@ def run(mode, extra):
     for buf in [text, data[12:12+count]]:
         check(all(buf.count(m) == 1 for m in markers), 'missing/duplicate marker in ' + mode)
         check([buf.index(m) for m in markers] == sorted(buf.index(m) for m in markers), 'order')
-        for token in (b'Kernel panic', b'WARNING: CPU:', b'BUG:', b'J706F-DIAG-v1 FAIL',
+        for token in (b'Kernel panic', b'WARNING: CPU:', b'BUG:', b'J706F-DIAG-v2 FAIL',
+                      b'Kernel image misaligned', b'failed to set PC mode',
+                      b'Unable to detect cache hierarchy', b'unable to open an initial console',
                       b'DEADLINE', b'RESET-FAILED', b'UNTRUSTED', b'/dev/vda', b'VFS: Mounted root'):
             check(token not in buf, 'unexpected ' + repr(token))
+    check(b'J706F-DIAG-v2 IMAGE-MOD-2M=0x0\r\n' in text or
+          b'J706F-DIAG-v2 IMAGE-MOD-2M=0x0\n' in text, 'physical kernel alignment')
+    check(b'J706F-DIAG-v2 CACHE levels=2 leaves=3 mapped=1' in text, 'virt cache map')
+    check(b'RAM diagnostic preserving firmware suspend mode' in text, 'PSCI mode policy')
     check(b'Run /init as init process' in text and b'reboot: Restarting system' in text,
           'missing init/reboot messages')
     print(f'PASS {mode}: init, timer, normal restart and console RAM ({count} bytes)')
 
 
-image = gzip.decompress(kernel.read_bytes())
+image = unwrap(gzip.decompress(kernel.read_bytes()))
 check(image.count(cpio.read_bytes()) == 1, 'internal and external initramfs mismatch')
 sp.run(base + ['-machine', 'dumpdtb=virt.dtb'], cwd=work, check=True, stderr=sp.DEVNULL)
 run('normal', ['-initrd', str(cpio)])

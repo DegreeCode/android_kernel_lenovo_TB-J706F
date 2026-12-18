@@ -51,26 +51,32 @@ void _start(void)
 	const struct __kernel_timespec delay = { .tv_sec = 1 };
 	int ok;
 
+	/* Check the initial console before opening the log descriptor. */
+	ok = sys(__NR_fcntl, 0, F_GETFD, 0, 0) >= 0 &&
+	     sys(__NR_fcntl, 1, F_GETFD, 0, 0) >= 0 &&
+	     sys(__NR_fcntl, 2, F_GETFD, 0, 0) >= 0;
 	logfd = sys(__NR_openat, AT_FDCWD, (unsigned long)"/dev/kmsg", O_WRONLY, 0);
-	note("<3>J706F-DIAG-v1 START\n");
-	ok = sys(__NR_getpid, 0, 0, 0, 0) == 1 &&
+	note("<3>J706F-DIAG-v2 START\n");
+	if (ok)
+		note("<3>J706F-DIAG-v2 CONSOLE-PASS\n");
+	ok = ok && sys(__NR_getpid, 0, 0, 0, 0) == 1 &&
 	     !sys(__NR_uname, (unsigned long)&name, 0, 0, 0) &&
 	     equal(name.machine, "aarch64") && equal(name.release, DIAG_RELEASE) &&
 	     !sys(__NR_sysinfo, (unsigned long)&info, 0, 0, 0) &&
 	     info.totalram * info.mem_unit >= 16UL * 1024 * 1024;
 	if (ok)
-		note("<3>J706F-DIAG-v1 PID1-ARM64-RAM\n");
+		note("<3>J706F-DIAG-v2 PID1-ARM64-RAM\n");
 	ok = ok && !sys(__NR_clock_gettime, 1, (unsigned long)&a, 0, 0) &&
 	     !sys(__NR_nanosleep, (unsigned long)&delay, 0, 0, 0) &&
 	     !sys(__NR_clock_gettime, 1, (unsigned long)&b, 0, 0) &&
 	     (b.tv_sec - a.tv_sec) * 1000000000L + b.tv_nsec - a.tv_nsec >= 1000000000L;
 	if (ok)
-		note("<3>J706F-DIAG-v1 TIMER-PASS\n");
-	note(ok ? "<3>J706F-DIAG-v1 PASS-RESTART\n" :
-		  "<3>J706F-DIAG-v1 FAIL-RESTART\n");
+		note("<3>J706F-DIAG-v2 TIMER-PASS\n");
+	note(ok ? "<3>J706F-DIAG-v2 PASS-RESTART\n" :
+		  "<3>J706F-DIAG-v2 FAIL-RESTART\n");
 	sys(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 	    LINUX_REBOOT_CMD_RESTART, 0);
-	note("<3>J706F-DIAG-v1 RESET-FAILED\n");
+	note("<3>J706F-DIAG-v2 RESET-FAILED\n");
 	/* Exiting PID 1 invokes the configured panic restart. */
 	sys(__NR_exit_group, 1, 0, 0, 0);
 	for (;;)

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Wrap the isolated 4 KiB RAM diagnostic for the ROW loader's 512 KiB offset."""
+import argparse
+import gzip
+from pathlib import Path
+import struct
+
+ALIGN = 2 * 1024 * 1024
+ROW_OFFSET = 512 * 1024
+PAD = ALIGN - ROW_OFFSET
+MAGIC = b'ARMd'
+HEADER = struct.Struct('<II6Q4sI')
+NOP = 0xd503201f
+BRANCH = 0x14000000
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def validate_kernel(raw):
+    require(len(raw) >= HEADER.size, 'truncated kernel')
+    _, _, offset, span, flags, r1, r2, r3, magic, pe = HEADER.unpack_from(raw)
+    require(magic == MAGIC and flags == 10 and offset == pe == r1 == r2 == r3 == 0,
+            'expected a non-EFI 4 KiB little-endian arm64 kernel with zero text offset')
+    require(len(raw) <= span and ROW_OFFSET + PAD + span <= 16 * 1024 * 1024,
+            'image footprint too large for this diagnostic profile')
+    require(b'-j706f-ramdiag' in raw and b'J706F-DIAG-v2' in raw, 'wrong diagnostic build')
+    return span
+
+
+def wrap(raw):
+    span = validate_kernel(raw)
+    # code1 is an A64 B imm26 at byte 4, relative to the address of code1.
+    # It skips zero padding without copying memory or touching x0 through x3.
+    branch = BRANCH | ((PAD - 4) // 4)
+    header = HEADER.pack(NOP, branch, ROW_OFFSET, PAD + span, 10, 0, 0, 0, MAGIC, 0)
+    return header.ljust(PAD, bytes(1)) + raw
+
+
+def unwrap(data):
+    require(len(data) > PAD + HEADER.size, 'truncated ROW image')
+    nop, branch, offset, span, flags, r1, r2, r3, magic, pe = HEADER.unpack_from(data)
+    require(nop == NOP and branch >> 26 == BRANCH >> 26, 'invalid entry instructions')
+    dest = 4 + ((branch & 0x03ffffff) << 2)
+    require(dest == PAD and not any(data[HEADER.size:dest]), 'bad branch or nonzero padding')
+    require(offset == ROW_OFFSET and (offset + dest) % ALIGN == 0, 'misaligned entry')
+    require(magic == MAGIC and flags == 10 and pe == r1 == r2 == r3 == 0, 'bad ROW header')
+    raw = data[dest:]
+    require(span == dest + validate_kernel(raw), 'incorrect memory footprint')
+    return raw
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('out', type=Path)
+    boot = parser.parse_args().out/'arch/arm64/boot'
+    original = (boot/'Image').read_bytes()
+    packed = gzip.compress(wrap(original), mtime=0)
+    require(unwrap(gzip.decompress(packed)) == original, 'changed inner kernel')
+    (boot/'Image-row.gz').write_bytes(packed)
+    print(f'PASS ROW offset {ROW_OFFSET:#x} + entry padding {PAD:#x} = {ALIGN:#x}')

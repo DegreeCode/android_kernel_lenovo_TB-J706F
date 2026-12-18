@@ -790,6 +790,17 @@ static int __init psci_1_0_init(const struct device_node *np)
 	if (err)
 		return err;
 
+	/*
+	 * The one-CPU Pearl RAM test only needs PSCI reset. Leave firmware
+	 * suspend coordination untouched when there are no suspend users.
+	 */
+	if (IS_ENABLED(CONFIG_TB_J706F_RAM_DIAG) &&
+	    !IS_ENABLED(CONFIG_CPU_IDLE) && !IS_ENABLED(CONFIG_SUSPEND) &&
+	    !IS_ENABLED(CONFIG_HOTPLUG_CPU)) {
+		pr_info("RAM diagnostic preserving firmware suspend mode\n");
+		return 0;
+	}
+
 	if (psci_has_osi_support()) {
 		pr_info("OSI mode supported.\n");
 

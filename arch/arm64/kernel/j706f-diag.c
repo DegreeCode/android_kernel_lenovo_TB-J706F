@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Early, opt-in handoff for the isolated TB-J706F RAM test. */
 #include <linux/arm-smccc.h>
+#include <linux/cacheinfo.h>
 #include <linux/init.h>
 #include <linux/libfdt.h>
 #include <linux/reboot.h>
 #include <linux/timer.h>
 #include <uapi/linux/psci.h>
 
+#include <asm/boot.h>
 #include <asm/memory.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
@@ -19,7 +21,7 @@ static struct timer_list deadline;
 
 static void diag_reset(struct timer_list *timer)
 {
-	pr_emerg("J706F-DIAG-v1 DEADLINE\n");
+	pr_emerg("J706F-DIAG-v2 DEADLINE\n");
 	emergency_restart();
 }
 
@@ -30,6 +32,19 @@ static int __init diag_deadline(void)
 	return 0;
 }
 core_initcall(diag_deadline);
+
+static int __init diag_report(void)
+{
+	const struct cpu_cacheinfo *ci = get_cpu_cacheinfo(0);
+
+	/* Record only the alignment remainder, never a full kernel address. */
+	pr_info("J706F-DIAG-v2 IMAGE-MOD-2M=%#lx\n",
+		(unsigned long)(__pa_symbol(_text) % MIN_KIMG_ALIGN));
+	pr_info("J706F-DIAG-v2 CACHE levels=%u leaves=%u mapped=%u\n",
+		ci->num_levels, ci->num_leaves, ci->cpu_map_populated);
+	return 0;
+}
+late_initcall_sync(diag_report);
 
 void __init j706f_diag_handoff(void *dt, int size)
 {

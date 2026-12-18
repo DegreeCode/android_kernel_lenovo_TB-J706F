@@ -52,7 +52,7 @@ def check(out):
         if line.startswith('CONFIG_'):
             require(lines.count(line) == 1, 'missing configuration ' + line)
     disabled = '''
-        BLOCK MODULES NET PCI SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
+        BLOCK MODULES NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
         I2C SPI DRM SOUND PWM INPUT SUSPEND HIBERNATION KEXEC
         EFI DEVTMPFS DEVMEM DEBUG_FS PROC_FS CONFIGFS_FS COREDUMP SYSVIPC
@@ -97,6 +97,7 @@ def check(out):
     require(not symbols.intersection({'ufshcd_init', 'mmc_add_host', 'submit_bio',
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
+    require({'ttynull_open', 'diag_report'} <= symbols, 'console or diagnosis missing')
     print(f'PASS {release}, {len(disabled)} excluded features, four-entry static initramfs')
     print(f'Image.gz {len(compressed)} bytes, sha256 {hashlib.sha256(compressed).hexdigest()}')
 
