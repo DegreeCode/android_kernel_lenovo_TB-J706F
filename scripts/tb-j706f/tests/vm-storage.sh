@@ -70,6 +70,7 @@ bash "$here/vm-virt.sh" "$out/arch/arm64/boot/Image" initramfs.cpio "$log" 4
 if ! grep -q 'J706F STORAGE PASS' "$log"; then
     tail -n 35 "$log" >&2;exit 1
 fi
-grep -E '^J706F (STORAGE|PASS (ext4|f2fs|erofs|digest after|key evicted|plaintext|sealed|EROFS))' \
+grep -Fq 'J706F ICE-v1 policy' "$log"
+grep -E '^J706F (ICE-v1|STORAGE|PASS (ext4|f2fs|erofs|digest after|key evicted|plaintext|sealed))' \
     "$log" | tr -d '\r'
 sha256sum "$out/arch/arm64/boot/Image" "$log" >"$logs/verified.sha256"

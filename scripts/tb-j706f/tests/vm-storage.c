@@ -114,7 +114,43 @@ static void check_digest(long fd, int install)
 		require("digest after remount", same(first, digest->digest, sizeof(first)));
 }
 
-static void encrypted_volume(const char *dev, const char *type)
+/*
+ * AOSP libfscrypt maps the historical option "ice" to contents mode
+ * 127. A successful standard fscrypt test cannot establish compatibility
+ * with that policy. Query support on two empty VM-only directories.
+ */
+static void probe_legacy_policy(long root)
+{
+	struct fscrypt_policy_v1 v1 = {
+		.version = FSCRYPT_POLICY_V1,
+		.contents_encryption_mode = FSCRYPT_MODE_AES_256_XTS,
+		.filenames_encryption_mode = FSCRYPT_MODE_AES_256_CTS,
+		.flags = FSCRYPT_POLICY_FLAGS_PAD_4,
+		.master_key_descriptor = { 1 },
+	};
+	long dir, rc;
+
+	check("create v1 control", call(mkdirat, root, "control", 0700, 0, 0));
+	dir = open_file("/volume/control", O_RDONLY | O_DIRECTORY);
+	check("v1 AES-XTS policy", call(ioctl, dir, FS_IOC_SET_ENCRYPTION_POLICY, &v1, 0, 0));
+	close_fd(dir);
+
+	v1.contents_encryption_mode = 127;
+	check("create legacy probe", call(mkdirat, root, "legacy", 0700, 0, 0));
+	dir = open_file("/volume/legacy", O_RDONLY | O_DIRECTORY);
+	rc = call(ioctl, dir, FS_IOC_SET_ENCRYPTION_POLICY, &v1, 0, 0);
+	close_fd(dir);
+	if (!rc)
+		write_str("J706F ICE-v1 policy accepted, data compatibility unknown\n");
+	else if (rc == -EINVAL)
+		write_str("J706F ICE-v1 policy unsupported (EINVAL)\n");
+	else if (rc == -EOPNOTSUPP)
+		write_str("J706F ICE-v1 policy unsupported (EOPNOTSUPP)\n");
+	else
+		check("unexpected legacy probe result", rc);
+}
+
+static void encrypted_volume(const char *dev, const char *type, int probe_ice)
 {
 	static struct fscrypt_policy_v2 policy = {
 		.version = FSCRYPT_POLICY_V2,
@@ -129,6 +165,8 @@ static void encrypted_volume(const char *dev, const char *type)
 
 	check(type, call(mount, dev, "/volume", type, MS_NODEV | MS_NOSUID, "inlinecrypt"));
 	root = open_file("/volume", O_RDONLY | O_DIRECTORY);
+	if (probe_ice)
+		probe_legacy_policy(root);
 	key->key_spec.type = FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER;
 	key->raw_size = KEY_LEN;
 	amount("volatile key", call(getrandom, key->raw, KEY_LEN, 0, 0, 0), KEY_LEN);
@@ -195,8 +233,8 @@ void _start(void)
 	populate_disk("/ext4.seed", "/ram0");
 	populate_disk("/f2fs.seed", "/ram1");
 	populate_disk("/erofs.seed", "/ram2");
-	encrypted_volume("/ram0", "ext4");
-	encrypted_volume("/ram1", "f2fs");
+	encrypted_volume("/ram0", "ext4", 0);
+	encrypted_volume("/ram1", "f2fs", 1);
 	check("erofs", call(mount, "/ram2", "/volume", "erofs",
 			     MS_RDONLY | MS_NODEV | MS_NOSUID, 0));
 	read_data("/volume/probe");

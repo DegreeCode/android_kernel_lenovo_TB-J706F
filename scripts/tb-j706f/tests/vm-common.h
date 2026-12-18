@@ -50,9 +50,16 @@ static long check(const char *name, long rc)
 	unsigned int n = sizeof(text) - 1;
 
 	if (rc >= 0) {
-		write_str("J706F PASS ");
-		write_str(name);
-		write_str("\n");
+		/* Keep each marker intact alongside asynchronous console output. */
+		static const char prefix[] = "J706F PASS ";
+		char line[192];
+		size_t at = sizeof(prefix) - 1;
+
+		__builtin_memcpy(line, prefix, at);
+		while (*name && at < sizeof(line) - 1)
+			line[at++] = *name++;
+		line[at++] = '\n';
+		call(write, 1, line, at, 0, 0);
 		return rc;
 	}
 	write_str("J706F FAIL ");
