@@ -20,6 +20,7 @@ properties:
   compatible:
     items:
       - enum:
+          - lenovo,j706f-edo-rm69380
           - lenovo,j716f-edo-rm69380
       - const: raydium,rm69380
     description: This indicates the panel manufacturer of the panel
