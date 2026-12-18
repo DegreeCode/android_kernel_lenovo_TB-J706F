@@ -222,6 +222,15 @@ config ARCH_SDMMAGPIE
 	  This enables support for the SDMMAGPIE chipset. If you do not
 	  wish to build a kernel that runs on this chipset, say 'N' here.
 
+config TB_J706F_ZUI12
+	bool "Lenovo TB-J706F Wi-Fi ZUI 14 (Android 12) interfaces"
+	depends on ARCH_SDMMAGPIE
+	help
+	  Select the PRC input driver interfaces for ZUI 14.0.280. This
+	  changes HID structure layouts. Rebuild modules for this profile
+	  and pair the image with the corresponding ZUI device trees.
+	  Leave this disabled for Android 11 ROW.
+
 config ARCH_TRINKET
 	bool "Enable Support for Qualcomm Technologies, Inc. TRINKET"
 	depends on ARCH_QCOM

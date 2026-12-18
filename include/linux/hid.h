@@ -461,7 +461,9 @@ struct hid_field {
 
 struct hid_report {
 	struct list_head list;
+#ifndef CONFIG_TB_J706F_ZUI12
 	struct list_head hidinput_list;
+#endif
 	unsigned id;					/* id of this report */
 	unsigned type;					/* report type */
 	struct hid_field *field[HID_MAX_FIELDS];	/* fields of the report */
@@ -506,7 +508,9 @@ struct hid_input {
 	struct list_head list;
 	struct hid_report *report;
 	struct input_dev *input;
+#ifndef CONFIG_TB_J706F_ZUI12
 	struct list_head reports;
+#endif
 	bool registered;
 };
 
@@ -542,7 +546,9 @@ struct hid_device {							/* device report descriptor */
 	unsigned country;						/* HID country */
 	struct hid_report_enum report_enum[HID_REPORT_TYPES];
 	struct work_struct led_work;					/* delayed LED worker */
+#ifndef CONFIG_TB_J706F_ZUI12
 	struct work_struct connection_work;					/* reserved for the ROW connection worker */
+#endif
 
 	struct semaphore driver_input_lock;				/* protects the current driver */
 	struct device dev;						/* device */

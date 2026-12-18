@@ -1603,7 +1603,9 @@ static struct hid_input *hidinput_allocate(struct hid_device *hid)
 	input_dev->id.version = hid->version;
 	input_dev->dev.parent = &hid->dev;
 	hidinput->input = input_dev;
+#ifndef CONFIG_TB_J706F_ZUI12
 	INIT_LIST_HEAD(&hidinput->reports);
+#endif
 	list_add_tail(&hidinput->list, &hid->inputs);
 
 	return hidinput;
@@ -1646,10 +1648,12 @@ static bool hidinput_has_been_populated(struct hid_input *hidinput)
 
 static void hidinput_detach_reports(struct hid_input *hidinput)
 {
+#ifndef CONFIG_TB_J706F_ZUI12
 	struct hid_report *report, *next;
 
 	list_for_each_entry_safe(report, next, &hidinput->reports, hidinput_list)
 		list_del_init(&report->hidinput_list);
+#endif
 }
 
 static void hidinput_cleanup_hidinput(struct hid_device *hid,
@@ -1757,7 +1761,9 @@ int hidinput_connect(struct hid_device *hid, unsigned int force)
 					goto out_unwind;
 			}
 
+#ifndef CONFIG_TB_J706F_ZUI12
 			list_add_tail(&report->hidinput_list, &hidinput->reports);
+#endif
 			hidinput_configure_usages(hidinput, report);
 
 			if (hid->quirks & HID_QUIRK_MULTI_INPUT)

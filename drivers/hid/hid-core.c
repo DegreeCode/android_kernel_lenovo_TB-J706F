@@ -78,7 +78,9 @@ struct hid_report *hid_register_report(struct hid_device *device, unsigned type,
 	report->type = type;
 	report->size = 0;
 	report->device = device;
+#ifndef CONFIG_TB_J706F_ZUI12
 	INIT_LIST_HEAD(&report->hidinput_list);
+#endif
 	report_enum->report_id_hash[id] = report;
 
 	list_add_tail(&report->list, &report_enum->report_list);
