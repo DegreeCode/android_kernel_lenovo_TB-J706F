@@ -67,7 +67,7 @@ extern void report_powerkey(void);
 #define I2C_HID_PWR_SLEEP	0x01
 
 /* debug option */
-static bool debug=1;
+static bool debug;
 //extern bool hidinputreg;
 int tpd_ver =0;
 int kb_ver =0;
@@ -478,13 +478,69 @@ out_unlock:
 	return ret;
 }
 
+static void i2c_hid_keyboard_status(struct i2c_hid *ihid)
+{
+	struct hid_device *hid = ihid->hid;
+	u8 status = ihid->inbuf[3];
+
+	kb_connect = status & 0x01;
+	tpd_status = (status >> 6) & 0x01;
+	kb_status = (status >> 4) & 0x03;
+	hall_status = (status >> 7) & 0x01;
+	cradleconnect = (status >> 3) & 0x01;
+	host_mcuver = ihid->inbuf[4];
+	kb_ver = ihid->inbuf[5];
+	tpd_ver = ihid->inbuf[6];
+	adc_value = (ihid->inbuf[8] << 8) | ihid->inbuf[7];
+
+	i2c_hid_dbg(ihid, "keyboard status %#x, MCU %d, keyboard %d, touchpad %d, ADC %d\n",
+		    status, host_mcuver, kb_ver, tpd_ver, adc_value);
+	if (!hid->kbhwinforeg) {
+		snprintf(KBhwinfo, sizeof(KBhwinfo), "mcu:%d", host_mcuver);
+		register_hardware_info("padmcu", KBhwinfo);
+		hid->kbhwinforeg = true;
+	}
+
+	if (!kb_connect) {
+		if (hid->inputregister) {
+			i2c_hid_dbg(ihid, "keyboard disconnected\n");
+			hidinput_disconnect(hid);
+			if (hid->tpdhwinforeg) {
+				unregister_hardware_info("keyboardmcu");
+				hid->tpdhwinforeg = false;
+			}
+		}
+		return;
+	}
+
+	if (!hid->inputregister) {
+		i2c_hid_dbg(ihid, "keyboard connected\n");
+		hidinput_connect(hid, 0);
+		if (!strcmp(hid->name, "hid-over-i2c 17EF:610B")) {
+			schedule_delayed_work(&connectwake_work,
+					      msecs_to_jiffies(1000));
+			__pm_wakeup_event(&kbwakesource, 200);
+		}
+	}
+
+	kobject_uevent(&hid->dev.kobj, tpd_status ? KOBJ_ADD : KOBJ_REMOVE);
+	kobject_uevent(&hid->dev.kobj,
+		       hall_status ? KOBJ_ONLINE : KOBJ_OFFLINE);
+	if (!hid->tpdhwinforeg) {
+		snprintf(tpdhwinfo, sizeof(tpdhwinfo),
+			 "mcu:%d,tp:%d,kb:%d,online:%d",
+			 host_mcuver, tpd_ver, kb_ver, kb_connect);
+		register_hardware_info("keyboardmcu", tpdhwinfo);
+		hid->tpdhwinforeg = true;
+	}
+}
+
 static void i2c_hid_get_input(struct i2c_hid *ihid)
 {
 	int ret;
 	u32 ret_size;
 	int size = le16_to_cpu(ihid->hdesc.wMaxInputLength);
-//	u8 lr;
- // i2c_hid_dbg(ihid,"hid i2c_hid_get_input \n");
+
 	if (size > ihid->bufsize)
 		size = ihid->bufsize;
 
@@ -511,100 +567,13 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 			__func__, size, ret_size);
 		return;
 	}
-	//add for keyboard &tpd version &adc value
-	if(ihid->inbuf[2]==0x06)
-		{
-	kb_connect=ihid->inbuf[3]&0x01;
-	tpd_status =( ihid->inbuf[3]>>6) &0x01;
-	kb_status= (ihid->inbuf[3] >>4)&0x03;
-	hall_status = (ihid->inbuf[3] >>7)&0x01;
-	cradleconnect =(ihid->inbuf[3] >>3)&0x01;
-	host_mcuver=ihid->inbuf[4];
-	kb_ver =ihid->inbuf[5];
-	tpd_ver =ihid->inbuf[6];
-		
-	adc_value=(ihid->inbuf[8]<<8)+ihid->inbuf[7];
-	printk("i2c_hid_getinput kb_connect 0x%x,otherconnect 0x%x,hostmcuver 0x%x,kbver 0x%x,tpdver0x%x,adc 0x%x,tpd_status 0x%x,kb_status 0x%x, hall_status 0x%x,buf3 0x%x, inputreg %d.\n",kb_connect,cradleconnect,host_mcuver,kb_ver,tpd_ver,adc_value,tpd_status,kb_status,hall_status,ihid->inbuf[3],ihid->hid->inputregister);
-if(ihid->hid->kbhwinforeg==0)
-{
-	sprintf(KBhwinfo,"mcu:%d",host_mcuver);
-	register_hardware_info("padmcu", KBhwinfo);
-	ihid->hid->kbhwinforeg=1;
-}
 
-	if(kb_connect ==0)
-		{
-		if(ihid->hid->inputregister==true)
-			{
-		printk("hid kbconnect disconnect .\n");
-		hidinput_disconnect(ihid->hid);
-		if(ihid->hid->tpdhwinforeg==1)
-			{
-		unregister_hardware_info("keyboardmcu");
-		ihid->hid->tpdhwinforeg=0;
-			}
-			}
-		}
-	else
-		{
-		if(ihid->hid->inputregister==false)
-			{
-		printk("hid kbconnect connect .\n");	
-		hidinput_connect(ihid->hid,0);
-
-			if(strcmp(ihid->hid->name,"hid-over-i2c 17EF:610B") == 0)
-			{
-		schedule_delayed_work(&connectwake_work, 100);//100->80
-		printk("hid wake up-----200. \n");
-		__pm_wakeup_event(&kbwakesource, 200);//200->150
-			}
-
-			}
-		if(tpd_status==1)
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_ADD);
-			printk("touchpad disabe shortcutkey .\n");	
-	
-			}
-		else
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_REMOVE);
-		printk("touchpad enable shortcutkey .\n");	
-
-			}
-		if(hall_status==1)
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_ONLINE);
-			printk("touchpad hall enable .\n");	
-	
-			}
-		else
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_OFFLINE);
-		printk("touchpad hall disable .\n");	
-
-			}
-		if(ihid->hid->tpdhwinforeg==0)
-			{
-	sprintf(tpdhwinfo,"mcu:%d,tp:%d,kb:%d,online:%d",host_mcuver,tpd_ver,kb_ver,kb_connect);
-	register_hardware_info("keyboardmcu", tpdhwinfo);
-	ihid->hid->tpdhwinforeg=1;
-			}
+	if (ret_size > 2 && ihid->inbuf[2] == 0x06) {
+		/* The status report ends with the two-byte ADC value. */
+		if (ret_size >= 9)
+			i2c_hid_keyboard_status(ihid);
+		return;
 	}
-	return;
-	}
-/*	if(ihid->inbuf[2]==0x09)
-	{
-	lr=ihid->inbuf[3]&0x3;
-	if(lr)
-		report_mousekey(lr);
-	else 
-		printk("hid lr no .\n");
-	return;
-	}*/
-
-	//add for keyboard &tpd version &adc value
-//	i2c_hid_dbg(ihid, "input: %*ph ,id  0x%x\n", ret_size, ihid->inbuf,ihid->inbuf[2]);
 
 	if (test_bit(I2C_HID_STARTED, &ihid->flags))
 		hid_input_report(ihid->hid, HID_INPUT_REPORT, ihid->inbuf + 2,
@@ -1308,20 +1277,24 @@ err:
 static int i2c_hid_remove(struct i2c_client *client)
 {
 	struct i2c_hid *ihid = i2c_get_clientdata(client);
-	struct hid_device *hid;
-		if(strcmp(hid->name,"hid-over-i2c 17EF:610B") == 0)
-			wakeup_source_trash(&kbwakesource);
-		
+	struct hid_device *hid = ihid->hid;
+
 	pm_runtime_get_sync(&client->dev);
 	pm_runtime_disable(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 	pm_runtime_put_noidle(&client->dev);
-	device_remove_file(&hid->dev, &dev_attr_version);
 
-	hid = ihid->hid;
-	hid_destroy_device(hid);
-
+#ifdef CONFIG_DRM
+	msm_drm_unregister_client(&ihid->fb_notifier);
+#endif
 	free_irq(client->irq, ihid);
+	if (!strcmp(hid->name, "hid-over-i2c 17EF:610B")) {
+		cancel_delayed_work_sync(&connectwake_work);
+		wakeup_source_trash(&kbwakesource);
+	}
+
+	device_remove_file(&hid->dev, &dev_attr_version);
+	hid_destroy_device(hid);
 
 	if (ihid->bufsize)
 		i2c_hid_free_buffers(ihid);
