@@ -23,7 +23,8 @@ timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -accel tcg -cpu max \
     -append "console=ttyAMA0 rdinit=/init panic=1" > boot.log 2>&1
 tr -d '\r' <boot.log | grep -E 'J706F |^6\.[0-9]+\.'
 grep -q 'J706F VM PASS' boot.log
-if grep -Eq 'J706F FAIL|Kernel panic|Oops:|WARNING: CPU:|BUG: ' boot.log; then
+grep -Fq "Loaded X.509 cert" boot.log
+if grep -Eq 'Problem (parsing|loading) in-kernel X.509|J706F FAIL|Kernel panic|Oops:|WARNING: CPU:|BUG: ' boot.log; then
     exit 1
 fi
 (cd "$out"; sha256sum arch/arm64/boot/Image arch/arm64/boot/Image.gz .config \

@@ -35,6 +35,7 @@ def configuration(data):
         SLAB_FREELIST_RANDOM SLAB_FREELIST_HARDENED FORTIFY_SOURCE DEBUG_LIST
         RANDOMIZE_BASE HARDENED_USERCOPY STRICT_KERNEL_RWX STRICT_MODULE_RWX
         SECURITY_SELINUX SECCOMP_FILTER SECURITY_DMESG_RESTRICT
+        SYSTEM_TRUSTED_KEYRING MODULE_SIG MODULE_SIG_ALL MODULE_SIG_SHA512
         BPF BPF_SYSCALL BPF_JIT_ALWAYS_ON BPF_LSM CGROUP_BPF DEBUG_INFO_BTF
         CGROUPS CPUSETS MEMCG PSI NET_CLS_BPF NET_ACT_BPF NETFILTER_XT_MATCH_BPF
         ANDROID_BINDER_IPC ANDROID_BINDERFS MEMFD_CREATE USERFAULTFD
@@ -58,6 +59,43 @@ def configuration(data):
     print(f'PASS {len(required)} built-ins and board fragment')
 
 
+def certificates(out, raw):
+    names = {'_text', 'system_certificate_list', 'system_certificate_list_size',
+             'module_cert_size'}
+    symbols = {}
+    with (out / 'System.map').open() as table:
+        for line in table:
+            fields = line.split()
+            if len(fields) >= 3 and fields[2] in names:
+                symbols[fields[2]] = int(fields[0], 16)
+    require(set(symbols) == names, 'missing certificate table symbols')
+
+    def offset(symbol):
+        pos = symbols[symbol] - symbols['_text']
+        require(0 <= pos <= len(raw) - 8, 'certificate symbol outside Image')
+        return pos
+
+    start = offset('system_certificate_list')
+    size, = struct.unpack_from('<Q', raw, offset('system_certificate_list_size'))
+    module_size, = struct.unpack_from('<Q', raw, offset('module_cert_size'))
+    module = (out / 'certs/signing_key.x509').read_bytes()
+    trusted = (out / 'certs/x509_certificate_list').read_bytes()
+    require(module_size == len(module) > 0 and size == module_size + len(trusted),
+            'certificate lengths differ from DER inputs')
+    require(raw[start:start + size] == module + trusted, 'non-contiguous certificate list')
+    # Mirror the outer sequence length expected by x509_load_certificate_list().
+    cursor = start
+    count = 0
+    while cursor < start + size:
+        require(cursor + 4 <= start + size and raw[cursor:cursor + 2] == b'\x30\x82',
+                'unexpected data between DER certificates')
+        length = 4 + int.from_bytes(raw[cursor + 2:cursor + 4], 'big')
+        require(length > 4 and cursor + length <= start + size, 'invalid DER length')
+        cursor += length
+        count += 1
+    print(f'PASS {count} embedded X.509 certificate(s), {size} bytes with no internal padding')
+
+
 def image(out, config):
     boot = out / 'arch/arm64/boot'
     payload = (boot / 'Image.gz').read_bytes()
@@ -77,6 +115,7 @@ def image(out, config):
                   b'qcom,sm7150-gcc', b'qcom,sm7150-qmp-ufs-phy', b'ti,bq27541'):
         require(token in raw, f'Missing driver: {token!r}')
     print(f'PASS {release} Image {len(raw)} bytes, gzip {len(payload)} bytes')
+    certificates(out, raw)
     modules = (out / 'modules.order').read_text().splitlines()
     require(modules and len(modules) == len(set(modules)), 'Invalid module list')
     for entry in modules:

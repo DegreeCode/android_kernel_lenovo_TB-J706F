@@ -10,7 +10,7 @@ system_certificate_list:
 __cert_list_start:
 __module_cert_start:
 	.incbin "certs/signing_key.x509"
-	.balign 8 /* hack to pad in case of short serial number */
+	/* The parser consumes consecutive DER objects, without padding. */
 __module_cert_end:
 	.incbin "certs/x509_certificate_list"
 __cert_list_end:
