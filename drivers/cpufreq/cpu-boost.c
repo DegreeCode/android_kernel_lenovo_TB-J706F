@@ -153,11 +153,20 @@ static struct notifier_block boost_adjust_nb = {
 
 static void update_policy_online(void)
 {
+	struct cpufreq_policy *policy;
+	cpumask_t pending;
 	unsigned int i;
 
-	/* Re-evaluate policy to trigger adjust notifier for online CPUs */
+	/* One adjust notification covers all CPUs sharing the policy. */
 	get_online_cpus();
-	for_each_online_cpu(i) {
+	cpumask_copy(&pending, cpu_online_mask);
+	for_each_cpu(i, &pending) {
+		policy = cpufreq_cpu_get(i);
+		if (policy) {
+			cpumask_andnot(&pending, &pending,
+				       policy->related_cpus);
+			cpufreq_cpu_put(policy);
+		}
 		pr_debug("Updating policy for CPU%d\n", i);
 		cpufreq_update_policy(i);
 	}
