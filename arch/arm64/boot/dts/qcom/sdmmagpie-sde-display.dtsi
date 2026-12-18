@@ -32,6 +32,7 @@
 #include "dsi-panel-sharp-qsync-fhd-cmd.dtsi"
 #include "dsi-panel-rm69380-amoled-2k-cmd.dtsi"
 #include "dsi-panel-rm69380-amoled-2k-video.dtsi"
+#include "dsi-panel-rm692e6-amoled-2k-cmd.dtsi"
 #include <dt-bindings/clock/mdss-10nm-pll-clk.h>
 
 &soc {
@@ -102,6 +103,7 @@
 			qcom,supply-max-voltage = <3000000>;
 			qcom,supply-enable-load = <13200>;
 			qcom,supply-disable-load = <80>;
+			qcom,supply-pre-on-sleep = <2>;
 			qcom,supply-pre-off-sleep = <2>;
 			qcom,supply-post-off-sleep = <3>;
 		};
@@ -373,6 +375,17 @@
 		qcom,dsi-panel = <&dsi_rm69380_edo_amoled_cmd>;
 	};
 
+	dsi_rm692e6_edo_amoled_cmd_display: qcom,dsi-display@25 {
+		label = "dsi_rm692e6_edo_amoled_cmd_display";
+		qcom,display-type = "primary";
+
+		qcom,dsi-ctrl-num = <0 1>;
+		qcom,dsi-phy-num = <0 1>;
+		qcom,dsi-select-clocks = "mux_byte_clk0", "mux_pixel_clk0";
+
+		qcom,dsi-panel = <&dsi_rm692e6_edo_amoled_cmd>;
+	};
+
 	sde_dsi: qcom,dsi-display {
 		compatible = "qcom,dsi-display";
 
@@ -408,6 +421,7 @@
 		qcom,dsi-display-list =
 			<&dsi_rm69380_edo_amoled_cmd_display
 			&dsi_rm69380_edo_amoled_video_display
+			&dsi_rm692e6_edo_amoled_cmd_display
 			&dsi_sw43404_amoled_video_display
 			&dsi_sw43404_amoled_cmd_display
 			&dsi_sw43404_amoled_fhd_plus_cmd_display
@@ -518,6 +532,26 @@
 			qcom,default-topology-index = <0>;
 //			qcom,partial-update-enabled = "single_roi";
 //			qcom,panel-roi-alignment = <720 180 180 180 1440 180>;
+		};
+	};
+};
+
+&dsi_rm692e6_edo_amoled_cmd {
+	qcom,mdss-dsi-t-clk-post = <0x0D>;
+	qcom,mdss-dsi-t-clk-pre = <0x2B>;
+	qcom,esd-check-enabled;
+	qcom,mdss-dsi-panel-status-check-mode = "reg_read";
+	qcom,mdss-dsi-panel-status-command = [06 01 00 01 00 00 01 0a];
+	qcom,mdss-dsi-panel-status-command-state = "dsi_hs_mode";
+	qcom,mdss-dsi-panel-status-value = <0x9c>;
+	qcom,mdss-dsi-panel-status-read-length = <1>;
+	qcom,mdss-dsi-display-timings {
+		timing@0 {
+			qcom,mdss-dsi-panel-phy-timings = [00 1B 07 07 22 21 07
+				07 04 02 04 00];
+
+			qcom,display-topology = <2 0 2>;
+			qcom,default-topology-index = <0>;
 		};
 	};
 };
