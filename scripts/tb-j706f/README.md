@@ -6,7 +6,7 @@ This is an experimental source port for the original Wi-Fi Tab P11 Pro, identifi
 
 ## Build
 
-Use a separate empty output directory. The development environment uses Debian 13 x86-64, Clang and LLVM 19.1.7, GNU make, GCC, binutils, flex, bison, bc, perl, Python 3, dtc with fdtget and fdtput, libelf, libdw, libssl, zlib, zstd and pahole 1.30. Install the matching LLVM tools together on PATH. The C Binder implementation is built in. The optional Rust Binder module is disabled.
+Use a separate empty output directory. The development environment uses Debian 13 x86-64, Clang and LLVM 19.1.7, GNU make, GCC, binutils, flex, bison, bc, perl, Python 3, dtc with fdtget, fdtput and fdtoverlay, libelf, libdw, libssl, zlib, zstd and pahole 1.30. Install the matching LLVM tools together on PATH. The C Binder implementation is built in. The optional Rust Binder module is disabled.
 
 ```sh
 out=../out-pearl-6.18
@@ -18,6 +18,10 @@ scripts/tb-j706f/build-android17.sh "$out" vm
 ```
 
 The build merges `arch/arm64/configs/gki_defconfig` with `tb-j706f.fragment`. Use `config` or `dtbs` to stop earlier. The verify step creates invalid temporary copies of the DTB to check error handling. Set JOBS for local parallelism. The virtual test uses qemu-system-aarch64 with TCG and a tiny freestanding init on the generic virt machine. It exercises a subset of Android kernel interfaces. It has no access to storage devices, no Android framework and no Qualcomm peripheral emulation.
+
+For the optional storage test run `bash scripts/tb-j706f/tests/vm-storage.sh "$out"` with mke2fs, mkfs.f2fs and mkfs.erofs on PATH. It formats only fresh regular files in a private temporary directory. The VM gets a sparse initramfs, and creates filesystems on its three RAM disks. It checks fscrypt v2, key removal, encrypted readback across a remount and independently computed fs-verity digests on ext4 and F2FS. It reads a compressed EROFS fixture and checks that a write open fails. This does not exercise the physical UFS host, inline crypto engine, wrapped keys, Android vold or existing user data.
+
+Both virtual tests use a VM-specific cache overlay and require successful X.509 keyring initialization. The VMs request module signature enforcement. The production boot policy is unchanged.
 
 With dtschema installed, run `bash scripts/tb-j706f/tests/dt-schema.sh "$out"` for a full schema check on the compiled board. The test requires both valid properties and matching compatible strings. It was tested with dtschema 2026.12.
 

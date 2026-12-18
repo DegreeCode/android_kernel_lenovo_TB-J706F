@@ -17,16 +17,9 @@ printf 'file /init %s/root/init 0755 0 0\n' "$dir" > spec
 for d in dev proc sys tmp bpf binder cgroup; do echo "dir /$d 0755 0 0" >>spec; done
 echo "nod /dev/console 0600 0 0 c 5 1" >>spec
 "$out/usr/gen_init_cpio" spec >initramfs.cpio
-timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -accel tcg -cpu max \
-    -m 1536M -smp 2 -nodefaults -no-user-config -display none -serial stdio \
-    -no-reboot -nic none -kernel "$out/arch/arm64/boot/Image" -initrd initramfs.cpio \
-    -append "console=ttyAMA0 rdinit=/init panic=1" > boot.log 2>&1
+bash "$here/vm-virt.sh" "$out/arch/arm64/boot/Image" initramfs.cpio boot.log 2
 tr -d '\r' <boot.log | grep -E 'J706F |^6\.[0-9]+\.'
 grep -q 'J706F VM PASS' boot.log
-grep -Fq "Loaded X.509 cert" boot.log
-if grep -Eq 'Problem (parsing|loading) in-kernel X.509|J706F FAIL|Kernel panic|Oops:|WARNING: CPU:|BUG: ' boot.log; then
-    exit 1
-fi
 (cd "$out"; sha256sum arch/arm64/boot/Image arch/arm64/boot/Image.gz .config \
     arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb \
     modules.order Module.symvers pearl-vm/initramfs.cpio pearl-vm/boot.log >pearl-vm/checked.sha256)

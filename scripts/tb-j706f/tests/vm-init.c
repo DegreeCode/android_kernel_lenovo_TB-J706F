@@ -1,83 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Freestanding AArch64 PID 1 for a disposable QEMU virt initramfs. */
-#include <asm/unistd.h>
 #include <linux/android/binderfs.h>
 #include <linux/bpf.h>
-#include <linux/fcntl.h>
 #include <linux/openat2.h>
-#include <linux/reboot.h>
-
-typedef unsigned long word;
-
-static long syscall5(long n, word a, word b, word c, word d, word e)
-{
-	register word x0 __asm__("x0") = a;
-	register word x1 __asm__("x1") = b;
-	register word x2 __asm__("x2") = c;
-	register word x3 __asm__("x3") = d;
-	register word x4 __asm__("x4") = e;
-	register long x8 __asm__("x8") = n;
-
-	__asm__ volatile("svc #0" : "+r"(x0)
-			 : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
-			 : "memory", "cc");
-	return (long)x0;
-}
-
-#define call(n, a, b, c, d, e) syscall5(__NR_##n, (word)(a), (word)(b), \
-					(word)(c), (word)(d), (word)(e))
-
-static void write_str(const char *s)
-{
-	word n = 0;
-
-	while (s[n])
-		n++;
-	call(write, 1, s, n, 0, 0);
-}
-
-static __attribute__((noreturn)) void finish(void)
-{
-	call(reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
-	     LINUX_REBOOT_CMD_POWER_OFF, 0, 0);
-	for (;;)
-		__asm__ volatile("wfe");
-}
-
-static long check(const char *name, long rc)
-{
-	char text[24];
-	unsigned int n = sizeof(text) - 1;
-
-	if (rc >= 0) {
-		write_str("J706F PASS ");
-		write_str(name);
-		write_str("\n");
-		return rc;
-	}
-	write_str("J706F FAIL ");
-	write_str(name);
-	write_str(" errno=");
-	text[n] = 0;
-	rc = -rc;
-	do {
-		text[--n] = '0' + rc % 10;
-		rc /= 10;
-	} while (rc);
-	write_str(text + n);
-	write_str("\n");
-	finish();
-}
-
-static void mount_fs(const char *type, const char *at)
-{
-	check(type, call(mount, type, at, type, 0, 0));
-}
-
-static long open_file(const char *path, int flags)
-{
-	return check(path, call(openat, AT_FDCWD, path, flags, 0, 0));
-}
+#include "vm-common.h"
 
 static void binder_check(void)
 {
@@ -109,15 +35,15 @@ static void bpf_check(void)
 	mount_fs("bpf", "/bpf");
 	fd = check("named-bpf-map", call(bpf, BPF_MAP_CREATE, &create, sizeof(create), 0, 0));
 	elem.map_fd = fd;
-	elem.key = (word)&key;
-	elem.value = (word)&value;
+	elem.key = (size_t)&key;
+	elem.value = (size_t)&value;
 	check("map-update", call(bpf, BPF_MAP_UPDATE_ELEM, &elem, sizeof(elem), 0, 0));
 	pin.bpf_fd = fd;
-	pin.pathname = (word)"/bpf/pearl_check";
+	pin.pathname = (size_t)"/bpf/pearl_check";
 	check("bpffs-pin", call(bpf, BPF_OBJ_PIN, &pin, sizeof(pin), 0, 0));
 	pin.bpf_fd = 0;
 	elem.map_fd = check("bpffs-get", call(bpf, BPF_OBJ_GET, &pin, sizeof(pin), 0, 0));
-	elem.value = (word)&readback;
+	elem.value = (size_t)&readback;
 	check("map-lookup", call(bpf, BPF_MAP_LOOKUP_ELEM, &elem, sizeof(elem), 0, 0));
 	check("map-roundtrip", readback == value ? 0 : -1);
 }
