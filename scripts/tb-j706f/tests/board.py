@@ -95,6 +95,32 @@ def fuel_gauge(soc):
     print('PASS BQ27541 on SE9 with both pin states and no pack overrides')
 
 
+def geni_dma(soc):
+    smmu = soc + 'iommu@15000000'
+    enabled(smmu)
+    iommu = get(smmu, 'phandle')[0]
+    # Only GPI instances 0..3 belong to the application processor.
+    for base, stream, wrap_stream, engines in (
+            (0x800000, 0x216, 0x203, (2,)),
+            (0xa00000, 0x4d6, 0x4c3, (1, 3))):
+        dma = soc + f'dma-controller@{base:x}'
+        wrapper = soc + f'geniqup@{base + 0xc0000:x}'
+        enabled(dma)
+        enabled(wrapper)
+        equal(dma, 'dma-channel-mask', [0x0f])
+        equal(dma, 'dma-channels', [8])
+        equal(dma, '#dma-cells', [3])
+        equal(dma, 'iommus', [iommu, stream, 0])
+        equal(wrapper, 'iommus', [iommu, wrap_stream, 0])
+        phandle = get(dma, 'phandle')[0]
+        for engine in engines:
+            i2c = wrapper + f'/i2c@{base + 0x80000 + 0x4000 * engine:x}'
+            enabled(i2c)
+            equal(i2c, 'dma-names', 'tx rx')
+            equal(i2c, 'dmas', [phandle, 0, engine, 3, phandle, 1, engine, 3])
+    print('PASS two GENI DMA providers, four SMMU IDs and three I2C routes')
+
+
 def cpus(soc):
     # kHz as reported by the original ROW frequency policies (no boost).
     speeds = (
@@ -197,6 +223,7 @@ def board():
     soc = '/soc@0/'
     cpus(soc)
     thermals(soc)
+    geni_dma(soc)
     fuel_gauge(soc)
     tlmm = get(soc + 'pinctrl@3500000', 'phandle')[0]
     rpmh = soc + 'rsc@18200000/regulators-'

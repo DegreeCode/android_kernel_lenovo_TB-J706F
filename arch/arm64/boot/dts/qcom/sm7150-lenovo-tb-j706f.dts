@@ -167,6 +167,15 @@
 	/delete-node/ opp-2304000000;
 };
 
+/* GENI serial engines may require GPI channels when FIFO is disabled. */
+&gpi_dma0 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
 &gpu {
 	status = "disabled";
 

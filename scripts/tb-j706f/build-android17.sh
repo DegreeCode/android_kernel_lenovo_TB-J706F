@@ -21,7 +21,12 @@ cd "$src"
 check=(python3 -B "$here/check.py" "$out")
 if [[ "$mode" == verify || "$mode" == vm ]]; then
     "${check[@]}"
-    if [[ "$mode" == vm ]]; then bash "$here/tests/vm.sh" "$out"; fi
+    if [[ "$mode" == vm ]]; then
+        bash "$here/tests/vm.sh" "$out"
+    else
+        python3 -B "$here/tests/board-negative.py" \
+            "$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb" "$out/tests"
+    fi
     exit 0
 fi
 if [[ -s "$out/.config" ]] && ! grep -Fxq 'CONFIG_LOCALVERSION="-tb-j706f"' "$out/.config"; then

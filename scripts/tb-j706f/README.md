@@ -6,7 +6,7 @@ This is an experimental source port for the original Wi-Fi Tab P11 Pro, identifi
 
 ## Build
 
-Use a separate empty output directory. The development environment uses Debian 13 x86-64, Clang and LLVM 19.1.7, GNU make, GCC, binutils, flex, bison, bc, perl, Python 3, dtc with fdtget, libelf, libdw, libssl, zlib, zstd and pahole 1.30. Install the matching LLVM tools together on PATH. The C Binder implementation is built in. The optional Rust Binder module is disabled.
+Use a separate empty output directory. The development environment uses Debian 13 x86-64, Clang and LLVM 19.1.7, GNU make, GCC, binutils, flex, bison, bc, perl, Python 3, dtc with fdtget and fdtput, libelf, libdw, libssl, zlib, zstd and pahole 1.30. Install the matching LLVM tools together on PATH. The C Binder implementation is built in. The optional Rust Binder module is disabled.
 
 ```sh
 out=../out-pearl-6.18
@@ -17,13 +17,14 @@ python3 -B scripts/tb-j706f/tests/bq27541.py "$out/tests"
 scripts/tb-j706f/build-android17.sh "$out" vm
 ```
 
-The build merges `arch/arm64/configs/gki_defconfig` with `tb-j706f.fragment`. Use `config` or `dtbs` to stop earlier. Set JOBS for local parallelism. The virtual test uses qemu-system-aarch64 with TCG and a tiny freestanding init on the generic virt machine. It exercises a subset of Android kernel interfaces. It has no access to storage devices, no Android framework and no Qualcomm peripheral emulation.
+The build merges `arch/arm64/configs/gki_defconfig` with `tb-j706f.fragment`. Use `config` or `dtbs` to stop earlier. The verify step creates invalid temporary copies of the DTB to check error handling. Set JOBS for local parallelism. The virtual test uses qemu-system-aarch64 with TCG and a tiny freestanding init on the generic virt machine. It exercises a subset of Android kernel interfaces. It has no access to storage devices, no Android framework and no Qualcomm peripheral emulation.
 
 Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules from the same build together. Intermediate output contains a private module signing key created by kbuild. Do not redistribute the build directory. Use `modules_install` with `INSTALL_MOD_STRIP=1` to strip before signing. A boot image, a platform ramdisk, a vendor module load list, SELinux device policy and HALs are separate porting work.
 
 ## Scope
 
 - PM6150 and PM6150L, RPMh, CPU frequency, thermal sensors, power/volume keys, SM7150 interconnects and UFS are described by the board tree. The clock table stops at 200 MHz. The removable slot is limited to 25 MHz pending BH201 support. USB is limited to high-speed peripheral mode pending Type-C orientation and SuperSpeed validation.
+- The CPU frequency tables match the observed ROW operating points up to 1804.8 and 2208 MHz. The board checks cover the two GENI DMA providers and their SMMU links, 25 thermal sensor connections, CPU cooling maps and two PMIC temperature alarms. These are wiring checks. Actual throttling and alarm handling require a hardware test.
 - The external TI BQ27541 on SE9 reports battery measurements. The pack retains its factory calibration. DT-based data memory updates are disabled. The bus is also shared with charging hardware, which this board description leaves unbound. Gauge telemetry alone cannot manage charging or protect a battery.
 - The EDO RM69380 command-mode panel uses two 4-lane links, 2560 by 1600 at 60 Hz. Panel reset, supplies and commands come from the J706F hardware description. The GT7386 I2C input driver checks the controller identity and parses finger and stylus reports. It does not flash firmware, expose raw register access or implement wake gestures.
 - The GPU and remote processors remain disabled pending firmware and memory validation. The board-specific GPU entry selects the A618 GMU and A630 SQE. Keep the signed a615_zap.mdt and its segments together under the board firmware path, from the same firmware revision as the tablet. Wireless modules alone do not provide working wireless service. Audio, cameras, secure biometric services, cover, charging control, hardware acceleration and suspend/wake require further integration. Never assume a successful compile establishes safe operation.
