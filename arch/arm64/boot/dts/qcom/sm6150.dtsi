@@ -2996,7 +2996,7 @@
 #include "sm6150-gpu.dtsi"
 #include "sm6150-usb.dtsi"
 
-#ifdef TB_J706F_S630601
+#if defined(TB_J706F_S630601) || defined(TB_J706F_ZUI12)
 &pm6150_pdphy {
 	qcom,default-sink-caps = <5000 3000>;
 };

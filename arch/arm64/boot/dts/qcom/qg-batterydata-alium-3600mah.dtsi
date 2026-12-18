@@ -39,7 +39,7 @@ qcom,alium_860_89032_0000_3600mAh {
 	qcom,jeita-hard-thresholds = <0x3aa4 0xc38>;
 	/* COOL hys = 8 DegC, WARM hys = 37 DegC */
 	qcom,jeita-soft-hys-thresholds = <0x2cf2 0x13f9>;
-#ifdef TB_J706F_S630601
+#if defined(TB_J706F_S630601) || defined(TB_J706F_ZUI12)
 	qcom,jeita-soft-fcc-ua = <4200000 4200000>;
 #else
 	qcom,jeita-soft-fcc-ua = <2500000 2500000>;
