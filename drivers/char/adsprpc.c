@@ -40,6 +40,7 @@
 #include <linux/dma-contiguous.h>
 #include <linux/cma.h>
 #include <linux/iommu.h>
+#include <linux/overflow.h>
 #include <linux/sort.h>
 #include <linux/msm_dma_iommu_mapping.h>
 #include <asm/dma-iommu.h>
@@ -207,8 +208,7 @@ struct overlap {
 	uintptr_t end;
 	int raix;
 	uintptr_t mstart;
-	uintptr_t mend;
-	uintptr_t offset;
+	size_t copy_offset;
 };
 
 struct smq_invoke_ctx {
@@ -236,6 +236,7 @@ struct smq_invoke_ctx {
 	unsigned int magic;
 	uint64_t ctxid;
 	bool pm_awake_voted;
+	bool sent;
 };
 
 struct fastrpc_ctx_lst {
@@ -346,6 +347,8 @@ struct fastrpc_mmap {
 	int secure;
 	uintptr_t attr;
 	bool is_filemap; /*flag to indicate map used in process init*/
+	bool dsp_mapped;
+	bool pending_keep;
 };
 
 enum fastrpc_perfkeys {
@@ -622,6 +625,24 @@ static void fastrpc_mmap_add(struct fastrpc_mmap *map)
 	}
 }
 
+/* Heap mappings are shared across files. Publish only after DSP setup. */
+static void fastrpc_heap_commit(struct fastrpc_mmap *map, uintptr_t raddr,
+				bool is_filemap)
+{
+	struct fastrpc_apps *me = &gfa;
+
+	spin_lock(&me->hlock);
+	if (is_filemap)
+		map->is_filemap = true;
+	else
+		map->raddr = raddr;
+	if (!map->dsp_mapped) {
+		map->dsp_mapped = true;
+		hlist_add_head(&map->hn, &me->maps);
+	}
+	spin_unlock(&me->hlock);
+}
+
 static int fastrpc_mmap_find(struct fastrpc_file *fl, int fd,
 		uintptr_t va, size_t len, int mflags, int refs,
 		struct fastrpc_mmap **ppmap)
@@ -709,10 +730,8 @@ static int fastrpc_mmap_remove(struct fastrpc_file *fl, uintptr_t va,
 
 	spin_lock(&me->hlock);
 	hlist_for_each_entry_safe(map, n, &me->maps, hn) {
-		if (map->refs == 1 && map->raddr == va &&
-			map->raddr + map->len == va + len &&
-			/*Remove map if not used in process initialization*/
-			!map->is_filemap) {
+		if (map->dsp_mapped && map->refs == 1 && map->raddr == va &&
+		    map->len == len && !map->is_filemap) {
 			match = map;
 			hlist_del_init(&map->hn);
 			break;
@@ -724,10 +743,8 @@ static int fastrpc_mmap_remove(struct fastrpc_file *fl, uintptr_t va,
 		return 0;
 	}
 	hlist_for_each_entry_safe(map, n, &fl->maps, hn) {
-		if (map->refs == 1 && map->raddr == va &&
-			map->raddr + map->len == va + len &&
-			/*Remove map if not used in process initialization*/
-			!map->is_filemap) {
+		if (map->dsp_mapped && map->refs == 1 && map->raddr == va &&
+		    map->len == len && !map->is_filemap) {
 			match = map;
 			hlist_del_init(&map->hn);
 			break;
@@ -764,12 +781,12 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 	if (map->flags == ADSP_MMAP_HEAP_ADDR ||
 				map->flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
 		spin_lock(&me->hlock);
-		map->refs--;
-		if (!map->refs)
-			hlist_del_init(&map->hn);
-		spin_unlock(&me->hlock);
-		if (map->refs > 0)
+		if (--map->refs > 0) {
+			spin_unlock(&me->hlock);
 			return;
+		}
+		hlist_del_init(&map->hn);
+		spin_unlock(&me->hlock);
 	} else {
 		map->refs--;
 		if (!map->refs)
@@ -780,7 +797,7 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 	if (map->flags == ADSP_MMAP_HEAP_ADDR ||
 				map->flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
 
-		if (me->dev == NULL) {
+		if (map->phys && !me->dev) {
 			pr_err("failed to free remote heap allocation\n");
 			return;
 		}
@@ -824,6 +841,16 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 	kfree(map);
 }
 
+/* Under map_mutex, transfer one submitted argument reference to KEEP_MAP. */
+static void fastrpc_put_arg_map(struct fastrpc_mmap *map, bool sent)
+{
+	if (map && sent && map->pending_keep) {
+		map->pending_keep = false;
+		return;
+	}
+	fastrpc_mmap_free(map, 0);
+}
+
 static int fastrpc_session_alloc(struct fastrpc_channel_ctx *chan, int secure,
 					struct fastrpc_session_ctx **session);
 
@@ -849,8 +876,10 @@ static int fastrpc_mmap_create(struct fastrpc_file *fl, int fd,
 		goto bail;
 	}
 	chan = &apps->channel[cid];
-	if (!fastrpc_mmap_find(fl, fd, va, len, mflags, 1, ppmap))
-		return 0;
+	err = fastrpc_mmap_find(fl, fd, va, len, mflags, 1, ppmap);
+	if (err != -ENOTTY)
+		return err;
+	err = 0;
 	map = kzalloc(sizeof(*map), GFP_KERNEL);
 	VERIFY(err, !IS_ERR_OR_NULL(map));
 	if (err)
@@ -902,11 +931,6 @@ static int fastrpc_mmap_create(struct fastrpc_file *fl, int fd,
 			goto bail;
 		map->phys = sg_dma_address(map->table->sgl);
 	} else {
-		if (map->attr && (map->attr & FASTRPC_ATTR_KEEP_MAP)) {
-			pr_info("adsprpc: buffer mapped with persist attr %x\n",
-				(unsigned int)map->attr);
-			map->refs = 2;
-		}
 		VERIFY(err, !IS_ERR_OR_NULL(map->buf = dma_buf_get(fd)));
 		if (err)
 			goto bail;
@@ -1008,10 +1032,12 @@ static int fastrpc_mmap_create(struct fastrpc_file *fl, int fd,
 				goto bail;
 		}
 		map->va = va;
+		map->pending_keep = !!(map->attr & FASTRPC_ATTR_KEEP_MAP);
 	}
 	map->len = len;
 
-	fastrpc_mmap_add(map);
+	if (map->fl)
+		fastrpc_mmap_add(map);
 	*ppmap = map;
 
 bail:
@@ -1163,7 +1189,7 @@ static int context_build_overlap(struct smq_invoke_ctx *ctx)
 	int inbufs = REMOTE_SCALARS_INBUFS(ctx->sc);
 	int outbufs = REMOTE_SCALARS_OUTBUFS(ctx->sc);
 	int nbufs = inbufs + outbufs;
-	struct overlap max;
+	uintptr_t max_end = 0;
 
 	for (i = 0; i < nbufs; ++i) {
 		ctx->overs[i].start = (uintptr_t)lpra[i].buf.pv;
@@ -1177,25 +1203,12 @@ static int context_build_overlap(struct smq_invoke_ctx *ctx)
 		ctx->overps[i] = &ctx->overs[i];
 	}
 	sort(ctx->overps, nbufs, sizeof(*ctx->overps), overlap_ptr_cmp, NULL);
-	max.start = 0;
-	max.end = 0;
 	for (i = 0; i < nbufs; ++i) {
-		if (ctx->overps[i]->start < max.end) {
-			ctx->overps[i]->mstart = max.end;
-			ctx->overps[i]->mend = ctx->overps[i]->end;
-			ctx->overps[i]->offset = max.end -
-				ctx->overps[i]->start;
-			if (ctx->overps[i]->end > max.end) {
-				max.end = ctx->overps[i]->end;
-			} else {
-				ctx->overps[i]->mend = 0;
-				ctx->overps[i]->mstart = 0;
-			}
-		} else  {
-			ctx->overps[i]->mend = ctx->overps[i]->end;
-			ctx->overps[i]->mstart = ctx->overps[i]->start;
-			ctx->overps[i]->offset = 0;
-			max = *ctx->overps[i];
+		struct overlap *over = ctx->overps[i];
+
+		if (over->end > max_end) {
+			over->mstart = max(over->start, max_end);
+			max_end = over->end;
 		}
 	}
 bail:
@@ -1331,12 +1344,17 @@ static void context_free(struct smq_invoke_ctx *ctx)
 	struct fastrpc_apps *me = &gfa;
 	int nbufs = REMOTE_SCALARS_INBUFS(ctx->sc) +
 		    REMOTE_SCALARS_OUTBUFS(ctx->sc);
+
+	/* The DSP releases handle mappings through fdlist only after send. */
+	if (!ctx->sent)
+		nbufs = REMOTE_SCALARS_LENGTH(ctx->sc);
+
 	spin_lock(&ctx->fl->hlock);
 	hlist_del_init(&ctx->hn);
 	spin_unlock(&ctx->fl->hlock);
 	mutex_lock(&ctx->fl->map_mutex);
 	for (i = 0; i < nbufs; ++i)
-		fastrpc_mmap_free(ctx->maps[i], 0);
+		fastrpc_put_arg_map(ctx->maps[i], ctx->sent);
 	mutex_unlock(&ctx->fl->map_mutex);
 	fastrpc_buf_free(ctx->buf, 1);
 	fastrpc_buf_free(ctx->lbuf, 1);
@@ -1485,6 +1503,44 @@ static void fastrpc_file_list_dtor(struct fastrpc_apps *me)
 	} while (free);
 }
 
+/* Compute each copy destination once, excluding zero-copy DMA mappings. */
+static int fastrpc_copy_layout(struct smq_invoke_ctx *ctx, int bufs,
+			       size_t metalen, size_t *copylen)
+{
+	uintptr_t last_end = 0;
+	size_t total = metalen;
+	int i;
+
+	if (metalen >= MAX_SIZE_LIMIT)
+		return -EOVERFLOW;
+
+	for (i = 0; i < bufs; i++) {
+		struct overlap *over = ctx->overps[i];
+		size_t len = ctx->lpra[over->raix].buf.len;
+		size_t end;
+
+		if (!len || ctx->maps[over->raix])
+			continue;
+		if (over->start >= last_end) {
+			/* total is below MAX_SIZE_LIMIT before alignment. */
+			over->copy_offset = ALIGN(total, BALIGN);
+		} else {
+			size_t overlap = last_end - over->start;
+
+			if (overlap > total - metalen)
+				return -EINVAL;
+			over->copy_offset = total - overlap;
+		}
+		if (check_add_overflow(over->copy_offset, len, &end) ||
+		    end >= MAX_SIZE_LIMIT)
+			return -EOVERFLOW;
+		total = max(total, end);
+		last_end = max(last_end, over->end);
+	}
+	*copylen = total;
+	return 0;
+}
+
 static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 {
 	remote_arg64_t *rpra, *lrpra;
@@ -1494,9 +1550,10 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 	uint32_t sc = ctx->sc;
 	int inbufs = REMOTE_SCALARS_INBUFS(sc);
 	int outbufs = REMOTE_SCALARS_OUTBUFS(sc);
-	int handles, bufs = inbufs + outbufs;
-	uintptr_t args;
-	size_t rlen = 0, copylen = 0, metalen = 0, lrpralen = 0;
+	int handles = REMOTE_SCALARS_INHANDLES(sc) +
+		      REMOTE_SCALARS_OUTHANDLES(sc);
+	int bufs = inbufs + outbufs;
+	size_t copylen, metalen, lrpralen;
 	int i, oix;
 	int err = 0;
 	int mflags = 0;
@@ -1504,11 +1561,11 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 	uint32_t *crclist;
 	int64_t *perf_counter = getperfcounter(ctx->fl, PERF_COUNT);
 
-	/* calculate size of the metadata */
-	rpra = NULL;
-	list = smq_invoke_buf_start(rpra, sc);
-	pages = smq_phy_page_start(sc, list);
-	ipage = pages;
+	/* The scalar fields limit the sum to 510 buffers and 30 handles. */
+	lrpralen = (bufs + handles) * sizeof(*rpra);
+	metalen = lrpralen +
+		  (bufs + handles) * (sizeof(*list) + sizeof(*pages)) +
+		  sizeof(uint64_t) * M_FDLIST + sizeof(uint32_t) * M_CRCLIST;
 
 	PERF(ctx->fl->profile, GET_COUNTER(perf_counter, PERF_MAP),
 	for (i = 0; i < bufs; ++i) {
@@ -1523,10 +1580,8 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 		mutex_unlock(&ctx->fl->map_mutex);
 		if (err)
 			goto bail;
-		ipage += 1;
 	}
 	PERF_END);
-	handles = REMOTE_SCALARS_INHANDLES(sc) + REMOTE_SCALARS_OUTHANDLES(sc);
 	mutex_lock(&ctx->fl->map_mutex);
 	for (i = bufs; i < bufs + handles; i++) {
 		int dmaflags = 0;
@@ -1541,57 +1596,32 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 			mutex_unlock(&ctx->fl->map_mutex);
 			goto bail;
 		}
-		ipage += 1;
 	}
 	mutex_unlock(&ctx->fl->map_mutex);
-	metalen = copylen = (size_t)&ipage[0] + (sizeof(uint64_t) * M_FDLIST) +
-				 (sizeof(uint32_t) * M_CRCLIST);
+
+	err = fastrpc_copy_layout(ctx, bufs, metalen, &copylen);
+	if (err)
+		goto bail;
+	if (copylen < metalen) {
+		err = -EOVERFLOW;
+		goto bail;
+	}
+	ctx->used = copylen;
 
 	/* allocate new local rpra buffer */
-	lrpralen = (size_t)&list[0];
-	if (lrpralen) {
-		err = fastrpc_buf_alloc(ctx->fl, lrpralen, 0, 0, 0, &ctx->lbuf);
-		if (err)
-			goto bail;
-	}
-	if (ctx->lbuf->virt)
-		memset(ctx->lbuf->virt, 0, lrpralen);
+	err = fastrpc_buf_alloc(ctx->fl, lrpralen, 0, 0, 0, &ctx->lbuf);
+	if (err)
+		goto bail;
+	memset(ctx->lbuf->virt, 0, lrpralen);
 
 	lrpra = ctx->lbuf->virt;
 	ctx->lrpra = lrpra;
 
-	/* calculate len required for copying */
-	for (oix = 0; oix < inbufs + outbufs; ++oix) {
-		int i = ctx->overps[oix]->raix;
-		uintptr_t mstart, mend;
-		size_t len = lpra[i].buf.len;
-
-		if (!len)
-			continue;
-		if (ctx->maps[i])
-			continue;
-		if (ctx->overps[oix]->offset == 0)
-			copylen = ALIGN(copylen, BALIGN);
-		mstart = ctx->overps[oix]->mstart;
-		mend = ctx->overps[oix]->mend;
-		VERIFY(err, (mend - mstart) <= LONG_MAX);
-		if (err)
-			goto bail;
-		copylen += mend - mstart;
-		VERIFY(err, copylen >= 0);
-		if (err)
-			goto bail;
-	}
-	ctx->used = copylen;
-
 	/* allocate new buffer */
-	if (copylen) {
-		err = fastrpc_buf_alloc(ctx->fl, copylen, 0, 0, 0, &ctx->buf);
-		if (err)
-			goto bail;
-	}
-	if (ctx->buf->virt && metalen <= copylen)
-		memset(ctx->buf->virt, 0, metalen);
+	err = fastrpc_buf_alloc(ctx->fl, copylen, 0, 0, 0, &ctx->buf);
+	if (err)
+		goto bail;
+	memset(ctx->buf->virt, 0, metalen);
 
 	/* copy metadata */
 	rpra = ctx->buf->virt;
@@ -1599,7 +1629,6 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 	list = smq_invoke_buf_start(rpra, sc);
 	pages = smq_phy_page_start(sc, list);
 	ipage = pages;
-	args = (uintptr_t)ctx->buf->virt + metalen;
 	for (i = 0; i < bufs + handles; ++i) {
 		if (lpra[i].buf.len)
 			list[i].num = 1;
@@ -1622,6 +1651,7 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 			continue;
 		if (map) {
 			struct vm_area_struct *vma;
+			size_t size = min(map->size, map->buf->size);
 			uintptr_t offset;
 			uint64_t num = buf_num_pages(buf, len);
 			int idx = list[i].pgidx;
@@ -1630,17 +1660,21 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 				offset = 0;
 			} else {
 				down_read(&current->mm->mmap_sem);
-				VERIFY(err, NULL != (vma = find_vma(current->mm,
-								map->va)));
-				if (err) {
+				vma = find_vma(current->mm, map->va);
+				if (!vma || map->va < vma->vm_start ||
+				    buf < vma->vm_start || buf >= vma->vm_end ||
+				    len > vma->vm_end - buf) {
 					up_read(&current->mm->mmap_sem);
+					err = -EFAULT;
 					goto bail;
 				}
 				offset = buf_page_start(buf) - vma->vm_start;
 				up_read(&current->mm->mmap_sem);
-				VERIFY(err, offset < (uintptr_t)map->size);
-				if (err)
-					goto bail;
+			}
+			if (offset >= size ||
+			    num > ((size - offset) >> PAGE_SHIFT)) {
+				err = -EFAULT;
+				goto bail;
 			}
 			pages[idx].addr = map->phys + offset;
 			pages[idx].size = num << PAGE_SHIFT;
@@ -1663,11 +1697,10 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 
 	/* copy non ion buffers */
 	PERF(ctx->fl->profile, GET_COUNTER(perf_counter, PERF_COPY),
-	rlen = copylen - metalen;
 	for (oix = 0; rpra && lrpra && oix < inbufs + outbufs; ++oix) {
 		int i = ctx->overps[oix]->raix;
 		struct fastrpc_mmap *map = ctx->maps[i];
-		size_t mlen;
+		size_t offset = ctx->overps[oix]->copy_offset;
 		uint64_t buf;
 		size_t len = lpra[i].buf.len;
 
@@ -1675,21 +1708,10 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 			continue;
 		if (map)
 			continue;
-		if (ctx->overps[oix]->offset == 0) {
-			rlen -= ALIGN(args, BALIGN) - args;
-			args = ALIGN(args, BALIGN);
-		}
-		mlen = ctx->overps[oix]->mend - ctx->overps[oix]->mstart;
-		VERIFY(err, rlen >= mlen);
-		if (err)
-			goto bail;
 		rpra[i].buf.pv = lrpra[i].buf.pv =
-			 (args - ctx->overps[oix]->offset);
-		pages[list[i].pgidx].addr = ctx->buf->phys -
-					    ctx->overps[oix]->offset +
-					    (copylen - rlen);
+			(uintptr_t)ctx->buf->virt + offset;
 		pages[list[i].pgidx].addr =
-			buf_page_start(pages[list[i].pgidx].addr);
+			buf_page_start(ctx->buf->phys + offset);
 		buf = rpra[i].buf.pv;
 		pages[list[i].pgidx].size = buf_num_pages(buf, len) * PAGE_SIZE;
 		if (i < inbufs) {
@@ -1698,8 +1720,6 @@ static int get_args(uint32_t kernel, struct smq_invoke_ctx *ctx)
 			if (err)
 				goto bail;
 		}
-		args = args + mlen;
-		rlen -= mlen;
 	}
 	PERF_END);
 
@@ -1771,7 +1791,7 @@ static int put_args(uint32_t kernel, struct smq_invoke_ctx *ctx,
 				goto bail;
 		} else {
 			mutex_lock(&ctx->fl->map_mutex);
-			fastrpc_mmap_free(ctx->maps[i], 0);
+			fastrpc_put_arg_map(ctx->maps[i], ctx->sent);
 			mutex_unlock(&ctx->fl->map_mutex);
 			ctx->maps[i] = NULL;
 		}
@@ -2054,6 +2074,7 @@ static int fastrpc_internal_invoke(struct fastrpc_file *fl, uint32_t mode,
 
 	if (err)
 		goto bail;
+	ctx->sent = true;
  wait:
 	fastrpc_pm_relax(&pm_awake_voted, gcinfo[cid].secure);
 	if (kernel)
@@ -2355,6 +2376,8 @@ static int fastrpc_init_process(struct fastrpc_file *fl,
 		err = -ENOTTY;
 		goto bail;
 	}
+	if (mem)
+		fastrpc_heap_commit(mem, 0, true);
 	fl->dsp_proc_init = 1;
 bail:
 	kfree(proc_name);
@@ -2592,9 +2615,9 @@ static int fastrpc_mmap_on_dsp(struct fastrpc_file *fl, uint32_t flags,
 	ioctl.crc = NULL;
 	VERIFY(err, 0 == (err = fastrpc_internal_invoke(fl,
 		FASTRPC_MODE_PARALLEL, 1, &ioctl)));
-	*raddr = (uintptr_t)routargs.vaddrout;
 	if (err)
 		goto bail;
+	*raddr = (uintptr_t)routargs.vaddrout;
 	if (flags == ADSP_MMAP_HEAP_ADDR) {
 		struct scm_desc desc = {0};
 
@@ -2933,7 +2956,10 @@ static int fastrpc_internal_munmap_fd(struct fastrpc_file *fl,
 	}
 	if (map && (map->attr & FASTRPC_ATTR_KEEP_MAP)) {
 		map->attr = map->attr & (~FASTRPC_ATTR_KEEP_MAP);
-		fastrpc_mmap_free(map, 0);
+		if (map->pending_keep)
+			map->pending_keep = false;
+		else
+			fastrpc_mmap_free(map, 0);
 	}
 	mutex_unlock(&fl->map_mutex);
 bail:
@@ -2999,7 +3025,12 @@ static int fastrpc_internal_mmap(struct fastrpc_file *fl,
 				map->phys, map->size, &raddr));
 		if (err)
 			goto bail;
-		map->raddr = raddr;
+		if (!map->fl) {
+			fastrpc_heap_commit(map, raddr, false);
+		} else {
+			map->raddr = raddr;
+			map->dsp_mapped = true;
+		}
 	}
 	ud->vaddrout = raddr;
  bail:
