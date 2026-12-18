@@ -46,6 +46,9 @@ ZUI_DISABLED = (
     b"CONFIG_INIT_STACK_NONE",
 )
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
+# Pin the entire resolved optimized configuration, including explicit exclusions.
+OPTIMIZED_HASH = "245b763483686c808090b0188b3ffd529cb059c2a0c6625ad448e0297a01c1fd"
+OPTIMIZED_MODULE_ORDER = "18a6dc095db9fdac5a7c93393418068a0511bf64631572d5962c2069ba6e1b3c"
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
 BASES = """
@@ -97,8 +100,14 @@ def config_values(data):
     return sorted(line for line in data.splitlines() if line.startswith(b"CONFIG_"))
 
 
-def check_config(data, zui12=False, built=False):
+def check_config(data, zui12=False, built=False, optimized=False):
     values = config_values(data)
+    if optimized:
+        if not (zui12 and built):
+            raise ValueError("Optimization is only valid for a rebuilt ZUI image")
+        expect(data, OPTIMIZED_HASH, "optimized configuration")
+        print(f"Verified optimized profile with {len(values)} assigned Kconfig values")
+        return
     if zui12 and built:
         # Require each deliberate change before comparing the stock digest.
         lines = data.splitlines()
@@ -209,7 +218,7 @@ def trees(out, rebuild, reference, zui12=False):
             raise ValueError(f"Stale {name}")
 
 
-def kernel_image(out, config):
+def kernel_image(out, config, optimized=False):
     boot = out / "arch/arm64/boot"
     image = gzip.decompress((boot / "Image.gz").read_bytes())
     if image != (boot / "Image").read_bytes() or image[56:60] != b"ARM\x64":
@@ -217,7 +226,8 @@ def kernel_image(out, config):
     if b"Linux version " + RELEASE.encode() + b" " not in image or config_of(image) != config:
         raise ValueError("Unexpected kernel release or embedded configuration")
     order = (out / "modules.order").read_bytes()
-    expect(order, MODULE_ORDER_HASH, "in-tree module list")
+    expect(order, OPTIMIZED_MODULE_ORDER if optimized else MODULE_ORDER_HASH,
+           "in-tree module list")
     modules = order.decode("ascii").splitlines()
     if not modules or not (out / "Module.symvers").stat().st_size:
         raise ValueError("Missing module build output")
@@ -234,7 +244,10 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--stock", type=Path, help="ROW ZIP or ZUI boot.img/dtbo.img directory")
     parser.add_argument("--zui12", action="store_true", help="PRC ZUI 14.0.280")
+    parser.add_argument("--optimized", action="store_true", help="Optimized PRC build")
     args = parser.parse_args()
+    if args.optimized and (not args.zui12 or args.action == "extract"):
+        parser.error("--optimized requires --zui12 and a built tree")
     out = args.out.resolve()
     if out == ROOT or ROOT in out.parents:
         parser.error("Use an output directory outside the kernel checkout")
@@ -246,10 +259,10 @@ def main():
         (out / "stock.config").write_bytes(reference[0])
         return
     config = (out / ".config").read_bytes()
-    check_config(config, args.zui12, built=True)
+    check_config(config, args.zui12, built=True, optimized=args.optimized)
     trees(out, args.action == "trees", reference, args.zui12)
     if args.action == "verify":
-        kernel_image(out, config)
+        kernel_image(out, config, optimized=args.optimized)
 
 
 if __name__ == "__main__":
