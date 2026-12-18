@@ -251,8 +251,16 @@ static void ufshcd_update_uic_error_cnt(struct ufs_hba *hba, u32 reg, int type)
 /* default value of ref clock gating wait time is 100 micro seconds */
 #define UFSHCD_REF_CLK_GATING_WAIT_US 100 /* microsecs */
 
+/* Leave the link active across short bursts, then gate clocks after Hibern8. */
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+#define UFSHCD_AUTO_HIBERN8_DELAY_MS		5
+#define UFSHCD_CLK_GATING_DELAY_MS_PWR_SAVE	20
+#define UFSHCD_CLK_GATING_DELAY_MS_PERF		100
+#else
+#define UFSHCD_AUTO_HIBERN8_DELAY_MS		1
 #define UFSHCD_CLK_GATING_DELAY_MS_PWR_SAVE	10
 #define UFSHCD_CLK_GATING_DELAY_MS_PERF		50
+#endif
 
 /* IOCTL opcode for command - ufs set device read only */
 #define UFS_IOCTL_BLKROSET      BLKROSET
@@ -485,8 +493,9 @@ static int ufshcd_disable_vreg(struct device *dev, struct ufs_vreg *vreg);
 
 #if IS_ENABLED(CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND)
 static struct devfreq_simple_ondemand_data ufshcd_ondemand_data = {
-	.upthreshold = 70,
-	.downdifferential = 65,
+	/* Scale up sooner while keeping the 5% scale-down threshold. */
+	.upthreshold = IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) ? 40 : 70,
+	.downdifferential = IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) ? 35 : 65,
 	.simple_scaling = 1,
 };
 
@@ -496,7 +505,7 @@ static void *gov_data;
 #endif
 
 static struct devfreq_dev_profile ufs_devfreq_profile = {
-	.polling_ms	= 60,
+	.polling_ms	= IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) ? 40 : 60,
 	.target		= ufshcd_devfreq_target,
 	.get_dev_status	= ufshcd_devfreq_get_dev_status,
 };
@@ -2931,7 +2940,7 @@ static void ufshcd_init_hibern8_on_idle(struct ufs_hba *hba)
 		return;
 
 	if (ufshcd_is_auto_hibern8_supported(hba)) {
-		hba->hibern8_on_idle.delay_ms = 1;
+		hba->hibern8_on_idle.delay_ms = UFSHCD_AUTO_HIBERN8_DELAY_MS;
 		hba->hibern8_on_idle.state = AUTO_HIBERN8;
 		/*
 		 * Disable SW hibern8 enter on idle in case
@@ -6104,6 +6113,12 @@ static int ufshcd_slave_configure(struct scsi_device *sdev)
 {
 	struct ufs_hba *hba = shost_priv(sdev->host);
 	struct request_queue *q = sdev->request_queue;
+
+	/* UFS is flash even when the device lacks the optional VPD page. */
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED)) {
+		queue_flag_set_unlocked(QUEUE_FLAG_NONROT, q);
+		queue_flag_clear_unlocked(QUEUE_FLAG_ADD_RANDOM, q);
+	}
 
 	blk_queue_update_dma_pad(q, PRDT_DATA_BYTE_COUNT_PAD - 1);
 	blk_queue_max_segment_size(q, PRDT_DATA_BYTE_COUNT_MAX);

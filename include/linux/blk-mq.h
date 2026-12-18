@@ -208,6 +208,9 @@ struct request *blk_mq_alloc_request(struct request_queue *q, unsigned int op,
 struct request *blk_mq_alloc_request_hctx(struct request_queue *q,
 		unsigned int op, unsigned int flags, unsigned int hctx_idx);
 struct request *blk_mq_tag_to_rq(struct blk_mq_tags *tags, unsigned int tag);
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+unsigned int blk_mq_rq_cpu(const struct request *rq);
+#endif
 
 enum {
 	BLK_MQ_UNIQUE_TAG_BITS = 16,
