@@ -1,0 +1,45 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build an Android 17 ACK development kernel. No image installation or device IO.
+set -euo pipefail
+[[ $# -ge 1 && $# -le 2 ]] || {
+    echo "Usage: $0 OUT [config|dtbs|full|verify|vm]" >&2; exit 2
+}
+here=$(cd "$(dirname "$0")" && pwd -P)
+src=$(realpath "$here/../..")
+out=$(realpath -m "$1")
+mode=${2:-full}
+[[ $out != "$src" && $out != "$src/"* && $out != *[[:space:]:]* ]] ||
+    { echo 'Choose an output directory outside the source tree without whitespace or colons.' >&2; exit 2; }
+case "$mode" in config|dtbs|full|verify|vm) ;; *) echo 'Unknown build mode' >&2; exit 2;; esac
+export ARCH=arm64 LLVM=1 LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+export LOCALVERSION= KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='2026-12-19 00:00:00 UTC'
+export TMPDIR="${TMPDIR:-$out/tmp}"
+mkdir -p "$out" "$TMPDIR"
+cd "$src"
+check=(python3 -B "$here/check.py" "$out")
+if [[ "$mode" == verify || "$mode" == vm ]]; then
+    "${check[@]}"
+    if [[ "$mode" == vm ]]; then bash "$here/tests/vm.sh" "$out"; fi
+    exit 0
+fi
+if [[ -s "$out/.config" ]] && ! grep -Fxq 'CONFIG_LOCALVERSION="-tb-j706f"' "$out/.config"; then
+    echo 'Use an output directory dedicated to the TB-J706F Android 17 kernel.' >&2
+    exit 1
+fi
+configs=arch/arm64/configs
+make_cmd=(make -j"${JOBS:-4}" O="$out")
+scripts/kconfig/merge_config.sh -m -O "$out" "$configs/gki_defconfig" \
+    "$configs/tb-j706f.fragment" >"$out/merge-config.log"
+"${make_cmd[@]}" olddefconfig
+"${check[@]}" --config-only
+if [[ "$mode" == config ]]; then exit 0; fi
+dtb=qcom/sm7150-lenovo-tb-j706f.dtb
+if [[ "$mode" == dtbs ]]; then
+    "${make_cmd[@]}" "$dtb"
+    "${check[@]}" --dtbs-only
+else
+    "${make_cmd[@]}" "$dtb" Image.gz modules
+    "${check[@]}"
+fi

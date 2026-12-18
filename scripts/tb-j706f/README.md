@@ -1,0 +1,33 @@
+# Lenovo TB-J706F Android 17 kernel
+
+This is an experimental source port for the original Wi-Fi Tab P11 Pro, identified by SM7150 with platform ID 366 and board ID 34. It targets Android 17 userspace with a 4 KiB ARM64 kernel. It is a custom kernel based on Android Common Kernel (ACK) sources. It has no certified GKI binary or KMI guarantee.
+
+**Do not flash this output.** The device tree describes a single assembled board. The existing Lenovo bootloader normally selects a base DTB plus a Lenovo overlay. The stock overlay must not be applied to this new tree. Safe bootloader handoff, the boot image layout, board power management, encrypted storage and Android userspace have not been validated on hardware. A 4.14 binary module cannot be reused on 6.18. Keep vendor binaries and firmware out of this repository.
+
+## Build
+
+Use a separate empty output directory. The development environment uses Debian 13 x86-64, Clang and LLVM 19.1.7, GNU make, GCC, binutils, flex, bison, bc, perl, Python 3, dtc with fdtget, libelf, libdw, libssl, zlib, zstd and pahole 1.30. Install the matching LLVM tools together on PATH. The C Binder implementation is built in. The optional Rust Binder module is disabled.
+
+```sh
+out=../out-pearl-6.18
+scripts/tb-j706f/build-android17.sh "$out" full
+scripts/tb-j706f/build-android17.sh "$out" verify
+python3 -B scripts/tb-j706f/tests/gt7386.py "$out/tests"
+scripts/tb-j706f/build-android17.sh "$out" vm
+```
+
+The build merges `arch/arm64/configs/gki_defconfig` with `tb-j706f.fragment`. Use `config` or `dtbs` to stop earlier. Set JOBS for local parallelism. The virtual test uses qemu-system-aarch64 with TCG and a tiny freestanding init on the generic virt machine. It exercises a subset of Android kernel interfaces. It has no access to storage devices, no Android framework and no Qualcomm peripheral emulation.
+
+Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules from the same build together. Intermediate output contains a private module signing key created by kbuild. Do not redistribute the build directory. Use `modules_install` with `INSTALL_MOD_STRIP=1` to strip before signing. A boot image, a platform ramdisk, a vendor module load list, SELinux device policy and HALs are separate porting work.
+
+## Scope
+
+- PM6150 and PM6150L, RPMh, CPU frequency, thermal sensors, power/volume keys, SM7150 interconnects and UFS are described by the board tree. The clock table stops at 200 MHz. The removable slot is limited to 25 MHz pending BH201 support. USB is limited to high-speed peripheral mode pending Type-C orientation and SuperSpeed validation.
+- The EDO RM69380 command-mode panel uses two 4-lane links, 2560 by 1600 at 60 Hz. Panel reset, supplies and commands come from the J706F hardware description. The GT7386 I2C input driver checks the controller identity and parses finger and stylus reports. It does not flash firmware, expose raw register access or implement wake gestures.
+- The GPU and remote processors remain disabled pending firmware and memory validation. The board-specific GPU entry selects the A618 GMU and A630 SQE. Keep the signed a615_zap.mdt and its segments together under the board firmware path, from the same firmware revision as the tablet. Wireless modules alone do not provide working wireless service. Audio, cameras, secure biometric services, cover, battery reporting, charging control, hardware acceleration and suspend/wake require further integration. Never assume a successful compile establishes safe operation.
+
+## Provenance
+
+The upstream base is [android17-6.18 at 1be461761da4](https://android.googlesource.com/kernel/common/+/1be461761da457d16820699659fafe732a29d549), version 6.18.39, Git tree `1016c0df801c520cb0d176d66c5bf6107a7ad542`. Two upstream self-test key fixtures in tools/testing/selftests (sgx/sign_key.pem and net/ovpn/data64.key) are excluded from the published import. The unrelated SGX and OpenVPN tests require their original fixtures.
+
+The SM7150 additions are adapted from the [SM7150 upstreaming series](https://lists.infradead.org/pipermail/linux-phy/2025-April/021732.html) and [SM7150 Linux 6.18](https://github.com/sm7150-mainline/linux/tree/118ba47d5ce714f3ce37d3f3857f4ba28f86cc1f). The SoC description is based on commit `1246f14197de06973bf10846a31f7b43a5cdeb1d`. The board port uses the manufacturer's SDMMAGPIEP IDP sources in the preserved [Android 12 tree](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/00332e9062a5e18049705e169a0a7d6d7620ae027c8d645c992a777452e46879/arch/arm64/boot/dts/qcom), specifically the display, pinctrl, regulator and USB definitions. The stock firmware was used for comparison. No binary firmware is included.

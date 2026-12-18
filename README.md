@@ -1,3 +1,13 @@
+# Lenovo TB-J706F Wi-Fi · Android 17 kernel
+
+Experimental SM7150 port based on Android Common Kernel 6.18.39. Read
+[the device notes and build instructions](scripts/tb-j706f/README.md)
+before use. The output is for development and requires hardware validation.
+Do not flash it or load the old 4.14 modules. The previous device kernel
+remains on [android12-stable](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/android12-stable).
+
+---
+
 # How do I submit patches to Android Common Kernels
 
 1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
