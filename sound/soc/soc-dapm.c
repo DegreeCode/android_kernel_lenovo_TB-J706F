@@ -30,6 +30,7 @@
 #include <linux/delay.h>
 #include <linux/pm.h>
 #include <linux/bitops.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/jiffies.h>
 #include <linux/debugfs.h>
@@ -3070,6 +3071,44 @@ int snd_soc_dapm_weak_routes(struct snd_soc_dapm_context *dapm,
 }
 EXPORT_SYMBOL_GPL(snd_soc_dapm_weak_routes);
 
+/*
+ * The Pearl CS35L41 driver controls AMP_EN through DAPM and GLOBAL_EN
+ * through its event callback. At registration AMP_EN can be set before
+ * GLOBAL_EN has ever been asserted. The vendor POST_PMD callback would
+ * then wait for a power-down completion that cannot occur.
+ *
+ * Reconcile only this initial, inactive state. Leave live amplifiers,
+ * failed reads and all later power transitions to the codec driver.
+ */
+static bool dapm_cs35l41_initial_off(struct snd_soc_dapm_widget *w)
+{
+	const unsigned int pwr_ctrl1 = 0x2014, pwr_ctrl2 = 0x2018;
+	struct snd_soc_dapm_context *dapm = w->dapm;
+	unsigned int val;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_TB_J706F_ZUI12) ||
+	    w->id != snd_soc_dapm_out_drv || w->reg != pwr_ctrl2 ||
+	    w->shift || w->mask != BIT(0) || w->on_val != 1 || w->off_val ||
+	    !w->event || !(w->event_flags & SND_SOC_DAPM_POST_PMD) ||
+	    !dapm->dev || !dapm->dev->of_node ||
+	    !of_device_is_compatible(dapm->dev->of_node, "cirrus,cs35l41"))
+		return false;
+
+	ret = soc_dapm_read(dapm, pwr_ctrl1, &val);
+	if (ret || (val & BIT(0)))
+		return false;
+
+	ret = soc_dapm_update_bits(dapm, pwr_ctrl2, BIT(0), 0);
+	if (ret < 0) {
+		dev_warn(dapm->dev, "initial AMP_EN clear failed: %d\n", ret);
+		return false;
+	}
+
+	dev_info(dapm->dev, "initial AMP_EN cleared with GLOBAL_EN off\n");
+	return true;
+}
+
 /**
  * snd_soc_dapm_new_widgets - add new dapm widgets
  * @card: card to be checked for new dapm widgets
@@ -3122,11 +3161,10 @@ int snd_soc_dapm_new_widgets(struct snd_soc_card *card)
 		}
 
 		/* Read the initial power state from the device */
-		if (w->reg >= 0) {
-			soc_dapm_read(w->dapm, w->reg, &val);
+		if (w->reg >= 0 && !soc_dapm_read(w->dapm, w->reg, &val)) {
 			val = val >> w->shift;
 			val &= w->mask;
-			if (val == w->on_val)
+			if (val == w->on_val && !dapm_cs35l41_initial_off(w))
 				w->power = 1;
 		}
 
