@@ -1967,6 +1967,29 @@ static void qcom_glink_cancel_rx_work(struct qcom_glink *glink)
 		kfree(dcmd);
 }
 
+static unsigned long qcom_glink_irq_flags(struct device_node *node)
+{
+	if (of_property_read_bool(node, "vm-support"))
+		return IRQF_TRIGGER_RISING;
+
+	/*
+	 * The tablet's SMEM doorbells are wake sources. NO_SUSPEND would
+	 * bypass the IRQ core's wake arming and run RX during noirq.
+	 */
+	if (IS_ENABLED(CONFIG_TB_J706F_ZUI12) &&
+	    of_property_match_string(node, "transport", "smem") >= 0)
+		return IRQF_SHARED;
+
+	return IRQF_NO_SUSPEND | IRQF_SHARED;
+}
+
+static void qcom_glink_disable_wake(void *data)
+{
+	struct qcom_glink *glink = data;
+
+	disable_irq_wake(glink->irq);
+}
+
 struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 					   unsigned long features,
 					   struct qcom_glink_pipe *rx,
@@ -1975,7 +1998,6 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 {
 	struct qcom_glink *glink;
 	unsigned long irqflags;
-	bool vm_support;
 	u32 *arr;
 	int size;
 	int irq;
@@ -2034,13 +2056,11 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 		dev_err(dev, "failed to register early notif %d\n", ret);
 
 	irq = of_irq_get(dev->of_node, 0);
-
-	/* Use different irq flag option in case of gvm */
-	vm_support = of_property_read_bool(dev->of_node, "vm-support");
-	if (vm_support)
-		irqflags = IRQF_TRIGGER_RISING;
-	else
-		irqflags = IRQF_NO_SUSPEND | IRQF_SHARED;
+	if (irq <= 0) {
+		ret = irq ?: -EINVAL;
+		goto unregister;
+	}
+	irqflags = qcom_glink_irq_flags(dev->of_node);
 
 	ret = devm_request_irq(dev, irq,
 			       qcom_glink_native_intr,
@@ -2054,8 +2074,15 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 	glink->irq = irq;
 
 	ret = enable_irq_wake(irq);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_err(dev, "enable_irq_wake() failed on %d\n", irq);
+	} else {
+		/* Release the wake vote before devres frees the IRQ. */
+		ret = devm_add_action_or_reset(dev, qcom_glink_disable_wake,
+					       glink);
+		if (ret)
+			goto unregister;
+	}
 
 	size = of_property_count_u32_elems(dev->of_node, "cpu-affinity");
 	if (size > 0) {
