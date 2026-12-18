@@ -197,7 +197,7 @@
 	pinctrl-names = "default";
 	status = "okay";
 
-	panel@0 {
+	display_panel: panel@0 {
 		compatible = "lenovo,j706f-edo-rm69380", "raydium,rm69380";
 		reg = <0>;
 		vddio-supply = <&vreg_l13a>;
@@ -301,6 +301,8 @@
 		reset-gpios = <&tlmm 8 GPIO_ACTIVE_LOW>;
 		enable-gpios = <&pm6150l_gpios 7 GPIO_ACTIVE_HIGH>;
 		avdd-supply = <&vreg_l7c>;
+		panel = <&display_panel>;
+		wakeup-source;
 		touchscreen-size-x = <2561>;
 		touchscreen-size-y = <1601>;
 	};
