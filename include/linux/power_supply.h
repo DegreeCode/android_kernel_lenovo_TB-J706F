@@ -364,6 +364,10 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_PARALLEL_OUTPUT_MODE,
 	/* Local extensions of type int64_t */
 	POWER_SUPPLY_PROP_CHARGE_COUNTER_EXT,
+	/* TB-J706F properties, in stock power_supply_attrs order */
+	POWER_SUPPLY_PROP_ELAPSED_TIME,
+	POWER_SUPPLY_PROP_MAX_FV,
+	POWER_SUPPLY_PROP_CHARGE_VOLTAGE,
 	/* Properties of type `const char *' */
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,

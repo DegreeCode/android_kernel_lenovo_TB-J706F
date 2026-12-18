@@ -426,6 +426,10 @@ static struct device_attribute power_supply_attrs[] = {
 	POWER_SUPPLY_ATTR(parallel_output_mode),
 	/* Local extensions of type int64_t */
 	POWER_SUPPLY_ATTR(charge_counter_ext),
+	/* TB-J706F properties, in stock power_supply_property order */
+	POWER_SUPPLY_ATTR(elapsed_time),
+	POWER_SUPPLY_ATTR(max_fv),
+	POWER_SUPPLY_ATTR(charge_voltage),
 	/* Properties of type `const char *' */
 	POWER_SUPPLY_ATTR(model_name),
 	POWER_SUPPLY_ATTR(manufacturer),
