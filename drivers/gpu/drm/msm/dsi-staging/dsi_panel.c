@@ -619,7 +619,7 @@ static int dsi_panel_wled_register(struct dsi_panel *panel,
 }
 
 static int dsi_panel_update_backlight(struct dsi_panel *panel,
-	u32 bl_lvl)
+	u32 bl_lvl, u8 hbm)
 {
 	int rc = 0;
 	struct mipi_dsi_device *dsi;
@@ -634,7 +634,7 @@ static int dsi_panel_update_backlight(struct dsi_panel *panel,
 	if (panel->bl_config.bl_inverted_dbv)
 		bl_lvl = (((bl_lvl & 0xff) << 8) | (bl_lvl >> 8));
 
-	rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl);
+	rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl, hbm);
 	if (rc < 0)
 		pr_err("failed to update dcs backlight:%d\n", bl_lvl);
 
@@ -692,7 +692,7 @@ error:
 	return rc;
 }
 
-int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
+int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl, u8 hbm)
 {
 	int rc = 0;
 	struct dsi_backlight_config *bl = &panel->bl_config;
@@ -706,7 +706,7 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = backlight_device_set_brightness(bl->raw_bd, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_DCS:
-		rc = dsi_panel_update_backlight(panel, bl_lvl);
+		rc = dsi_panel_update_backlight(panel, bl_lvl, hbm);
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
 		break;

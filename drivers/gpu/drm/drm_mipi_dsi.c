@@ -1049,14 +1049,20 @@ EXPORT_SYMBOL(mipi_dsi_dcs_set_tear_scanline);
  *    display
  * @dsi: DSI peripheral device
  * @brightness: brightness value
+ * @hbm: select the 12-bit ROW panel high brightness level
  *
  * Return: 0 on success or a negative error code on failure.
  */
 int mipi_dsi_dcs_set_display_brightness(struct mipi_dsi_device *dsi,
-					u16 brightness)
+					u16 brightness, u8 hbm)
 {
-	u8 payload[2] = { brightness >> 8 , brightness & 0xff};
+	u8 payload[2];
 	ssize_t err;
+
+	if (hbm)
+		brightness = 0x0fff;
+	payload[0] = brightness >> 8;
+	payload[1] = brightness & 0xff;
 
 	err = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
 				 payload, sizeof(payload));

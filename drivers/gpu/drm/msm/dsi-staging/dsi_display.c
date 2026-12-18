@@ -191,7 +191,9 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 {
 	struct dsi_display *dsi_display = display;
 	struct dsi_panel *panel;
+	struct backlight_device *bd;
 	u32 bl_scale, bl_scale_ad;
+	bool hbm = false;
 	u64 bl_temp;
 	int rc = 0;
 
@@ -226,7 +228,12 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		goto error;
 	}
 
-	rc = dsi_panel_set_backlight(panel, (u32)bl_temp);
+	/* Never override a blank, suspended or zero-level display. */
+	bd = connector ? to_sde_connector(connector)->bl_device : NULL;
+	if (bd && bl_temp && bd->props.power == FB_BLANK_UNBLANK &&
+	    !(bd->props.state & (BL_CORE_FBBLANK | BL_CORE_SUSPENDED)))
+		hbm = !!bd->props.hbm;
+	rc = dsi_panel_set_backlight(panel, (u32)bl_temp, hbm);
 	if (rc)
 		pr_err("unable to set backlight\n");
 
