@@ -2060,6 +2060,7 @@ static struct syscore_ops msm_pinctrl_pm_ops = {
 	.resume = msm_pinctrl_resume,
 };
 
+#if IS_ENABLED(CONFIG_PINCTRL_ATOLL)
 /*
  * msm_gpio_mpm_wake_set - API to make interrupt wakeup capable
  * @gpio:       Gpio number to make interrupt wakeup capable
@@ -2088,6 +2089,7 @@ int msm_gpio_mpm_wake_set(unsigned int gpio, bool enable)
 	return 0;
 }
 EXPORT_SYMBOL(msm_gpio_mpm_wake_set);
+#endif
 
 int msm_pinctrl_probe(struct platform_device *pdev,
 		      const struct msm_pinctrl_soc_data *soc_data)
