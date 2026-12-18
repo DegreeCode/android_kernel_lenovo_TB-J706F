@@ -10,8 +10,9 @@
  * GNU General Public License for more details.
  */
 
-/*
+/* -------------------------------------------------------------------------
  * Includes
+ * -------------------------------------------------------------------------
  */
 #include <dt-bindings/msm/msm-bus-ids.h>
 #include <linux/clk.h>
@@ -29,8 +30,9 @@
 #include "npu_common.h"
 #include "npu_hw.h"
 
-/*
+/* -------------------------------------------------------------------------
  * Defines
+ * -------------------------------------------------------------------------
  */
 #define CLASS_NAME              "npu"
 #define DRIVER_NAME             "msm_npu"
@@ -39,8 +41,9 @@
 
 #define MBOX_OP_TIMEOUTMS 1000
 
-/*
+/* -------------------------------------------------------------------------
  * File Scope Prototypes
+ * -------------------------------------------------------------------------
  */
 static int npu_enable_regulators(struct npu_device *npu_dev);
 static void npu_disable_regulators(struct npu_device *npu_dev);
@@ -94,8 +97,6 @@ static int npu_unload_network(struct npu_client *client,
 	unsigned long arg);
 static int npu_exec_network_v2(struct npu_client *client,
 	unsigned long arg);
-static int npu_receive_event(struct npu_client *client,
-	unsigned long arg);
 static int npu_set_fw_state(struct npu_client *client, uint32_t enable);
 static int npu_set_property(struct npu_client *client,
 	unsigned long arg);
@@ -103,7 +104,6 @@ static int npu_get_property(struct npu_client *client,
 	unsigned long arg);
 static long npu_ioctl(struct file *file, unsigned int cmd,
 					unsigned long arg);
-static unsigned int npu_poll(struct file *filp, struct poll_table_struct *p);
 static int npu_parse_dt_clock(struct npu_device *npu_dev);
 static int npu_parse_dt_regulator(struct npu_device *npu_dev);
 static int npu_parse_dt_bw(struct npu_device *npu_dev);
@@ -117,8 +117,9 @@ static int npu_pm_resume(struct device *dev);
 static int __init npu_init(void);
 static void __exit npu_exit(void);
 
-/*
+/* -------------------------------------------------------------------------
  * File Scope Variables
+ * -------------------------------------------------------------------------
  */
 static const char * const npu_post_clocks[] = {
 };
@@ -161,8 +162,9 @@ static const struct npu_irq npu_irq_info[] = {
 
 static struct npu_device *g_npu_dev;
 
-/*
+/* -------------------------------------------------------------------------
  * Entry Points for Probe
+ * -------------------------------------------------------------------------
  */
 /* Sys FS */
 static DEVICE_ATTR_RO(caps);
@@ -211,7 +213,6 @@ static const struct file_operations npu_fops = {
 #ifdef CONFIG_COMPAT
 	 .compat_ioctl = npu_ioctl,
 #endif
-	.poll = npu_poll,
 };
 
 static const struct thermal_cooling_device_ops npu_cooling_ops = {
@@ -220,8 +221,9 @@ static const struct thermal_cooling_device_ops npu_cooling_ops = {
 	.set_cur_state = npu_set_cur_state,
 };
 
-/*
+/* -------------------------------------------------------------------------
  * SysFS - Capabilities
+ * -------------------------------------------------------------------------
  */
 static ssize_t caps_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
@@ -240,8 +242,9 @@ static ssize_t caps_show(struct device *dev,
 	return ret;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * SysFS - Power State
+ * -------------------------------------------------------------------------
  */
 static ssize_t pwr_show(struct device *dev,
 					 struct device_attribute *attr,
@@ -274,8 +277,9 @@ static ssize_t pwr_store(struct device *dev,
 	return count;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * SysFS - Power State
+ * -------------------------------------------------------------------------
  */
 static ssize_t perf_mode_override_show(struct device *dev,
 					 struct device_attribute *attr,
@@ -353,9 +357,9 @@ static ssize_t dcvs_mode_store(struct device *dev,
 
 	return count;
 }
-
-/*
+/* -------------------------------------------------------------------------
  * SysFS - npu_boot
+ * -------------------------------------------------------------------------
  */
 static ssize_t boot_store(struct device *dev,
 					  struct device_attribute *attr,
@@ -383,8 +387,9 @@ static ssize_t boot_store(struct device *dev,
 	return count;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Power Related
+ * -------------------------------------------------------------------------
  */
 int npu_enable_core_power(struct npu_device *npu_dev)
 {
@@ -615,8 +620,9 @@ int npu_set_uc_power_level(struct npu_device *npu_dev,
 	return npu_set_power_level(npu_dev, true);
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Bandwidth Monitor Related
+ * -------------------------------------------------------------------------
  */
 static void npu_suspend_devbw(struct npu_device *npu_dev)
 {
@@ -650,8 +656,9 @@ static void npu_resume_devbw(struct npu_device *npu_dev)
 	}
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Clocks Related
+ * -------------------------------------------------------------------------
  */
 static bool npu_is_post_clock(const char *clk_name)
 {
@@ -801,8 +808,9 @@ static void npu_disable_clocks(struct npu_device *npu_dev, bool post_pil)
 	}
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Thermal Functions
+ * -------------------------------------------------------------------------
  */
 static int npu_get_max_state(struct thermal_cooling_device *cdev,
 				 unsigned long *state)
@@ -846,8 +854,9 @@ npu_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 	return npu_host_update_power(npu_dev);
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Regulator Related
+ * -------------------------------------------------------------------------
  */
 static int npu_enable_regulators(struct npu_device *npu_dev)
 {
@@ -890,8 +899,9 @@ static void npu_disable_regulators(struct npu_device *npu_dev)
 	}
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Interrupt Related
+ * -------------------------------------------------------------------------
  */
 int npu_enable_irq(struct npu_device *npu_dev)
 {
@@ -956,8 +966,9 @@ void npu_disable_irq(struct npu_device *npu_dev)
 	NPU_DBG("irq disabled\n");
 }
 
-/*
+/* -------------------------------------------------------------------------
  * System Cache
+ * -------------------------------------------------------------------------
  */
 int npu_enable_sys_cache(struct npu_device *npu_dev)
 {
@@ -1028,8 +1039,9 @@ void npu_disable_sys_cache(struct npu_device *npu_dev)
 	}
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Open/Close
+ * -------------------------------------------------------------------------
  */
 static int npu_open(struct inode *inode, struct file *file)
 {
@@ -1042,9 +1054,7 @@ static int npu_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 
 	client->npu_dev = npu_dev;
-	init_waitqueue_head(&client->wait);
 	mutex_init(&client->list_lock);
-	INIT_LIST_HEAD(&client->evt_list);
 	INIT_LIST_HEAD(&(client->mapped_buffer_list));
 	file->private_data = client;
 
@@ -1054,24 +1064,17 @@ static int npu_open(struct inode *inode, struct file *file)
 static int npu_close(struct inode *inode, struct file *file)
 {
 	struct npu_client *client = file->private_data;
-	struct npu_kevent *kevent;
 
 	npu_host_cleanup_networks(client);
-
-	while (!list_empty(&client->evt_list)) {
-		kevent = list_first_entry(&client->evt_list,
-			struct npu_kevent, list);
-		list_del(&kevent->list);
-		kfree(kevent);
-	}
 
 	mutex_destroy(&client->list_lock);
 	kfree(client);
 	return 0;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * IOCTL Implementations
+ * -------------------------------------------------------------------------
  */
 static int npu_get_info(struct npu_client *client, unsigned long arg)
 {
@@ -1311,46 +1314,11 @@ static int npu_exec_network_v2(struct npu_client *client,
 	return ret;
 }
 
-static int npu_receive_event(struct npu_client *client,
-	unsigned long arg)
-{
-	void __user *argp = (void __user *)arg;
-	struct npu_kevent *kevt;
-	int ret = 0;
-
-	mutex_lock(&client->list_lock);
-	if (list_empty(&client->evt_list)) {
-		NPU_ERR("event list is empty\n");
-		ret = -EINVAL;
-	} else {
-		kevt = list_first_entry(&client->evt_list,
-			struct npu_kevent, list);
-		list_del(&kevt->list);
-		npu_process_kevent(client, kevt);
-		ret = copy_to_user(argp, &kevt->evt,
-			sizeof(struct msm_npu_event));
-		if (ret) {
-			NPU_ERR("fail to copy to user\n");
-			ret = -EFAULT;
-		}
-		kfree(kevt);
-	}
-	mutex_unlock(&client->list_lock);
-
-	return ret;
-}
-
 static int npu_set_fw_state(struct npu_client *client, uint32_t enable)
 {
 	struct npu_device *npu_dev = client->npu_dev;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	int rc = 0;
-
-	if (host_ctx->network_num > 0) {
-		NPU_ERR("Need to unload network first\n");
-		mutex_unlock(&npu_dev->dev_lock);
-		return -EINVAL;
-	}
 
 	if (enable) {
 		NPU_DBG("enable fw\n");
@@ -1361,9 +1329,6 @@ static int npu_set_fw_state(struct npu_client *client, uint32_t enable)
 			host_ctx->npu_init_cnt++;
 			NPU_DBG("npu_init_cnt %d\n",
 				host_ctx->npu_init_cnt);
-			/* set npu to lowest power level */
-			if (npu_set_uc_power_level(npu_dev, 1))
-				NPU_WARN("Failed to set uc power level\n");
 		}
 	} else if (host_ctx->npu_init_cnt > 0) {
 		NPU_DBG("disable fw\n");
@@ -1456,11 +1421,13 @@ static int npu_get_property(struct npu_client *client,
 	case MSM_NPU_PROP_ID_DRV_FEATURE:
 		prop.prop_param[0] = MSM_NPU_FEATURE_MULTI_EXECUTE |
 			MSM_NPU_FEATURE_ASYNC_EXECUTE;
+		if (npu_dev->npu_dsp_sid_mapped)
+			prop.prop_param[0] |= MSM_NPU_FEATURE_DSP_SID_MAPPED;
 		break;
 	default:
 		ret = npu_host_get_fw_property(client->npu_dev, &prop);
 		if (ret) {
-			NPU_ERR("npu_host_set_fw_property failed\n");
+			NPU_ERR("npu_host_get_fw_property failed\n");
 			return ret;
 		}
 		break;
@@ -1508,9 +1475,6 @@ static long npu_ioctl(struct file *file, unsigned int cmd,
 	case MSM_NPU_EXEC_NETWORK_V2:
 		ret = npu_exec_network_v2(client, arg);
 		break;
-	case MSM_NPU_RECEIVE_EVENT:
-		ret = npu_receive_event(client, arg);
-		break;
 	case MSM_NPU_SET_PROP:
 		ret = npu_set_property(client, arg);
 		break;
@@ -1524,25 +1488,9 @@ static long npu_ioctl(struct file *file, unsigned int cmd,
 	return ret;
 }
 
-static unsigned int npu_poll(struct file *filp, struct poll_table_struct *p)
-{
-	struct npu_client *client = filp->private_data;
-	int rc = 0;
-
-	poll_wait(filp, &client->wait, p);
-
-	mutex_lock(&client->list_lock);
-	if (!list_empty(&client->evt_list)) {
-		NPU_DBG("poll cmd done\n");
-		rc = POLLIN | POLLRDNORM;
-	}
-	mutex_unlock(&client->list_lock);
-
-	return rc;
-}
-
-/*
+/* -------------------------------------------------------------------------
  * Device Tree Parsing
+ * -------------------------------------------------------------------------
  */
 static int npu_parse_dt_clock(struct npu_device *npu_dev)
 {
@@ -1732,7 +1680,7 @@ int npu_set_bw(struct npu_device *npu_dev, int new_ib, int new_ab)
 static int npu_adjust_max_power_level(struct npu_device *npu_dev)
 {
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
-	uint32_t fmax_reg_value, fmax, fmax_pwrlvl;
+	uint32_t fmax_reg_value, fmax, fmax_pwrlvl = pwr->max_pwrlevel;
 	struct npu_pwrlevel *level;
 	int i, j;
 
@@ -1991,8 +1939,9 @@ static int npu_irq_init(struct npu_device *npu_dev)
 	return ret;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Mailbox
+ * -------------------------------------------------------------------------
  */
 static int npu_ipcc_bridge_mbox_send_data(struct mbox_chan *chan, void *data)
 {
@@ -2224,11 +2173,16 @@ static int npu_hw_info_init(struct npu_device *npu_dev)
 	NPU_DBG("NPU_HW_VERSION 0x%x\n", npu_dev->hw_version);
 	npu_disable_core_power(npu_dev);
 
+	npu_dev->npu_dsp_sid_mapped =
+		of_property_read_bool(npu_dev->pdev->dev.of_node,
+		"qcom,npu-dsp-sid-mapped");
+
 	return rc;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Probe/Remove
+ * -------------------------------------------------------------------------
  */
 static int npu_probe(struct platform_device *pdev)
 {
@@ -2429,9 +2383,7 @@ static int npu_probe(struct platform_device *pdev)
 		goto error_res_init;
 	}
 
-	rc = npu_debugfs_init(npu_dev);
-	if (rc)
-		goto error_driver_init;
+	npu_debugfs_init(npu_dev);
 
 	npu_dev->smmu_ctx.attach_cnt = 0;
 	npu_dev->smmu_ctx.mmu_mapping = arm_iommu_create_mapping(
@@ -2517,8 +2469,9 @@ static int npu_remove(struct platform_device *pdev)
 	return 0;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Suspend/Resume
+ * -------------------------------------------------------------------------
  */
 static int npu_pm_suspend(struct device *dev)
 {
@@ -2542,8 +2495,9 @@ static int npu_pm_resume(struct device *dev)
 	return 0;
 }
 
-/*
+/* -------------------------------------------------------------------------
  * Module Entry Points
+ * -------------------------------------------------------------------------
  */
 static int __init npu_init(void)
 {
