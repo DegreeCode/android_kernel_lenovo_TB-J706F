@@ -14,6 +14,7 @@
 #define _CAM_MEM_MGR_H_
 
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/dma-buf.h>
 #include <media/cam_req_mgr.h>
 #include "cam_mem_mgr_api.h"
@@ -30,6 +31,7 @@ enum cam_mem_mgr_state {
 enum cam_smmu_mapping_client {
 	CAM_SMMU_MAPPING_USER,
 	CAM_SMMU_MAPPING_KERNEL,
+	CAM_SMMU_MAPPING_SECHEAP,
 };
 
 /**
@@ -37,6 +39,8 @@ enum cam_smmu_mapping_client {
  *
  * @dma_buf:     pointer to the allocated dma_buf in the table
  * @q_lock:      mutex lock for buffer
+ * @refs:        owner while active, plus outstanding CPU accesses
+ * @client:      mapping to tear down on the last reference
  * @hdls:        list of mapped handles
  * @num_hdl:     number of handles
  * @fd:          file descriptor of buffer
@@ -52,6 +56,8 @@ enum cam_smmu_mapping_client {
 struct cam_mem_buf_queue {
 	struct dma_buf *dma_buf;
 	struct mutex q_lock;
+	refcount_t refs;
+	enum cam_smmu_mapping_client client;
 	int32_t hdls[CAM_MEM_MMU_MAX_HANDLE];
 	int32_t num_hdl;
 	int32_t fd;
@@ -70,13 +76,11 @@ struct cam_mem_buf_queue {
  *
  * @m_lock: mutex lock for table
  * @bitmap: bitmap of the mem mgr utility
- * @bits: max bits of the utility
  * @bufq: array of buffers
  */
 struct cam_mem_table {
 	struct mutex m_lock;
-	void *bitmap;
-	size_t bits;
+	DECLARE_BITMAP(bitmap, CAM_MEM_BUFQ_MAX);
 	struct cam_mem_buf_queue bufq[CAM_MEM_BUFQ_MAX];
 };
 

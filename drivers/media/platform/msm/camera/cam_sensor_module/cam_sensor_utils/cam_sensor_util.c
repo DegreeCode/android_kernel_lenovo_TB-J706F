@@ -298,6 +298,7 @@ int cam_sensor_i2c_command_parser(
 	uint16_t                  cmd_length_in_bytes = 0;
 	size_t                    remain_len = 0;
 	size_t                    tot_size = 0;
+	int32_t cmd_handle;
 
 	for (i = 0; i < num_cmd_buffers; i++) {
 		uint32_t                  *cmd_buf = NULL;
@@ -317,12 +318,13 @@ int cam_sensor_i2c_command_parser(
 		if (!cmd_desc[i].length)
 			continue;
 
-		rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+		cmd_handle = cmd_desc[i].mem_handle;
+		rc = cam_mem_get_cpu_buf(cmd_handle,
 			&generic_ptr, &len_of_buff);
 		if (rc < 0) {
 			CAM_ERR(CAM_SENSOR,
 				"cmd hdl failed:%d, Err: %d, Buffer_len: %zd",
-				cmd_desc[i].mem_handle, rc, len_of_buff);
+				cmd_handle, rc, len_of_buff);
 			return rc;
 		}
 
@@ -331,7 +333,8 @@ int cam_sensor_i2c_command_parser(
 			(cmd_desc[i].offset >
 			(len_of_buff - sizeof(struct common_header)))) {
 			CAM_ERR(CAM_SENSOR, "buffer provided too small");
-			return -EINVAL;
+			rc = -EINVAL;
+			goto rel_buf;
 		}
 		cmd_buf = (uint32_t *)generic_ptr;
 		cmd_buf += cmd_desc[i].offset / sizeof(uint32_t);
@@ -339,7 +342,8 @@ int cam_sensor_i2c_command_parser(
 		remain_len -= cmd_desc[i].offset;
 		if (remain_len < cmd_desc[i].length) {
 			CAM_ERR(CAM_SENSOR, "buffer provided too small");
-			return -EINVAL;
+			rc = -EINVAL;
+			goto rel_buf;
 		}
 
 		while (byte_cnt < cmd_desc[i].length) {
@@ -508,17 +512,17 @@ int cam_sensor_i2c_command_parser(
 			}
 		}
 		i2c_reg_settings->is_settings_valid = 1;
-		if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+		if (cam_mem_put_cpu_buf(cmd_handle))
 			CAM_WARN(CAM_SENSOR, "put failed for buffer :0x%x",
-				cmd_desc[i].mem_handle);
+				cmd_handle);
 	}
 
 	return rc;
 
 rel_buf:
-	if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+	if (cam_mem_put_cpu_buf(cmd_handle))
 		CAM_WARN(CAM_SENSOR, "put failed for buffer :0x%x",
-			cmd_desc[i].mem_handle);
+			cmd_handle);
 	return rc;
 }
 

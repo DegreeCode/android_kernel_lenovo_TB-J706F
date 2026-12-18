@@ -89,6 +89,7 @@ int cam_virtual_cdm_submit_bl(struct cam_hw_info *cdm_hw,
 	for (i = 0; i < req->data->cmd_arrary_count ; i++) {
 		uintptr_t vaddr_ptr = 0;
 		size_t len = 0;
+		int32_t handle = 0;
 
 		if ((!cdm_cmd->cmd[i].len) &&
 			(cdm_cmd->cmd[i].len > 0x100000)) {
@@ -100,9 +101,10 @@ int cam_virtual_cdm_submit_bl(struct cam_hw_info *cdm_hw,
 			break;
 		}
 		if (req->data->type == CAM_CDM_BL_CMD_TYPE_MEM_HANDLE) {
-			rc = cam_mem_get_cpu_buf(
-				cdm_cmd->cmd[i].bl_addr.mem_handle, &vaddr_ptr,
-				&len);
+			handle = cdm_cmd->cmd[i].bl_addr.mem_handle;
+			rc = cam_mem_get_cpu_buf(handle, &vaddr_ptr, &len);
+			if (rc)
+				break;
 		} else if (req->data->type ==
 			CAM_CDM_BL_CMD_TYPE_KERNEL_IOVA) {
 			rc = 0;
@@ -124,7 +126,7 @@ int cam_virtual_cdm_submit_bl(struct cam_hw_info *cdm_hw,
 				cdm_cmd->cmd[i].len) {
 				CAM_ERR(CAM_CDM, "Not enough buffer");
 				rc = -EINVAL;
-				break;
+				goto put_buf;
 			}
 			CAM_DBG(CAM_CDM,
 				"hdl=%x vaddr=%pK offset=%d cmdlen=%d:%zu",
@@ -142,7 +144,7 @@ int cam_virtual_cdm_submit_bl(struct cam_hw_info *cdm_hw,
 					"write failed for cnt=%d:%d len %u",
 					i, req->data->cmd_arrary_count,
 					cdm_cmd->cmd[i].len);
-				break;
+				goto put_buf;
 			}
 		} else {
 			CAM_ERR(CAM_CDM,
@@ -153,8 +155,12 @@ int cam_virtual_cdm_submit_bl(struct cam_hw_info *cdm_hw,
 				"Sanity check failed for cmd_count=%d cnt=%d",
 				i, req->data->cmd_arrary_count);
 			rc = -EINVAL;
-			break;
 		}
+put_buf:
+		if (handle)
+			cam_mem_put_cpu_buf(handle);
+		if (rc)
+			break;
 		if (!rc) {
 			struct cam_cdm_work_payload *payload;
 

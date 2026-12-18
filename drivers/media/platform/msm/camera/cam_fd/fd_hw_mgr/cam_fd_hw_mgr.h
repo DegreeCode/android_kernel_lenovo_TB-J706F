@@ -113,6 +113,8 @@ struct cam_fd_device {
  *                          which needs to be submitted to HW through CDM
  * @num_hw_update_entries : Number of HW update entries
  * @submit_timestamp      : Time stamp for submit req with hw
+ * @cpu_handles           : Buffers accessed through frame completion
+ * @num_cpu_handles       : Number of outstanding CPU accesses
  */
 struct cam_fd_mgr_frame_request {
 	struct list_head               list;
@@ -122,6 +124,8 @@ struct cam_fd_mgr_frame_request {
 	struct cam_hw_update_entry     hw_update_entries[CAM_FD_MAX_HW_ENTRIES];
 	uint32_t                       num_hw_update_entries;
 	struct timeval                 submit_timestamp;
+	int32_t cpu_handles[CAM_FD_MAX_IO_BUFFERS * CAM_PACKET_MAX_PLANES];
+	uint32_t num_cpu_handles;
 };
 
 /**

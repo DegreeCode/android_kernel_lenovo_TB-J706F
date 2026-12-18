@@ -86,6 +86,7 @@ int cam_packet_util_validate_cmd_desc(struct cam_cmd_buf_desc *cmd_desc);
  * cam_packet_util_get_kmd_buffer()
  *
  * @brief                  Get the kmd buffer from the packet command descriptor
+ *                           Caller must put kmd_buf_info->handle after use.
  *
  * @packet:                Packet data
  * @kmd_buf:               Extracted the KMD buffer information

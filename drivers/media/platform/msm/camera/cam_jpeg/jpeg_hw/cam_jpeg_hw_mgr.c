@@ -283,6 +283,7 @@ static int cam_jpeg_mgr_process_irq(void *priv, void *data)
 		CAM_ERR(CAM_JPEG, "Invalid offset: %u cmd buf len: %zu",
 			p_cfg_req->hw_cfg_args.hw_update_entries[
 			CAM_JPEG_PARAM].offset, cmd_buf_len);
+		cam_mem_put_cpu_buf(mem_hdl);
 		return -EINVAL;
 	}
 
@@ -414,7 +415,8 @@ static int cam_jpeg_insert_cdm_change_base(
 		CAM_ERR(CAM_JPEG, "Not enough buf offset %d len %d",
 			config_args->hw_update_entries[CAM_JPEG_CHBASE].offset,
 			ch_base_len);
-		return -EINVAL;
+		rc = -EINVAL;
+		goto put_buf;
 	}
 	CAM_DBG(CAM_JPEG, "iova %pK len %zu offset %d",
 		(void *)iova_addr, ch_base_len,
@@ -444,6 +446,11 @@ static int cam_jpeg_insert_cdm_change_base(
 	ch_base_iova_addr += size;
 	*ch_base_iova_addr = 0;
 
+put_buf:
+	if (cam_mem_put_cpu_buf(
+		config_args->hw_update_entries[CAM_JPEG_CHBASE].handle))
+		CAM_WARN(CAM_JPEG, "unable to put info for cmd buf: 0x%x",
+			config_args->hw_update_entries[CAM_JPEG_CHBASE].handle);
 	return rc;
 }
 
@@ -562,11 +569,6 @@ static int cam_jpeg_mgr_process_cmd(void *priv, void *data)
 
 
 	cam_common_util_get_curr_timestamp(&p_cfg_req->submit_timestamp);
-	if (cam_mem_put_cpu_buf(
-		config_args->hw_update_entries[CAM_JPEG_CHBASE].handle))
-		CAM_WARN(CAM_JPEG, "unable to put info for cmd buf: 0x%x",
-			config_args->hw_update_entries[CAM_JPEG_CHBASE].handle);
-
 	mutex_unlock(&hw_mgr->hw_mgr_mutex);
 	return rc;
 
@@ -878,6 +880,7 @@ static int cam_jpeg_mgr_prepare_hw_update(void *hw_mgr_priv,
 		(uint32_t)kmd_buf.handle;
 	prepare_args->hw_update_entries[j].offset =
 		(uint32_t)kmd_buf.offset;
+	cam_mem_put_cpu_buf(kmd_buf.handle);
 	j++;
 
 	for (i = 0; i < packet->num_cmd_buf;  i++, j++) {
@@ -1188,7 +1191,8 @@ hw_dump:
 		CAM_ERR(CAM_JPEG,
 			"lnvalid addr %u len %zu rc %d",
 			dump_args->buf_handle, jpeg_dump_args.buf_len, rc);
-		goto end;
+		mutex_unlock(&hw_mgr->hw_mgr_mutex);
+		return rc;
 	}
 	remain_len = jpeg_dump_args.buf_len - dump_args->offset;
 	min_len =  2 * (sizeof(struct cam_jpeg_hw_dump_header) +

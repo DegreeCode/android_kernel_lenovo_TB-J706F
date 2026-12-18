@@ -168,6 +168,7 @@ static int32_t cam_ir_led_config(struct cam_ir_led_ctrl *ictrl,
 	struct cam_config_dev_cmd config;
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
 	struct cam_ir_led_set_on_off *cam_ir_led_info = NULL;
+	int32_t handle;
 
 	if (!ictrl || !arg) {
 		CAM_ERR(CAM_IR_LED, "ictrl/arg is NULL");
@@ -194,7 +195,8 @@ static int32_t cam_ir_led_config(struct cam_ir_led_ctrl *ictrl,
 		CAM_ERR(CAM_IR_LED,
 			"offset is out of bounds: offset: %lld len: %zu",
 			config.offset, len_of_buffer);
-		return -EINVAL;
+		rc = -EINVAL;
+		goto put_packet;
 	}
 
 	/* Add offset to the ir_led csl header */
@@ -204,11 +206,13 @@ static int32_t cam_ir_led_config(struct cam_ir_led_ctrl *ictrl,
 	offset = (uint32_t *)((uint8_t *)&csl_packet->payload +
 		csl_packet->cmd_buf_offset);
 	cmd_desc = (struct cam_cmd_buf_desc *)(offset);
-	rc = cam_mem_get_cpu_buf(cmd_desc->mem_handle,
+	handle = cmd_desc->mem_handle;
+	rc = cam_mem_get_cpu_buf(handle,
 		(uintptr_t *)&generic_ptr, &len_of_buffer);
 	if (rc < 0) {
 		CAM_ERR(CAM_IR_LED, "Failed to get the command Buffer");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto put_packet;
 	}
 
 	cmd_buf = (uint32_t *)((uint8_t *)generic_ptr +
@@ -221,7 +225,7 @@ static int32_t cam_ir_led_config(struct cam_ir_led_ctrl *ictrl,
 				ictrl, cam_ir_led_info);
 		if (rc < 0) {
 			CAM_ERR(CAM_IR_LED, "Fail to turn irled ON rc=%d", rc);
-			return rc;
+			break;
 		}
 		ictrl->ir_led_state = CAM_IR_LED_STATE_ON;
 		break;
@@ -230,12 +234,12 @@ static int32_t cam_ir_led_config(struct cam_ir_led_ctrl *ictrl,
 			CAM_DBG(CAM_IR_LED,
 				"IRLED_OFF NA, Already OFF, state:%d",
 				ictrl->ir_led_state);
-			return 0;
+			break;
 		}
 		rc = ictrl->func_tbl->camera_ir_led_off(ictrl);
 		if (rc < 0) {
 			CAM_ERR(CAM_IR_LED, "Fail to turn irled OFF rc=%d", rc);
-			return rc;
+			break;
 		}
 		ictrl->ir_led_state = CAM_IR_LED_STATE_OFF;
 		break;
@@ -245,9 +249,12 @@ static int32_t cam_ir_led_config(struct cam_ir_led_ctrl *ictrl,
 	default:
 		CAM_ERR(CAM_IR_LED, "Invalid Opcode : %d",
 			(csl_packet->header.op_code & 0xFFFFFF));
-		return -EINVAL;
+		rc = -EINVAL;
 	}
 
+	cam_mem_put_cpu_buf(handle);
+put_packet:
+	cam_mem_put_cpu_buf(config.packet_handle);
 	return rc;
 }
 

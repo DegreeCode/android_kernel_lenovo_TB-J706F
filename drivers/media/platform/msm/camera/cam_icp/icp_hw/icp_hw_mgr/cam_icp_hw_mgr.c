@@ -92,6 +92,7 @@ static int cam_icp_dump_io_cfg(struct cam_icp_hw_ctx_data *ctx_data,
 		}
 	}
 
+	cam_mem_put_cpu_buf(buf_handle);
 	return rc;
 }
 
@@ -3636,32 +3637,14 @@ static int cam_icp_mgr_pkt_validation(struct cam_packet *packet)
 	return 0;
 }
 
-static int cam_icp_mgr_put_cmd_buf(struct cam_packet *packet)
-{
-	int i = 0;
-	struct cam_cmd_buf_desc *cmd_desc = NULL;
-
-	cmd_desc = (struct cam_cmd_buf_desc *)
-		((uint32_t *) &packet->payload + packet->cmd_buf_offset/4);
-
-	for (i = 0; i < packet->num_cmd_buf; i++) {
-		if (cmd_desc[i].type == CAM_CMD_BUF_FW) {
-			if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
-				CAM_WARN(CAM_ICP, "put cmd buf failed: 0x%x",
-					cmd_desc[i].mem_handle);
-		}
-	}
-
-	return 0;
-}
-
 static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 	struct cam_packet *packet, struct cam_icp_hw_ctx_data *ctx_data,
-	uint32_t *fw_cmd_buf_iova_addr)
+	uint32_t *fw_cmd_buf_iova_addr, int32_t *handles)
 {
 	int rc = 0;
 	int i, j, k;
-	int num_cmd_buf = 0;
+	uint32_t num_cmd_buf = packet->num_cmd_buf;
+	int32_t handle;
 	uint64_t addr;
 	size_t len;
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
@@ -3675,16 +3658,18 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 		((uint32_t *) &packet->payload + packet->cmd_buf_offset/4);
 
 	*fw_cmd_buf_iova_addr = 0;
-	for (i = 0; i < packet->num_cmd_buf; i++, num_cmd_buf++) {
+	if (num_cmd_buf > CAM_ICP_CTX_MAX_CMD_BUFFERS)
+		return -EINVAL;
+
+	for (i = 0; i < num_cmd_buf; i++) {
 		if (cmd_desc[i].type == CAM_CMD_BUF_FW) {
-			rc = cam_mem_get_io_buf(cmd_desc[i].mem_handle,
+			handle = cmd_desc[i].mem_handle;
+			rc = cam_mem_get_io_buf(handle,
 				hw_mgr->iommu_hdl, &addr, &len);
 			if (rc) {
 				CAM_ERR(CAM_ICP, "get cmd buf failed %x",
 					hw_mgr->iommu_hdl);
-				num_cmd_buf = (num_cmd_buf > 0) ?
-					num_cmd_buf-- : 0;
-				goto rel_cmd_buf;
+				return rc;
 			}
 			*fw_cmd_buf_iova_addr = addr;
 
@@ -3695,27 +3680,26 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 					"Invalid offset/length, i %d offset 0x%x len 0x%x size 0x%x",
 					i, cmd_desc[i].offset,
 					len, cmd_desc[i].size);
-				goto rel_cmd_buf;
+				return -EINVAL;
 			}
 
 			*fw_cmd_buf_iova_addr =
 				(*fw_cmd_buf_iova_addr + cmd_desc[i].offset);
-			rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+			rc = cam_mem_get_cpu_buf(handle,
 				&cpu_addr, &len);
 			if (rc || !cpu_addr) {
 				CAM_ERR(CAM_ICP, "get cmd buf failed %x",
 					hw_mgr->iommu_hdl);
 				*fw_cmd_buf_iova_addr = 0;
-				num_cmd_buf = (num_cmd_buf > 0) ?
-					num_cmd_buf-- : 0;
-				goto rel_cmd_buf;
+				return rc;
 			}
+			handles[i] = handle;
 			if ((len <= cmd_desc[i].offset) ||
 				(cmd_desc[i].size < cmd_desc[i].length) ||
 				((len - cmd_desc[i].offset) <
 				cmd_desc[i].length)) {
 				CAM_ERR(CAM_ICP, "Invalid offset or length");
-				goto rel_cmd_buf;
+				return -EINVAL;
 			}
 			cpu_addr = cpu_addr + cmd_desc[i].offset;
 		}
@@ -3765,18 +3749,6 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 			for (j = 0; j < MAX_NUM_OF_IMAGE_PLANES; j++) {
 				bps_bufs->buf_ptr[j] = 0;
 				bps_bufs->meta_buf_ptr[j] = 0;
-			}
-		}
-	}
-
-	return rc;
-
-rel_cmd_buf:
-	for (i = num_cmd_buf; i >= 0; i--) {
-		if (cmd_desc[i].type == CAM_CMD_BUF_FW) {
-			if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle)) {
-				CAM_WARN(CAM_ICP, "put cmd buf failed 0x%x",
-					cmd_desc[i].mem_handle);
 			}
 		}
 	}
@@ -4283,6 +4255,8 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
 	int        rc = 0;
 	int32_t    idx;
 	uint32_t   fw_cmd_buf_iova_addr;
+	int32_t handles[CAM_ICP_CTX_MAX_CMD_BUFFERS] = { 0 };
+	int i;
 	struct cam_icp_hw_ctx_data *ctx_data = NULL;
 	struct cam_packet *packet = NULL;
 	struct hfi_cmd_ipebps_async *hfi_cmd = NULL;
@@ -4320,11 +4294,9 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
 	}
 
 	rc = cam_icp_mgr_process_cmd_desc(hw_mgr, packet,
-		ctx_data, &fw_cmd_buf_iova_addr);
-	if (rc) {
-		mutex_unlock(&ctx_data->ctx_mutex);
-		return rc;
-	}
+		ctx_data, &fw_cmd_buf_iova_addr, handles);
+	if (rc)
+		goto put_cmd_buf;
 
 	prepare_args->pf_data->packet = packet;
 
@@ -4333,17 +4305,13 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
 	/* Update Buffer Address from handles and patch information */
 	rc = cam_packet_util_process_patches(packet, hw_mgr->iommu_hdl,
 		hw_mgr->iommu_sec_hdl, 0);
-	if (rc) {
-		mutex_unlock(&ctx_data->ctx_mutex);
-		return rc;
-	}
+	if (rc)
+		goto put_cmd_buf;
 
 	rc = cam_icp_mgr_update_hfi_frame_process(ctx_data, packet,
 		prepare_args, &idx);
-	if (rc) {
-		mutex_unlock(&ctx_data->ctx_mutex);
-		return rc;
-	}
+	if (rc)
+		goto put_cmd_buf;
 
 	rc = cam_icp_mgr_process_io_cfg(hw_mgr, ctx_data,
 		packet, prepare_args, idx);
@@ -4353,8 +4321,7 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
 				ctx_data->hfi_frame_process.in_resource[idx]);
 		clear_bit(idx, ctx_data->hfi_frame_process.bitmap);
 		ctx_data->hfi_frame_process.request_id[idx] = -1;
-		mutex_unlock(&ctx_data->ctx_mutex);
-		return rc;
+		goto put_cmd_buf;
 	}
 
 	hfi_cmd = (struct hfi_cmd_ipebps_async *)
@@ -4369,7 +4336,10 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
 
 	CAM_DBG(CAM_ICP, "X: req id = %lld ctx_id = %u",
 		packet->header.request_id, ctx_data->ctx_id);
-	cam_icp_mgr_put_cmd_buf(packet);
+put_cmd_buf:
+	for (i = 0; i < ARRAY_SIZE(handles); i++)
+		if (handles[i])
+			cam_mem_put_cpu_buf(handles[i]);
 	mutex_unlock(&ctx_data->ctx_mutex);
 	return rc;
 }
@@ -5410,6 +5380,7 @@ static int cam_icp_util_dump_frame_data(struct cam_packet *packet,
 	struct cam_icp_hw_mgr  *hw_mgr, void *ctx)
 {
 	int num_cmd_buf = 0, i = 0, rc = 0;
+	int32_t handle = 0;
 	size_t len;
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
 	uintptr_t cpu_addr = 0;
@@ -5434,7 +5405,8 @@ static int cam_icp_util_dump_frame_data(struct cam_packet *packet,
 
 	for (i = 0; i < packet->num_cmd_buf; i++, num_cmd_buf++) {
 		if (cmd_desc[i].type == CAM_CMD_BUF_FW) {
-			rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+			handle = cmd_desc[i].mem_handle;
+			rc = cam_mem_get_cpu_buf(handle,
 				&cpu_addr, &len);
 			if (rc || !cpu_addr) {
 				CAM_ERR(CAM_ICP, "get cmd buf failed %x",
@@ -5518,6 +5490,7 @@ static int cam_icp_util_dump_frame_data(struct cam_packet *packet,
 			bps_frame_process_data->cdm_prog_addr);
 	}
 
+	cam_mem_put_cpu_buf(handle);
 	return rc;
 }
 

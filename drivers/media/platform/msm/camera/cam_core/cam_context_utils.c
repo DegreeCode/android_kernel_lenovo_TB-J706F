@@ -307,8 +307,8 @@ int32_t cam_context_config_dev_to_hw(
 	if ((len < sizeof(struct cam_packet)) ||
 		(cmd->offset >= (len - sizeof(struct cam_packet)))) {
 		CAM_ERR(CAM_CTXT, "Not enough buf");
-		return -EINVAL;
-
+		rc = -EINVAL;
+		goto put_packet;
 	}
 	packet = (struct cam_packet *) ((uint8_t *)packet_addr +
 		(uint32_t)cmd->offset);
@@ -328,6 +328,8 @@ int32_t cam_context_config_dev_to_hw(
 		rc = -EFAULT;
 	}
 
+put_packet:
+	cam_mem_put_cpu_buf((int32_t)cmd->packet_handle);
 	return rc;
 }
 
@@ -507,6 +509,19 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
 	return rc;
 
 put_ref:
+	if (ctx->dev_id == CAM_FD && req->req_priv &&
+		ctx->hw_mgr_intf->hw_flush) {
+		struct cam_hw_flush_args flush = {
+			.ctxt_to_hw_map = ctx->ctxt_to_hw_map,
+			.flush_type = CAM_FLUSH_TYPE_REQ,
+			.num_req_pending = 1,
+			.flush_req_pending = { req->req_priv },
+		};
+
+		ctx->hw_mgr_intf->hw_flush(ctx->hw_mgr_intf->hw_mgr_priv,
+			&flush);
+		req->req_priv = NULL;
+	}
 	for (--i; i >= 0; i--) {
 		if (cam_sync_put_obj_ref(req->out_map_entries[i].sync_id))
 			CAM_ERR(CAM_CTXT, "Failed to put ref of fence %d",
@@ -518,7 +533,7 @@ free_cpu_buf:
 			ctx->dev_name, ctx->ctx_id);
 free_req:
 	spin_lock(&ctx->lock);
-	list_add_tail(&req->list, &ctx->free_req_list);
+	list_move_tail(&req->list, &ctx->free_req_list);
 	req->ctx = NULL;
 	spin_unlock(&ctx->lock);
 

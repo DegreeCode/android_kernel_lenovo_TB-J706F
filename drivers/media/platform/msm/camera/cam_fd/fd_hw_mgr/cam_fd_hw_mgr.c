@@ -154,6 +154,19 @@ static int cam_fd_mgr_util_get_ctx(
 	return rc;
 }
 
+static void cam_fd_mgr_put_cpu_bufs(struct cam_fd_mgr_frame_request *req)
+{
+	while (req->num_cpu_handles)
+		cam_mem_put_cpu_buf(req->cpu_handles[--req->num_cpu_handles]);
+}
+
+/* Called with frame_req_mutex held once the frame is no longer in use. */
+static void cam_fd_mgr_recycle_frame(struct cam_fd_mgr_frame_request *req)
+{
+	cam_fd_mgr_put_cpu_bufs(req);
+	list_move_tail(&req->list, &g_fd_hw_mgr.frame_free_list);
+}
+
 static int cam_fd_mgr_util_put_frame_req(
 	struct list_head *src_list,
 	struct cam_fd_mgr_frame_request **frame_req)
@@ -164,8 +177,10 @@ static int cam_fd_mgr_util_put_frame_req(
 	mutex_lock(&g_fd_hw_mgr.frame_req_mutex);
 	req_ptr = *frame_req;
 	if (req_ptr) {
-		list_del_init(&req_ptr->list);
-		list_add_tail(&req_ptr->list, src_list);
+		if (src_list == &g_fd_hw_mgr.frame_free_list)
+			cam_fd_mgr_recycle_frame(req_ptr);
+		else
+			list_move_tail(&req_ptr->list, src_list);
 	}
 	*frame_req = NULL;
 	mutex_unlock(&g_fd_hw_mgr.frame_req_mutex);
@@ -533,6 +548,7 @@ static int cam_fd_mgr_util_get_buf_map_requirement(uint32_t direction,
 
 static int cam_fd_mgr_util_prepare_io_buf_info(int32_t iommu_hdl,
 	struct cam_hw_prepare_update_args *prepare,
+	struct cam_fd_mgr_frame_request *req,
 	struct cam_fd_hw_io_buffer *input_buf,
 	struct cam_fd_hw_io_buffer *output_buf, uint32_t io_buf_size)
 {
@@ -601,33 +617,38 @@ static int cam_fd_mgr_util_prepare_io_buf_info(int32_t iommu_hdl,
 						"Invalid cpu buf %d %d %d",
 						io_cfg[i].direction,
 						io_cfg[i].resource_type, plane);
-					rc = -EINVAL;
-					goto rel_cpu_buf;
+					return -EINVAL;
 				}
 
 				io_addr[plane] += io_cfg[i].offsets[plane];
 			}
 
 			if (need_cpu_map) {
-				rc = cam_mem_get_cpu_buf(
-					io_cfg[i].mem_handle[plane],
+				int32_t handle = io_cfg[i].mem_handle[plane];
+
+				if (req->num_cpu_handles >=
+					ARRAY_SIZE(req->cpu_handles) ||
+					upper_32_bits(io_addr[plane]))
+					return -EINVAL;
+
+				rc = cam_mem_get_cpu_buf(handle,
 					&cpu_addr[plane], &size);
-				if (rc || ((io_addr[plane] & 0xFFFFFFFF)
-					!= io_addr[plane])) {
+				if (rc) {
 					CAM_ERR(CAM_FD,
 						"Invalid cpu buf %d %d %d %d",
 						io_cfg[i].direction,
 						io_cfg[i].resource_type, plane,
 						rc);
-					goto rel_cpu_buf;
+					return rc;
 				}
+				req->cpu_handles[req->num_cpu_handles++] =
+					handle;
 				if (io_cfg[i].offsets[plane] >= size) {
 					CAM_ERR(CAM_FD,
 						"Invalid cpu buf %d %d %d",
 						io_cfg[i].direction,
 						io_cfg[i].resource_type, plane);
-					rc = -EINVAL;
-					goto rel_cpu_buf;
+					return -EINVAL;
 				}
 				cpu_addr[plane] += io_cfg[i].offsets[plane];
 			}
@@ -679,30 +700,10 @@ static int cam_fd_mgr_util_prepare_io_buf_info(int32_t iommu_hdl,
 			rc = -EINVAL;
 			break;
 		}
-
-		for (j = 0; j < plane; j++) {
-			if (need_cpu_map) {
-				if (cam_mem_put_cpu_buf(
-					io_cfg[i].mem_handle[j]))
-					CAM_WARN(CAM_FD,
-						"Invalid cpu buf %d %d %d %d",
-						io_cfg[i].direction,
-						io_cfg[i].resource_type, j);
-			}
-		}
 	}
 
 	prepare->num_in_map_entries  = num_in_buf;
 	prepare->num_out_map_entries = num_out_buf;
-	return rc;
-
-rel_cpu_buf:
-	for (j = plane - 1; j >= 0; j--) {
-		if (cam_mem_put_cpu_buf(io_cfg[i].mem_handle[j]))
-			CAM_WARN(CAM_FD, "Fail to put cpu buf %d %d %d",
-				io_cfg[i].direction,
-				io_cfg[i].resource_type, j);
-	}
 	return rc;
 }
 
@@ -1045,6 +1046,7 @@ static int32_t cam_fd_mgr_workq_irq_cb(void *priv, void *data)
 	trace_cam_irq_handled("FD", irq_type);
 
 notify_context:
+	cam_fd_mgr_put_cpu_bufs(frame_req);
 	/* Do a callback to inform frame done or stop done */
 	if (frame_req->hw_ctx->event_cb) {
 		struct cam_hw_done_event_data buf_data;
@@ -1349,7 +1351,7 @@ static int cam_fd_mgr_hw_flush_req(void *hw_mgr_priv,
 			if (frame_req->request_id != flush_req->request_id)
 				continue;
 
-			list_del_init(&frame_req->list);
+			cam_fd_mgr_recycle_frame(frame_req);
 			break;
 		}
 
@@ -1361,7 +1363,7 @@ static int cam_fd_mgr_hw_flush_req(void *hw_mgr_priv,
 			if (frame_req->request_id != flush_req->request_id)
 				continue;
 
-			list_del_init(&frame_req->list);
+			cam_fd_mgr_recycle_frame(frame_req);
 			break;
 		}
 
@@ -1372,8 +1374,6 @@ static int cam_fd_mgr_hw_flush_req(void *hw_mgr_priv,
 
 			if (frame_req->request_id != flush_req->request_id)
 				continue;
-
-			list_del_init(&frame_req->list);
 
 			mutex_lock(&hw_device->lock);
 			if ((hw_device->ready_to_process == true) ||
@@ -1396,6 +1396,7 @@ static int cam_fd_mgr_hw_flush_req(void *hw_mgr_priv,
 
 unlock_dev_flush_req:
 			mutex_unlock(&hw_device->lock);
+			cam_fd_mgr_recycle_frame(frame_req);
 			break;
 		}
 	}
@@ -1443,7 +1444,7 @@ static int cam_fd_mgr_hw_flush_ctx(void *hw_mgr_priv,
 		if (frame_req->hw_ctx != hw_ctx)
 			continue;
 
-		list_del_init(&frame_req->list);
+		cam_fd_mgr_recycle_frame(frame_req);
 	}
 
 	list_for_each_entry_safe(frame_req, req_temp,
@@ -1451,7 +1452,7 @@ static int cam_fd_mgr_hw_flush_ctx(void *hw_mgr_priv,
 		if (frame_req->hw_ctx != hw_ctx)
 			continue;
 
-		list_del_init(&frame_req->list);
+		cam_fd_mgr_recycle_frame(frame_req);
 	}
 
 	list_for_each_entry_safe(frame_req, req_temp,
@@ -1459,7 +1460,6 @@ static int cam_fd_mgr_hw_flush_ctx(void *hw_mgr_priv,
 		if (frame_req->hw_ctx != hw_ctx)
 			continue;
 
-		list_del_init(&frame_req->list);
 		mutex_lock(&hw_device->lock);
 		if ((hw_device->ready_to_process == true) ||
 			(hw_device->cur_hw_ctx != hw_ctx))
@@ -1478,7 +1478,8 @@ static int cam_fd_mgr_hw_flush_ctx(void *hw_mgr_priv,
 		}
 
 unlock_dev_flush_ctx:
-	mutex_unlock(&hw_device->lock);
+		mutex_unlock(&hw_device->lock);
+		cam_fd_mgr_recycle_frame(frame_req);
 	}
 	mutex_unlock(&hw_mgr->frame_req_mutex);
 
@@ -1487,14 +1488,6 @@ unlock_dev_flush_ctx:
 			flush_args->flush_req_pending[i];
 		CAM_DBG(CAM_FD, "flush pending req %llu",
 			flush_req->request_id);
-		cam_fd_mgr_util_put_frame_req(&hw_mgr->frame_free_list,
-			&flush_req);
-	}
-
-	for (i = 0; i < flush_args->num_req_active; i++) {
-		flush_req = (struct cam_fd_mgr_frame_request *)
-			flush_args->flush_req_active[i];
-		CAM_DBG(CAM_FD, "flush active req %llu", flush_req->request_id);
 		cam_fd_mgr_util_put_frame_req(&hw_mgr->frame_free_list,
 			&flush_req);
 	}
@@ -1738,7 +1731,7 @@ static int cam_fd_mgr_hw_prepare_update(void *hw_mgr_priv,
 		hw_mgr->device_iommu.non_secure, -1, 0);
 	if (rc) {
 		CAM_ERR(CAM_FD, "Patch FD packet failed, rc=%d", rc);
-		return rc;
+		goto put_kmd;
 	}
 
 	memset(&prestart_args, 0x0, sizeof(prestart_args));
@@ -1750,23 +1743,7 @@ static int cam_fd_mgr_hw_prepare_update(void *hw_mgr_priv,
 		&prestart_args);
 	if (rc) {
 		CAM_ERR(CAM_FD, "Error in parsing gerneric cmd buffer %d", rc);
-		goto error;
-	}
-
-	rc = cam_fd_mgr_util_prepare_io_buf_info(
-		hw_mgr->device_iommu.non_secure, prepare,
-		prestart_args.input_buf, prestart_args.output_buf,
-		CAM_FD_MAX_IO_BUFFERS);
-	if (rc) {
-		CAM_ERR(CAM_FD, "Error in prepare IO Buf %d", rc);
-		goto error;
-	}
-
-	rc = cam_fd_mgr_util_prepare_hw_update_entries(hw_mgr, prepare,
-		&prestart_args, &kmd_buf);
-	if (rc) {
-		CAM_ERR(CAM_FD, "Error in hw update entries %d", rc);
-		goto error;
+		goto put_kmd;
 	}
 
 	/* get a free frame req from free list */
@@ -1775,7 +1752,24 @@ static int cam_fd_mgr_hw_prepare_update(void *hw_mgr_priv,
 	if (rc || !frame_req) {
 		CAM_ERR(CAM_FD, "Get frame_req failed, rc=%d, hw_ctx=%pK",
 			rc, hw_ctx);
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto put_kmd;
+	}
+
+	rc = cam_fd_mgr_util_prepare_io_buf_info(
+		hw_mgr->device_iommu.non_secure, prepare, frame_req,
+		prestart_args.input_buf, prestart_args.output_buf,
+		CAM_FD_MAX_IO_BUFFERS);
+	if (rc) {
+		CAM_ERR(CAM_FD, "Error in prepare IO Buf %d", rc);
+		goto put_frame;
+	}
+
+	rc = cam_fd_mgr_util_prepare_hw_update_entries(hw_mgr, prepare,
+		&prestart_args, &kmd_buf);
+	if (rc) {
+		CAM_ERR(CAM_FD, "Error in hw update entries %d", rc);
+		goto put_frame;
 	}
 
 	/* Setup frame request info and queue to pending list */
@@ -1792,7 +1786,13 @@ static int cam_fd_mgr_hw_prepare_update(void *hw_mgr_priv,
 
 	CAM_DBG(CAM_FD, "FramePrepare : Frame[%lld]", frame_req->request_id);
 
+	cam_mem_put_cpu_buf(kmd_buf.handle);
 	return 0;
+
+put_frame:
+	cam_fd_mgr_util_put_frame_req(&hw_mgr->frame_free_list, &frame_req);
+put_kmd:
+	cam_mem_put_cpu_buf(kmd_buf.handle);
 error:
 	return rc;
 }

@@ -425,6 +425,7 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 	struct cam_config_dev_cmd config;
 	struct i2c_data_settings  *i2c_data = NULL;
 	struct i2c_settings_array *i2c_reg_settings = NULL;
+	int32_t cmd_handle;
 	struct cam_cmd_buf_desc   *cmd_desc = NULL;
 	struct cam_actuator_soc_private *soc_private = NULL;
 	struct cam_sensor_power_ctrl_t  *power_info = NULL;
@@ -501,7 +502,8 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 			total_cmd_buf_in_bytes = cmd_desc[i].length;
 			if (!total_cmd_buf_in_bytes)
 				continue;
-			rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+			cmd_handle = cmd_desc[i].mem_handle;
+			rc = cam_mem_get_cpu_buf(cmd_handle,
 					&generic_ptr, &len_of_buff);
 			if (rc < 0) {
 				CAM_ERR(CAM_ACTUATOR, "Failed to get cpu buf");
@@ -572,10 +574,10 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 				}
 				break;
 			}
-			if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+			if (cam_mem_put_cpu_buf(cmd_handle))
 				CAM_WARN(CAM_ACTUATOR,
 					"Failed to put cpu buf: 0x%x",
-					cmd_desc[i].mem_handle);
+					cmd_handle);
 		}
 
 		if (a_ctrl->cam_act_state == CAM_ACTUATOR_ACQUIRE) {
@@ -688,9 +690,9 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 	return rc;
 
 rel_cmd_buf:
-	if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+	if (cam_mem_put_cpu_buf(cmd_handle))
 		CAM_WARN(CAM_ACTUATOR, "Fail to put cmd buffer: 0x%x",
-			cmd_desc[i].mem_handle);
+			cmd_handle);
 rel_pkt_buf:
 	if (cam_mem_put_cpu_buf(config.packet_handle))
 		CAM_WARN(CAM_ACTUATOR, "Fail to put cmd buffer: 0x%x",

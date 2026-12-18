@@ -110,12 +110,13 @@ static int cam_isp_update_dual_config(
 	size_t                                      len = 0, remain_len = 0;
 	uint32_t                                   *cpu_addr;
 	uint32_t                                    i, j;
+	int32_t handle = cmd_desc->mem_handle;
 
 	CAM_DBG(CAM_UTIL, "cmd des size %d, length: %d",
 		cmd_desc->size, cmd_desc->length);
 
 	rc = cam_packet_util_get_cmd_mem_addr(
-		cmd_desc->mem_handle, &cpu_addr, &len);
+		handle, &cpu_addr, &len);
 	if (rc)
 		return rc;
 
@@ -123,7 +124,8 @@ static int cam_isp_update_dual_config(
 		(cmd_desc->offset >=
 		(len - sizeof(struct cam_isp_dual_config)))) {
 		CAM_ERR(CAM_UTIL, "not enough buffer provided");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto put_buf;
 	}
 	remain_len = len - cmd_desc->offset;
 	cpu_addr += (cmd_desc->offset / 4);
@@ -133,7 +135,8 @@ static int cam_isp_update_dual_config(
 		sizeof(struct cam_isp_dual_stripe_config)) >
 		(remain_len - offsetof(struct cam_isp_dual_config, stripes))) {
 		CAM_ERR(CAM_UTIL, "not enough buffer for all the dual configs");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto put_buf;
 	}
 	for (i = 0; i < dual_config->num_ports; i++) {
 
@@ -182,9 +185,9 @@ static int cam_isp_update_dual_config(
 	}
 
 put_buf:
-	if (cam_mem_put_cpu_buf(cmd_desc->mem_handle))
+	if (cam_mem_put_cpu_buf(handle))
 		CAM_WARN(CAM_UTIL, "Failed to put buf: 0x%x",
-			cmd_desc->mem_handle);
+			handle);
 
 	return rc;
 }

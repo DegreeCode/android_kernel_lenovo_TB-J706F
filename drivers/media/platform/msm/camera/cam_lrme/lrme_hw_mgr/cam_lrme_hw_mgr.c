@@ -263,6 +263,7 @@ static int cam_lrme_mgr_util_prepare_hw_update_entries(
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
 	uintptr_t vaddr_ptr = 0;
 	size_t len = 0;
+	int32_t handle;
 
 	hw_device = config_args->hw_device;
 	if (!hw_device) {
@@ -332,7 +333,8 @@ static int cam_lrme_mgr_util_prepare_hw_update_entries(
 			CAM_ERR(CAM_LRME, "Exceed max num of entry");
 			return -EINVAL;
 		}
-		rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+		handle = cmd_desc[i].mem_handle;
+		rc = cam_mem_get_cpu_buf(handle,
 			 &vaddr_ptr, &len);
 
 		if (rc || (!vaddr_ptr) || (!len)) {
@@ -343,7 +345,8 @@ static int cam_lrme_mgr_util_prepare_hw_update_entries(
 				prepare->packet->num_cmd_buf);
 			return -EINVAL;
 		}
-		hw_entry[num_entry].handle = cmd_desc[i].mem_handle;
+		cam_mem_put_cpu_buf(handle);
+		hw_entry[num_entry].handle = handle;
 		hw_entry[num_entry].len = cmd_desc[i].length;
 		hw_entry[num_entry].offset = cmd_desc[i].offset;
 		num_entry++;
@@ -956,7 +959,7 @@ static int cam_lrme_mgr_hw_prepare_update(void *hw_mgr_priv,
 		hw_mgr->device_iommu.secure, 0);
 	if (rc) {
 		CAM_ERR(CAM_LRME, "Patch packet failed, rc=%d", rc);
-		return rc;
+		goto put_kmd;
 	}
 
 	memset(&config_args, 0, sizeof(config_args));
@@ -968,18 +971,19 @@ static int cam_lrme_mgr_hw_prepare_update(void *hw_mgr_priv,
 		CAM_LRME_MAX_IO_BUFFER);
 	if (rc) {
 		CAM_ERR(CAM_LRME, "Error in prepare IO Buf %d", rc);
-		goto error;
+		goto put_kmd;
 	}
 	/* Check port number */
 	if (args->num_in_map_entries == 0 || args->num_out_map_entries == 0) {
 		CAM_ERR(CAM_LRME, "Error in port number in %d, out %d",
 			args->num_in_map_entries, args->num_out_map_entries);
 		rc = -EINVAL;
-		goto error;
+		goto put_kmd;
 	}
 
 	rc = cam_lrme_mgr_util_prepare_hw_update_entries(hw_mgr, args,
 		&config_args, &kmd_buf);
+	cam_mem_put_cpu_buf(kmd_buf.handle);
 	if (rc) {
 		CAM_ERR(CAM_LRME, "Error in hw update entries %d", rc);
 		goto error;
@@ -1005,6 +1009,8 @@ static int cam_lrme_mgr_hw_prepare_update(void *hw_mgr_priv,
 
 	return 0;
 
+put_kmd:
+	cam_mem_put_cpu_buf(kmd_buf.handle);
 error:
 	return rc;
 }

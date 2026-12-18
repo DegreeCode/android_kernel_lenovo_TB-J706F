@@ -1572,6 +1572,8 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 	}
 
 	secheap_buf = &iommu_cb_set.cb_info[idx].secheap_buf;
+	/* The SMMU and the memory manager each own a reference. */
+	get_dma_buf(buf);
 	secheap_buf->buf = buf;
 	secheap_buf->attach = dma_buf_attach(secheap_buf->buf,
 		iommu_cb_set.cb_info[idx].dev);
@@ -1872,6 +1874,11 @@ static int cam_smmu_map_kernel_buffer_and_add_to_list(int idx,
 	int rc = -1;
 	struct cam_dma_buff_info *mapping_info = NULL;
 
+	/* Validation consumes the mapping reference on failure. */
+	if (IS_ERR_OR_NULL(buf))
+		return -EINVAL;
+
+	get_dma_buf(buf);
 	rc = cam_smmu_map_buffer_validate(buf, idx, dma_dir, paddr_ptr, len_ptr,
 		region_id, &mapping_info);
 

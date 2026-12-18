@@ -432,6 +432,7 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 	struct cam_control             *ioctl_ctrl = NULL;
 	struct cam_config_dev_cmd       dev_config;
 	struct i2c_settings_array      *i2c_reg_settings = NULL;
+	int32_t cmd_handle;
 	struct cam_cmd_buf_desc        *cmd_desc = NULL;
 	uintptr_t                       generic_pkt_addr;
 	size_t                          pkt_len;
@@ -491,11 +492,12 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			if (!total_cmd_buf_in_bytes)
 				continue;
 
-			rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+			cmd_handle = cmd_desc[i].mem_handle;
+			rc = cam_mem_get_cpu_buf(cmd_handle,
 				&generic_ptr, &len_of_buff);
 			if (rc < 0) {
 				CAM_ERR(CAM_OIS, "Failed to get cpu buf : 0x%x",
-					cmd_desc[i].mem_handle);
+					cmd_handle);
 				goto rel_pkt;
 			}
 			cmd_buf = (uint32_t *)generic_ptr;
@@ -578,9 +580,9 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			}
 			break;
 			}
-			if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+			if (cam_mem_put_cpu_buf(cmd_handle))
 				CAM_WARN(CAM_OIS, "Failed to put cpu buf: 0x%x",
-					cmd_desc[i].mem_handle);
+					cmd_handle);
 		}
 
 		if (o_ctrl->cam_ois_state != CAM_OIS_CONFIG) {
@@ -674,9 +676,9 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		goto rel_pkt;
 
 rel_cmd_buf:
-	if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+	if (cam_mem_put_cpu_buf(cmd_handle))
 		CAM_WARN(CAM_OIS, "Failed to put cpu buf: 0x%x",
-			cmd_desc[i].mem_handle);
+			cmd_handle);
 pwr_dwn:
 	cam_ois_power_down(o_ctrl);
 rel_pkt:

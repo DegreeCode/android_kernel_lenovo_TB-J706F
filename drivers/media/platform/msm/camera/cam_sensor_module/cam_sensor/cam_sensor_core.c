@@ -441,6 +441,7 @@ int32_t cam_handle_mem_ptr(uint64_t handle, struct cam_sensor_ctrl_t *s_ctrl)
 	size_t len;
 	struct cam_packet *pkt = NULL;
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
+	int32_t cmd_handle;
 	uintptr_t cmd_buf1 = 0;
 	uintptr_t packet = 0;
 	size_t    remain_len = 0;
@@ -483,7 +484,8 @@ int32_t cam_handle_mem_ptr(uint64_t handle, struct cam_sensor_ctrl_t *s_ctrl)
 	for (i = 0; i < pkt->num_cmd_buf; i++) {
 		if (!(cmd_desc[i].length))
 			continue;
-		rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+		cmd_handle = cmd_desc[i].mem_handle;
+		rc = cam_mem_get_cpu_buf(cmd_handle,
 			&cmd_buf1, &len);
 		if (rc < 0) {
 			CAM_ERR(CAM_SENSOR,
@@ -494,14 +496,14 @@ int32_t cam_handle_mem_ptr(uint64_t handle, struct cam_sensor_ctrl_t *s_ctrl)
 			CAM_ERR(CAM_SENSOR,
 				"offset past length of buffer");
 			rc = -EINVAL;
-			goto rel_pkt_buf;
+			goto rel_cmd_buf;
 		}
 		remain_len = len - cmd_desc[i].offset;
 		if (cmd_desc[i].length > remain_len) {
 			CAM_ERR(CAM_SENSOR,
 				"Not enough buffer provided for cmd");
 			rc = -EINVAL;
-			goto rel_pkt_buf;
+			goto rel_cmd_buf;
 		}
 		cmd_buf = (uint32_t *)cmd_buf1;
 		cmd_buf += cmd_desc[i].offset/4;
@@ -515,10 +517,10 @@ int32_t cam_handle_mem_ptr(uint64_t handle, struct cam_sensor_ctrl_t *s_ctrl)
 			goto rel_cmd_buf;
 		}
 
-		if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+		if (cam_mem_put_cpu_buf(cmd_handle))
 			CAM_WARN(CAM_SENSOR,
 				"Failed to put command Buffer : 0x%x",
-				cmd_desc[i].mem_handle);
+				cmd_handle);
 	}
 
 	if (cam_mem_put_cpu_buf(handle))
@@ -528,9 +530,9 @@ int32_t cam_handle_mem_ptr(uint64_t handle, struct cam_sensor_ctrl_t *s_ctrl)
 	return rc;
 
 rel_cmd_buf:
-	if (cam_mem_put_cpu_buf(cmd_desc[i].mem_handle))
+	if (cam_mem_put_cpu_buf(cmd_handle))
 		CAM_WARN(CAM_SENSOR, "Failed to put command Buffer : 0x%x",
-			cmd_desc[i].mem_handle);
+			cmd_handle);
 rel_pkt_buf:
 	if (cam_mem_put_cpu_buf(handle))
 		CAM_WARN(CAM_SENSOR, "Failed to put the command Buffer: 0x%x",

@@ -158,7 +158,8 @@ static int __cam_icp_config_dev_in_ready(struct cam_context *ctx,
 	if ((len < sizeof(struct cam_packet)) ||
 		(cmd->offset >= (len - sizeof(struct cam_packet)))) {
 		CAM_ERR(CAM_CTXT, "Not enough buf");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto put_packet;
 	}
 
 	packet = (struct cam_packet *) ((uint8_t *)packet_addr +
@@ -175,6 +176,8 @@ static int __cam_icp_config_dev_in_ready(struct cam_context *ctx,
 	if (rc)
 		CAM_ERR(CAM_ICP, "Failed to prepare device");
 
+put_packet:
+	cam_mem_put_cpu_buf((int32_t)cmd->packet_handle);
 	return rc;
 }
 
