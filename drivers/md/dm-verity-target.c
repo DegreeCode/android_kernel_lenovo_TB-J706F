@@ -991,6 +991,7 @@ int verity_ctr(struct dm_target *ti, unsigned argc, char **argv)
 {
 	struct dm_verity *v;
 	struct dm_arg_set as;
+	unsigned int wq_flags;
 	unsigned int num;
 	unsigned long long num_ll;
 	int r;
@@ -1216,7 +1217,10 @@ int verity_ctr(struct dm_target *ti, unsigned argc, char **argv)
 	}
 
 	/* WQ_UNBOUND greatly improves performance when running on ramdisk */
-	v->verify_wq = alloc_workqueue("kverityd", WQ_CPU_INTENSIVE | WQ_MEM_RECLAIM | WQ_UNBOUND, num_online_cpus());
+	wq_flags = WQ_CPU_INTENSIVE | WQ_MEM_RECLAIM | WQ_UNBOUND;
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
+		wq_flags |= WQ_HIGHPRI;
+	v->verify_wq = alloc_workqueue("kverityd", wq_flags, num_online_cpus());
 	if (!v->verify_wq) {
 		ti->error = "Cannot allocate workqueue";
 		r = -ENOMEM;
