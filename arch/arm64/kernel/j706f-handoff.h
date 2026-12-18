@@ -1,0 +1,152 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Shared with the offline DT handoff tests. Include libfdt first. */
+#ifndef J706F_HANDOFF_H
+#define J706F_HANDOFF_H
+
+static inline bool diag_string(const void *dt, const char *node,
+			       const char *key, const char *want)
+{
+	int len;
+	const char *s = fdt_getprop(dt, fdt_path_offset(dt, node), key, &len);
+
+	return s && len == strlen(want) + 1 && !memcmp(s, want, len);
+}
+
+static inline bool diag_cells(const void *dt, const char *node, const char *key,
+			      const unsigned int *expected, unsigned int n)
+{
+	int len;
+	unsigned int i;
+	const fdt32_t *p = fdt_getprop(dt, fdt_path_offset(dt, node), key, &len);
+
+	if (!p || len != n * sizeof(*p))
+		return false;
+	for (i = 0; i < n; i++)
+		if (fdt32_to_cpu(p[i]) != expected[i])
+			return false;
+	return true;
+}
+
+#define MATCH_CELLS(dt, path, prop, ...) \
+	diag_cells(dt, path, prop, (const unsigned int[]){ __VA_ARGS__ }, \
+		   sizeof((const unsigned int[]){ __VA_ARGS__ }) / sizeof(unsigned int))
+
+/* The ROW firmware must not claim any part of the working RAM window. */
+static inline bool diag_reservations(const void *dt)
+{
+	int root = fdt_path_offset(dt, "/reserved-memory");
+	int node;
+
+	if (root < 0 || !MATCH_CELLS(dt, "/reserved-memory", "#address-cells", 2) ||
+	    !MATCH_CELLS(dt, "/reserved-memory", "#size-cells", 2))
+		return false;
+	fdt_for_each_subnode(node, dt, root) {
+		int len;
+		const fdt32_t *p = fdt_getprop(dt, node, "reg", &len);
+
+		if (!p && len == -FDT_ERR_NOTFOUND)
+			continue;
+		if (!p || len <= 0 || len % 16)
+			return false;
+		for (; len; p += 4, len -= 16) {
+			uint64_t base = ((uint64_t)fdt32_to_cpu(p[0]) << 32) |
+					fdt32_to_cpu(p[1]);
+			uint64_t size = ((uint64_t)fdt32_to_cpu(p[2]) << 32) |
+					fdt32_to_cpu(p[3]);
+
+			if (size > ~base || (base < 0x85000000 &&
+					    base + size > 0x80000000))
+				return false;
+		}
+	}
+	return node == -FDT_ERR_NOTFOUND;
+}
+
+static inline bool diag_pearl(const void *dt)
+{
+	return !fdt_node_check_compatible(dt, 0, "qcom,sdmmagpiep-idp") &&
+		diag_reservations(dt) &&
+		MATCH_CELLS(dt, "/", "qcom,msm-id", 366, 0) &&
+		MATCH_CELLS(dt, "/", "qcom,board-id", 34, 0) &&
+		MATCH_CELLS(dt, "/cpus/cpu@0", "reg", 0, 0) &&
+		diag_string(dt, "/memory", "device_type", "memory") &&
+		!fdt_node_check_compatible(dt, fdt_path_offset(dt, "/psci"), "arm,psci-1.0") &&
+		MATCH_CELLS(dt, "/memory", "reg", 0, 0x80000000, 0, 0xc0000000,
+			    1, 0x40000000, 0, 0xbcc00000) &&
+		MATCH_CELLS(dt, "/reserved-memory/pstore_reserve_mem_region@fff00000",
+			    "reg", 0, 0xfff00000, 0, 0x100000) &&
+		MATCH_CELLS(dt, "/soc/interrupt-controller@17a00000", "reg",
+			    0x17a00000, 0x10000, 0x17a60000, 0x100000) &&
+		MATCH_CELLS(dt, "/soc/timer", "clock-frequency", 19200000) &&
+		MATCH_CELLS(dt, "/soc/timer", "interrupts", 1, 1, 0xf08,
+			    1, 2, 0xf08, 1, 3, 0xf08, 1, 0, 0xf08) &&
+		diag_string(dt, "/psci", "method", "smc");
+}
+
+static inline bool diag_virt(const void *dt)
+{
+	return diag_string(dt, "/", "compatible", "linux,dummy-virt") &&
+		diag_string(dt, "/psci", "method", "hvc") &&
+		MATCH_CELLS(dt, "/memory", "reg", 0, 0x40000000, 0, 0x08000000) &&
+		MATCH_CELLS(dt, "/intc@8000000", "reg",
+			    0, 0x8000000, 0, 0x10000, 0, 0x80a0000, 0, 0xf60000);
+}
+
+#undef MATCH_CELLS
+
+/*
+ * Only a verified memory layout may select one of the built-in trees.
+ * Preserve the reserve map and random seed, never the firmware's device
+ * nodes, initrd locations, boot arguments or storage configuration.
+ */
+static inline int diag_build_tree(const void *dt, unsigned long size,
+				   unsigned long long start, unsigned long long end,
+				   const void *pearl, const void *virt,
+				   void *output, int capacity)
+{
+	unsigned long long base;
+	const void *template, *seed;
+	int i, count, chosen, len;
+
+	if (!dt || size < sizeof(struct fdt_header) || fdt_check_header(dt) ||
+	    fdt_totalsize(dt) != size)
+		return -FDT_ERR_BADMAGIC;
+	if (diag_pearl(dt)) {
+		template = pearl;
+		base = 0x80000000ULL;
+	} else if (diag_virt(dt)) {
+		template = virt;
+		base = 0x40000000ULL;
+	} else {
+		return -FDT_ERR_BADVALUE;
+	}
+	if (start < base || start >= end || end > base + 0x05000000)
+		return -FDT_ERR_BADLAYOUT;
+
+	if (fdt_open_into(template, output, capacity))
+		return -FDT_ERR_NOSPACE;
+	count = fdt_num_mem_rsv(dt);
+	if (count < 0 || count > 64)
+		return -FDT_ERR_BADLAYOUT;
+	for (i = 0; i < count; i++) {
+		uint64_t addr, length;
+
+		if (fdt_get_mem_rsv(dt, i, &addr, &length) ||
+		    length > ~addr || fdt_add_mem_rsv(output, addr, length))
+			return -FDT_ERR_BADLAYOUT;
+	}
+
+	chosen = fdt_path_offset(dt, "/chosen");
+	if (chosen >= 0) {
+		seed = fdt_getprop(dt, chosen, "rng-seed", &len);
+		if (seed && len > 0 && len <= 512 &&
+		    fdt_setprop(output, fdt_path_offset(output, "/chosen"),
+				"rng-seed", seed, len))
+			return -FDT_ERR_NOSPACE;
+	}
+	if (fdt_pack(output) || fdt_totalsize(output) > size)
+		return -FDT_ERR_NOSPACE;
+	return 0;
+}
+
+#endif

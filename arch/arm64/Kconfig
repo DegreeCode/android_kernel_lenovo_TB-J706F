@@ -447,6 +447,16 @@ config UNWIND_TABLES
 
 source "arch/arm64/Kconfig.platforms"
 
+config TB_J706F_RAM_DIAG
+	bool "TB-J706F minimal RAM diagnostic"
+	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM
+	depends on CMDLINE_FORCE && INITRAMFS_FORCE
+	help
+	  Restrict the incoming device tree to a diagnostic profile for
+	  the Lenovo TB-J706F Wi-Fi or a QEMU virt test. Never enable this
+	  for a normal kernel. It uses a built-in initramfs and restarts
+	  after a short selftest, without starting Android.
+
 menu "Kernel Features"
 
 menu "ARM errata workarounds via the alternatives framework"
