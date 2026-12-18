@@ -35,7 +35,7 @@
 #include "ac108.h"
 
 
-#define AC108_DEBUG_EN			1
+#define AC108_DEBUG_EN			0
 
 #if AC108_DEBUG_EN
 #define AC108_DEBUG(...)		printk(__VA_ARGS__)
@@ -660,19 +660,19 @@ static int ac108_read(u8 reg, u8 *rt_value, struct i2c_client *client)
 	read_cmd[0] = reg;
 	cmd_len = 1;
 	
-	if (client->adapter == NULL)
-		pr_err("ac108_read client->adapter==NULL\n");
-	
+	if (!client || !client->adapter)
+		return -ENODEV;
+
 	ret = i2c_master_send(client, read_cmd, cmd_len);
 	if (ret != cmd_len) {
 		pr_err("ac108_read error1\n");
-		return -1;
+		return ret < 0 ? ret : -EIO;
 	}
 	
 	ret = i2c_master_recv(client, rt_value, 1);
 	if (ret != 1) {
 		pr_err("ac108_read error2, ret = %d.\n", ret);
-		return -1;
+		return ret < 0 ? ret : -EIO;
 	}
 	
 	return 0;
@@ -686,10 +686,13 @@ static int ac108_write(u8 reg, unsigned char value, struct i2c_client *client)
 	write_cmd[0] = reg;
 	write_cmd[1] = value;
 	
+	if (!client || !client->adapter)
+		return -ENODEV;
+
 	ret = i2c_master_send(client, write_cmd, 2);
 	if (ret != 2) {
 		pr_err("ac108_write error->[REG-0x%02x,val-0x%02x]\n",reg,value);
-		return -1;
+		return ret < 0 ? ret : -EIO;
 	}
 	
 	return 0;
@@ -697,13 +700,16 @@ static int ac108_write(u8 reg, unsigned char value, struct i2c_client *client)
 
 static int ac108_update_bits(u8 reg, u8 mask, u8 value, struct i2c_client *client)
 {
-	u8 val_old,val_new;
+	u8 val_old, val_new;
+	int ret;
 
-	ac108_read(reg, &val_old, client);
+	ret = ac108_read(reg, &val_old, client);
+	if (ret)
+		return ret;
+
 	val_new = (val_old & ~mask) | (value & mask);
-	if(val_new != val_old){
-		ac108_write(reg, val_new, client);
-	}
+	if (val_new != val_old)
+		return ac108_write(reg, val_new, client);
 
 	return 0;
 }
@@ -829,6 +835,9 @@ static int ac108_reset(struct i2c_client *i2c)
 	const char reset[] = { CHIP_AUDIO_RST, 0x12 };
 	u8 id, state;
 	int ret;
+
+	if (!i2c || !i2c->adapter)
+		return -ENODEV;
 
 	ret = i2c_master_send(i2c, reset, sizeof(reset));
 	if (ret != sizeof(reset) && ret != -ENOTCONN)
@@ -1233,7 +1242,8 @@ static int ac108_hw_params(struct snd_pcm_substream *substream, struct snd_pcm_h
 		}
 	}
 
-	ac108_read(SYSCLK_CTRL, &i, i2c_clt[0]);
+	if (ac108_read(SYSCLK_CTRL, &i, i2c_clt[0]))
+		return -EIO;
 	if(i&0x80){			//PLLCLK Enable
 		//PLL Common voltage Enable, PLL Enable
 		ac108_multi_chips_update_bits(PLL_CTRL1, 0x1<<PLL_EN | 0x1<<PLL_COM_EN, 0x1<<PLL_EN | 0x1<<PLL_COM_EN);
@@ -1454,7 +1464,8 @@ static unsigned int ac108_codec_read(struct snd_soc_codec *codec, unsigned int r
 	u8 val_r;
 	struct ac108_priv *ac108 = dev_get_drvdata(codec->dev);
 
-	ac108_read(reg, &val_r, ac108->i2c);
+	if (ac108_read(reg, &val_r, ac108->i2c))
+		return -EIO;
 	return val_r;
 }
 
@@ -1593,11 +1604,11 @@ static int ac108_i2c_remove(struct i2c_client *i2c)
 static int ac108_i2c_detect(struct i2c_client *client, struct i2c_board_info *info)
 {
 	u8 ac108_chip_id;
-	struct i2c_adapter *adapter = client->adapter;
 
 	if (ac108_read(CHIP_AUDIO_RST, &ac108_chip_id, client))
 		return -ENODEV;
-	AC108_DEBUG("\nAC108_Chip_ID on I2C-%d:0x%02X\n", adapter->nr, ac108_chip_id);
+	AC108_DEBUG("\nAC108_Chip_ID on I2C-%d:0x%02X\n",
+		    client->adapter->nr, ac108_chip_id);
 
 	if (ac108_chip_id == 0x4A) {
 		if(client->addr == 0x35) {
