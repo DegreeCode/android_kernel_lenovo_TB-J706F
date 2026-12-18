@@ -3908,6 +3908,37 @@ static int dwc3_msm_populate_gsi_params(struct dwc3_msm *mdwc)
 	return 0;
 }
 
+/* Resolve the glue driver's PHY references before creating the DWC3 child. */
+static int dwc3_msm_get_phys(struct dwc3_msm *mdwc, struct device_node *node)
+{
+	struct usb_phy **phys[] = {
+		&mdwc->hs_phy, &mdwc->ss_phy, &mdwc->hs_phy1, &mdwc->ss_phy1,
+	};
+	struct device_node *np;
+	struct usb_phy *phy;
+	int i, ret;
+
+	for (i = 0; i < (mdwc->dual_port ? 4 : 2); i++) {
+		np = of_parse_phandle(node, "usb-phy", i);
+		if (!np) {
+			dev_err(mdwc->dev, "invalid usb-phy[%d] phandle\n", i);
+			return -ENODEV;
+		}
+
+		phy = devm_usb_get_phy_by_node(mdwc->dev, np, NULL);
+		of_node_put(np);
+		if (IS_ERR(phy)) {
+			ret = PTR_ERR(phy);
+			if (ret != -EPROBE_DEFER)
+				dev_err(mdwc->dev, "usb-phy[%d]: %d\n", i, ret);
+			return ret;
+		}
+		*phys[i] = phy;
+	}
+
+	return 0;
+}
+
 static int dwc3_msm_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node, *dwc3_node;
@@ -4115,6 +4146,12 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 		goto uninit_iommu;
 	}
 
+	ret = dwc3_msm_get_phys(mdwc, dwc3_node);
+	if (ret) {
+		of_node_put(dwc3_node);
+		goto uninit_iommu;
+	}
+
 	if (mdwc->num_gsi_eps) {
 		mdwc->dwc3_node = dwc3_node;
 		ret = of_add_property(dwc3_node, mdwc->num_gsi_eps);
@@ -4141,39 +4178,6 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	if (!mdwc->dwc3) {
 		dev_err(&pdev->dev, "failed to get dwc3 platform device\n");
 		goto put_dwc3;
-	}
-
-	mdwc->hs_phy = devm_usb_get_phy_by_phandle(&mdwc->dwc3->dev,
-							"usb-phy", 0);
-	if (IS_ERR(mdwc->hs_phy)) {
-		dev_err(&pdev->dev, "unable to get hsphy device\n");
-		ret = PTR_ERR(mdwc->hs_phy);
-		goto put_dwc3;
-	}
-	mdwc->ss_phy = devm_usb_get_phy_by_phandle(&mdwc->dwc3->dev,
-							"usb-phy", 1);
-	if (IS_ERR(mdwc->ss_phy)) {
-		dev_err(&pdev->dev, "unable to get ssphy device\n");
-		ret = PTR_ERR(mdwc->ss_phy);
-		goto put_dwc3;
-	}
-
-	if (mdwc->dual_port) {
-		mdwc->hs_phy1 = devm_usb_get_phy_by_phandle(&mdwc->dwc3->dev,
-							"usb-phy", 2);
-		if (IS_ERR(mdwc->hs_phy1)) {
-			dev_err(&pdev->dev, "unable to get hsphy1 device\n");
-			ret = PTR_ERR(mdwc->hs_phy1);
-			goto put_dwc3;
-		}
-
-		mdwc->ss_phy1 = devm_usb_get_phy_by_phandle(&mdwc->dwc3->dev,
-							"usb-phy", 3);
-		if (IS_ERR(mdwc->ss_phy1)) {
-			dev_err(&pdev->dev, "unable to get ssphy1 device\n");
-			ret = PTR_ERR(mdwc->ss_phy1);
-			goto put_dwc3;
-		}
 	}
 
 	/* use default as nominal bus voting */
