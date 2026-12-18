@@ -160,6 +160,7 @@ module_param(diag_mask_clear_param, int, 0644);
 struct diag_apps_data_t hdlc_data;
 struct diag_apps_data_t non_hdlc_data;
 static struct mutex apps_data_mutex;
+static DEFINE_MUTEX(user_space_data_mutex);
 
 #define DIAGPKT_MAX_DELAYED_RSP 0xFFFF
 
@@ -1195,7 +1196,7 @@ static int diag_process_userspace_remote(int proc, void *buf, int len)
 		return -EINVAL;
 	}
 
-	driver->user_space_data_busy = 1;
+	WRITE_ONCE(driver->user_space_data_busy, 1);
 	return diagfwd_bridge_write(bridge_index, buf, len);
 }
 #else
@@ -3483,15 +3484,12 @@ static int diag_user_process_userspace_data(const char __user *buf, int len)
 		return -EBADMSG;
 	}
 
-	do {
-		if (!driver->user_space_data_busy)
-			break;
-		retry_count++;
+	/* The bridge releases the buffer from its completion callback. */
+	while (smp_load_acquire(&driver->user_space_data_busy)) {
+		if (retry_count++ >= max_retries)
+			return -EAGAIN;
 		usleep_range(10000, 10100);
-	} while (retry_count < max_retries);
-
-	if (driver->user_space_data_busy)
-		return -EAGAIN;
+	}
 
 	err = copy_from_user(driver->user_space_data_buf, buf, len);
 	if (err) {
@@ -3501,7 +3499,9 @@ static int diag_user_process_userspace_data(const char __user *buf, int len)
 	}
 
 	/* Check for proc_type */
-	remote_proc = diag_get_remote(*(int *)driver->user_space_data_buf);
+	if (len >= sizeof(int))
+		remote_proc = diag_get_remote(
+			*(int *)driver->user_space_data_buf);
 	if (remote_proc) {
 		if (len <= MIN_SIZ_ALLOW) {
 			pr_err("diag: Integer underflow in %s, payload size: %d",
@@ -3551,7 +3551,7 @@ static int diag_user_process_userspace_data(const char __user *buf, int len)
 					    driver->user_space_data_buf +
 					    token_offset, len);
 	if (err) {
-		driver->user_space_data_busy = 0;
+		WRITE_ONCE(driver->user_space_data_busy, 0);
 		pr_err("diag: Error sending mask to remote proc %d, err: %d\n",
 		       remote_proc, err);
 	}
@@ -4065,9 +4065,14 @@ static ssize_t diagchar_write(struct file *file, const char __user *buf,
 	else if (pkt_type == USER_SPACE_RAW_DATA_TYPE)
 		return diag_user_process_raw_data(payload_buf,
 							    payload_len);
-	else if (pkt_type == USER_SPACE_DATA_TYPE)
-		return diag_user_process_userspace_data(payload_buf,
-							payload_len);
+	else if (pkt_type == USER_SPACE_DATA_TYPE) {
+		/* Keep the packet stable through validation and dispatch. */
+		mutex_lock(&user_space_data_mutex);
+		err = diag_user_process_userspace_data(payload_buf,
+						       payload_len);
+		mutex_unlock(&user_space_data_mutex);
+		return err;
+	}
 	if (pkt_type & (DATA_TYPE_DCI_LOG | DATA_TYPE_DCI_EVENT)) {
 		err = diag_user_process_dci_apps_data(payload_buf, payload_len,
 						      pkt_type);

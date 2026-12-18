@@ -1999,7 +1999,7 @@ static long ipa3_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case IPA_IOC_RM_ADD_DEPENDENCY:
 		/* deprecate if IPA PM is used */
 		if (ipa3_ctx->use_ipa_pm)
-			return 0;
+			break;
 
 		if (copy_from_user(&rm_depend, (const void __user *)arg,
 			sizeof(struct ipa_ioc_rm_dependency))) {
@@ -2012,7 +2012,7 @@ static long ipa3_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case IPA_IOC_RM_DEL_DEPENDENCY:
 		/* deprecate if IPA PM is used */
 		if (ipa3_ctx->use_ipa_pm)
-			return 0;
+			break;
 
 		if (copy_from_user(&rm_depend, (const void __user *)arg,
 			sizeof(struct ipa_ioc_rm_dependency))) {

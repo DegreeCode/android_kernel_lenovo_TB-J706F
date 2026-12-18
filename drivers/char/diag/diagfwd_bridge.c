@@ -238,7 +238,8 @@ int diag_remote_dev_write_done(int id, unsigned char *buf, int len, int ctxt)
 		 * the original buffer
 		 */
 		if (buf == (driver->user_space_data_buf + sizeof(int)))
-			driver->user_space_data_busy = 0;
+			/* Publish completion before buffer reuse. */
+			smp_store_release(&driver->user_space_data_busy, 0);
 		err = diag_mux_queue_read(BRIDGE_TO_MUX(id));
 	} else {
 		err = diag_dci_write_done_bridge(id, buf, len);
