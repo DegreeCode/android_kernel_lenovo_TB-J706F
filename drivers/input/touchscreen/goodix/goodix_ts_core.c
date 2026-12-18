@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
+#include <linux/capability.h>
 #include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/of_platform.h>
@@ -447,10 +448,9 @@ static ssize_t goodix_ts_reset_store(struct device *dev,
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 	int en;
 
-	if (sscanf(buf, "%d", &en) != 1)
-		return -EINVAL;
-
-	if (en != 1)
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (kstrtoint(buf, 10, &en) || en != 1)
 		return -EINVAL;
 
 	if (ts_dev->hw_ops->reset) {
@@ -471,9 +471,11 @@ static ssize_t goodix_ts_read_cfg_show(struct device *dev,
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 	int ret, i, offset;
-	char *cfg_buf;
+	u8 *cfg_buf;
 
-	cfg_buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	cfg_buf = kzalloc(GOODIX_CFG_MAX_SIZE, GFP_KERNEL);
 	if (!cfg_buf)
 		return -ENOMEM;
 
@@ -482,6 +484,8 @@ static ssize_t goodix_ts_read_cfg_show(struct device *dev,
 	else
 		ret = -EINVAL;
 
+	if (ret > GOODIX_CFG_MAX_SIZE)
+		ret = -EOVERFLOW;
 	if (ret > 0) {
 		offset = 0;
 		for (i = 0; i < ret; i++) {
@@ -498,59 +502,29 @@ static ssize_t goodix_ts_read_cfg_show(struct device *dev,
 	return offset;
 }
 
-static u8 ascii2hex(u8 a)
+static int goodix_ts_convert_0x_data(const u8 *buf, size_t buf_size,
+				     u8 *out_buf, unsigned int *out_buf_len)
 {
-	s8 value = 0;
-
-	if (a >= '0' && a <= '9')
-		value = a - '0';
-	else if (a >= 'A' && a <= 'F')
-		value = a - 'A' + 0x0A;
-	else if (a >= 'a' && a <= 'f')
-		value = a - 'a' + 0x0A;
-	else
-		value = 0xff;
-
-	return value;
-}
-
-static int goodix_ts_convert_0x_data(const u8 *buf, int buf_size,
-				     unsigned char *out_buf, int *out_buf_len)
-{
-	int i, m_size = 0;
-	int temp_index = 0;
-	u8 high, low;
-
-	for (i = 0; i < buf_size; i++) {
-		if (buf[i] == 'x' || buf[i] == 'X')
-			m_size++;
-	}
-
-	if (m_size <= 1) {
-		ts_err("cfg file ERROR, valid data count:%d\n", m_size);
-		return -EINVAL;
-	}
-	*out_buf_len = m_size;
+	unsigned int n = 0;
+	size_t i;
+	int high, low;
 
 	for (i = 0; i < buf_size; i++) {
 		if (buf[i] != 'x' && buf[i] != 'X')
 			continue;
 
-		if (temp_index >= m_size) {
-			ts_err("exchange cfg data error, overflow,"
-			       "temp_index:%d,m_size:%d\n",
-			       temp_index, m_size);
+		if (n >= GOODIX_CFG_MAX_SIZE || buf_size - i < 3)
 			return -EINVAL;
-		}
-		high = ascii2hex(buf[i + 1]);
-		low = ascii2hex(buf[i + 2]);
-		if (high == 0xff || low == 0xff) {
-			ts_err("failed convert: 0x%x, 0x%x",
-				buf[i + 1], buf[i + 2]);
+		high = hex_to_bin(buf[i + 1]);
+		low = hex_to_bin(buf[i + 2]);
+		if (high < 0 || low < 0)
 			return -EINVAL;
-		}
-		out_buf[temp_index++] = (high << 4) + low;
+		out_buf[n++] = (high << 4) | low;
 	}
+	if (n <= 1)
+		return -EINVAL;
+
+	*out_buf_len = n;
 	return 0;
 }
 
@@ -564,50 +538,41 @@ static ssize_t goodix_ts_send_cfg_store(struct device *dev,
 	const struct firmware *cfg_img;
 	struct goodix_ts_config *config = NULL;
 
-	if (sscanf(buf, "%d", &en) != 1)
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (kstrtoint(buf, 10, &en) || en != 1)
 		return -EINVAL;
 
-	if (en != 1)
-		return -EINVAL;
+	if (!ts_dev->hw_ops->send_config)
+		return -EOPNOTSUPP;
 
-	disable_irq(core_data->irq);
-
-	/*request configuration*/
 	r = request_firmware(&cfg_img, GOODIX_DEFAULT_CFG_NAME, dev);
-	if (r < 0) {
-		ts_err("cfg file [%s] not available,errno:%d",
-		       GOODIX_DEFAULT_CFG_NAME, r);
-		goto exit;
-	} else {
-		ts_info("cfg file [%s] is ready", GOODIX_DEFAULT_CFG_NAME);
-	}
-	config = kzalloc(sizeof(*config), GFP_KERNEL);
-	if (config == NULL)
-		goto exit;
+	if (r < 0)
+		return r;
 
-	/*parse cfg data*/
-	if (goodix_ts_convert_0x_data(cfg_img->data, cfg_img->size,
-				      config->data, &config->length)) {
-		ts_err("convert config data FAILED");
-		goto exit;
+	config = kzalloc(sizeof(*config), GFP_KERNEL);
+	if (!config) {
+		r = -ENOMEM;
+		goto out;
 	}
+
+	r = goodix_ts_convert_0x_data(cfg_img->data, cfg_img->size,
+				      config->data, &config->length);
+	if (r)
+		goto out;
 
 	config->reg_base = ts_dev->reg.cfg_addr;
 	mutex_init(&config->lock);
 	config->initialized = TS_CFG_STABLE;
 
-	if (ts_dev->hw_ops->send_config)
-		ts_dev->hw_ops->send_config(ts_dev, config);
-
-exit:
+	disable_irq(core_data->irq);
+	r = ts_dev->hw_ops->send_config(ts_dev, config);
 	enable_irq(core_data->irq);
+out:
 	kfree(config);
-	config = NULL;
-	if (cfg_img) {
-		release_firmware(cfg_img);
-		cfg_img = NULL;
-	}
-
+	release_firmware(cfg_img);
+	if (r)
+		return r;
 	return count;
 }
 
@@ -663,150 +628,113 @@ static ssize_t goodix_ts_irq_info_store(struct device *dev,
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	int en;
 
-	if (sscanf(buf, "%d", &en) != 1)
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (kstrtoint(buf, 10, &en) || (en != 0 && en != 1))
 		return -EINVAL;
 
 	goodix_ts_irq_enable(core_data, en);
 	return count;
 }
 
-/*reg read/write */
+/* Only a fully parsed read request may change the next sysfs read. */
+#define GOODIX_REG_MAX_LEN 32
+static DEFINE_MUTEX(goodix_reg_lock);
 static u16 rw_addr;
-static u32 rw_len;
-static u8 rw_flag;
-static u8 store_buf[32];
-static u8 show_buf[PAGE_SIZE];
+static u8 rw_len;
+
 static ssize_t goodix_ts_reg_rw_show(struct device *dev,
 			struct device_attribute *attr, char *buf)
 {
-	int ret;
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
+	u8 data[GOODIX_REG_MAX_LEN];
+	int ret;
 
-	if (!rw_addr || !rw_len) {
-		ts_err("address(0x%x) and length(%d) cann't be null\n",
-			rw_addr, rw_len);
-		return -EINVAL;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	mutex_lock(&goodix_reg_lock);
+	if (!rw_addr || !rw_len || rw_len > sizeof(data)) {
+		ret = -EINVAL;
+		goto out;
 	}
-
-	if (rw_flag != 1) {
-		ts_err("invalid rw flag %d, only support [1/2]", rw_flag);
-		return -EINVAL;
-	}
-
-	ret = ts_dev->hw_ops->read(ts_dev, rw_addr, show_buf, rw_len);
-	if (ret) {
-		ts_err("failed read addr(%x) length(%d)\n", rw_addr, rw_len);
-		return snprintf(buf, PAGE_SIZE,
-				"failed read addr(%x), len(%d)\n",
-				rw_addr, rw_len);
-	}
-
-	return snprintf(buf, PAGE_SIZE, "0x%x,%d {%*ph}\n",
-			rw_addr, rw_len, rw_len, show_buf);
+	ret = ts_dev->hw_ops->read(ts_dev, rw_addr, data, rw_len);
+	if (!ret)
+		ret = scnprintf(buf, PAGE_SIZE, "0x%x,%d {%*ph}\n",
+				rw_addr, rw_len, rw_len, data);
+out:
+	mutex_unlock(&goodix_reg_lock);
+	return ret;
 }
 
+/* Accept r:addr:length or w:addr:length:byte[:byte...] */
 static ssize_t goodix_ts_reg_rw_store(struct device *dev,
 				      struct device_attribute *attr,
 				      const char *buf, size_t count)
 {
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	char *pos = NULL, *token = NULL;
-	long result = 0;
-	int ret, i;
+	char *request, *pos, *token;
+	u8 data[GOODIX_REG_MAX_LEN], len;
+	u16 addr;
+	int i, ret = -EINVAL;
 
-	if (!buf || !count) {
-		ts_err("invalid params\n");
-		goto err_out;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!buf || count < 3 || (buf[0] != 'r' && buf[0] != 'w') ||
+	    buf[1] != ':' || memchr(buf, '\0', count))
+		return -EINVAL;
+
+	request = kmemdup_nul(buf + 2, count - 2, GFP_KERNEL);
+	if (!request)
+		return -ENOMEM;
+	pos = request;
+	token = strsep(&pos, ":");
+	if (!token || kstrtou16(token, 16, &addr) || !addr)
+		goto out;
+	token = strsep(&pos, ":");
+	if (!token || kstrtou8(token, 0, &len) || !len ||
+	    len > sizeof(data) || len > U16_MAX + 1U - addr)
+		goto out;
+
+	if (buf[0] == 'w') {
+		for (i = 0; i < len; i++) {
+			token = strsep(&pos, ":");
+			if (!token || kstrtou8(token, 16, &data[i]))
+				goto out;
+		}
 	}
+	if (pos && *pos && strcmp(pos, "\n"))
+		goto out;
 
+	mutex_lock(&goodix_reg_lock);
 	if (buf[0] == 'r') {
-		rw_flag = 1;
-	} else if (buf[0] == 'w') {
-		rw_flag = 2;
+		rw_addr = addr;
+		rw_len = len;
+		ret = 0;
 	} else {
-		ts_err("string must start with 'r/w'\n");
-		goto err_out;
+		ret = ts_dev->hw_ops->write(ts_dev, addr, data, len);
+		if (!ret)
+			rw_len = 0;
 	}
-
-	/* get addr */
-	pos = (char *)buf;
-	pos += 2;
-	token = strsep(&pos, ":");
-	if (!token) {
-		ts_err("invalid address info\n");
-		goto err_out;
-	} else {
-		if (kstrtol(token, 16, &result)) {
-			ts_err("failed get addr info\n");
-			goto err_out;
-		}
-		rw_addr = (u16)result;
-		ts_info("rw addr is 0x%x\n", rw_addr);
-	}
-
-	/* get length */
-	token = strsep(&pos, ":");
-	if (!token) {
-		ts_err("invalid length info\n");
-		goto err_out;
-	} else {
-		if (kstrtol(token, 0, &result)) {
-			ts_err("failed get length info\n");
-			goto err_out;
-		}
-		rw_len = (u32)result;
-		ts_info("rw length info is %d\n", rw_len);
-		if (rw_len > sizeof(store_buf)) {
-			ts_err("data len > %lu\n", sizeof(store_buf));
-			goto err_out;
-		}
-	}
-
-	if (rw_flag == 1)
-		return count;
-
-	for (i = 0; i < rw_len; i++) {
-		token = strsep(&pos, ":");
-		if (!token) {
-			ts_err("invalid data info\n");
-			goto err_out;
-		} else {
-			if (kstrtol(token, 16, &result)) {
-				ts_err("failed get data[%d] info\n", i);
-				goto err_out;
-			}
-			store_buf[i] = (u8)result;
-			ts_info("get data[%d]=0x%x\n", i, store_buf[i]);
-		}
-	}
-	ret = ts_dev->hw_ops->write(ts_dev, rw_addr, store_buf, rw_len);
-	if (ret) {
-		ts_err("failed write addr(%x) data %*ph\n", rw_addr,
-			rw_len, store_buf);
-		goto err_out;
-	}
-
-	ts_info("%s write to addr (%x) with data %*ph\n",
-		"success", rw_addr, rw_len, store_buf);
-
+	mutex_unlock(&goodix_reg_lock);
+out:
+	kfree(request);
+	if (ret)
+		return ret;
 	return count;
-err_out:
-	snprintf(show_buf, PAGE_SIZE, "%s\n",
-		"invalid params, format{r/w:8240:length:[41:21:31]}");
-	return -EINVAL;
 }
 
 static DEVICE_ATTR(extmod_info, S_IRUGO, goodix_ts_extmod_show, NULL);
 static DEVICE_ATTR(driver_info, S_IRUGO, goodix_ts_driver_info_show, NULL);
 static DEVICE_ATTR(chip_info, S_IRUGO, goodix_ts_chip_info_show, NULL);
-static DEVICE_ATTR(reset, S_IWUSR | S_IWGRP, NULL, goodix_ts_reset_store);
-static DEVICE_ATTR(send_cfg, S_IWUSR | S_IWGRP, NULL, goodix_ts_send_cfg_store);
-static DEVICE_ATTR(read_cfg, S_IRUGO, goodix_ts_read_cfg_show, NULL);
-static DEVICE_ATTR(irq_info, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(reset, 0200, NULL, goodix_ts_reset_store);
+static DEVICE_ATTR(send_cfg, 0200, NULL, goodix_ts_send_cfg_store);
+static DEVICE_ATTR(read_cfg, 0400, goodix_ts_read_cfg_show, NULL);
+static DEVICE_ATTR(irq_info, 0644,
 		   goodix_ts_irq_info_show, goodix_ts_irq_info_store);
-static DEVICE_ATTR(reg_rw, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(reg_rw, 0600,
 		   goodix_ts_reg_rw_show, goodix_ts_reg_rw_store);
 
 static struct attribute *sysfs_attrs[] = {
@@ -836,10 +764,12 @@ static ssize_t goodix_sysfs_config_write(struct file *file,
 	struct goodix_ts_config *config = NULL;
 	int ret;
 
-	if (pos != 0 || count > GOODIX_CFG_MAX_SIZE) {
-		ts_info("pos(%d) != 0, cfg size %zu", (int)pos, count);
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (pos != 0 || !count || count > GOODIX_CFG_MAX_SIZE)
 		return -EINVAL;
-	}
+	if (!ts_dev->hw_ops->send_config)
+		return -EOPNOTSUPP;
 
 	config = kzalloc(sizeof(struct goodix_ts_config), GFP_KERNEL);
 	if (config == NULL)
@@ -852,14 +782,9 @@ static ssize_t goodix_sysfs_config_write(struct file *file,
 	config->initialized = true;
 
 	ret = ts_dev->hw_ops->send_config(ts_dev, config);
-	if (ret) {
-		count = -EINVAL;
-		ts_err("send config failed %d", ret);
-	} else {
-		ts_info("send config success");
-	}
-
 	kfree(config);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -871,26 +796,35 @@ static ssize_t goodix_sysfs_config_read(struct file *file,
 				struct platform_device, dev);
 	struct goodix_ts_core *ts_core = platform_get_drvdata(pdev);
 	struct goodix_ts_device *ts_dev = ts_core->ts_dev;
+	u8 *config;
 	int ret;
 
-	ts_debug("pos = %d, size = %zu", (int)pos, size);
-
-	if (pos != 0)
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (pos < 0)
+		return -EINVAL;
+	if (pos >= GOODIX_CFG_LEN || !size)
 		return 0;
+	if (!ts_dev->hw_ops->read_config)
+		return -EOPNOTSUPP;
 
-	if (ts_dev->hw_ops->read_config)
-		ret = ts_dev->hw_ops->read_config(ts_dev, buf);
-	else
-		ret = -EINVAL;
-
-	ts_debug("read config ret %d", ret);
+	/* The controller always sends the complete configuration. */
+	config = kzalloc(GOODIX_CFG_MAX_SIZE, GFP_KERNEL);
+	if (!config)
+		return -ENOMEM;
+	ret = ts_dev->hw_ops->read_config(ts_dev, config);
+	if (ret > GOODIX_CFG_MAX_SIZE)
+		ret = -EOVERFLOW;
+	if (ret > 0)
+		ret = memory_read_from_buffer(buf, size, &pos, config, ret);
+	kfree(config);
 	return ret;
 }
 
 static struct bin_attribute goodix_config_bin_attr = {
 	.attr = {
 		.name = "config_bin",
-		.mode = S_IRUGO | S_IWUSR | S_IWGRP,
+		.mode = 0600,
 	},
 	.size = GOODIX_CFG_MAX_SIZE,
 	.read = goodix_sysfs_config_read,

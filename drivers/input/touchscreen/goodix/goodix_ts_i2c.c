@@ -874,7 +874,8 @@ static int goodix_send_config(struct goodix_ts_device *dev,
 {
 	int r = 0;
 
-	if (!config || !config->initialized) {
+	if (!config || !config->initialized || !config->length ||
+	    config->length > sizeof(config->data)) {
 		ts_err("invalid config data");
 		return -EINVAL;
 	}
@@ -966,7 +967,9 @@ static int goodix_read_config(struct goodix_ts_device *dev,
 	ts_info("success read config, len:%d\n", config_len);
 	/* clear command */
 	goodix_cmds_init(&ts_cmd, TS_CMD_REG_READY, 0, cmd_reg);
-	goodix_send_command(dev, &ts_cmd);
+	r = goodix_send_command(dev, &ts_cmd);
+	if (!r)
+		r = config_len;
 
 exit:
 

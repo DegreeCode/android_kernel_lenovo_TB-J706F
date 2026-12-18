@@ -187,30 +187,20 @@ static void zui_controls_exit(void)
 static ssize_t gsx_gesture_type_show(struct goodix_ext_module *module,
 				char *buf)
 {
-	int count = 0, i, ret = 0;
-	unsigned char *type;
+	unsigned int count = 0, i;
 
 	if (atomic_read(&gsx_gesture->registered) != 1) {
 		ts_info("Gesture module not register!");
 		return -EPERM;
 	}
-	type = kzalloc(256, GFP_KERNEL);
-	if (!type)
-		return -ENOMEM;
+	/* The type list contains raw bytes, including gesture ID zero. */
 	read_lock(&gsx_gesture->rwlock);
-	for (i = 0; i < 256; i++) {
-		if (QUERYBIT(gsx_gesture->gesture_type, i)) {
-			type[count] = i;
-			count++;
-		}
-	}
-	type[count] = '\0';
-	if (count > 0)
-		ret = scnprintf(buf, PAGE_SIZE, "%s", type);
+	for (i = 0; i < GSX_GESTURE_TYPE_LEN * 8; i++)
+		if (QUERYBIT(gsx_gesture->gesture_type, i))
+			buf[count++] = i;
 	read_unlock(&gsx_gesture->rwlock);
 
-	kfree(type);
-	return ret;
+	return count;
 }
 
 /**
@@ -224,17 +214,20 @@ static ssize_t gsx_gesture_type_show(struct goodix_ext_module *module,
 static ssize_t gsx_gesture_type_store(struct goodix_ext_module *module,
 		const char *buf, size_t count)
 {
-	int i;
+	size_t i;
+	u8 type;
 
-	if (count <= 0 || count > 256 || buf == NULL) {
+	if (!count || count > GSX_GESTURE_TYPE_LEN * 8 || !buf) {
 		ts_err("Parameter error");
 		return -EINVAL;
 	}
 
 	write_lock(&gsx_gesture->rwlock);
 	memset(gsx_gesture->gesture_type, 0, GSX_GESTURE_TYPE_LEN);
-	for (i = 0; i < count; i++)
-		gsx_gesture->gesture_type[buf[i]/8] |= (0x1 << buf[i]%8);
+	for (i = 0; i < count; i++) {
+		type = buf[i];
+		gsx_gesture->gesture_type[type / 8] |= BIT(type % 8);
+	}
 	write_unlock(&gsx_gesture->rwlock);
 
 	return count;
@@ -324,11 +317,11 @@ static ssize_t gsx_gesture_data_show(struct goodix_ext_module *module,
 }
 
 const struct goodix_ext_attribute gesture_attrs[] = {
-	__EXTMOD_ATTR(type, 0666, gsx_gesture_type_show,
+	__EXTMOD_ATTR(type, 0600, gsx_gesture_type_show,
 		gsx_gesture_type_store),
-	__EXTMOD_ATTR(enable, 0666, gsx_gesture_enable_show,
+	__EXTMOD_ATTR(enable, 0644, gsx_gesture_enable_show,
 		gsx_gesture_enable_store),
-	__EXTMOD_ATTR(data, 0444, gsx_gesture_data_show, NULL)
+	__EXTMOD_ATTR(data, 0400, gsx_gesture_data_show, NULL)
 };
 
 static int gsx_switch_gesture_mode(struct goodix_ts_device *ts_dev, int flag)
@@ -447,11 +440,11 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 	struct goodix_ext_module *module)
 {
 	int ret;
-	int key_data_len = 0;
+	const int key_data_len = GSX_KEY_DATA_LEN;
 	u8 clear_reg = 0;
 	u8 checksum = 0;
-	u8 gsx_type = 0;
-	u8 temp_data[GSX_MAX_KEY_DATA_LEN];
+	bool matched;
+	u8 temp_data[GSX_KEY_DATA_LEN] = { 0 };
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 
 #ifdef CONFIG_TB_J706F_ZUI12
@@ -466,8 +459,6 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 		return EVT_CONTINUE;
 	}
 	/* get ic gesture state*/
-	key_data_len = GSX_KEY_DATA_LEN;
-
 	ret = ts_dev->hw_ops->read(ts_dev, ts_dev->reg.gesture,
 					 temp_data, key_data_len);
 	if (ret < 0 || ((temp_data[0] & GOODIX_GESTURE_EVENT)  == 0)) {
@@ -478,8 +469,7 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 	checksum = checksum_u8(temp_data, key_data_len);
 	if (checksum) {
 		ts_err("Gesture data checksum error:0x%x", checksum);
-		ts_info("Gesture data %*ph",
-			(int)sizeof(temp_data), temp_data);
+		ts_info("Gesture data %*ph", key_data_len, temp_data);
 		goto re_send_ges_cmd;
 	}
 	ts_debug("Gesture data:");
@@ -488,15 +478,14 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 
 	write_lock(&gsx_gesture->rwlock);
 	memcpy(gsx_gesture->gesture_data, temp_data, key_data_len);
+	matched = QUERYBIT(gsx_gesture->gesture_type, temp_data[2]);
 	write_unlock(&gsx_gesture->rwlock);
 
-	gsx_type = temp_data[2];
-
-	#ifdef CONFIG_TB_J706F_ZUI12
+#ifdef CONFIG_TB_J706F_ZUI12
 	if (!READ_ONCE(gesture_requested))
 		goto gesture_ist_exit;
 #endif
-	if (QUERYBIT(gsx_gesture->gesture_type, gsx_type)) {
+	if (matched) {
 		/* do resume routine */
 		ts_info("Gesture match success, resume IC");
 		input_report_key(core_data->input_dev, KEY_POWER, 1);

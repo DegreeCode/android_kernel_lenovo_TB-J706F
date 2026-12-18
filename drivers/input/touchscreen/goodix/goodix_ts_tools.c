@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/miscdevice.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -88,6 +89,25 @@ struct goodix_tools_dev {
 } *goodix_tools_dev;
 
 
+/* The tool header uses little-endian u32 fields for a 16-bit bus. */
+static bool goodix_tools_valid_range(u32 addr, u32 len)
+{
+	return addr <= U16_MAX && len && len <= U16_MAX + 1U - addr;
+}
+
+static int goodix_tools_get_header(void __user *arg, u32 *addr, u32 *len)
+{
+	u8 header[I2C_MSG_HEAD_LEN];
+
+	if (copy_from_user(header, arg, sizeof(header)))
+		return -EFAULT;
+	*addr = get_unaligned_le32(header);
+	*len = get_unaligned_le32(header + 4);
+	if (!goodix_tools_valid_range(*addr, *len))
+		return -EINVAL;
+	return 0;
+}
+
 /* read data from i2c asynchronous,
  * success return bytes read, else return <= 0
  */
@@ -96,19 +116,12 @@ static int async_read(struct goodix_tools_dev *dev, void __user *arg)
 	u8 *databuf = NULL;
 	int ret = 0;
 	u32 reg_addr, length;
-	u8 i2c_msg_head[I2C_MSG_HEAD_LEN];
 	struct goodix_ts_device *ts_dev = dev->ts_core->ts_dev;
 	const struct goodix_ts_hw_ops *hw_ops = ts_dev->hw_ops;
 
-	ret = copy_from_user(&i2c_msg_head, arg, I2C_MSG_HEAD_LEN);
-	if (ret) {
-		ret = -EFAULT;
-		goto err_out;
-	}
-	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
-			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	ret = goodix_tools_get_header(arg, &reg_addr, &length);
+	if (ret)
+		return ret;
 
 	databuf = kzalloc(length, GFP_KERNEL);
 	if (!databuf) {
@@ -127,7 +140,6 @@ static int async_read(struct goodix_tools_dev *dev, void __user *arg)
 		ret = -EBUSY;
 		ts_err("Read i2c failed");
 	}
-err_out:
 	kfree(databuf);
 	return ret;
 }
@@ -137,18 +149,15 @@ static int read_config_data(struct goodix_ts_device *ts_dev, void __user *arg)
 {
 	int ret = 0;
 	u32 reg_addr, length;
-	u8 i2c_msg_head[I2C_MSG_HEAD_LEN];
 	u8 *tmp_buf;
 
-	ret = copy_from_user(&i2c_msg_head, arg, I2C_MSG_HEAD_LEN);
-	if (ret) {
-		ts_err("Copy data from user failed");
-		return -EFAULT;
-	}
-	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
-		   + (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-		 + (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	ret = goodix_tools_get_header(arg, &reg_addr, &length);
+	if (ret)
+		return ret;
+	if (length > GOODIX_CFG_MAX_SIZE ||
+	    (!reg_addr && length < GOODIX_CFG_LEN))
+		return -EINVAL;
+
 	ts_info("read config,reg_addr=0x%x, length=%d", reg_addr, length);
 	tmp_buf = kzalloc(length, GFP_KERNEL);
 	if (!tmp_buf) {
@@ -168,6 +177,10 @@ static int read_config_data(struct goodix_ts_device *ts_dev, void __user *arg)
 	}
 	if (ret <= 0)
 		goto err_out;
+	if ((u32)ret > length) {
+		ret = -EOVERFLOW;
+		goto err_out;
+	}
 
 	if (copy_to_user((u8 *)arg + I2C_MSG_HEAD_LEN, tmp_buf, ret)) {
 		ret = -EFAULT;
@@ -185,18 +198,13 @@ err_out:
 static int sync_read(struct goodix_tools_dev *dev, void __user *arg)
 {
 	int ret = 0;
-	u8 i2c_msg_head[I2C_MSG_HEAD_LEN];
 	struct goodix_tools_data tools_data;
 
-	ret = copy_from_user(&i2c_msg_head, arg, I2C_MSG_HEAD_LEN);
-	if (ret) {
-		ts_err("Copy data from user failed");
-		return -EFAULT;
-	}
-	tools_data.reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
-				+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	tools_data.length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-				+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	ret = goodix_tools_get_header(arg, &tools_data.reg_addr,
+				      &tools_data.length);
+	if (ret)
+		return ret;
+
 	tools_data.filled = 0;
 
 	tools_data.data = kzalloc(tools_data.length, GFP_KERNEL);
@@ -239,19 +247,12 @@ static int async_write(struct goodix_tools_dev *dev, void __user *arg)
 	u8 *databuf;
 	int ret = 0;
 	u32 reg_addr, length;
-	u8 i2c_msg_head[I2C_MSG_HEAD_LEN];
 	struct goodix_ts_device *ts_dev = dev->ts_core->ts_dev;
 	const struct goodix_ts_hw_ops *hw_ops = ts_dev->hw_ops;
 
-	ret = copy_from_user(&i2c_msg_head, arg, I2C_MSG_HEAD_LEN);
-	if (ret) {
-		ts_err("Copy data from user failed");
-		return -EFAULT;
-	}
-	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
-			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	ret = goodix_tools_get_header(arg, &reg_addr, &length);
+	if (ret)
+		return ret;
 
 	databuf = kzalloc(length, GFP_KERNEL);
 	if (!databuf) {
@@ -281,20 +282,14 @@ static int init_cfg_data(struct goodix_ts_config *cfg, void __user *arg)
 {
 	int ret = 0;
 	u32 reg_addr, length;
-	u8 i2c_msg_head[I2C_MSG_HEAD_LEN];
 
 	cfg->initialized = 0;
 	mutex_init(&cfg->lock);
-	ret = copy_from_user(&i2c_msg_head, arg, I2C_MSG_HEAD_LEN);
-	if (ret) {
-		ts_err("Copy data from user failed");
-		return -EFAULT;
-	}
-
-	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
-			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	ret = goodix_tools_get_header(arg, &reg_addr, &length);
+	if (ret)
+		return ret;
+	if (length > sizeof(cfg->data))
+		return -EINVAL;
 
 	ret = copy_from_user(cfg->data, (u8 *)arg + I2C_MSG_HEAD_LEN, length);
 	if (ret) {
@@ -329,6 +324,9 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 	const struct goodix_ts_hw_ops *hw_ops;
 	struct goodix_ts_cmd temp_cmd;
 	struct goodix_ts_config *temp_cfg = NULL;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
 
 	if (dev->ts_core == NULL) {
 		ts_err("Tools module not register");
@@ -382,6 +380,11 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 			ret = -EINVAL;
 			goto err_out;
 		}
+
+		if (temp_cmd.length > sizeof(temp_cmd.cmds) ||
+		    !goodix_tools_valid_range(temp_cmd.cmd_reg,
+					      temp_cmd.length))
+			return -EINVAL;
 
 		ret = hw_ops->send_cmd(ts_dev, &temp_cmd);
 		if (ret) {
@@ -450,10 +453,7 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 	}
 
 err_out:
-	if (!temp_cfg) {
-		kfree(temp_cfg);
-		temp_cfg = NULL;
-	}
+	kfree(temp_cfg);
 	return ret;
 }
 
@@ -472,6 +472,9 @@ static long goodix_tools_compat_ioctl(struct file *file, unsigned int cmd,
 static int goodix_tools_open(struct inode *inode, struct file *filp)
 {
 	int ret = 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
 
 	filp->private_data = goodix_tools_dev;
 	ts_info("tools open");
@@ -558,6 +561,7 @@ static struct miscdevice goodix_tools_miscdev = {
 	.minor	= MISC_DYNAMIC_MINOR,
 	.name	= GOODIX_TOOLS_NAME,
 	.fops	= &goodix_tools_fops,
+	.mode	= 0600,
 };
 
 static struct goodix_ext_module_funcs goodix_tools_module_funcs = {

@@ -96,17 +96,23 @@ static long penraw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct zui_pen_frame frame = { 0 };
 	unsigned long flags;
-	unsigned int i, start;
+	unsigned int first;
 
 	if (cmd != ZUI_PEN_GET_FRAME)
 		return -ENOTTY;
 
 	spin_lock_irqsave(&pen_lock, flags);
-	frame.count = history.count;
-	start = frame.count == ZUI_PEN_SAMPLES ? next_sample : 0;
-	for (i = 0; i < frame.count; i++)
-		frame.samples[i] =
-			history.samples[(start + i) % ZUI_PEN_SAMPLES];
+	if (history.count < ZUI_PEN_SAMPLES || !next_sample) {
+		frame = history;
+	} else {
+		/* After wrap the oldest sample is at the next write index. */
+		first = ZUI_PEN_SAMPLES - next_sample;
+		frame.count = history.count;
+		memcpy(frame.samples, &history.samples[next_sample],
+		       first * sizeof(frame.samples[0]));
+		memcpy(&frame.samples[first], history.samples,
+		       next_sample * sizeof(frame.samples[0]));
+	}
 	spin_unlock_irqrestore(&pen_lock, flags);
 
 	if (copy_to_user((void __user *)arg, &frame, sizeof(frame)))
