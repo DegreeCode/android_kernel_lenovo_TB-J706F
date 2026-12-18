@@ -49,7 +49,7 @@ kmake=(make -j"${JOBS:-4}" -C "$out" -I"$rel" -f "$rel/Makefile" KBUILD_SRC="$re
        CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi-
        "DTC_FLAGS=-@ -H epapr" "HOSTCFLAGS=-O2 -fcommon"
        "KCFLAGS=-fdebug-prefix-map=$(dirname "$src")=." LOCALVERSION=+)
-if [[ ! -f "$out/.config" ]]; then
+if [[ ! -f "$out/.config" || "$src/arch/arm64/configs/vendor/$defconfig" -nt "$out/.config" ]]; then
     "${kmake[@]}" "vendor/$defconfig"
 fi
 "${kmake[@]}" olddefconfig

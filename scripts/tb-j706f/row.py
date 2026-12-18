@@ -25,6 +25,11 @@ ZUI_DTBO_HASH = "ca0a401cf258e0a9b7d6895d819605f7855d799c8ee6fd35e970d4623661791
 ZUI_CONFIG_HASH = "3489c76ca332f33ef64b56111bd16fb6457a7c7dafe10d7fbac0e2a58cedb8fb"
 ZUI_TABLE_HASH = "541a3d9ebc2e9b951f41afc4b7e40151e36bb97d6ae07cca78cede30b0274560"
 ZUI_SELECTOR = b"CONFIG_TB_J706F_ZUI12=y"
+ZUI_LOCAL_VALUES = (
+    (ZUI_SELECTOR, None),
+    (b"CONFIG_SECURITY_DMESG_RESTRICT=y", None),
+    (b"CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x0", b"CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x1"),
+)
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
@@ -80,14 +85,22 @@ def config_values(data):
 def check_config(data, zui12=False, built=False):
     values = config_values(data)
     if zui12 and built:
-        # The local selector is separate from the 1,804 shipping values.
-        if values.count(ZUI_SELECTOR) != 1:
-            raise ValueError("ZUI build selector is missing or duplicated")
-        values.remove(ZUI_SELECTOR)
+        # Require each deliberate change before comparing the stock digest.
+        for local, stock in ZUI_LOCAL_VALUES:
+            key = local.split(b"=", 1)[0] + b"="
+            if [v for v in values if v.startswith(key)] != [local]:
+                raise ValueError(f"Expected exactly one {local.decode()}")
+            values.remove(local)
+            if stock is not None:
+                values.append(stock)
+        values.sort()
     expect(b"\n".join(values), ZUI_CONFIG_HASH if zui12 else CONFIG_HASH,
            "kernel configuration")
-    extra = " and the local ZUI selector" if zui12 and built else ""
-    print(f"Matched {len(values)} assigned Kconfig values{extra}")
+    if zui12 and built:
+        print("Verified ZUI selector, restricted dmesg and disabled SysRq mask")
+        print(f"Verified {len(values)} stock values after accounting for local changes")
+    else:
+        print(f"Matched {len(values)} assigned Kconfig values")
 
 
 def references(archive, zui12=False):

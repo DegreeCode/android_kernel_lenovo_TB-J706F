@@ -70,10 +70,13 @@ python3 scripts/tb-j706f/row.py extract "$build/reference" --zui12 --stock "$sto
 scripts/tb-j706f/build.sh --zui12 "$build" verify "$stock"
 ```
 
-The PRC profile selects vendor/pearl_prc_wifi-perf_defconfig. It checks
-all 1,804 assigned values from IKCONFIG and the additional local
-CONFIG_TB_J706F_ZUI12 switch separately. This switch distinguishes input
-interfaces from ROW. The PRC tables use DTB/DTBO indices 11/19 and 12/13
+The PRC profile selects vendor/pearl_prc_wifi-perf_defconfig. It verifies
+three local settings and compares the remaining configuration against the
+1,804 assigned values from IKCONFIG. CONFIG_TB_J706F_ZUI12 selects the PRC
+input interfaces. CONFIG_SECURITY_DMESG_RESTRICT starts enabled.
+CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE starts at 0x0 instead of the stock 0x1.
+Android userspace can change the two runtime settings.
+The PRC tables use DTB/DTBO indices 11/19 and 12/13
 (zero-based) for the two Wi-Fi boards. Do not mix the two profiles.
 Outputs go to out-zui12/arch/arm64/boot and out-zui12/zui12-trees.
 The same RTIC, AVB and hardware validation limitations apply.
