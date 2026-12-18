@@ -56,7 +56,7 @@ extern void report_powerkey(void);
 //extern void report_mousekey(char lr );
 /* quirks to control the device */
 #define I2C_HID_QUIRK_SET_PWR_WAKEUP_DEV	BIT(0)
-#define I2C_HID_QUIRK_ELAN_RESUME		BIT(1)
+#define I2C_HID_QUIRK_RETRY_RESUME		BIT(1)
 
 /* flags */
 #define I2C_HID_STARTED		0
@@ -194,7 +194,8 @@ static const struct i2c_hid_quirks {
 	__u16 idProduct;
 	__u32 quirks;
 } i2c_hid_quirks[] = {
-	{ USB_VENDOR_ID_ELAN, 0x3164, I2C_HID_QUIRK_ELAN_RESUME },
+	{ USB_VENDOR_ID_ELAN, 0x3164, I2C_HID_QUIRK_RETRY_RESUME },
+	{ USB_VENDOR_ID_LENOVO, 0x610b, I2C_HID_QUIRK_RETRY_RESUME },
 	{ USB_VENDOR_ID_WEIDA, USB_DEVICE_ID_WEIDA_8752,
 		I2C_HID_QUIRK_SET_PWR_WAKEUP_DEV },
 	{ USB_VENDOR_ID_WEIDA, USB_DEVICE_ID_WEIDA_8755,
@@ -1390,12 +1391,12 @@ dbg_hid("i2c_hid disable irq .\n");
 }
 
 /*
- * The Pearl touchpad controller can NACK its first transfer after sleep.
+ * Both Pearl HID endpoints can NACK the first transfer after sleep.
  * GENI reports a NACK as -ENOTCONN. Retry only the command that was not
  * acknowledged and never reset a controller that failed to power up.
  */
-static int i2c_hid_elan_wake_cmd(struct i2c_client *client,
-				 const struct i2c_hid_cmd *cmd)
+static int i2c_hid_pearl_wake_cmd(struct i2c_client *client,
+				  const struct i2c_hid_cmd *cmd)
 {
 	int ret, attempt;
 
@@ -1414,24 +1415,24 @@ static int i2c_hid_elan_wake_cmd(struct i2c_client *client,
 			cmd->opcode, ret);
 	else if (attempt)
 		dev_info_ratelimited(&client->dev,
-			"resume command %#x recovered after %d retries\n",
-			cmd->opcode, attempt);
+			"resume command %#x recovered on attempt %d\n",
+			cmd->opcode, attempt + 1);
 
 	return ret;
 }
 
-static int i2c_hid_elan_resume(struct i2c_hid *ihid)
+static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 {
 	int ret;
 
 	mutex_lock(&ihid->reset_lock);
 	usleep_range(4000, 5000);
-	ret = i2c_hid_elan_wake_cmd(ihid->client, &hid_set_power_cmd);
+	ret = i2c_hid_pearl_wake_cmd(ihid->client, &hid_set_power_cmd);
 	if (!ret) {
 		/* Match the power-on settling time used by i2c_hid_hwreset. */
 		usleep_range(1000, 5000);
-		ret = i2c_hid_elan_wake_cmd(ihid->client,
-					     &hid_reset_nowait_cmd);
+		ret = i2c_hid_pearl_wake_cmd(ihid->client,
+					      &hid_reset_nowait_cmd);
 	}
 	mutex_unlock(&ihid->reset_lock);
 
@@ -1468,8 +1469,8 @@ dbg_hid("i2c_hid_resume .\n");
 	pm_runtime_enable(dev);
 
 	enable_irq(client->irq);
-	if (ihid->quirks & I2C_HID_QUIRK_ELAN_RESUME) {
-		ret = i2c_hid_elan_resume(ihid);
+	if (ihid->quirks & I2C_HID_QUIRK_RETRY_RESUME) {
+		ret = i2c_hid_pearl_resume(ihid);
 	} else {
 		mdelay(4);
 		i2c_hid_set_power(client, I2C_HID_PWR_ON);
