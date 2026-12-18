@@ -36,6 +36,8 @@ Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules fr
 
 The board configuration embeds the independently built Linux DTB. For the original 6 GiB tablet, the ROW bootloader must select the original base and apply its own overlay first. The early handoff checks identity, CPU affinities, interrupt/timer wiring, RAM, kernel and initrd bounds and the coverage of every fixed reservation. It retains only the two memory banks, FDT reservation map and bounded boot arguments, ramdisk boundaries and random seeds. Downstream devices and Android fstab nodes are never grafted onto the native tree. Unallocated downstream DMA pools are not fixed reservations. Linux drivers must manage their own allocations. Native Linux DTs and the virt test have separate entry paths.
 
+The VM test also wraps a temporary copy of the full ARM64 kernel with a single branch over alignment padding. The inner EFI image stays intact. The test checks eight virtual CPUs and an early firmware reset for a fake ROW identity with an incompatible RAM map. The temporary payload is removed when the VM stops. No full Android boot image is created.
+
 The host test requires an original merged ROW DTB and libfdt. It models bootloader fixups and checks two accepted and 80 invalid inputs. For example, from the kernel tree run `bash scripts/tb-j706f/tests/row-handoff.sh "$merged" "$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb" "$out/tests"`. A real boot still needs a correctly aligned loader image and an independently reviewed Android ramdisk. The firmware can stop before reset becomes available. Do not use this full kernel as the RAM diagnostic.
 
 ## Scope

@@ -33,7 +33,12 @@ def validate_kernel(raw):
 
 
 def wrap(raw):
-    span = validate_kernel(raw)
+    return loader_envelope(raw, validate_kernel(raw))
+
+
+def loader_envelope(raw, span):
+    """Build only the alignment header. Callers validate the profile separately."""
+    require(len(raw) <= span, 'payload larger than executable span')
     # code1 is an A64 B imm26 at byte 4, relative to the address of code1.
     # It skips zero padding without copying memory or touching x0 through x3.
     branch = BRANCH | ((PAD - 4) // 4)
