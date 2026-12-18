@@ -25,6 +25,14 @@
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/of_irq.h>
+#ifdef CONFIG_TB_J706F_ZUI12
+/*
+ * Keep the PRC pen character device types visible to genksyms here even
+ * though the snapshot implementation is built in a separate object.
+ */
+#include <linux/cdev.h>
+#include <linux/uaccess.h>
+#endif
 #ifdef CONFIG_FB
 #include <linux/notifier.h>
 #include <linux/fb.h>
