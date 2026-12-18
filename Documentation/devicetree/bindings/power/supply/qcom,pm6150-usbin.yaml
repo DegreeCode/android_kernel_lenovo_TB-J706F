@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/qcom,pm6150-usbin.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm PM6150 SMB5 USB input status
+
+maintainers:
+  - Linux Power Supply <linux-pm@vger.kernel.org>
+
+description: |
+  The PM6150 reports USB input presence and automatic power source
+  detection in its USBIN peripheral. Its DCDC power path status records
+  whether that input is actually supplying power. This interface has
+  no charging or power negotiation controls.
+
+properties:
+  compatible:
+    const: qcom,pm6150-usbin
+
+  reg:
+    items:
+      - description: USB input and power source detection peripheral
+      - description: DCDC peripheral providing power path status
+
+  reg-names:
+    items:
+      - const: usbin
+      - const: dcdc
+
+  interrupts:
+    items:
+      - description: USB connection or disconnection
+      - description: Source detection change
+      - description: Input current limit change
+
+  interrupt-names:
+    items:
+      - const: plugin
+      - const: source-change
+      - const: icl-change
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+    pmic {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        usb-input@1300 {
+            compatible = "qcom,pm6150-usbin";
+            reg = <0x1300>, <0x1100>;
+            reg-names = "usbin", "dcdc";
+            interrupts = <0 0x13 4 IRQ_TYPE_EDGE_BOTH>,
+                         <0 0x13 6 IRQ_TYPE_EDGE_RISING>,
+                         <0 0x13 7 IRQ_TYPE_EDGE_RISING>;
+            interrupt-names = "plugin", "source-change", "icl-change";
+        };
+    };
+...
