@@ -29,7 +29,7 @@ export LC_ALL=C TMPDIR="$work/tmp"
 mkdir -p "$TMPDIR" "$out"
 tc=${TOOLCHAIN_ROOT:-$work/tools}
 export PATH="$tc/clang-r377782d/bin:$tc/aarch64-linux-android-4.9/bin:$tc/arm-linux-androideabi-4.9/bin:$PATH"
-for tool in make gcc clang.real aarch64-linux-android-ld flex bison bc m4 dtc; do
+for tool in make gcc clang.real aarch64-linux-android-ld flex bison bc m4 dtc cpio xz gzip perl; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
 rel=$(realpath --relative-to="$out" "$src")

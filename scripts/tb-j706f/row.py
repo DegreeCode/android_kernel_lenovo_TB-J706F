@@ -20,6 +20,8 @@ CONFIG_HASH = "16c97c2fca2d5fc229bb948979487e2488cf06d817494a69fb7d95d4127e384e"
 BASE_HASH = "71cf8c641c46fd5f93c5e096f7ccaf65b0470290b178e747c47dcca90968f231"
 TABLE_HASH = "9721870dca335e42c93365371e98c54d38dea2dcc0fe9865a09694b79a55c43a"
 
+MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
+
 # Preserve the exact entry order of the shipping boot and DTBO containers.
 BASES = """
 apq8016-sbc apq8096-db820c ipq8074-hk01 msm8916-mtp
@@ -142,7 +144,9 @@ def kernel_image(out, config):
         raise ValueError("Expected matching compressed and raw ARM64 images")
     if b"Linux version " + RELEASE.encode() + b" " not in image or config_of(image) != config:
         raise ValueError("Unexpected kernel release or embedded configuration")
-    modules = (out / "modules.order").read_text().splitlines()
+    order = (out / "modules.order").read_bytes()
+    expect(order, MODULE_ORDER_HASH, "in-tree module list")
+    modules = order.decode("ascii").splitlines()
     if not modules or not (out / "Module.symvers").stat().st_size:
         raise ValueError("Missing module build output")
     for item in modules:
