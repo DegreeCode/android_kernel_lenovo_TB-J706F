@@ -16,6 +16,9 @@ GAUGE = SOC + 'geniqup@ac0000/i2c@a8c000'
 CPU = '/cpus/cpu@700'
 PMIC = SOC + 'spmi@c440000/pmic@'
 CASES = [
+    ('idle', '/cpus/domain-idle-states/cluster-sleep-1', 'arm,psci-suspend-param', [0x41001244]),
+    ('idle', '/cpus/domain-idle-states/cluster-sleep-2', 'arm,psci-suspend-param', [0x4100b244]),
+    ('idle', '/psci/power-domain-cpu6', 'power-domains', [0]),
     ('input_power', PMIC + '0/usb-input@1300', 'reg', [0x1100, 0x1300]),
     ('input_power', PMIC + '0/typec@1500', 'status', 'okay'),
     ('input_power', PMIC + '0/usb-vbus-regulator@1100', 'status', 'okay'),

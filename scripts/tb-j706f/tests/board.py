@@ -319,6 +319,40 @@ def input_power(soc):
     print('PASS PM6150 USB input status, inactive VBUS source and board temperature channels')
 
 
+def idle(soc):
+    cluster = '/psci/power-domain-cluster'
+    linked(soc + 'rsc@18200000', 'power-domains', cluster)
+    equal('/psci', 'method', 'smc')
+    equal('/cpus/idle-states', 'entry-method', 'psci')
+    cpu_times = (((549, 901, 1774), (702, 915, 4001)),
+                 ((523, 1244, 2207), (526, 1854, 5555)))
+    keys = ('entry-latency-us', 'exit-latency-us', 'min-residency-us')
+    for cpu in range(8):
+        group = int(cpu >= 6)
+        pd = '/psci/power-domain-cpu' + str(cpu)
+        linked(f'/cpus/cpu@{cpu << 8:x}', 'power-domains', pd)
+        linked(pd, 'power-domains', cluster)
+        links = []
+        for n, times in enumerate(cpu_times[group]):
+            path = f'/cpus/idle-states/cpu-sleep-{group}-{n}'
+            links += get(path, 'phandle')
+            equal(path, 'arm,psci-suspend-param', [0x40000003 + n])
+            equal(path, 'local-timer-stop', [])
+            for prop, expected in zip(keys, times):
+                equal(path, prop, [expected])
+        equal(pd, 'domain-idle-states', links)
+    links = []
+    for n, (mode, entry, exit_us, residency) in enumerate((
+            (4, 2752, 3048, 6118), (0x224, 3638, 4562, 8467), (0xc24, 3263, 6562, 9826))):
+        path = '/cpus/domain-idle-states/cluster-sleep-' + str(n)
+        links += get(path, 'phandle')
+        equal(path, 'arm,psci-suspend-param', [0x41000004 | (mode << 4)])
+        for prop, expected in zip(keys, (entry, exit_us, residency)):
+            equal(path, prop, [expected])
+    equal(cluster, 'domain-idle-states', links)
+    print('PASS CPU idle parameters, three ROW cluster states and RPMh domain link')
+
+
 def board():
     equal('/', 'compatible', 'lenovo,tb-j706f qcom,sm7150')
     equal('/', 'qcom,msm-id', [366, 0])
@@ -326,6 +360,7 @@ def board():
     memory()
     soc = '/soc@0/'
     cpus(soc)
+    idle(soc)
     thermals(soc)
     input_power(soc)
     graphics(soc)

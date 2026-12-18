@@ -170,6 +170,18 @@
 };
 
 /* Do not power up the Adreno before the matching zap image is available. */
+/*
+ * ROW and ZUI use cluster modes 0x224 (CX off) and 0xc24 (LLCC off).
+ * The low nibble selects rail power collapse on the last CPU.
+ */
+&cluster_sleep_cx_ret {
+	arm,psci-suspend-param = <0x41002244>;
+};
+
+&cluster_aoss_sleep {
+	arm,psci-suspend-param = <0x4100c244>;
+};
+
 &cpu6_opp_table {
 	/* The ROW performance cluster tops out at 2208 MHz, with no boost OPP. */
 	/delete-node/ opp-2304000000;
