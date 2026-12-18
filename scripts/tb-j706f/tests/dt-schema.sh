@@ -12,6 +12,9 @@ mkdir -p "$out/binding-tests"
 tmp=$(mktemp -d "$out/binding-tests/check.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$tmp"
+# Schema generation can take minutes. Bind the result to the input
+# present at the start and fail if a concurrent build has replaced it.
+cp -- "$dtb" "$tmp/board.dtb"
 cd "$src"
 bindings=Documentation/devicetree/bindings
 dt-doc-validate "$bindings/arm/qcom.yaml" \
@@ -19,7 +22,8 @@ dt-doc-validate "$bindings/arm/qcom.yaml" \
     "$bindings/display/panel/raydium,rm69380.yaml"
 dt-mk-schema -j -o "$tmp/all.json" "$bindings"
 dt-validate -m -s "$tmp/all.json" --cache-dir "$tmp/cache" \
-    --json-output "$tmp/issues.json" "$dtb"
+    --json-output "$tmp/issues.json" "$tmp/board.dtb"
+cmp -- "$dtb" "$tmp/board.dtb"
 python3 -B - "$tmp/issues.json" <<'PY'
 import json
 from pathlib import Path
