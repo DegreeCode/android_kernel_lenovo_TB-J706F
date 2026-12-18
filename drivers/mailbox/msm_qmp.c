@@ -185,6 +185,7 @@ struct qmp_mbox {
  * @task:		Handle to task context used to run @kworker
  * @irq_mask:		Mask written to @tx_irq_reg to trigger irq
  * @rx_irq_line:	The incoming interrupt line
+ * @wake_enabled:	Whether this mailbox acquired a wake reference
  * @rx_work:		Work to be executed when an irq is received
  * @tx_irq_count:	Number of tx interrupts triggered
  * @rx_irq_count:	Number of rx interrupts received
@@ -210,6 +211,7 @@ struct qmp_device {
 
 	void *ilc;
 	bool early_boot;
+	bool wake_enabled;
 };
 
 /**
@@ -715,17 +717,26 @@ static void cleanup_workqueue(struct qmp_device *mdev)
 	mdev->task = NULL;
 }
 
+static void qmp_unregister_mboxes(struct qmp_device *mdev)
+{
+	struct qmp_mbox *mbox;
+
+	list_for_each_entry(mbox, &mdev->mboxes, list) {
+		cancel_delayed_work_sync(&mbox->dwork);
+		mbox_controller_unregister(&mbox->ctrl);
+	}
+}
+
 static int qmp_mbox_remove(struct platform_device *pdev)
 {
 	struct qmp_device *mdev = platform_get_drvdata(pdev);
-	struct qmp_mbox *mbox = NULL;
 
-	disable_irq(mdev->rx_irq_line);
+	if (mdev->wake_enabled)
+		disable_irq_wake(mdev->rx_irq_line);
+	/* Detach just this mailbox before draining the RX worker. */
+	devm_free_irq(&pdev->dev, mdev->rx_irq_line, mdev);
 	cleanup_workqueue(mdev);
-
-	list_for_each_entry(mbox, &mdev->mboxes, list) {
-		mbox_controller_unregister(&mbox->ctrl);
-	}
+	qmp_unregister_mboxes(mdev);
 	return 0;
 }
 
@@ -935,6 +946,22 @@ static int qmp_edge_init(struct platform_device *pdev)
 	return 0;
 }
 
+static unsigned long qmp_rx_irq_flags(struct device_node *node)
+{
+	unsigned long flags = IRQF_TRIGGER_RISING | IRQF_SHARED;
+
+	/*
+	 * Pearl's AOP doorbell is a wake source. Let the IRQ core latch
+	 * a pending edge during noirq and deliver it on resume. The NPU
+	 * mailboxes use the same driver but have separate interrupt lines.
+	 */
+	if (IS_ENABLED(CONFIG_TB_J706F_ZUI12) &&
+	    of_property_match_string(node, "label", "aop") == 0)
+		return flags;
+
+	return flags | IRQF_NO_SUSPEND;
+}
+
 static int qmp_mbox_probe(struct platform_device *pdev)
 {
 	struct device_node *edge_node = pdev->dev.of_node;
@@ -962,20 +989,26 @@ static int qmp_mbox_probe(struct platform_device *pdev)
 	kthread_init_worker(&mdev->kworker);
 	mdev->task = kthread_run(kthread_worker_fn, &mdev->kworker, "qmp_%s",
 								mdev->name);
+	if (IS_ERR(mdev->task)) {
+		ret = PTR_ERR(mdev->task);
+		goto unregister;
+	}
 
 	ret = devm_request_irq(&pdev->dev, mdev->rx_irq_line, qmp_irq_handler,
-		IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND | IRQF_SHARED,
-		edge_node->name, mdev);
+			       qmp_rx_irq_flags(edge_node), edge_node->name,
+			       mdev);
 	if (ret < 0) {
-		qmp_mbox_remove(pdev);
 		QMP_ERR(mdev->ilc, "request irq on %d failed: %d\n",
 			mdev->rx_irq_line, ret);
-		return ret;
+		cleanup_workqueue(mdev);
+		goto unregister;
 	}
 	ret = enable_irq_wake(mdev->rx_irq_line);
 	if (ret < 0)
-		QMP_ERR(mdev->ilc, "enable_irq_wake on %d failed: %d\n",
+		QMP_ERR(mdev->ilc, "enable_irq_wake on %u failed: %d\n",
 			mdev->rx_irq_line, ret);
+	else
+		mdev->wake_enabled = true;
 
 	/* Trigger fake RX in case of missed interrupt */
 	if (of_property_read_bool(edge_node, "qcom,early-boot")) {
@@ -984,6 +1017,10 @@ static int qmp_mbox_probe(struct platform_device *pdev)
 	}
 
 	return 0;
+
+unregister:
+	qmp_unregister_mboxes(mdev);
+	return ret;
 }
 
 static int qmp_mbox_suspend(struct device *dev)
