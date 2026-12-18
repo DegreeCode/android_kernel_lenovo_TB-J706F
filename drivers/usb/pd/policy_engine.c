@@ -4533,6 +4533,13 @@ struct usbpd *usbpd_create(struct device *parent)
 	if (!pd)
 		return ERR_PTR(-ENOMEM);
 
+	/* Defer before publishing a transient PD device or creating work. */
+	pd->usb_psy = power_supply_get_by_name("usb");
+	if (!pd->usb_psy) {
+		kfree(pd);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
 	device_initialize(&pd->dev);
 	pd->dev.class = &usbpd_class;
 	pd->dev.parent = parent;
@@ -4563,13 +4570,6 @@ struct usbpd *usbpd_create(struct device *parent)
 	pd->timer.function = pd_timeout;
 	mutex_init(&pd->swap_lock);
 	mutex_init(&pd->svid_handler_lock);
-
-	pd->usb_psy = power_supply_get_by_name("usb");
-	if (!pd->usb_psy) {
-		usbpd_dbg(&pd->dev, "Could not get USB power_supply, deferring probe\n");
-		ret = -EPROBE_DEFER;
-		goto destroy_wq;
-	}
 
 	if (!pd->bat_psy)
 		pd->bat_psy = power_supply_get_by_name("battery");
@@ -4683,6 +4683,7 @@ struct usbpd *usbpd_create(struct device *parent)
 		pd->dual_role = devm_dual_role_instance_register(&pd->dev,
 				&pd->dr_desc);
 		if (IS_ERR(pd->dual_role)) {
+			ret = PTR_ERR(pd->dual_role);
 			usbpd_err(&pd->dev, "could not register dual_role instance\n");
 			goto put_psy;
 		}
@@ -4712,12 +4713,15 @@ struct usbpd *usbpd_create(struct device *parent)
 del_inst:
 	list_del(&pd->instance);
 put_psy:
-	power_supply_put(pd->usb_psy);
-destroy_wq:
+	if (pd->bms_psy)
+		power_supply_put(pd->bms_psy);
+	if (pd->bat_psy)
+		power_supply_put(pd->bat_psy);
 	destroy_workqueue(pd->wq);
 del_pd:
 	device_del(&pd->dev);
 free_pd:
+	power_supply_put(pd->usb_psy);
 	num_pd_instances--;
 	put_device(&pd->dev);
 	return ERR_PTR(ret);
