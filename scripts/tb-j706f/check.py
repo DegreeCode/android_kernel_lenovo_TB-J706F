@@ -36,6 +36,7 @@ def configuration(data):
         RANDOMIZE_BASE HARDENED_USERCOPY STRICT_KERNEL_RWX STRICT_MODULE_RWX
         SECURITY_SELINUX SECCOMP_FILTER SECURITY_DMESG_RESTRICT
         SYSTEM_TRUSTED_KEYRING MODULE_SIG MODULE_SIG_ALL MODULE_SIG_SHA512
+        TB_J706F_ROW_HANDOFF
         BPF BPF_SYSCALL BPF_JIT_ALWAYS_ON BPF_LSM CGROUP_BPF DEBUG_INFO_BTF
         CGROUPS CPUSETS MEMCG PSI NET_CLS_BPF NET_ACT_BPF NETFILTER_XT_MATCH_BPF
         ANDROID_BINDER_IPC ANDROID_BINDERFS MEMFD_CREATE USERFAULTFD
@@ -118,6 +119,14 @@ def image(out, config):
         require(token in raw, f'Missing driver: {token!r}')
     print(f'PASS {release} Image {len(raw)} bytes, gzip {len(payload)} bytes')
     certificates(out, raw)
+    tree = (out / BOARD).read_bytes()
+    require((out / 'arch/arm64/kernel/j706f-native.dtb').read_bytes() == tree and
+            raw.count(tree) == 1, 'ROW handoff tree differs from the standalone DTB')
+    offset, span = struct.unpack_from('<QQ', raw, 8)
+    require(offset == 0 and len(raw) <= span <= 78 * 1024 * 1024,
+            'kernel exceeds ROW low RAM budget')
+    require(b'TB-J706F: accepted ROW handoff' in raw, 'ROW translation not linked')
+    print(f'PASS native handoff tree {len(tree)} bytes, kernel memory span {span} bytes')
     modules = (out / 'modules.order').read_text().splitlines()
     require(modules and len(modules) == len(set(modules)), 'Invalid module list')
     for entry in modules:

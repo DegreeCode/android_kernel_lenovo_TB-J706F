@@ -447,6 +447,16 @@ config UNWIND_TABLES
 
 source "arch/arm64/Kconfig.platforms"
 
+config TB_J706F_ROW_HANDOFF
+	bool "Use the TB-J706F native board tree with Lenovo ROW firmware"
+	depends on ARCH_QCOM && ARM64_4K_PAGES && BLK_DEV_INITRD
+	help
+	  Compile the Linux device tree for the 6 GiB TB-J706F into the
+	  board kernel. When ROW firmware supplies its downstream tree,
+	  validate the hardware, reserved ranges and loader placements
+	  before copying approved handoff properties into the native tree.
+	  Never enable this for a multi-board distribution kernel.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

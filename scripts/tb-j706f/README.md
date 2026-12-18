@@ -2,7 +2,7 @@
 
 This is an experimental source port for the original Wi-Fi Tab P11 Pro, identified by SM7150 with platform ID 366 and board ID 34. It targets Android 17 userspace with a 4 KiB ARM64 kernel. It is a custom kernel based on Android Common Kernel (ACK) sources. It has no certified GKI binary or KMI guarantee.
 
-**Do not flash this output.** The device tree describes a single assembled board. The existing Lenovo bootloader normally selects a base DTB plus a Lenovo overlay. The stock overlay must not be applied to this new tree. Safe bootloader handoff, the boot image layout, board power management, encrypted storage and Android userspace have not been validated on hardware. A 4.14 binary module cannot be reused on 6.18. Keep vendor binaries and firmware out of this repository.
+**Do not flash this output.** The device tree describes a single assembled board. The existing Lenovo bootloader normally selects a base DTB plus a Lenovo overlay. The stock overlay must not be applied to this new tree. The board profile includes a ROW handoff converter, tested offline. Native bootloader handoff, the platform ramdisk, board power management, encrypted storage and Android userspace have yet to be validated on the tablet. A 4.14 binary module cannot be reused on 6.18. Keep vendor binaries and firmware out of this repository.
 
 ## Build
 
@@ -29,6 +29,12 @@ The virtual tests use a VM-specific cache overlay and require successful X.509 k
 With dtschema installed, run `bash scripts/tb-j706f/tests/dt-schema.sh "$out"` for a full schema check on the compiled board. The test requires both valid properties and matching compatible strings. It was tested with dtschema 2026.12.
 
 Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules from the same build together. Intermediate output contains a private module signing key created by kbuild. Do not redistribute the build directory. Use `modules_install` with `INSTALL_MOD_STRIP=1` to strip before signing. A boot image, a platform ramdisk, a vendor module load list, SELinux device policy and HALs are separate porting work.
+
+## Native ROW handoff
+
+The board configuration embeds the independently built Linux DTB. For the original 6 GiB tablet, the ROW bootloader must select the original base and apply its own overlay first. The early handoff checks identity, CPU affinities, interrupt/timer wiring, RAM, kernel and initrd bounds and the coverage of every fixed reservation. It retains only the two memory banks, FDT reservation map and bounded boot arguments, ramdisk boundaries and random seeds. Downstream devices and Android fstab nodes are never grafted onto the native tree. Unallocated downstream DMA pools are not fixed reservations. Linux drivers must manage their own allocations. Native Linux DTs and the virt test have separate entry paths.
+
+The host test requires an original merged ROW DTB and libfdt. It models bootloader fixups and checks two accepted and 80 invalid inputs. For example, from the kernel tree run `bash scripts/tb-j706f/tests/row-handoff.sh "$merged" "$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb" "$out/tests"`. A real boot still needs a correctly aligned loader image and an independently reviewed Android ramdisk. The firmware can stop before reset becomes available. Do not use this full kernel as the RAM diagnostic.
 
 ## Scope
 

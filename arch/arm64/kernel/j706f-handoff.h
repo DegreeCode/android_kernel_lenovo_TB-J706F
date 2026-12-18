@@ -67,7 +67,7 @@ static inline bool diag_reservations(const void *dt)
 /* Never issue PSCI CPU_ON to unverified affinity IDs. */
 static inline bool diag_cpu_map(const void *dt, bool row)
 {
-#ifdef CONFIG_TB_J706F_RAM_SMP
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	const char * const paths[] = {
 		"/cpus/cpu@0", "/cpus/cpu@100", "/cpus/cpu@200", "/cpus/cpu@300",
 		"/cpus/cpu@400", "/cpus/cpu@500", "/cpus/cpu@600", "/cpus/cpu@700"

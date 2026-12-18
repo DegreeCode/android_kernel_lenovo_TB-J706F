@@ -56,6 +56,7 @@
 #include <asm/mmu_context.h>
 
 #include "j706f-diag.h"
+#include "j706f-row.h"
 
 static int num_standard_resources;
 static struct resource *standard_resources;
@@ -178,6 +179,7 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 	if (dt_virt)
 		memblock_reserve(dt_phys, size);
 
+	j706f_row_handoff(dt_virt, dt_phys, size);
 	j706f_diag_handoff(dt_virt, size);
 
 	/*

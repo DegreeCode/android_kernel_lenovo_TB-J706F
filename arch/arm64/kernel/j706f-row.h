@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef J706F_ROW_H
+#define J706F_ROW_H
+
+#ifdef CONFIG_TB_J706F_ROW_HANDOFF
+extern const u8 __dtb_j706f_native_begin[];
+extern const u8 __dtb_j706f_native_end[];
+void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size);
+#else
+static inline void j706f_row_handoff(void *fdt, phys_addr_t phys, int size) { }
+#endif
+
+#endif

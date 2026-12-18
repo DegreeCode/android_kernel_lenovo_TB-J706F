@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Build the same tree as the standalone DTB. Never apply a ROW DTBO to it. */
+#include "../boot/dts/qcom/sm7150-lenovo-tb-j706f.dts"
