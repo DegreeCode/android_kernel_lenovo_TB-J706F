@@ -340,14 +340,31 @@ unlock_out:
 	return rc;
 }
 
+/* A VBUS notification can precede a valid CC attachment indication. */
+static int smblib_extcon_polarity(struct smb_charger *chg)
+{
+	union power_supply_propval orientation;
+	int i, rc;
+
+	for (i = 0; i < 3; i++) {
+		if (i)
+			usleep_range(2000, 3000);
+		rc = smblib_get_prop_typec_cc_orientation(chg, &orientation);
+		if (!rc && (orientation.intval == 1 || orientation.intval == 2))
+			return orientation.intval == 2;
+	}
+
+	/* Preserve the original default for cables without CC detection. */
+	dev_warn_ratelimited(chg->dev, "Type-C orientation unavailable, using CC1\n");
+	return 0;
+}
+
 static void smblib_notify_extcon_props(struct smb_charger *chg, int id)
 {
 	union extcon_property_value val;
-	union power_supply_propval prop_val;
 
 	if (chg->connector_type == POWER_SUPPLY_CONNECTOR_TYPEC) {
-		smblib_get_prop_typec_cc_orientation(chg, &prop_val);
-		val.intval = ((prop_val.intval == 2) ? 1 : 0);
+		val.intval = smblib_extcon_polarity(chg);
 		extcon_set_property(chg->extcon, id,
 				EXTCON_PROP_USB_TYPEC_POLARITY, val);
 		val.intval = true;
