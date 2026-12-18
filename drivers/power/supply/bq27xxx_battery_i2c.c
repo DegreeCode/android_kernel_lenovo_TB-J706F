@@ -59,8 +59,9 @@ static int bq27xxx_battery_i2c_read(struct bq27xxx_device_info *di, u8 reg,
 		break;
 	} while (1);
 
-	if (ret < 0)
-		return ret;
+	/* A completed register select alone does not fill the read buffer. */
+	if (ret != ARRAY_SIZE(msg))
+		return ret < 0 ? ret : -EIO;
 
 	if (!single)
 		ret = get_unaligned_le16(data);
