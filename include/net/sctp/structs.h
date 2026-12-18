@@ -468,6 +468,34 @@ struct sctp_af {
 struct sctp_af *sctp_get_af_specific(sa_family_t);
 int sctp_register_af(struct sctp_af *);
 
+/* Validate the address before invoking the family-specific void callback. */
+static inline bool sctp_from_addr_param(const struct sctp_af *af,
+					union sctp_addr *addr,
+					union sctp_addr_param *param,
+					__be16 port, int iif)
+{
+	if (unlikely(!af))
+		return false;
+
+	switch (param->p.type) {
+	case SCTP_PARAM_IPV4_ADDRESS:
+		if (af->sa_family != AF_INET ||
+		    ntohs(param->p.length) < sizeof(param->v4))
+			return false;
+		break;
+	case SCTP_PARAM_IPV6_ADDRESS:
+		if (af->sa_family != AF_INET6 ||
+		    ntohs(param->p.length) < sizeof(param->v6))
+			return false;
+		break;
+	default:
+		return false;
+	}
+
+	af->from_addr_param(addr, param, port, iif);
+	return true;
+}
+
 /* Protocol family functions. */
 struct sctp_pf {
 	void (*event_msgname)(struct sctp_ulpevent *, char *, int *);
