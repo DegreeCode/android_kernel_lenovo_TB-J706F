@@ -904,33 +904,55 @@ static int msm_ssphy_qmp_dp_notifier(struct notifier_block *nb,
 
 }
 
-static int msm_ssphy_qmp_extcon_register(struct msm_ssphy_qmp *phy,
-				struct device *dev)
+static int msm_ssphy_qmp_get_extcon(struct msm_ssphy_qmp *phy,
+				    struct device *dev)
 {
-	struct device_node *node = dev->of_node;
 	struct extcon_dev *edev;
-	int ret = 0;
+	int ret;
 
-	if (!of_property_read_bool(node, "extcon"))
+	if (!of_property_read_bool(dev->of_node, "extcon"))
 		return 0;
 
 	edev = extcon_get_edev_by_phandle(dev, 0);
 	if (IS_ERR(edev)) {
-		dev_err(dev, "failed to get phandle for msm_ssphy_qmp\n");
-		return PTR_ERR(edev);
-	}
-
-	phy->extcon_dp = edev;
-	phy->phy.vbus_nb.notifier_call = msm_ssphy_qmp_vbus_notifier;
-	phy->dp_nb.notifier_call = msm_ssphy_qmp_dp_notifier;
-	ret = extcon_register_blocking_notifier(edev, EXTCON_DISP_DP,
-								&phy->dp_nb);
-	if (ret < 0) {
-		dev_err(dev, "failed to register blocking notifier\n");
+		ret = PTR_ERR(edev);
+		if (ret == -EPROBE_DEFER)
+			dev_dbg(dev, "waiting for extcon provider\n");
+		else
+			dev_err(dev, "cannot resolve extcon[0]: %d\n", ret);
 		return ret;
 	}
 
+	phy->extcon_dp = edev;
 	return 0;
+}
+
+static void msm_ssphy_qmp_unregister_dp(void *data)
+{
+	struct msm_ssphy_qmp *phy = data;
+
+	extcon_unregister_blocking_notifier(phy->extcon_dp, EXTCON_DISP_DP,
+					    &phy->dp_nb);
+}
+
+static int msm_ssphy_qmp_extcon_register(struct msm_ssphy_qmp *phy,
+					  struct device *dev)
+{
+	int ret;
+
+	if (!phy->extcon_dp)
+		return 0;
+
+	phy->phy.vbus_nb.notifier_call = msm_ssphy_qmp_vbus_notifier;
+	phy->dp_nb.notifier_call = msm_ssphy_qmp_dp_notifier;
+	ret = extcon_register_blocking_notifier(phy->extcon_dp, EXTCON_DISP_DP,
+					      &phy->dp_nb);
+	if (ret < 0) {
+		dev_err(dev, "failed to register DP notifier: %d\n", ret);
+		return ret;
+	}
+
+	return devm_add_action_or_reset(dev, msm_ssphy_qmp_unregister_dp, phy);
 }
 
 static int msm_ssphy_qmp_get_clks(struct msm_ssphy_qmp *phy, struct device *dev)
@@ -1045,6 +1067,11 @@ static int msm_ssphy_qmp_probe(struct platform_device *pdev)
 	phy = devm_kzalloc(dev, sizeof(*phy), GFP_KERNEL);
 	if (!phy)
 		return -ENOMEM;
+
+	/* The PD provider may still be waiting for the USB power supply. */
+	ret = msm_ssphy_qmp_get_extcon(phy, dev);
+	if (ret)
+		return ret;
 
 	phy->phy.type = USB_PHY_TYPE_USB3;
 	if (of_device_is_compatible(dev->of_node,
