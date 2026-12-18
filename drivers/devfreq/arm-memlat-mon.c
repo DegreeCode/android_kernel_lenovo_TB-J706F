@@ -28,6 +28,8 @@
 #include <linux/irq.h>
 #include <linux/cpu_pm.h>
 #include <linux/cpu.h>
+#include <linux/sched.h>
+#include <linux/smp.h>
 #include <linux/of_fdt.h>
 #include "governor.h"
 #include "governor_memlat.h"
@@ -74,13 +76,11 @@ struct memlat_mon_spec {
 
 
 static unsigned long compute_freq(struct cpu_pmu_stats *cpustats,
-						unsigned long cyc_cnt)
+				  unsigned long cyc_cnt, ktime_t ts)
 {
-	ktime_t ts;
 	unsigned int diff;
 	uint64_t freq = 0;
 
-	ts = ktime_get();
 	diff = ktime_to_us(ktime_sub(ts, cpustats->prev_ts));
 	if (!diff)
 		diff = 1;
@@ -91,16 +91,59 @@ static unsigned long compute_freq(struct cpu_pmu_stats *cpustats,
 	return freq;
 }
 
-#define MAX_COUNT_LIM 0xFFFFFFFFFFFFFFFF
-static inline unsigned long read_event(struct event_data *event)
+struct pmu_sample {
+	struct event_data *events;
+	u64 total[NUM_EVENTS];
+	unsigned int valid;
+	ktime_t cycle_ts;
+};
+
+/* perf_event_read_local() is not exported to modules in this kernel. */
+#if defined(CONFIG_TB_J706F_OPTIMIZED) && IS_BUILTIN(CONFIG_ARM_MEMLAT_MON)
+static void read_local_events(void *data)
 {
+	struct pmu_sample *sample = data;
+	int cpu = smp_processor_id();
+	int i;
+
+	/* Perf starts before CPUHP_AP_ACTIVE and stops after deactivation. */
+	if (!cpu_active(cpu) || cpu_isolated(cpu))
+		return;
+
+	for (i = 0; i < NUM_EVENTS; i++) {
+		struct perf_event *event = sample->events[i].pevent;
+
+		/* Leave remotely readable events (LLCC) on the caller. */
+		if (!event || !event->attr.pinned ||
+		    !cpumask_empty(&event->readable_on_cpus))
+			continue;
+		if (perf_event_read_local(event, &sample->total[i]))
+			continue;
+		if (i == CYC_IDX)
+			sample->cycle_ts = ktime_get();
+		sample->valid |= BIT(i);
+	}
+}
+#endif
+
+static inline unsigned long read_event(struct pmu_sample *sample, int i)
+{
+	struct event_data *event = &sample->events[i];
 	unsigned long ev_count;
 	u64 total, enabled, running;
 
 	if (!event->pevent)
 		return 0;
 
-	total = perf_event_read_value(event->pevent, &enabled, &running);
+	if (sample->valid & BIT(i)) {
+		total = sample->total[i];
+	} else {
+		/* This can take child_mutex. Only use it in process context. */
+		total = perf_event_read_value(event->pevent, &enabled,
+					      &running);
+		if (i == CYC_IDX)
+			sample->cycle_ts = ktime_get();
+	}
 	ev_count = total - event->prev_count;
 	event->prev_count = total;
 	return ev_count;
@@ -110,16 +153,29 @@ static void read_perf_counters(int cpu, struct cpu_grp_info *cpu_grp)
 {
 	struct cpu_pmu_stats *cpustats = to_cpustats(cpu_grp, cpu);
 	struct dev_stats *devstats = to_devstats(cpu_grp, cpu);
+	struct pmu_sample sample = { .events = cpustats->events };
 	unsigned long cyc_cnt, stall_cnt;
 
-	devstats->inst_count = read_event(&cpustats->events[INST_IDX]);
-	devstats->mem_count = read_event(&cpustats->events[CM_IDX]);
-	cyc_cnt = read_event(&cpustats->events[CYC_IDX]);
-	devstats->freq = compute_freq(cpustats, cyc_cnt);
+#if defined(CONFIG_TB_J706F_OPTIMIZED) && IS_BUILTIN(CONFIG_ARM_MEMLAT_MON)
+	/*
+	 * Avoid waking idle or isolated CPUs and leave cycle-only monitors
+	 * on perf's normal path. Wait for the stack sample before consuming
+	 * any deltas. Unavailable counters fall back individually below.
+	 */
+	if (sample.events[INST_IDX].pevent && cpu_active(cpu) &&
+	    !cpu_isolated(cpu) && !idle_cpu(cpu) &&
+	    smp_call_function_single(cpu, read_local_events, &sample, 1))
+		sample.valid = 0;
+#endif
+	devstats->inst_count = read_event(&sample, INST_IDX);
+	devstats->mem_count = read_event(&sample, CM_IDX);
+	cyc_cnt = read_event(&sample, CYC_IDX);
+	devstats->freq = compute_freq(cpustats, cyc_cnt, sample.cycle_ts);
 	if (cpustats->events[STALL_CYC_IDX].pevent) {
-		stall_cnt = read_event(&cpustats->events[STALL_CYC_IDX]);
+		stall_cnt = read_event(&sample, STALL_CYC_IDX);
 		stall_cnt = min(stall_cnt, cyc_cnt);
-		devstats->stall_pct = mult_frac(100, stall_cnt, cyc_cnt);
+		devstats->stall_pct = cyc_cnt ?
+			mult_frac(100, stall_cnt, cyc_cnt) : 0;
 	} else {
 		devstats->stall_pct = 100;
 	}
