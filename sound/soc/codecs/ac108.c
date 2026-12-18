@@ -1463,69 +1463,6 @@ static const struct snd_soc_codec_driver ac108_soc_codec_driver = {
 };
 
 
-static ssize_t ac108_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
-{
-	int val=0, flag=0;
-	u8 i=0, reg, num, value_w, value_r;
-	
-	struct ac108_priv *ac108 = dev_get_drvdata(dev);
-	val = simple_strtol(buf, NULL, 16);
-	flag = (val >> 16) & 0xFF;
-	
-	if (flag) {
-		reg = (val >> 8) & 0xFF;
-		value_w = val & 0xFF;
-		printk("\nWrite: start REG:0x%02x,val:0x%02x,count:0x%02x\n", reg, value_w, flag);
-		while(flag--){
-			ac108_write(reg, value_w, ac108->i2c);
-			printk("Write 0x%02x to REG:0x%02x\n", value_w, reg);
-			reg++;
-		}
-	} else {
-		reg = (val >> 8) & 0xFF;
-		num = val & 0xff;
-		printk("\nRead: start REG:0x%02x,count:0x%02x\n", reg, num);
-		
-		do {
-			value_r = 0;
-			ac108_read(reg, &value_r, ac108->i2c);
-			printk("REG[0x%02x]: 0x%02x;  ", reg, value_r);
-			reg++;
-			i++;
-			if ((i==num) || (i%4==0))	printk("\n");
-		} while (i<num);
-	}
-	
-	return count;
-}
-
-static ssize_t ac108_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	printk("/*** AC108 driver version: V3.0 ***/\n");
-	printk("echo flag|reg|val > ac108\n");
-	printk("eg->read start addres=0x06,count=0x10: echo 0610 >ac108\n");
-	printk("eg->write start addres=0x90,value=0x3c,count=0x4: echo 4903c >ac108\n");
-	//printk("eg write value:0xfe to address:0x06 :echo 106fe > ac108\n");
-	pr_err("/*** AC108 driver version: V3.0 ***/\n");
-	pr_err("echo flag|reg|val > ac108\n");
-	pr_err("eg->read start addres=0x06,count=0x10: echo 0610 >ac108\n");
-	pr_err("eg->write start addres=0x90,value=0x3c,count=0x4: echo 4903c >ac108\n");
-	return 0;
-}
-
-static DEVICE_ATTR(ac108, 0644, ac108_show, ac108_store);
-
-static struct attribute *ac108_debug_attrs[] = {
-	&dev_attr_ac108.attr,
-	NULL,
-};
-
-static struct attribute_group ac108_debug_attr_group = {
-	.name   = "ac108_debug",
-	.attrs  = ac108_debug_attrs,
-};
-
-
 static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i2c_id)
 {
 	struct ac108_priv *ac108;
@@ -1603,11 +1540,6 @@ static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i
 		pr_err("The wrong i2c_id number :%d\n", (int)(i2c_id->driver_data));
 	}
 #endif
-	ret = sysfs_create_group(&i2c->dev.kobj, &ac108_debug_attr_group);
-	if (ret) {
-		pr_err("failed to create attr group\n");
-	}
-
 	pr_err("ac108_hw_init\n");
 	i2c_clt[0]=i2c;
 	ac108_hw_init(i2c_clt[0]);
@@ -1617,7 +1549,6 @@ static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i
 
 static int ac108_i2c_remove(struct i2c_client *i2c)
 {
-	//sysfs_remove_group(&i2c->dev.kobj, &ac108_debug_attr_group);
 	snd_soc_unregister_codec(&i2c->dev);
 	return 0;
 }
