@@ -1603,6 +1603,7 @@ static struct hid_input *hidinput_allocate(struct hid_device *hid)
 	input_dev->id.version = hid->version;
 	input_dev->dev.parent = &hid->dev;
 	hidinput->input = input_dev;
+	INIT_LIST_HEAD(&hidinput->reports);
 	list_add_tail(&hidinput->list, &hid->inputs);
 
 	return hidinput;
@@ -1643,12 +1644,21 @@ static bool hidinput_has_been_populated(struct hid_input *hidinput)
 	return !!r;
 }
 
+static void hidinput_detach_reports(struct hid_input *hidinput)
+{
+	struct hid_report *report, *next;
+
+	list_for_each_entry_safe(report, next, &hidinput->reports, hidinput_list)
+		list_del_init(&report->hidinput_list);
+}
+
 static void hidinput_cleanup_hidinput(struct hid_device *hid,
 		struct hid_input *hidinput)
 {
 	struct hid_report *report;
 	int i, k;
 
+	hidinput_detach_reports(hidinput);
 	list_del(&hidinput->list);
 	input_free_device(hidinput->input);
 
@@ -1747,6 +1757,7 @@ int hidinput_connect(struct hid_device *hid, unsigned int force)
 					goto out_unwind;
 			}
 
+			list_add_tail(&report->hidinput_list, &hidinput->reports);
 			hidinput_configure_usages(hidinput, report);
 
 			if (hid->quirks & HID_QUIRK_MULTI_INPUT)
@@ -1794,6 +1805,7 @@ void hidinput_disconnect(struct hid_device *hid)
 	hidinput_cleanup_battery(hid);
 
 	list_for_each_entry_safe(hidinput, next, &hid->inputs, list) {
+		hidinput_detach_reports(hidinput);
 		list_del(&hidinput->list);
 		if (hidinput->registered)
 			{
