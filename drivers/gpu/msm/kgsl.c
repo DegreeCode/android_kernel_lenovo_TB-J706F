@@ -2549,8 +2549,8 @@ static long _gpuobj_map_useraddr(struct kgsl_device *device,
 		| KGSL_MEMFLAGS_FORCE_32BIT
 		| KGSL_MEMFLAGS_IOCOHERENT;
 
-	/* Specifying SECURE is an explicit error */
-	if (param->flags & KGSL_MEMFLAGS_SECURE)
+	/* The import flags above no longer include SECURE. */
+	if (entry->memdesc.flags & KGSL_MEMFLAGS_SECURE)
 		return -ENOTSUPP;
 
 	ret = kgsl_copy_from_user(&useraddr,
@@ -2769,10 +2769,11 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 				struct kgsl_mem_entry *entry,
 				struct dma_buf *dmabuf)
 {
-	int ret = 0;
+	int ret;
+	u64 size = 0;
 	struct scatterlist *s;
 	struct sg_table *sg_table;
-	struct dma_buf_attachment *attach = NULL;
+	struct dma_buf_attachment *attach;
 	struct kgsl_dma_buf_meta *meta;
 
 	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
@@ -2783,7 +2784,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 
 	if (IS_ERR(attach)) {
 		ret = PTR_ERR(attach);
-		goto out;
+		goto free_meta;
 	}
 
 	/*
@@ -2794,62 +2795,53 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	if (entry->memdesc.flags & KGSL_MEMFLAGS_IOCOHERENT)
 		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 
+	sg_table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+
+	if (IS_ERR(sg_table)) {
+		ret = PTR_ERR(sg_table);
+		goto detach;
+	}
+
+	/* Calculate the size of the memdesc from the sglist */
+	for (s = sg_table->sgl; s != NULL; s = sg_next(s)) {
+		int priv = (entry->memdesc.priv & KGSL_MEMDESC_SECURE) ? 1 : 0;
+
+		/* Each chunk must match the secure flag. */
+		if (PagePrivate(sg_page(s)) != priv) {
+			ret = -EPERM;
+			goto unmap;
+		}
+
+		size += s->length;
+	}
+
+	if (!size) {
+		ret = -EINVAL;
+		goto unmap;
+	}
+
 	meta->dmabuf = dmabuf;
 	meta->attach = attach;
 	meta->entry = entry;
+	meta->table = sg_table;
 
 	entry->priv_data = meta;
 	entry->memdesc.pagetable = pagetable;
-	entry->memdesc.size = 0;
+	entry->memdesc.size = PAGE_ALIGN(size);
 	entry->memdesc.ops = &kgsl_dmabuf_ops;
-	/* USE_CPU_MAP is not impemented for ION. */
+	entry->memdesc.sgt = sg_table;
+	/* USE_CPU_MAP is not implemented for ION. */
 	entry->memdesc.flags &= ~((uint64_t) KGSL_MEMFLAGS_USE_CPU_MAP);
 	entry->memdesc.flags |= (uint64_t)KGSL_MEMFLAGS_USERMEM_ION;
-
-	sg_table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
-
-	if (IS_ERR_OR_NULL(sg_table)) {
-		ret = PTR_ERR(sg_table);
-		goto out;
-	}
-
-	meta->table = sg_table;
-	entry->priv_data = meta;
-	entry->memdesc.sgt = sg_table;
-
-	/* Calculate the size of the memdesc from the sglist */
-	for (s = entry->memdesc.sgt->sgl; s != NULL; s = sg_next(s)) {
-		int priv = (entry->memdesc.priv & KGSL_MEMDESC_SECURE) ? 1 : 0;
-
-		/*
-		 * Check that each chunk of of the sg table matches the secure
-		 * flag.
-		 */
-
-		if (PagePrivate(sg_page(s)) != priv) {
-			ret = -EPERM;
-			goto out;
-		}
-
-		entry->memdesc.size += (uint64_t) s->length;
-	}
-
-	if (!entry->memdesc.size) {
-		ret = -EINVAL;
-		goto out;
-	}
-
 	add_dmabuf_list(meta);
-	entry->memdesc.size = PAGE_ALIGN(entry->memdesc.size);
+	return 0;
 
-out:
-	if (ret) {
-		if (!IS_ERR_OR_NULL(attach))
-			dma_buf_detach(dmabuf, attach);
-
-		kfree(meta);
-	}
-
+unmap:
+	dma_buf_unmap_attachment(attach, sg_table, DMA_BIDIRECTIONAL);
+detach:
+	dma_buf_detach(dmabuf, attach);
+free_meta:
+	kfree(meta);
 	return ret;
 }
 #endif

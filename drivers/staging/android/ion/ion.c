@@ -53,23 +53,23 @@ static atomic_long_t total_heap_bytes;
 int ion_walk_heaps(int heap_id, enum ion_heap_type type, void *data,
 		   int (*f)(struct ion_heap *heap, void *data))
 {
-	int ret_val = 0;
 	struct ion_heap *heap;
 	struct ion_device *dev = internal_dev;
+
 	/*
-	 * traverse the list of heaps available in this system
-	 * and find the heap that is specified.
+	 * Registered heaps live for the lifetime of the device. Only protect
+	 * the lookup, as prefetch and drain callbacks can fault on user data.
 	 */
-	down_write(&dev->lock);
+	down_read(&dev->lock);
 	plist_for_each_entry(heap, &dev->heaps, node) {
 		if (ION_HEAP(heap->id) != heap_id ||
 		    type != heap->type)
 			continue;
-		ret_val = f(heap, data);
-		break;
+		up_read(&dev->lock);
+		return f(heap, data);
 	}
-	up_write(&dev->lock);
-	return ret_val;
+	up_read(&dev->lock);
+	return 0;
 }
 EXPORT_SYMBOL(ion_walk_heaps);
 
@@ -489,20 +489,21 @@ static int ion_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 	if (!(buffer->flags & ION_FLAG_CACHED))
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 
-	vma->vm_private_data = buffer;
-	vma->vm_ops = &ion_vma_ops;
-	ion_vm_open(vma);
-
 	mutex_lock(&buffer->lock);
 	/* now map it to userspace */
 	ret = buffer->heap->ops->map_user(buffer->heap, buffer, vma);
 	mutex_unlock(&buffer->lock);
 
-	if (ret)
+	if (ret) {
 		pr_err("%s: failure mapping buffer to userspace\n",
 		       __func__);
+		return ret;
+	}
 
-	return ret;
+	vma->vm_private_data = buffer;
+	vma->vm_ops = &ion_vma_ops;
+	ion_vm_open(vma);
+	return 0;
 }
 
 static void ion_dma_buf_release(struct dma_buf *dmabuf)

@@ -552,6 +552,7 @@ struct kgsl_syncsource {
 	int id;
 	struct kgsl_process_private *private;
 	struct list_head child_list_head;
+	bool destroyed;
 	spinlock_t lock;
 };
 
@@ -655,17 +656,20 @@ static void kgsl_syncsource_cleanup(struct kgsl_process_private *private,
 				struct kgsl_syncsource *syncsource)
 {
 	struct kgsl_syncsource_fence *sfence, *next;
+	unsigned long flags;
+	LIST_HEAD(pending);
 
-	/* Signal all fences to release any callbacks */
-	spin_lock(&syncsource->lock);
+	/* A creator may still hold a reference after removal from the IDR. */
+	spin_lock_irqsave(&syncsource->lock, flags);
+	syncsource->destroyed = true;
+	list_splice_init(&syncsource->child_list_head, &pending);
+	spin_unlock_irqrestore(&syncsource->lock, flags);
 
-	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
-				child_list) {
-		dma_fence_signal_locked(&sfence->fence);
+	list_for_each_entry_safe(sfence, next, &pending, child_list) {
 		list_del_init(&sfence->child_list);
+		dma_fence_signal(&sfence->fence);
+		dma_fence_put(&sfence->fence);
 	}
-
-	spin_unlock(&syncsource->lock);
 
 	/* put reference from syncsource creation */
 	kgsl_syncsource_put(syncsource);
@@ -704,6 +708,7 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
 	int ret = -EINVAL;
 	struct kgsl_syncsource_fence *sfence = NULL;
 	struct sync_file *sync_file = NULL;
+	unsigned long flags;
 	int fd = -1;
 
 	/*
@@ -739,32 +744,28 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
 		ret = -EBADF;
 		goto out;
 	}
-	ret = 0;
+
+	spin_lock_irqsave(&syncsource->lock, flags);
+	if (syncsource->destroyed) {
+		spin_unlock_irqrestore(&syncsource->lock, flags);
+		put_unused_fd(fd);
+		goto out;
+	}
+	/* The list owns the initial fence reference until it is signaled. */
+	list_add_tail(&sfence->child_list, &syncsource->child_list_head);
+	spin_unlock_irqrestore(&syncsource->lock, flags);
 
 	fd_install(fd, sync_file->file);
-
 	param->fence_fd = fd;
+	return 0;
 
-	spin_lock(&syncsource->lock);
-	list_add_tail(&sfence->child_list, &syncsource->child_list_head);
-	spin_unlock(&syncsource->lock);
 out:
-	/*
-	 * We're transferring ownership of the fence to the sync file.
-	 * The sync file takes an extra refcount when it is created, so put
-	 * our refcount.
-	 */
 	if (sync_file)
+		fput(sync_file->file);
+	if (sfence)
 		dma_fence_put(&sfence->fence);
-
-	if (ret) {
-		if (sync_file)
-			fput(sync_file->file);
-		else if (sfence)
-			dma_fence_put(&sfence->fence);
-		else
-			kgsl_syncsource_put(syncsource);
-	}
+	else
+		kgsl_syncsource_put(syncsource);
 
 	return ret;
 }
@@ -773,9 +774,10 @@ static int kgsl_syncsource_signal(struct kgsl_syncsource *syncsource,
 					struct dma_fence *fence)
 {
 	struct kgsl_syncsource_fence *sfence, *next;
+	unsigned long flags;
 	int ret = -EINVAL;
 
-	spin_lock(&syncsource->lock);
+	spin_lock_irqsave(&syncsource->lock, flags);
 
 	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
 				child_list) {
@@ -788,7 +790,10 @@ static int kgsl_syncsource_signal(struct kgsl_syncsource *syncsource,
 		}
 	}
 
-	spin_unlock(&syncsource->lock);
+	spin_unlock_irqrestore(&syncsource->lock, flags);
+
+	if (!ret)
+		dma_fence_put(fence);
 
 	return ret;
 }
@@ -825,9 +830,6 @@ static void kgsl_syncsource_fence_release(struct dma_fence *fence)
 {
 	struct kgsl_syncsource_fence *sfence =
 			(struct kgsl_syncsource_fence *)fence;
-
-	/* Signal if it's not signaled yet */
-	kgsl_syncsource_signal(sfence->parent, fence);
 
 	/* Release the refcount on the syncsource */
 	kgsl_syncsource_put(sfence->parent);
