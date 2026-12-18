@@ -329,12 +329,12 @@ static ssize_t ddr_show(struct kobject *kobj,
 
 static struct kobj_attribute hw_info_attr = __ATTR_RO(hardwareinfo);
 static struct kobj_attribute hw_id_attr = __ATTR_RO(hwid);
-static struct kobj_attribute psn_attr = __ATTR_RO(psn);
-static struct kobj_attribute gsn_attr = __ATTR_RO(gsn);
-static struct kobj_attribute ccode_attr = __ATTR_RO(ccode);
-static struct kobj_attribute flag_attr = __ATTR_RO(flag);
-static struct kobj_attribute wifi_attr = __ATTR_RO(wifi);
-static struct kobj_attribute bt_attr = __ATTR_RO(bt);
+static struct kobj_attribute psn_attr = __ATTR_RO_MODE(psn, 0400);
+static struct kobj_attribute gsn_attr = __ATTR_RO_MODE(gsn, 0400);
+static struct kobj_attribute ccode_attr = __ATTR_RO_MODE(ccode, 0400);
+static struct kobj_attribute flag_attr = __ATTR_RO_MODE(flag, 0400);
+static struct kobj_attribute wifi_attr = __ATTR_RO_MODE(wifi, 0400);
+static struct kobj_attribute bt_attr = __ATTR_RO_MODE(bt, 0400);
 static struct kobj_attribute ddr_attr = __ATTR_RO(ddr);
 static struct kobj_attribute valid_attr = __ATTR_RO(nvvalid);
 

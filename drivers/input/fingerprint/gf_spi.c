@@ -422,6 +422,7 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			retval = -EFAULT;
 			break;
 		}
+		retval = gf_session_start(filp);
 		break;
 
 	case GF_IOC_EXIT:
@@ -444,11 +445,17 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 
 	case GF_IOC_INPUT_KEY_EVENT:
+		if (!gf_session_owner(filp))
+			return -EPERM;
 		if (copy_from_user(&gf_key, (void __user *)arg, sizeof(struct gf_key))) {
 			pr_err("failed to copy input key event from user to kernel\n");
 			retval = -EFAULT;
 			break;
 		}
+		if (gf_key.value > 1 ||
+		    (gf_key.key != GF_KEY_HOME && gf_key.key != GF_KEY_POWER &&
+		     gf_key.key != GF_KEY_CAMERA))
+			return -EINVAL;
 
 		gf_kernel_key_input(gf_dev, &gf_key);
 		break;
@@ -456,11 +463,16 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 #if defined(SUPPORT_NAV_EVENT)
 	case GF_IOC_NAV_EVENT:
 		pr_debug("%s GF_IOC_NAV_EVENT\n", __func__);
+		if (!gf_session_owner(filp))
+			return -EPERM;
 		if (copy_from_user(&nav_event, (void __user *)arg, sizeof(gf_nav_event_t))) {
 			pr_err("failed to copy nav event from user to kernel\n");
 			retval = -EFAULT;
 			break;
 		}
+		if (nav_event < GF_NAV_FINGER_UP ||
+		    nav_event > GF_NAV_DOUBLE_CLICK)
+			return -EINVAL;
 
 		nav_event_input(gf_dev, nav_event);
 		break;
@@ -601,6 +613,7 @@ static int gf_release(struct inode *inode, struct file *filp)
 	struct gf_dev *gf_dev = &gf;
 	int status = 0;
 
+	gf_session_end(filp);
 	mutex_lock(&device_list_lock);
 	gf_dev = filp->private_data;
 	filp->private_data = NULL;

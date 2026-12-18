@@ -149,6 +149,10 @@ int gf_power_off(struct gf_dev *gf_dev);
 int gf_hw_reset(struct gf_dev *gf_dev, unsigned int delay_ms);
 int gf_irq_num(struct gf_dev *gf_dev);
 
+struct file;
+int gf_session_start(struct file *file);
+bool gf_session_owner(struct file *file);
+void gf_session_end(struct file *file);
 int sendnlmsg(char *msg);
 int netlink_init(void);
 void netlink_exit(void);
