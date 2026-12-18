@@ -1,4 +1,6 @@
-# TB-J706F Wi-Fi, Android 11 ROW
+# TB-J706F Wi-Fi kernels
+
+## Android 11 ROW
 
 Reference firmware is TB-J706F_S630601_230828_ROW_SVC. The starting
 point is Lenovo's Android 10 kernel with the device changes carried to
@@ -44,3 +46,34 @@ out-row/row-trees/ for the resulting files.
 The raw device tree payloads exclude kernel-specific RTIC data, partition
 padding and AVB metadata. These are build and comparison outputs only.
 Matching them does not establish binary identity or successful hardware boot.
+
+
+## ZUI 14.0.280 PRC (Android 12)
+
+The system reports API 31. Its vendor partition still uses API 30 and
+the kernel reports 4.14.190-perf+. Select the PRC profile explicitly.
+Use the same host tools as for ROW. From the repository root run
+
+```sh
+build=../build-pearl
+python3 scripts/tb-j706f/toolchain.py "$build"
+scripts/tb-j706f/build.sh --zui12 "$build" full
+scripts/tb-j706f/build.sh --zui12 "$build" verify
+```
+
+For direct comparison extract only boot.img and dtbo.img from the
+TB-J706F_14.0.280/image directory of the 230626 service package into
+a private directory outside this checkout. Set stock to that directory.
+
+```sh
+python3 scripts/tb-j706f/row.py extract "$build/reference" --zui12 --stock "$stock"
+scripts/tb-j706f/build.sh --zui12 "$build" verify "$stock"
+```
+
+The PRC profile selects vendor/pearl_prc_wifi-perf_defconfig. It checks
+all 1,804 assigned values from IKCONFIG and the additional local
+CONFIG_TB_J706F_ZUI12 switch separately. This switch distinguishes input
+interfaces from ROW. The PRC tables use DTB/DTBO indices 11/19 and 12/13
+(zero-based) for the two Wi-Fi boards. Do not mix the two profiles.
+Outputs go to out-zui12/arch/arm64/boot and out-zui12/zui12-trees.
+The same RTIC, AVB and hardware validation limitations apply.

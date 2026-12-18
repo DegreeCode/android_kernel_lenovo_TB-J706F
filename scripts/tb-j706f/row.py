@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build and check the Wi-Fi TB-J706F S630601 ROW kernel and device trees."""
+"""Build and check the Wi-Fi TB-J706F ROW and ZUI kernels and device trees."""
 import argparse
 import gzip
 from hashlib import sha256
@@ -20,6 +20,11 @@ CONFIG_HASH = "16c97c2fca2d5fc229bb948979487e2488cf06d817494a69fb7d95d4127e384e"
 BASE_HASH = "71cf8c641c46fd5f93c5e096f7ccaf65b0470290b178e747c47dcca90968f231"
 TABLE_HASH = "9721870dca335e42c93365371e98c54d38dea2dcc0fe9865a09694b79a55c43a"
 
+ZUI_BOOT_HASH = "0e49f53803a899269bc91f8b6894fdf9b6060c9750f6adab00ab4b19a48e7f06"
+ZUI_DTBO_HASH = "ca0a401cf258e0a9b7d6895d819605f7855d799c8ee6fd35e970d46236617917"
+ZUI_CONFIG_HASH = "3489c76ca332f33ef64b56111bd16fb6457a7c7dafe10d7fbac0e2a58cedb8fb"
+ZUI_TABLE_HASH = "541a3d9ebc2e9b951f41afc4b7e40151e36bb97d6ae07cca78cede30b0274560"
+ZUI_SELECTOR = b"CONFIG_TB_J706F_ZUI12=y"
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
@@ -42,9 +47,25 @@ prairie-iot-usbc-idp
 """.split()
 
 
+# The PRC bootloader uses a different index for every entry, even shared ones.
+ZUI_OVERLAYS = """
+sm6150p-qrd prairie-iot-external-codec-idp sa6155p-adp-air
+sm6150-usbc-minidp-idp sdmmagpie-external-codec-idp prairie-iot-usbc-minidp-idp
+sm6150-qrd sdmmagpie-rumi sdmmagpiep-qrd
+sdmmagpie-atp qcs610-ipc sdmmagpie-usbc-idp
+sdmmagpie-dual-display-idp sdmmagpiep-idp sa6155-adp-air
+prairie-iot-usbc-idp sdmmagpiep-atp qcs410-iot
+sm6150-external-codec-idp sdmmagpie-idp prairie-iot-idp
+sm6150-rumi sa6155p-v2-adp-star sm6150-idp
+sdmmagpie-qrd sm6150-usbc-idp sm6150-cmd-mode-display-idp
+qcs610-iot sm6150p-idp sa6155p-v2-adp-air
+sa6155-adp-star sa6155p-adp-star
+""".split()
+
+
 def expect(data, digest, label):
     if sha256(data).hexdigest() != digest:
-        raise ValueError(f"{label} differs from S630601")
+        raise ValueError(f"{label} differs from the selected firmware")
 
 
 def config_of(image):
@@ -56,32 +77,47 @@ def config_values(data):
     return sorted(line for line in data.splitlines() if line.startswith(b"CONFIG_"))
 
 
-def check_config(data):
+def check_config(data, zui12=False, built=False):
     values = config_values(data)
-    expect(b"\n".join(values), CONFIG_HASH, "kernel configuration")
-    print(f"Matched {len(values)} assigned Kconfig values")
+    if zui12 and built:
+        # The local selector is separate from the 1,804 shipping values.
+        if values.count(ZUI_SELECTOR) != 1:
+            raise ValueError("ZUI build selector is missing or duplicated")
+        values.remove(ZUI_SELECTOR)
+    expect(b"\n".join(values), ZUI_CONFIG_HASH if zui12 else CONFIG_HASH,
+           "kernel configuration")
+    extra = " and the local ZUI selector" if zui12 and built else ""
+    print(f"Matched {len(values)} assigned Kconfig values{extra}")
 
 
-def references(archive):
-    with zipfile.ZipFile(archive) as z:
-        boot = z.read("TB-J706F_S630601_230828_ROW_SVC/image/boot.img")
-        dtbo = z.read("TB-J706F_S630601_230828_ROW_SVC/image/dtbo.img")
-    expect(boot, BOOT_HASH, "boot.img")
-    expect(dtbo, DTBO_HASH, "dtbo.img")
+def references(archive, zui12=False):
+    if zui12:
+        directory = Path(archive)
+        boot = (directory / "boot.img").read_bytes()
+        dtbo = (directory / "dtbo.img").read_bytes()
+        expect(boot, ZUI_BOOT_HASH, "ZUI boot.img")
+        expect(dtbo, ZUI_DTBO_HASH, "ZUI dtbo.img")
+    else:
+        with zipfile.ZipFile(archive) as z:
+            boot = z.read("TB-J706F_S630601_230828_ROW_SVC/image/boot.img")
+            dtbo = z.read("TB-J706F_S630601_230828_ROW_SVC/image/dtbo.img")
+        expect(boot, BOOT_HASH, "ROW boot.img")
+        expect(dtbo, DTBO_HASH, "ROW dtbo.img")
     # Known v2 image, with no second stage or recovery DTBO.
     kernel, ramdisk = struct.unpack_from("<I4xI", boot, 8)
     page = struct.unpack_from("<I", boot, 36)[0]
     off = page + sum((n + page - 1) // page * page for n in (kernel, ramdisk))
     length = struct.unpack_from("<I", boot, 1648)[0]
     config = config_of(zlib.decompress(boot[page:page + kernel], wbits=31))
-    check_config(config)
+    check_config(config, zui12)
     return config, boot[off:off + length], dtbo
 
 
-def compile_dts(stem, output):
+def compile_dts(stem, output, zui12=False):
     data = subprocess.check_output([
         "clang.real", "-E", "-nostdinc", "-I", INCLUDES, "-undef",
-        "-D__DTS__", "-DTB_J706F_S630601", "-x", "assembler-with-cpp",
+        "-D__DTS__", "-DTB_J706F_ZUI12" if zui12 else "-DTB_J706F_S630601",
+        "-x", "assembler-with-cpp",
         QCOM / (stem + ".dts"),
     ])
     subprocess.run(["dtc", "-q", "-@", "-H", "epapr", "-b", "0",
@@ -100,22 +136,23 @@ def overlay_table(blobs):
     return header + entries + b"".join(blobs)
 
 
-def trees(out, rebuild, reference):
-    directory = out / "row-trees"
+def trees(out, rebuild, reference, zui12=False):
+    directory = out / ("zui12-trees" if zui12 else "row-trees")
+    entries = ZUI_OVERLAYS if zui12 else OVERLAYS
     directory.mkdir(exist_ok=True)
     bases = []
     overlays = []
-    for names, suffix, blobs in [(BASES, ".dtb", bases), (OVERLAYS, ".dtbo", overlays)]:
+    for names, suffix, blobs in [(BASES, ".dtb", bases), (entries, ".dtbo", overlays)]:
         for name in names:
             stem = name if suffix == ".dtb" else name + "-overlay"
             path = directory / (stem + suffix)
             if rebuild:
-                compile_dts(stem, path)
+                compile_dts(stem, path, zui12)
             blobs.append(path.read_bytes())
     base = b"".join(bases)
     table = overlay_table(overlays)
     expect(base, BASE_HASH, "base trees")
-    expect(table, TABLE_HASH, "overlay table")
+    expect(table, ZUI_TABLE_HASH if zui12 else TABLE_HASH, "overlay table")
     if reference:
         _, stock, dtbo = reference
         # The last FDT is kernel-specific RTIC data. Never copy it to another kernel.
@@ -160,12 +197,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["trees", "verify", "extract"])
     parser.add_argument("out", type=Path)
-    parser.add_argument("--stock", type=Path, help="S630601 ROW service ZIP")
+    parser.add_argument("--stock", type=Path, help="ROW ZIP or ZUI boot.img/dtbo.img directory")
+    parser.add_argument("--zui12", action="store_true", help="PRC ZUI 14.0.280")
     args = parser.parse_args()
     out = args.out.resolve()
     if out == ROOT or ROOT in out.parents:
         parser.error("Use an output directory outside the kernel checkout")
-    reference = references(args.stock) if args.stock else None
+    reference = references(args.stock, args.zui12) if args.stock else None
     if args.action == "extract":
         if not reference:
             parser.error("extract requires --stock")
@@ -173,8 +211,8 @@ def main():
         (out / "stock.config").write_bytes(reference[0])
         return
     config = (out / ".config").read_bytes()
-    check_config(config)
-    trees(out, args.action == "trees", reference)
+    check_config(config, args.zui12, built=True)
+    trees(out, args.action == "trees", reference, args.zui12)
     if args.action == "verify":
         kernel_image(out, config)
 
