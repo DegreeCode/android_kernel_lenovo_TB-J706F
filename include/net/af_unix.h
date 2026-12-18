@@ -19,6 +19,7 @@ struct sock *unix_peer_get(struct sock *);
 #define UNIX_HASH_BITS	8
 
 extern unsigned int unix_tot_inflight;
+extern spinlock_t unix_gc_lock;
 extern spinlock_t unix_table_lock;
 extern struct hlist_head unix_socket_table[2 * UNIX_HASH_SIZE];
 
