@@ -218,6 +218,8 @@ struct qseecom_registered_listener_list {
 	/* rcv_req_flag: 0: ready and empty; 1: received req */
 	int                        rcv_req_flag;
 	int                        send_resp_flag;
+	/* Error for the pending response, protected by listener_access_lock. */
+	int                        send_resp_error;
 	bool                       listener_in_use;
 	/* wq for thread blocked on this listener*/
 	wait_queue_head_t          listener_block_app_wq;
@@ -1233,7 +1235,7 @@ static int qseecom_dmabuf_map(int ion_fd, struct sg_table **sgt,
 
 	new_sgt = dma_buf_map_attachment(new_attach, DMA_BIDIRECTIONAL);
 	if (IS_ERR_OR_NULL(new_sgt)) {
-		ret = PTR_ERR(new_sgt);
+		ret = new_sgt ? PTR_ERR(new_sgt) : -ENOMEM;
 		pr_err("dma_buf_map_attachment for ion_fd %d failed ret = %d\n",
 				ion_fd, ret);
 		goto err_detach;
@@ -1941,6 +1943,27 @@ static void __qseecom_clean_listener_sglistinfo(
 	}
 }
 
+/* Consume the response under listener_access_lock, including on abort. */
+static uint32_t __qseecom_listener_response_status(
+			struct qseecom_dev_handle *data,
+			struct qseecom_registered_listener_list *ptr_svc,
+			int *rc)
+{
+	int err = ptr_svc->send_resp_error;
+
+	ptr_svc->send_resp_error = 0;
+	if (data->abort || ptr_svc->abort) {
+		pr_err("Abort clnt %d waiting on lstnr svc %d\n",
+		       data->client.app_id, ptr_svc->svc.listener_id);
+		err = -ENODEV;
+	}
+	if (!err)
+		return QSEOS_RESULT_SUCCESS;
+
+	*rc = err;
+	return QSEOS_RESULT_FAILURE;
+}
+
 static int __qseecom_process_incomplete_cmd(struct qseecom_dev_handle *data,
 					struct qseecom_command_scm_resp *resp)
 {
@@ -2045,14 +2068,7 @@ static int __qseecom_process_incomplete_cmd(struct qseecom_dev_handle *data,
 		mutex_lock(&listener_access_lock);
 		/* restore signal mask */
 		sigprocmask(SIG_SETMASK, &old_sigset, NULL);
-		if (data->abort || ptr_svc->abort) {
-			pr_err("Abort clnt %d waiting on lstnr svc %d, ret %d",
-				data->client.app_id, lstnr, ret);
-			rc = -ENODEV;
-			status = QSEOS_RESULT_FAILURE;
-		} else {
-			status = QSEOS_RESULT_SUCCESS;
-		}
+		status = __qseecom_listener_response_status(data, ptr_svc, &rc);
 err_resp:
 		qseecom.send_resp_flag = 0;
 		if (ptr_svc) {
@@ -2383,14 +2399,7 @@ static int __qseecom_reentrancy_process_incomplete_cmd(
 
 		/* restore signal mask */
 		sigprocmask(SIG_SETMASK, &old_sigset, NULL);
-		if (data->abort || ptr_svc->abort) {
-			pr_err("Abort clnt %d waiting on lstnr svc %d, ret %d",
-				data->client.app_id, lstnr, ret);
-			rc = -ENODEV;
-			status  = QSEOS_RESULT_FAILURE;
-		} else {
-			status  = QSEOS_RESULT_SUCCESS;
-		}
+		status = __qseecom_listener_response_status(data, ptr_svc, &rc);
 err_resp:
 		if (ptr_svc)
 			table = ptr_svc->sglistinfo_ptr;
@@ -3984,8 +3993,9 @@ err:
 	return -ENOMEM;
 }
 
-static int __qseecom_allocate_sg_list_buffer(struct qseecom_dev_handle *data,
-		char *field, uint32_t fd_idx, struct sg_table *sg_ptr)
+static int __qseecom_allocate_sg_list_buffer(
+		struct qseecom_sec_buf_fd_info *buf_info, char *field,
+		struct sg_table *sg_ptr)
 {
 	struct scatterlist *sg = sg_ptr->sgl;
 	struct qseecom_sg_entry_64bit *sg_entry;
@@ -3995,10 +4005,6 @@ static int __qseecom_allocate_sg_list_buffer(struct qseecom_dev_handle *data,
 	size_t size;
 	dma_addr_t coh_pmem;
 
-	if (fd_idx >= MAX_ION_FD) {
-		pr_err("fd_idx [%d] is invalid\n", fd_idx);
-		return -ENOMEM;
-	}
 	buf_hdr = (struct qseecom_sg_list_buf_hdr_64bit *)field;
 	memset((void *)buf_hdr, 0, QSEECOM_SG_LIST_BUF_HDR_SZ_64BIT);
 	/* Allocate a contiguous kernel buffer */
@@ -4023,27 +4029,27 @@ static int __qseecom_allocate_sg_list_buffer(struct qseecom_dev_handle *data,
 		sg = sg_next(sg);
 	}
 
-	data->client.sec_buf_fd[fd_idx].is_sec_buf_fd = true;
-	data->client.sec_buf_fd[fd_idx].vbase = buf;
-	data->client.sec_buf_fd[fd_idx].pbase = coh_pmem;
-	data->client.sec_buf_fd[fd_idx].size = size;
+	buf_info->vbase = buf;
+	buf_info->pbase = coh_pmem;
+	buf_info->size = size;
 
 	return 0;
 }
 
 static int __qseecom_update_cmd_buf_64(void *msg, bool cleanup,
-			struct qseecom_dev_handle *data)
+			struct qseecom_dev_handle *data,
+			struct qseecom_sec_buf_fd_info *sg_bufs)
 {
 	char *field;
 	int ret = 0;
 	int i = 0;
-	uint32_t len = 0;
+	size_t field_size;
 	struct scatterlist *sg;
 	struct qseecom_send_modfd_cmd_req *req = NULL;
 	struct qseecom_send_modfd_listener_resp *lstnr_resp = NULL;
 	struct qseecom_registered_listener_list *this_lstnr = NULL;
 	uint32_t offset;
-	struct sg_table *sg_ptr;
+	struct sg_table *sg_ptr = NULL;
 	int ion_fd = -1;
 	struct dma_buf *dmabuf = NULL;
 	struct dma_buf_attachment *attach = NULL;
@@ -4087,54 +4093,47 @@ static int __qseecom_update_cmd_buf_64(void *msg, bool cleanup,
 			pr_err("IOn client could not retrieve sg table\n");
 			goto err;
 		}
-		if (sg_ptr->nents == 0) {
-			pr_err("Num of scattered entries is 0\n");
+		if (!sg_ptr->nents || !sg_ptr->sgl) {
+			ret = -EINVAL;
 			goto err;
 		}
 		if (sg_ptr->nents > QSEECOM_MAX_SG_ENTRY) {
-			pr_warn("Num of scattered entries");
-			pr_warn(" (%d) is greater than %d\n",
-				sg_ptr->nents, QSEECOM_MAX_SG_ENTRY);
-			if (cleanup) {
-				if (data->client.sec_buf_fd[i].is_sec_buf_fd &&
-					data->client.sec_buf_fd[i].vbase)
-					dma_free_coherent(qseecom.dev,
-					data->client.sec_buf_fd[i].size,
-					data->client.sec_buf_fd[i].vbase,
-					data->client.sec_buf_fd[i].pbase);
-			} else {
-				ret = __qseecom_allocate_sg_list_buffer(data,
-						field, i, sg_ptr);
+			/* Listener responses have no paired cleanup pass. */
+			if (data->type != QSEECOM_CLIENT_APP || !sg_bufs) {
+				ret = -EINVAL;
+				goto err;
+			}
+			field_size = QSEECOM_SG_LIST_BUF_HDR_SZ_64BIT;
+		} else if (sg_ptr->nents == 1) {
+			field_size = sizeof(uint64_t);
+		} else {
+			field_size = SG_ENTRY_SZ_64BIT * sg_ptr->nents;
+		}
+		ret = __boundary_checks_offset(req, lstnr_resp, data, i,
+					       field_size);
+		if (ret)
+			goto err;
+
+		sg = sg_ptr->sgl;
+		if (sg_ptr->nents > QSEECOM_MAX_SG_ENTRY) {
+			if (!cleanup) {
+				ret = __qseecom_allocate_sg_list_buffer(
+						&sg_bufs[i], field, sg_ptr);
 				if (ret) {
 					pr_err("Failed to allocate sg list buffer\n");
 					goto err;
 				}
 			}
-			len = QSEECOM_SG_LIST_BUF_HDR_SZ_64BIT;
-			sg = sg_ptr->sgl;
-			goto cleanup;
-		}
-		sg = sg_ptr->sgl;
-		if (sg_ptr->nents == 1) {
+		} else if (sg_ptr->nents == 1) {
 			uint64_t *update_64bit;
 
-			if (__boundary_checks_offset(req, lstnr_resp, data, i,
-				sizeof(uint64_t)))
-				goto err;
-
-				/* 64bit app uses 64bit address */
 			update_64bit = (uint64_t *) field;
 			*update_64bit = cleanup ? 0 :
 					(uint64_t)sg_dma_address(sg_ptr->sgl);
-			len += (uint32_t)sg->length;
 		} else {
 			struct qseecom_sg_entry_64bit *update_64bit;
 			int j = 0;
 
-			if (__boundary_checks_offset(req, lstnr_resp, data, i,
-				(SG_ENTRY_SZ_64BIT * sg_ptr->nents)))
-				goto err;
-			/* 64bit app uses 64bit address */
 			update_64bit = (struct qseecom_sg_entry_64bit *)field;
 			for (j = 0; j < sg_ptr->nents; j++) {
 				update_64bit->phys_addr = cleanup ? 0 :
@@ -4142,11 +4141,9 @@ static int __qseecom_update_cmd_buf_64(void *msg, bool cleanup,
 				update_64bit->len = cleanup ? 0 :
 						(uint32_t)sg->length;
 				update_64bit++;
-				len += sg->length;
 				sg = sg_next(sg);
 			}
 		}
-cleanup:
 		if (cleanup) {
 			ret = qseecom_dmabuf_cache_operations(dmabuf,
 					QSEECOM_CACHE_INVALIDATE);
@@ -4191,18 +4188,9 @@ cleanup:
 	}
 	return ret;
 err:
-	for (i = 0; i < MAX_ION_FD; i++)
-		if (data->client.sec_buf_fd[i].is_sec_buf_fd &&
-			data->client.sec_buf_fd[i].vbase)
-			dma_free_coherent(qseecom.dev,
-				data->client.sec_buf_fd[i].size,
-				data->client.sec_buf_fd[i].vbase,
-				data->client.sec_buf_fd[i].pbase);
-	if (!IS_ERR_OR_NULL(sg_ptr)) {
+	if (sg_ptr)
 		qseecom_dmabuf_unmap(sg_ptr, attach, dmabuf);
-		MAKE_NULL(sg_ptr, attach, dmabuf);
-	}
-	return -ENOMEM;
+	return ret;
 }
 
 static int __qseecom_send_modfd_cmd(struct qseecom_dev_handle *data,
@@ -4252,15 +4240,26 @@ static int __qseecom_send_modfd_cmd(struct qseecom_dev_handle *data,
 		if (ret)
 			return ret;
 	} else {
-		ret = __qseecom_update_cmd_buf_64(&req, false, data);
-		if (ret)
-			return ret;
-		ret = __qseecom_send_cmd(data, &send_cmd_req);
-		if (ret)
-			return ret;
-		ret = __qseecom_update_cmd_buf_64(&req, true, data);
-		if (ret)
-			return ret;
+		struct qseecom_sec_buf_fd_info sg_bufs[MAX_ION_FD] = { };
+
+		ret = __qseecom_update_cmd_buf_64(&req, false, data, sg_bufs);
+		if (!ret)
+			ret = __qseecom_send_cmd(data, &send_cmd_req);
+		if (!ret)
+			ret = __qseecom_update_cmd_buf_64(&req, true, data,
+							  sg_bufs);
+
+		/* Also release buffers if submission or remapping failed. */
+		for (i = 0; i < MAX_ION_FD; i++) {
+			if (!sg_bufs[i].vbase)
+				continue;
+			memset((char *)req.cmd_req_buf +
+			       req.ifd_data[i].cmd_buf_offset, 0,
+			       QSEECOM_SG_LIST_BUF_HDR_SZ_64BIT);
+			dma_free_coherent(qseecom.dev, sg_bufs[i].size,
+					  sg_bufs[i].vbase, sg_bufs[i].pbase);
+			memset(&sg_bufs[i], 0, sizeof(sg_bufs[i]));
+		}
 	}
 
 	return ret;
@@ -5312,30 +5311,39 @@ static int __qseecom_send_modfd_resp(struct qseecom_dev_handle *data,
 {
 	struct qseecom_send_modfd_listener_resp resp;
 	struct qseecom_registered_listener_list *this_lstnr = NULL;
+	int ret = -EINVAL;
+
+	this_lstnr = __qseecom_find_svc(data->listener.id);
+	/* Only complete a pending request once, under listener_access_lock. */
+	if (!this_lstnr || !this_lstnr->listener_in_use ||
+	    this_lstnr->send_resp_flag ||
+	    (!qseecom.qsee_reentrancy_support && qseecom.send_resp_flag))
+		return -EINVAL;
 
 	if (copy_from_user(&resp, argp, sizeof(resp))) {
 		pr_err("copy_from_user failed");
-		return -EINVAL;
+		goto notify;
 	}
 
-	this_lstnr = __qseecom_find_svc(data->listener.id);
-	if (this_lstnr == NULL)
-		return -EINVAL;
-
 	if (__validate_send_modfd_resp_inputs(data, &resp, this_lstnr))
-		return -EINVAL;
+		goto notify;
 
 	resp.resp_buf_ptr = this_lstnr->sb_virt +
 		(uintptr_t)(resp.resp_buf_ptr - this_lstnr->user_virt_sb_base);
 
 	if (!is_64bit_addr)
-		__qseecom_update_cmd_buf(&resp, false, data);
+		ret = __qseecom_update_cmd_buf(&resp, false, data);
 	else
-		__qseecom_update_cmd_buf_64(&resp, false, data);
+		ret = __qseecom_update_cmd_buf_64(&resp, false, data, NULL);
+
+notify:
+	if (ret)
+		__qseecom_clean_listener_sglistinfo(this_lstnr);
+	this_lstnr->send_resp_error = ret;
 	qseecom.send_resp_flag = 1;
 	this_lstnr->send_resp_flag = 1;
 	wake_up_interruptible(&qseecom.send_resp_wq);
-	return 0;
+	return ret;
 }
 
 static int qseecom_send_modfd_resp(struct qseecom_dev_handle *data,
