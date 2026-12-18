@@ -74,7 +74,6 @@ static u32 sde_hw_util_log_mask = SDE_DBG_MASK_NONE;
 typedef void (*scaler_lut_type)(struct sde_hw_blk_reg_map *,
 		struct sde_hw_scaler3_cfg *, u32);
 
-#if !defined(CONFIG_TB_J706F_OPTIMIZED) || defined(CONFIG_DEBUG_FS)
 void sde_reg_write(struct sde_hw_blk_reg_map *c,
 		u32 reg_off,
 		u32 val,
@@ -91,7 +90,6 @@ int sde_reg_read(struct sde_hw_blk_reg_map *c, u32 reg_off)
 {
 	return readl_relaxed(c->base_off + c->blk_off + reg_off);
 }
-#endif
 
 u32 *sde_hw_util_get_log_mask_ptr(void)
 {

@@ -253,17 +253,6 @@ int goodix_i2c_test(struct goodix_ts_device *dev)
 	return -EINVAL;
 }
 
-/* Probe and hardware reset can sleep while keeping reset asserted. */
-static void goodix_reset_pulse(struct goodix_ts_device *dev, u32 low_us)
-{
-	gpio_direction_output(dev->board_data.reset_gpio, 0);
-	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
-		usleep_range(low_us, low_us + 500);
-	else
-		udelay(low_us);
-	gpio_direction_output(dev->board_data.reset_gpio, 1);
-}
-
 /* confirm current device is goodix or not.
  * If confirmed 0 will return.
  */
@@ -273,12 +262,10 @@ int goodix_ts_dev_confirm(struct goodix_ts_device *ts_dev)
 	int retry;
 
 	for (retry = 0; retry < DEV_CONFIRM_RETRY; retry++) {
-		goodix_reset_pulse(ts_dev, 12000);
-#if IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED)
-		msleep(440);
-#else
+		gpio_direction_output(ts_dev->board_data.reset_gpio, 0);
+		udelay(12000);
+		gpio_direction_output(ts_dev->board_data.reset_gpio, 1);
 		mdelay(440);
-#endif
 		if (!goodix_i2c_test(ts_dev)) {
 			msleep(5);
 			return 0;
@@ -428,16 +415,15 @@ write_exit:
 	return r;
 }
 
-/* goodix_i2c_read_buffered - read device register through i2c bus, no delay
+/* goodix_i2c_read_nodelay - read device register through i2c bus, no delay
  * @dev: pointer to device data
- * @reg: register address
+ * @addr: register address
  * @data: read buffer
  * @len: bytes to read
- * @scratch: optional private DMA buffer of I2C_MAX_TRANSFER_SIZE bytes
  * return: 0 - read ok, < 0 - i2c transter error
  */
-static int goodix_i2c_read_buffered(struct goodix_ts_device *dev,
-		unsigned int reg, u8 *data, unsigned int len, u8 *scratch)
+int goodix_i2c_read_nodelay(struct goodix_ts_device *dev, unsigned int reg,
+	unsigned char *data, unsigned int len)
 {
 	struct i2c_client *client = to_i2c_client(dev->dev);
 	unsigned int transfer_length = 0;
@@ -455,16 +441,14 @@ static int goodix_i2c_read_buffered(struct goodix_ts_device *dev,
 			.flags = I2C_M_RD,
 		}
 	};
+                                    
 
 	if (likely(len < sizeof(get_buf))) {
 		/* code optimize, use stack memory */
 		msgs[1].buf = &get_buf[0];
-	} else if (scratch) {
-		msgs[1].buf = scratch;
 	} else {
-		u32 size = min_t(u32, len, I2C_MAX_TRANSFER_SIZE);
-
-		msgs[1].buf = kzalloc(size, GFP_KERNEL | GFP_DMA);
+		msgs[1].buf = kzalloc(I2C_MAX_TRANSFER_SIZE < len
+				   ? I2C_MAX_TRANSFER_SIZE : len, GFP_KERNEL| GFP_DMA);
 		if (msgs[1].buf == NULL)
 			return -ENOMEM;
 	}
@@ -499,15 +483,9 @@ static int goodix_i2c_read_buffered(struct goodix_ts_device *dev,
 	}
 
 read_exit:
-	if (unlikely(len >= sizeof(get_buf)) && !scratch)
+	if (unlikely(len >= sizeof(get_buf)))
 		kfree(msgs[1].buf);
 	return r;
-}
-
-int goodix_i2c_read_nodelay(struct goodix_ts_device *dev, unsigned int reg,
-		unsigned char *data, unsigned int len)
-{
-	return goodix_i2c_read_buffered(dev, reg, data, len, NULL);
 }
 
 /**
@@ -1036,12 +1014,16 @@ int goodix_hw_reset(struct goodix_ts_device *dev)
 {
 	ts_info("HW reset");
 
-	goodix_reset_pulse(dev, 10000);
-	if (reset_delay_time == 1) {
-		msleep(250);
-		reset_delay_time = 0;
-	} else {
-		msleep(440);
+	gpio_direction_output(dev->board_data.reset_gpio, 0);
+	udelay(10000);
+	gpio_direction_output(dev->board_data.reset_gpio, 1);
+	if (reset_delay_time == 1){
+	msleep(250);
+	reset_delay_time=0;
+	}
+    else
+	{
+	msleep(440);
 	}
 
 	return goodix_init_esd(dev);
@@ -1400,15 +1382,11 @@ static int goodix_touch_handler(struct goodix_ts_device *dev,
 	}
 	
 	if (unlikely(touch_num > 1)) {
-		u8 *scratch = NULL;
-
-		if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
-			scratch = i2c_get_clientdata(to_i2c_client(dev->dev));
-		chksum_len += BYTES_PER_COORD * (touch_num - 1);
-		r = goodix_i2c_read_buffered(dev,
+		chksum_len += BYTES_PER_COORD*(touch_num-1); 
+		r = goodix_i2c_read_nodelay(dev,
 				dev->reg.coor + pre_buf_len,
 				&buffer[pre_buf_len],
-				chksum_len - pre_buf_len, scratch);
+				chksum_len - pre_buf_len);
 		if (unlikely(r < 0))
 			goto exit_clean_sta;
 	}
@@ -1664,17 +1642,6 @@ static int goodix_i2c_probe(struct i2c_client *client,
 	ts_device->name = "Goodix TouchDevcie";
 	ts_device->dev = &client->dev;
 	ts_device->hw_ops = &hw_i2c_ops;
-
-	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED)) {
-		/*
-		 * Only the IRQF_ONESHOT thread uses this DMA buffer. Generic
-		 * reads keep their own storage, as do IRQ reads if this fails.
-		 */
-		u8 *scratch = devm_kzalloc(&client->dev, I2C_MAX_TRANSFER_SIZE,
-					   GFP_KERNEL | GFP_DMA);
-
-		i2c_set_clientdata(client, scratch);
-	}
 
 	/* ts core device */
 	goodix_pdev = kzalloc(sizeof(struct platform_device), GFP_KERNEL);

@@ -606,23 +606,12 @@ osm_cpufreq_target_index(struct cpufreq_policy *policy, unsigned int index)
 static unsigned int
 osm_cpufreq_fast_switch(struct cpufreq_policy *policy, unsigned int target_freq)
 {
-	struct clk_osm *c = policy->driver_data;
-	int index = READ_ONCE(policy->cached_resolved_idx);
+	int index;
 
-	/*
-	 * schedutil passes the resolved frequency. cached_target_freq is
-	 * the request before rounding, and is invalidated on limit changes.
-	 */
-	if (READ_ONCE(policy->cached_target_freq) == UINT_MAX ||
-	    index < 0 || index >= c->num_entries ||
-	    target_freq < policy->min || target_freq > policy->max ||
-	    target_freq == CPUFREQ_ENTRY_INVALID ||
-	    policy->freq_table[index].frequency != target_freq) {
-		index = cpufreq_frequency_table_target(policy, target_freq,
-						       CPUFREQ_RELATION_L);
-		if (index < 0)
-			return 0;
-	}
+	index = cpufreq_frequency_table_target(policy, target_freq,
+							CPUFREQ_RELATION_L);
+	if (index < 0)
+		return 0;
 
 	osm_cpufreq_target_index(policy, index);
 
@@ -712,8 +701,6 @@ static int osm_cpufreq_cpu_init(struct cpufreq_policy *policy)
 
 	policy->dvfs_possible_from_any_cpu = true;
 	policy->fast_switch_possible = true;
-	/* Hardware indices include holes and exclude the end marker. */
-	c->num_entries = i;
 	policy->driver_data = c;
 
 	cpumask_copy(policy->cpus, &c->related_cpus);

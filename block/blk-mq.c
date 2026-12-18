@@ -288,17 +288,6 @@ bool blk_mq_can_queue(struct blk_mq_hw_ctx *hctx)
 }
 EXPORT_SYMBOL(blk_mq_can_queue);
 
-#ifdef CONFIG_TB_J706F_OPTIMIZED
-/* Keep the software queue layout private to the block layer. */
-unsigned int blk_mq_rq_cpu(const struct request *rq)
-{
-	return rq->mq_ctx->cpu;
-}
-#ifdef CONFIG_SCSI_UFS_QCOM_MODULE
-EXPORT_SYMBOL_GPL(blk_mq_rq_cpu);
-#endif
-#endif
-
 static struct request *blk_mq_rq_ctx_init(struct blk_mq_alloc_data *data,
 		unsigned int tag, unsigned int op)
 {

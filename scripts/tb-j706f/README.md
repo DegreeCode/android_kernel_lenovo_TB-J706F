@@ -92,36 +92,3 @@ The PRC tables use DTB/DTBO indices 11/19 and 12/13
 (zero-based) for the two Wi-Fi boards. Do not mix the two profiles.
 Outputs go to out-zui12/arch/arm64/boot and out-zui12/zui12-trees.
 The same RTIC, AVB and hardware validation limitations apply.
-
-## Optimized Wi-Fi build
-
-The optimized profile applies `vendor/pearl_prc_wifi-optimized.config` to
-the PRC defconfig. Keep its output separate from both reference builds.
-
-```sh
-build=../build-pearl-optimized
-python3 scripts/tb-j706f/toolchain.py "$build"
-scripts/tb-j706f/build.sh --optimized "$build" full
-scripts/tb-j706f/build.sh --optimized "$build" verify
-```
-
-Use the same optional stock directory as for ZUI. The build checks the
-resolved configuration, ten in-tree modules (excluding the MMC test
-module), kernel release, embedded configuration and device trees. The
-pinned LLVM linker and binary tools produce packed RELR relocations.
-ARM64 LSE uses boot-time alternatives with LL/SC fallback.
-
-The profile retains PAN, UAO, EL0 isolation, SSBD, module region
-randomization, stack and list checks, full refcounts and slab hardening.
-It favors LZ4 for ZRAM and enables FQ-CoDel and optional BBR. The
-default TCP congestion control is CUBIC. UFS uses the single-queue
-SCSI path with deadline scheduling and writeback throttling. Selecting
-SCSI blk-mq disables disk runtime PM in this tree's blk_pm_runtime_init().
-Keep the guard until the block layer supports runtime PM for blk-mq.
-Removing unused drivers changes the available kernel exports. Check the
-actual module versions for the target firmware before booting.
-
-This profile omits embedded kernel headers, the MMC test driver, selected
-trace and test interfaces, the large RPMh crash buffer and CPUSS dumps.
-Retain the build ELF for symbol and relocation checks. Identify a running
-build using its GNU build ID and `/proc/config.gz`.

@@ -125,11 +125,6 @@ static DEFINE_PER_CPU(struct hrtimer, biastimer);
 static struct lpm_debug *lpm_debug;
 static phys_addr_t lpm_debug_phys;
 static const int num_dbg_elements = 0x100;
-#ifdef CONFIG_TB_J706F_OPTIMIZED
-static bool log_idle_events;
-module_param(log_idle_events, bool, 0600);
-MODULE_PARM_DESC(log_idle_events, "Include idle transitions in KLPMDEBUG");
-#endif
 
 static void cluster_unprepare(struct lpm_cluster *cluster,
 		const struct cpumask *cpu, int child_idx, bool from_idle,
@@ -301,19 +296,14 @@ int lpm_get_latency(struct latency_level *level, uint32_t *latency)
 }
 EXPORT_SYMBOL(lpm_get_latency);
 
-static void update_debug_pc_event(enum debug_event event, u32 arg1,
-				  u32 arg2, u32 arg3, bool from_idle)
+static void update_debug_pc_event(enum debug_event event, uint32_t arg1,
+		uint32_t arg2, uint32_t arg3, uint32_t arg4)
 {
 	struct lpm_debug *dbg;
-	unsigned int idx;
+	int idx;
 	static DEFINE_SPINLOCK(debug_lock);
-	static unsigned int pc_event_index;
+	static int pc_event_index;
 
-#ifdef CONFIG_TB_J706F_OPTIMIZED
-	/* Keep suspend and hotplug records even with idle logging off. */
-	if (from_idle && !READ_ONCE(log_idle_events))
-		return;
-#endif
 	if (!lpm_debug)
 		return;
 
@@ -327,7 +317,7 @@ static void update_debug_pc_event(enum debug_event event, u32 arg1,
 	dbg->arg1 = arg1;
 	dbg->arg2 = arg2;
 	dbg->arg3 = arg3;
-	dbg->arg4 = from_idle;
+	dbg->arg4 = arg4;
 	spin_unlock(&debug_lock);
 }
 
@@ -838,42 +828,41 @@ static uint64_t get_cluster_sleep_time(struct lpm_cluster *cluster,
 		bool from_idle, uint32_t *pred_time)
 {
 	int cpu;
-	ktime_t next_event, now;
+	ktime_t next_event;
 	struct cpumask online_cpus_in_cluster;
+	struct lpm_history *history;
 	int64_t prediction = LONG_MAX;
-	s64 now_us;
-	bool predict;
 
 	if (!from_idle)
 		return ~0ULL;
 
 	next_event = KTIME_MAX;
-	predict = READ_ONCE(lpm_prediction) && cluster->lpm_prediction;
 	cpumask_and(&online_cpus_in_cluster,
 			&cluster->num_children_in_sync, cpu_online_mask);
 
 	for_each_cpu(cpu, &online_cpus_in_cluster) {
-		ktime_t event = READ_ONCE(*get_next_event_cpu(cpu));
+		ktime_t *next_event_c;
 
-		if (event < next_event)
-			next_event = event;
-		if (predict) {
-			s64 stime = READ_ONCE(per_cpu(hist, cpu).stime);
+		next_event_c = get_next_event_cpu(cpu);
+		if (*next_event_c < next_event)
+			next_event = *next_event_c;
 
-			if (stime && stime < prediction)
-				prediction = stime;
+		if (from_idle && lpm_prediction && cluster->lpm_prediction) {
+			history = &per_cpu(hist, cpu);
+			if (history->stime && (history->stime < prediction))
+				prediction = history->stime;
 		}
 	}
 
-	/* Compare and subtract the same timestamp, even near expiry. */
-	now = ktime_get();
-	now_us = ktime_to_us(now);
-	if (prediction != LONG_MAX && prediction > now_us)
-		*pred_time = min_t(u64, prediction - now_us, U32_MAX);
+	if (from_idle && lpm_prediction && cluster->lpm_prediction) {
+		if (prediction > ktime_to_us(ktime_get()))
+			*pred_time = prediction - ktime_to_us(ktime_get());
+	}
 
-	if (ktime_after(next_event, now))
-		return min_t(u64, ktime_us_delta(next_event, now), U32_MAX);
-	return 0;
+	if (ktime_to_us(next_event) > ktime_to_us(ktime_get()))
+		return ktime_to_us(ktime_sub(next_event, ktime_get()));
+	else
+		return 0;
 }
 
 static int cluster_predict(struct lpm_cluster *cluster,

@@ -303,13 +303,6 @@ done:
 	return target_index;
 }
 
-static void fec_init_buffer_slots(struct dm_verity_fec_io *fio)
-{
-	memset(fio->bufs, 0, sizeof(fio->bufs));
-	fio->nbufs = 0;
-	fio->output = NULL;
-}
-
 /*
  * Allocate RS control structure and FEC buffers from preallocated mempools,
  * and attempt to allocate as many extra buffers as available.
@@ -318,13 +311,8 @@ static int fec_alloc_bufs(struct dm_verity *v, struct dm_verity_fec_io *fio)
 {
 	unsigned n;
 
-	if (!fio->rs) {
+	if (!fio->rs)
 		fio->rs = mempool_alloc(v->fec->rs_pool, GFP_NOIO);
-		if (unlikely(!fio->rs))
-			return -ENOMEM;
-		if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
-			fec_init_buffer_slots(fio);
-	}
 
 	fec_for_each_prealloc_buffer(n) {
 		if (fio->bufs[n])
@@ -508,10 +496,6 @@ void verity_fec_finish_io(struct dm_verity_io *io)
 	if (!verity_fec_is_enabled(io->v))
 		return;
 
-	/* All buffer allocations, including partial ones, follow RS setup. */
-	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) && likely(!fio->rs))
-		return;
-
 	mempool_free(fio->rs, f->rs_pool);
 
 	fec_for_each_prealloc_buffer(n)
@@ -534,9 +518,9 @@ void verity_fec_init_io(struct dm_verity_io *io)
 		return;
 
 	fio->rs = NULL;
-	/* Defer clearing the pointer array until the first recovery attempt. */
-	if (!IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
-		fec_init_buffer_slots(fio);
+	memset(fio->bufs, 0, sizeof(fio->bufs));
+	fio->nbufs = 0;
+	fio->output = NULL;
 	fio->level = 0;
 }
 

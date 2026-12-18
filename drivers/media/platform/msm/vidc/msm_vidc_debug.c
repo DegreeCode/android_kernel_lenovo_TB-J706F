@@ -17,8 +17,7 @@
 #include "msm_vidc_debug.h"
 #include "vidc_hfi_api.h"
 
-int msm_vidc_debug = VIDC_ERR | VIDC_WARN |
-	(IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) ? 0 : VIDC_FW);
+int msm_vidc_debug = VIDC_ERR | VIDC_WARN | VIDC_FW;
 EXPORT_SYMBOL(msm_vidc_debug);
 
 int msm_vidc_debug_out = VIDC_OUT_PRINTK;
@@ -548,7 +547,7 @@ void msm_vidc_debugfs_deinit_inst(struct msm_vidc_inst *inst)
 	inst->debugfs_root = NULL;
 }
 
-void msm_vidc_debugfs_update_stats(struct msm_vidc_inst *inst,
+void msm_vidc_debugfs_update(struct msm_vidc_inst *inst,
 	enum msm_vidc_debugfs_event e)
 {
 	struct msm_vidc_debug *d = &inst->debug;

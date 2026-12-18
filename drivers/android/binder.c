@@ -61,7 +61,6 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nsproxy.h>
-#include <linux/percpu.h>
 #include <linux/poll.h>
 #include <linux/debugfs.h>
 #include <linux/rbtree.h>
@@ -190,43 +189,16 @@ struct binder_stats {
 	atomic_t obj_deleted[BINDER_STAT_COUNT];
 };
 
-#ifdef CONFIG_TB_J706F_OPTIMIZED
-static DEFINE_PER_CPU(struct binder_stats, binder_stats);
-
-/*
- * Migration between selecting a CPU and incrementing its bucket is fine.
- * The increment remains atomic and consumers only see the sum. Include
- * offline CPUs so hotplug never resets the totals.
- */
-#define binder_stats_inc(field) atomic_inc(raw_cpu_ptr(&binder_stats.field))
-
-static int binder_stats_sum(const atomic_t __percpu *field)
-{
-	unsigned int total = 0;
-	int cpu;
-
-	for_each_possible_cpu(cpu)
-		total += atomic_read(per_cpu_ptr(field, cpu));
-	return (int)total;
-}
-
-#define binder_stats_read(stats, field) \
-	((stats) ? atomic_read(&(stats)->field) : \
-		   binder_stats_sum(&binder_stats.field))
-#else
 static struct binder_stats binder_stats;
-#define binder_stats_inc(field) atomic_inc(&binder_stats.field)
-#define binder_stats_read(stats, field) atomic_read(&(stats)->field)
-#endif
 
 static inline void binder_stats_deleted(enum binder_stat_types type)
 {
-	binder_stats_inc(obj_deleted[type]);
+	atomic_inc(&binder_stats.obj_deleted[type]);
 }
 
 static inline void binder_stats_created(enum binder_stat_types type)
 {
-	binder_stats_inc(obj_created[type]);
+	atomic_inc(&binder_stats.obj_created[type]);
 }
 
 struct binder_transaction_log binder_transaction_log;
@@ -242,11 +214,13 @@ static struct binder_transaction_log_entry *binder_transaction_log_add(
 		log->full = true;
 	e = &log->entry[cur % ARRAY_SIZE(log->entry)];
 	WRITE_ONCE(e->debug_id_done, 0);
-	/* Mark the slot incomplete before overwriting its other fields. */
+	/*
+	 * write-barrier to synchronize access to e->debug_id_done.
+	 * We make sure the initialized 0 value is seen before
+	 * memset() other fields are zeroed by memset.
+	 */
 	smp_wmb();
-	/* The optimized callers initialize every field or copy a full entry. */
-	if (!IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
-		memset(e, 0, sizeof(*e));
+	memset(e, 0, sizeof(*e));
 	return e;
 }
 
@@ -3002,15 +2976,6 @@ static void binder_transaction(struct binder_proc *proc,
 	e->data_size = tr->data_size;
 	e->offsets_size = tr->offsets_size;
 	e->context_name = proc->context->name;
-	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED)) {
-		/* Only these fields may be left unset when reusing a slot. */
-		e->to_proc = 0;
-		e->to_thread = 0;
-		e->to_node = 0;
-		e->return_error = 0;
-		e->return_error_param = 0;
-		e->return_error_line = 0;
-	}
 
 	if (reply) {
 		binder_inner_proc_lock(proc);
@@ -3568,14 +3533,12 @@ static void binder_transaction(struct binder_proc *proc,
 	binder_proc_dec_tmpref(target_proc);
 	if (target_node)
 		binder_dec_node_tmpref(target_node);
-	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED)) {
-		/* Publish all fields before the completion ID. */
-		smp_store_release(&e->debug_id_done, t_debug_id);
-	} else {
-		/* Order the ID store after initialization on the legacy path. */
-		smp_wmb();
-		WRITE_ONCE(e->debug_id_done, t_debug_id);
-	}
+	/*
+	 * write barrier to synchronize with initialization
+	 * of log entry
+	 */
+	smp_wmb();
+	WRITE_ONCE(e->debug_id_done, t_debug_id);
 	return;
 
 err_dead_proc_or_thread:
@@ -3673,7 +3636,7 @@ static int binder_thread_write(struct binder_proc *proc,
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
 		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
-			binder_stats_inc(bc[_IOC_NR(cmd)]);
+			atomic_inc(&binder_stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&proc->stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&thread->stats.bc[_IOC_NR(cmd)]);
 		}
@@ -4126,7 +4089,7 @@ static void binder_stat_br(struct binder_proc *proc,
 {
 	trace_binder_return(cmd);
 	if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.br)) {
-		binder_stats_inc(br[_IOC_NR(cmd)]);
+		atomic_inc(&binder_stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&proc->stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&thread->stats.br[_IOC_NR(cmd)]);
 	}
@@ -5855,7 +5818,7 @@ static void print_binder_stats(struct seq_file *m, const char *prefix,
 	BUILD_BUG_ON(ARRAY_SIZE(stats->bc) !=
 		     ARRAY_SIZE(binder_command_strings));
 	for (i = 0; i < ARRAY_SIZE(stats->bc); i++) {
-		int temp = binder_stats_read(stats, bc[i]);
+		int temp = atomic_read(&stats->bc[i]);
 
 		if (temp)
 			seq_printf(m, "%s%s: %d\n", prefix,
@@ -5865,7 +5828,7 @@ static void print_binder_stats(struct seq_file *m, const char *prefix,
 	BUILD_BUG_ON(ARRAY_SIZE(stats->br) !=
 		     ARRAY_SIZE(binder_return_strings));
 	for (i = 0; i < ARRAY_SIZE(stats->br); i++) {
-		int temp = binder_stats_read(stats, br[i]);
+		int temp = atomic_read(&stats->br[i]);
 
 		if (temp)
 			seq_printf(m, "%s%s: %d\n", prefix,
@@ -5877,8 +5840,8 @@ static void print_binder_stats(struct seq_file *m, const char *prefix,
 	BUILD_BUG_ON(ARRAY_SIZE(stats->obj_created) !=
 		     ARRAY_SIZE(stats->obj_deleted));
 	for (i = 0; i < ARRAY_SIZE(stats->obj_created); i++) {
-		int created = binder_stats_read(stats, obj_created[i]);
-		int deleted = binder_stats_read(stats, obj_deleted[i]);
+		int created = atomic_read(&stats->obj_created[i]);
+		int deleted = atomic_read(&stats->obj_deleted[i]);
 
 		if (created || deleted)
 			seq_printf(m, "%s%s: active %d total %d\n",
@@ -5999,12 +5962,7 @@ int binder_stats_show(struct seq_file *m, void *unused)
 
 	seq_puts(m, "binder stats:\n");
 
-#ifdef CONFIG_TB_J706F_OPTIMIZED
-	/* NULL selects the per-CPU global counters. */
-	print_binder_stats(m, "", NULL);
-#else
 	print_binder_stats(m, "", &binder_stats);
-#endif
 
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(proc, &binder_procs, proc_node)

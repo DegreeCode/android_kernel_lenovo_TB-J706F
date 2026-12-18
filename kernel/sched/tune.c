@@ -122,9 +122,10 @@ static struct schedtune *allocated_group[BOOSTGROUPS_COUNT] = {
  * maximum per-CPU boosting value.
  */
 struct boost_groups {
-	/* Cache the winning group so a runnable boost never needs a timer. */
-	int boost_idx;
+	/* Maximum boost value for all RUNNABLE tasks on a CPU */
+	bool idle;
 	int boost_max;
+	u64 boost_ts;
 	struct {
 		/* The boost for tasks on that boost group */
 		int boost;
@@ -232,13 +233,12 @@ schedtune_cpu_update(int cpu, u64 now)
 {
 	struct boost_groups *bg = &per_cpu(cpu_boost_groups, cpu);
 	int boost_max;
-	int boost_idx = 0;
+	u64 boost_ts;
 	int idx;
-
-	lockdep_assert_held(&bg->lock);
 
 	/* The root boost group is always active */
 	boost_max = bg->group[0].boost;
+	boost_ts = now;
 	for (idx = 1; idx < BOOSTGROUPS_COUNT; ++idx) {
 		/*
 		 * A boost group affects a CPU only if it has
@@ -249,42 +249,63 @@ schedtune_cpu_update(int cpu, u64 now)
 			continue;
 
 		/* This boost group is active */
-		if (boost_max >= bg->group[idx].boost)
+		if (boost_max > bg->group[idx].boost)
 			continue;
 
 		boost_max = bg->group[idx].boost;
-		boost_idx = idx;
+		boost_ts =  bg->group[idx].ts;
 	}
 	/* Ensures boost_max is non-negative when all cgroup boost values
 	 * are neagtive. Avoids under-accounting of cpu capacity which may cause
 	 * task stacking and frequency spikes.*/
 	boost_max = max(boost_max, 0);
-	WRITE_ONCE(bg->boost_max, boost_max);
-	WRITE_ONCE(bg->boost_idx, boost_idx);
+	bg->boost_max = boost_max;
+	bg->boost_ts = boost_ts;
 }
 
 static int
 schedtune_boostgroup_update(int idx, int boost)
 {
 	struct boost_groups *bg;
-	unsigned long flags;
-	int old_max, new_max, variation;
+	int cur_boost_max;
+	int old_boost;
 	int cpu;
+	u64 now;
 
 	/* Update per CPU boost groups */
 	for_each_possible_cpu(cpu) {
 		bg = &per_cpu(cpu_boost_groups, cpu);
 
-		/* Serialize policy writes with activation and hold expiry. */
-		raw_spin_lock_irqsave(&bg->lock, flags);
-		old_max = bg->boost_max;
-		bg->group[idx].boost = boost;
-		schedtune_cpu_update(cpu, sched_clock_cpu(cpu));
-		new_max = bg->boost_max;
-		raw_spin_unlock_irqrestore(&bg->lock, flags);
+		/*
+		 * Keep track of current boost values to compute the per CPU
+		 * maximum only when it has been affected by the new value of
+		 * the updated boost group
+		 */
+		cur_boost_max = bg->boost_max;
+		old_boost = bg->group[idx].boost;
 
-		variation = (new_max > old_max) - (new_max < old_max);
-		trace_sched_tune_boostgroup_update(cpu, variation, new_max);
+		/* Update the boost value of this boost group */
+		bg->group[idx].boost = boost;
+
+		/* Check if this update increase current max */
+		now = sched_clock_cpu(cpu);
+		if (boost > cur_boost_max &&
+			schedtune_boost_group_active(idx, bg, now)) {
+			bg->boost_max = boost;
+			bg->boost_ts = bg->group[idx].ts;
+
+			trace_sched_tune_boostgroup_update(cpu, 1, bg->boost_max);
+			continue;
+		}
+
+		/* Check if this update has decreased current max */
+		if (cur_boost_max == old_boost && old_boost > boost) {
+			schedtune_cpu_update(cpu, now);
+			trace_sched_tune_boostgroup_update(cpu, -1, bg->boost_max);
+			continue;
+		}
+
+		trace_sched_tune_boostgroup_update(cpu, 0, bg->boost_max);
 	}
 
 	return 0;
@@ -307,20 +328,19 @@ schedtune_tasks_update(struct task_struct *p, int cpu, int idx, int task_count)
 {
 	struct boost_groups *bg = &per_cpu(cpu_boost_groups, cpu);
 	int tasks = bg->group[idx].tasks + task_count;
-	bool hold = task_count > 0 && schedtune_update_timestamp(p);
 
 	/* Update boosted tasks count while avoiding to make it negative */
-	WRITE_ONCE(bg->group[idx].tasks, max(0, tasks));
+	bg->group[idx].tasks = max(0, tasks);
 
 	/* Update timeout on enqueue */
-	if (hold || (task_count > 0 && tasks == 1)) {
+	if (task_count > 0) {
 		u64 now = sched_clock_cpu(cpu);
 
-		if (hold)
-			WRITE_ONCE(bg->group[idx].ts, now);
+		if (schedtune_update_timestamp(p))
+			bg->group[idx].ts = now;
 
-		/* Boost group activation on that RQ */
-		if (tasks == 1)
+		/* Boost group activation or deactivation on that RQ */
+		if (bg->group[idx].tasks == 1)
 			schedtune_cpu_update(cpu, now);
 	}
 
@@ -335,15 +355,19 @@ schedtune_tasks_update(struct task_struct *p, int cpu, int idx, int task_count)
 void schedtune_enqueue_task(struct task_struct *p, int cpu)
 {
 	struct boost_groups *bg = &per_cpu(cpu_boost_groups, cpu);
+	unsigned long irq_flags;
 	struct schedtune *st;
 	int idx;
 
 	if (unlikely(!schedtune_initialized))
 		return;
 
-	/* The runqueue lock already requires local IRQs disabled. */
-	lockdep_assert_held(&cpu_rq(cpu)->lock);
-	raw_spin_lock(&bg->lock);
+	/*
+	 * Boost group accouting is protected by a per-cpu lock and requires
+	 * interrupt to be disabled to avoid race conditions for example on
+	 * do_exit()::cgroup_exit() and task migration.
+	 */
+	raw_spin_lock_irqsave(&bg->lock, irq_flags);
 	rcu_read_lock();
 
 	st = task_schedtune(p);
@@ -352,7 +376,7 @@ void schedtune_enqueue_task(struct task_struct *p, int cpu)
 	schedtune_tasks_update(p, cpu, idx, ENQUEUE_TASK);
 
 	rcu_read_unlock();
-	raw_spin_unlock(&bg->lock);
+	raw_spin_unlock_irqrestore(&bg->lock, irq_flags);
 }
 
 int schedtune_can_attach(struct cgroup_taskset *tset)
@@ -414,14 +438,15 @@ int schedtune_can_attach(struct cgroup_taskset *tset)
 
 		/* Move task from src to dst boost group */
 		tasks = bg->group[src_bg].tasks - 1;
-		WRITE_ONCE(bg->group[src_bg].tasks, max(0, tasks));
-		WRITE_ONCE(bg->group[dst_bg].tasks,
-			   bg->group[dst_bg].tasks + 1);
+		bg->group[src_bg].tasks = max(0, tasks);
+		bg->group[dst_bg].tasks += 1;
 
 		/* Update boost hold start for this group */
 		now = sched_clock_cpu(cpu);
-		WRITE_ONCE(bg->group[dst_bg].ts, now);
-		schedtune_cpu_update(cpu, now);
+		bg->group[dst_bg].ts = now;
+
+		/* Force boost group re-evaluation at next boost check */
+		bg->boost_ts = now - SCHEDTUNE_BOOST_HOLD_NS;
 
 		raw_spin_unlock(&bg->lock);
 		task_rq_unlock(rq, task, &rq_flags);
@@ -490,15 +515,18 @@ void schedtune_cancel_attach(struct cgroup_taskset *tset)
 void schedtune_dequeue_task(struct task_struct *p, int cpu)
 {
 	struct boost_groups *bg = &per_cpu(cpu_boost_groups, cpu);
+	unsigned long irq_flags;
 	struct schedtune *st;
 	int idx;
 
 	if (unlikely(!schedtune_initialized))
 		return;
 
-	/* The runqueue lock already requires local IRQs disabled. */
-	lockdep_assert_held(&cpu_rq(cpu)->lock);
-	raw_spin_lock(&bg->lock);
+	/*
+	 * Boost group accouting is protected by a per-cpu lock and requires
+	 * interrupt to be disabled to avoid race conditions on...
+	 */
+	raw_spin_lock_irqsave(&bg->lock, irq_flags);
 	rcu_read_lock();
 
 	st = task_schedtune(p);
@@ -507,29 +535,22 @@ void schedtune_dequeue_task(struct task_struct *p, int cpu)
 	schedtune_tasks_update(p, cpu, idx, DEQUEUE_TASK);
 
 	rcu_read_unlock();
-	raw_spin_unlock(&bg->lock);
+	raw_spin_unlock_irqrestore(&bg->lock, irq_flags);
 }
 
 int schedtune_cpu_boost(int cpu)
 {
-	struct boost_groups *bg = &per_cpu(cpu_boost_groups, cpu);
-	int idx = READ_ONCE(bg->boost_idx);
-	unsigned long flags;
+	struct boost_groups *bg;
+	u64 now;
 
-	/*
-	 * Root and runnable groups cannot expire. After the last dequeue
-	 * use the actual hold timestamp, even if a CFS task ran for longer
-	 * than the hold interval without refreshing it.
-	 */
-	if (idx && !READ_ONCE(bg->group[idx].tasks) &&
-	    schedtune_boost_timeout(sched_clock_cpu(cpu),
-				    READ_ONCE(bg->group[idx].ts))) {
-		raw_spin_lock_irqsave(&bg->lock, flags);
-		schedtune_cpu_update(cpu, sched_clock_cpu(cpu));
-		raw_spin_unlock_irqrestore(&bg->lock, flags);
-	}
+	bg = &per_cpu(cpu_boost_groups, cpu);
+	now = sched_clock_cpu(cpu);
 
-	return READ_ONCE(bg->boost_max);
+	/* Check to see if we have a hold in effect */
+	if (schedtune_boost_timeout(now, bg->boost_ts))
+		schedtune_cpu_update(cpu, now);
+
+	return bg->boost_max;
 }
 
 int schedtune_task_boost(struct task_struct *p)
@@ -662,7 +683,6 @@ static int
 schedtune_boostgroup_init(struct schedtune *st)
 {
 	struct boost_groups *bg;
-	unsigned long flags;
 	int cpu;
 
 	/* Keep track of allocated boost groups */
@@ -671,11 +691,9 @@ schedtune_boostgroup_init(struct schedtune *st)
 	/* Initialize the per CPU boost groups */
 	for_each_possible_cpu(cpu) {
 		bg = &per_cpu(cpu_boost_groups, cpu);
-		raw_spin_lock_irqsave(&bg->lock, flags);
 		bg->group[st->idx].boost = 0;
-		WRITE_ONCE(bg->group[st->idx].tasks, 0);
-		WRITE_ONCE(bg->group[st->idx].ts, 0);
-		raw_spin_unlock_irqrestore(&bg->lock, flags);
+		bg->group[st->idx].tasks = 0;
+		bg->group[st->idx].ts = 0;
 	}
 
 	return 0;

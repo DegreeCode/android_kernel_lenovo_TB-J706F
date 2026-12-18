@@ -231,19 +231,6 @@ config TB_J706F_ZUI12
 	  and pair the image with the corresponding ZUI device trees.
 	  Leave this disabled for Android 11 ROW.
 
-config TB_J706F_OPTIMIZED
-	bool "Lenovo TB-J706F optimized Wi-Fi profile"
-	depends on TB_J706F_ZUI12
-	help
-	  Enable the Pearl Wi-Fi performance profile for the ZUI vendor
-	  interfaces. This selects batched CPU counter reads, per-CPU Binder
-	  accounting, an LZ4 preference for ZRAM and tuned storage defaults.
-	  It also reduces display and idle diagnostics and skips the large
-	  RPMh crash buffer. Use the matching configuration fragment and
-	  verify module compatibility before booting a new build.
-
-	  Leave this off for the original ROW or ZUI configuration.
-
 config ARCH_TRINKET
 	bool "Enable Support for Qualcomm Technologies, Inc. TRINKET"
 	depends on ARCH_QCOM

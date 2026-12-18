@@ -1302,12 +1302,7 @@ static int __init devfreq_init(void)
 		return PTR_ERR(devfreq_class);
 	}
 
-#ifdef CONFIG_TB_J706F_OPTIMIZED
-	devfreq_wq = alloc_ordered_workqueue("devfreq_wq",
-			WQ_FREEZABLE | WQ_MEM_RECLAIM | WQ_HIGHPRI);
-#else
 	devfreq_wq = create_freezable_workqueue("devfreq_wq");
-#endif
 	if (!devfreq_wq) {
 		class_destroy(devfreq_class);
 		pr_err("%s: couldn't create workqueue\n", __FILE__);
