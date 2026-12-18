@@ -40,11 +40,17 @@ static u8 sequence;
 static int penraw_open(struct inode *inode, struct file *file)
 {
 	unsigned long flags;
+	int ret;
 
+	if (!(file->f_mode & FMODE_READ))
+		return -EACCES;
+	ret = nonseekable_open(inode, file);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(&pen_lock, flags);
 	readers++;
 	spin_unlock_irqrestore(&pen_lock, flags);
-	return nonseekable_open(inode, file);
+	return 0;
 }
 
 static int penraw_release(struct inode *inode, struct file *file)
