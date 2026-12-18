@@ -49,6 +49,10 @@ struct bq27xxx_reg_cache {
 	int flags;
 	int power_avg;
 	int health;
+	int elapsed_time;
+	int cycle_count_debug;
+	int elapsed_time_debug;
+	int charge_voltage;
 };
 
 struct bq27xxx_device_info {
