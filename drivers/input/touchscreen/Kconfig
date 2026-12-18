@@ -401,6 +401,7 @@ config TOUCHSCREEN_GOODIX
 config TOUCHSCREEN_GOODIX_GT7386
 	tristate "Goodix GT7386 I2C touchscreen and stylus"
 	depends on I2C && GPIOLIB
+	depends on DRM || !DRM
 	select REGMAP_I2C
 	help
 	  Say Y to enable the GT7386 controller found in the Lenovo

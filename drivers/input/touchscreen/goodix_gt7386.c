@@ -3,8 +3,11 @@
  * Goodix GT7386 input for Lenovo TB-J706F.
  *
  * The 7386 reports variable length touch and stylus records at a shared
- * address. Use the resident firmware. The only bus write acknowledges IRQs.
+ * address. Use the resident firmware. Writes only acknowledge interrupts
+ * and request gesture mode when the user enables the wakeup source.
  */
+
+#include <drm/drm_panel.h>
 
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -13,10 +16,17 @@
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
+#define GT_COMMAND	0x8040
+#define GT_DOZE_CMD	0x08
+#define GT_GESTURE	0x20
+#define GT_GESTURE_LEN	37
+#define GT_DOUBLE_TAP	0xcc
 #define GT_VERSION	0x8240
 #define GT_REPORT	0x824d
 #define GT_READY	0x80
@@ -142,6 +152,12 @@ static void gt7386_slots(u8 *ids, const struct gt7386_frame *f, int *slots)
 	}
 }
 
+enum gt7386_mode {
+	GT_ACTIVE,
+	GT_DOZE,
+	GT_OFF,
+};
+
 struct gt7386 {
 	struct regmap *map;
 	struct gpio_desc *reset;
@@ -150,7 +166,13 @@ struct gt7386 {
 	struct input_dev *pen;
 	struct touchscreen_properties props;
 	u8 ids[GT_MAX];
-	bool irq_paused;
+	struct drm_panel_follower follower;
+	/* Serializes display and PM transitions. The IRQ never takes this lock. */
+	struct mutex lock;
+	enum gt7386_mode mode;
+	bool panel_off;
+	bool suspended;
+	bool pending;
 };
 
 static void gt7386_report(struct gt7386 *ts, const struct gt7386_frame *f)
@@ -194,6 +216,63 @@ static void gt7386_report(struct gt7386 *ts, const struct gt7386_frame *f)
 	input_sync(input);
 }
 
+static int gt7386_enter_doze(struct gt7386 *ts)
+{
+	const u8 cmd[] = { GT_DOZE_CMD, 0, 0x100 - GT_DOZE_CMD };
+
+	return regmap_bulk_write(ts->map, GT_COMMAND, cmd, sizeof(cmd));
+}
+
+static bool gt7386_double_tap(const u8 *buf, size_t len)
+{
+	return len == GT_GESTURE_LEN &&
+		(buf[0] & (GT_READY | GT_GESTURE)) == GT_GESTURE &&
+		buf[2] == GT_DOUBLE_TAP && gt7386_checksum(buf, len);
+}
+
+static void gt7386_gesture(struct gt7386 *ts, bool rearm)
+{
+	struct device *dev = regmap_get_device(ts->map);
+	u8 packet[GT_GESTURE_LEN];
+	bool matched;
+	int ret;
+
+	ret = regmap_bulk_read(ts->map, GT_REPORT, packet, sizeof(packet));
+	matched = !ret && device_may_wakeup(dev) &&
+		  gt7386_double_tap(packet, sizeof(packet));
+	if (ret)
+		dev_warn_ratelimited(dev, "Gesture read failed (%d)\n", ret);
+
+	ret = regmap_write(ts->map, GT_REPORT, 0);
+	if (ret) {
+		dev_warn_ratelimited(dev, "Gesture acknowledgment failed (%d)\n", ret);
+		return;
+	}
+	if (matched) {
+		pm_wakeup_event(dev, 1000);
+		input_report_key(ts->touch, KEY_WAKEUP, 1);
+		input_sync(ts->touch);
+		input_report_key(ts->touch, KEY_WAKEUP, 0);
+		input_sync(ts->touch);
+	}
+	if (rearm && device_may_wakeup(dev)) {
+		ret = gt7386_enter_doze(ts);
+		if (ret)
+			dev_warn_ratelimited(dev, "Gesture rearm failed (%d)\n", ret);
+	}
+}
+
+static void gt7386_doze_irq(struct gt7386 *ts)
+{
+	if (ts->suspended) {
+		/* Defer I2C until the parent adapter has resumed. */
+		ts->pending = true;
+		pm_wakeup_event(regmap_get_device(ts->map), 1000);
+	} else {
+		gt7386_gesture(ts, true);
+	}
+}
+
 static irqreturn_t gt7386_irq(int irq, void *data)
 {
 	struct gt7386 *ts = data;
@@ -201,6 +280,11 @@ static irqreturn_t gt7386_irq(int irq, void *data)
 	u8 buf[GT_FRAME_LEN];
 	const u8 ack[2] = {};
 	int len, ret;
+
+	if (ts->mode == GT_DOZE) {
+		gt7386_doze_irq(ts);
+		return IRQ_HANDLED;
+	}
 
 	ret = regmap_bulk_read(ts->map, GT_REPORT, buf, GT_HEADER);
 	if (ret)
@@ -249,11 +333,107 @@ static int gt7386_start(struct gt7386 *ts)
 	return 0;
 }
 
+static bool gt7386_writeable(struct device *dev, unsigned int reg)
+{
+	return (reg >= GT_COMMAND && reg <= GT_COMMAND + 2) ||
+		(reg >= GT_REPORT && reg <= GT_REPORT + 1);
+}
+
 static const struct regmap_config gt7386_map = {
+	.writeable_reg = gt7386_writeable,
 	.reg_bits = 16,
 	.val_bits = 8,
 	.reg_format_endian = REGMAP_ENDIAN_BIG,
 	.max_register = GT_REPORT + GT_FRAME_LEN - 1,
+};
+
+/*
+ * The I2C core owns the wake IRQ when the DT has wakeup-source. Drain
+ * the normal threaded handler before changing mode. GT_OFF always owns
+ * one disable_irq(), including after an unsuccessful restart.
+ */
+static int gt7386_transition(struct gt7386 *ts, bool suspend, bool panel_off)
+{
+	struct device *dev = regmap_get_device(ts->map);
+	struct gt7386_frame empty = {};
+	int irq = to_i2c_client(dev)->irq;
+	enum gt7386_mode next;
+	int ret = 0;
+
+	if (suspend || panel_off)
+		next = device_may_wakeup(dev) ? GT_DOZE : GT_OFF;
+	else
+		next = GT_ACTIVE;
+
+	if (ts->mode != GT_OFF)
+		disable_irq(irq);
+	ts->suspended = suspend;
+	ts->panel_off = panel_off;
+	if (ts->pending && !suspend) {
+		gt7386_gesture(ts, next == GT_DOZE);
+		ts->pending = false;
+	}
+	if (ts->mode == next)
+		goto out;
+
+	if (ts->mode == GT_ACTIVE)
+		gt7386_report(ts, &empty);
+
+	if (next == GT_OFF)
+		goto stop;
+	if (ts->mode == GT_OFF || next == GT_ACTIVE) {
+		ret = gt7386_start(ts);
+		if (ret)
+			goto stop;
+	}
+	if (next == GT_DOZE) {
+		ret = gt7386_enter_doze(ts);
+		if (ret)
+			goto stop;
+	}
+	ts->mode = next;
+out:
+	if (ts->mode != GT_OFF)
+		enable_irq(irq);
+	return 0;
+stop:
+	gt7386_stop(ts);
+	ts->mode = GT_OFF;
+	ts->pending = false;
+	if (ret)
+		dev_warn_ratelimited(dev, "Touch transition to %d failed (%d)\n",
+				     next, ret);
+	/* Fall back to powered-down suspend if gesture mode is unavailable. */
+	return next == GT_ACTIVE ? ret : 0;
+}
+
+static int gt7386_panel_changed(struct drm_panel_follower *follower, bool off)
+{
+	struct gt7386 *ts = container_of(follower, struct gt7386, follower);
+	int ret = 0;
+
+	mutex_lock(&ts->lock);
+	if (ts->suspended)
+		ts->panel_off = off;
+	else
+		ret = gt7386_transition(ts, false, off);
+	mutex_unlock(&ts->lock);
+	return ret;
+}
+
+static int gt7386_panel_prepared(struct drm_panel_follower *follower)
+{
+	return gt7386_panel_changed(follower, false);
+}
+
+static int gt7386_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	return gt7386_panel_changed(follower, true);
+}
+
+static const struct drm_panel_follower_funcs gt7386_panel_ops = {
+	.panel_prepared = gt7386_panel_prepared,
+	.panel_unpreparing = gt7386_panel_unpreparing,
 };
 
 static int gt7386_probe(struct i2c_client *client)
@@ -272,6 +452,11 @@ static int gt7386_probe(struct i2c_client *client)
 	if (!ts)
 		return -ENOMEM;
 	i2c_set_clientdata(client, ts);
+	mutex_init(&ts->lock);
+	if (device_can_wakeup(dev)) {
+		/* Userspace opts in via the standard power/wakeup control. */
+		device_set_wakeup_enable(dev, false);
+	}
 	memset(ts->ids, GT_UNUSED, sizeof(ts->ids));
 
 	ts->map = devm_regmap_init_i2c(client, &gt7386_map);
@@ -299,6 +484,8 @@ static int gt7386_probe(struct i2c_client *client)
 		return -ENOMEM;
 	ts->touch = input;
 	input->name = "Goodix GT7386";
+	if (device_can_wakeup(dev))
+		input_set_capability(input, EV_KEY, KEY_WAKEUP);
 	input->id.bustype = BUS_I2C;
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, 2560, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 1600, 0, 0);
@@ -331,22 +518,25 @@ static int gt7386_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	return devm_request_threaded_irq(dev, client->irq, NULL, gt7386_irq,
-					 IRQF_ONESHOT, dev_name(dev), ts);
+	ret = devm_request_threaded_irq(dev, client->irq, NULL, gt7386_irq,
+					IRQF_ONESHOT, dev_name(dev), ts);
+	if (ret)
+		return ret;
+	if (!drm_is_panel_follower(dev))
+		return 0;
+	ts->follower.funcs = &gt7386_panel_ops;
+	return devm_drm_panel_add_follower(dev, &ts->follower);
 }
 
 static int gt7386_suspend(struct device *dev)
 {
 	struct gt7386 *ts = dev_get_drvdata(dev);
-	struct gt7386_frame empty = {};
+	int ret;
 
-	if (!ts->irq_paused) {
-		disable_irq(to_i2c_client(dev)->irq);
-		ts->irq_paused = true;
-	}
-	gt7386_report(ts, &empty);
-	gt7386_stop(ts);
-	return 0;
+	mutex_lock(&ts->lock);
+	ret = gt7386_transition(ts, true, ts->panel_off);
+	mutex_unlock(&ts->lock);
+	return ret;
 }
 
 static int gt7386_resume(struct device *dev)
@@ -354,16 +544,10 @@ static int gt7386_resume(struct device *dev)
 	struct gt7386 *ts = dev_get_drvdata(dev);
 	int ret;
 
-	ret = gt7386_start(ts);
-	if (ret) {
-		gt7386_stop(ts);
-		return dev_err_probe(dev, ret, "resume\n");
-	}
-	if (ts->irq_paused) {
-		enable_irq(to_i2c_client(dev)->irq);
-		ts->irq_paused = false;
-	}
-	return 0;
+	mutex_lock(&ts->lock);
+	ret = gt7386_transition(ts, false, ts->panel_off);
+	mutex_unlock(&ts->lock);
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(gt7386_pm, gt7386_suspend, gt7386_resume);
