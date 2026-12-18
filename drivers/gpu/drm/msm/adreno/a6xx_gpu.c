@@ -1480,6 +1480,10 @@ static int hw_init(struct msm_gpu *gpu)
 	 * be blocked and a permissions violation will soon follow.
 	 */
 	ret = a6xx_zap_shader_init(gpu);
+	if (ret && (adreno_gpu->info->quirks & ADRENO_QUIRK_REQUIRE_ZAP)) {
+		dev_err(gpu->dev->dev, "Required ZAP initialization failed (%d)\n", ret);
+		goto out;
+	}
 	if (!ret) {
 		OUT_PKT7(gpu->rb[0], CP_SET_SECURE_MODE, 1);
 		OUT_RING(gpu->rb[0], 0x00000000);
@@ -2507,13 +2511,10 @@ static int a6xx_set_supported_hw(struct device *dev, const struct adreno_info *i
 	int ret;
 
 	ret = adreno_read_speedbin(dev, &speedbin);
-	/*
-	 * -ENOENT means that the platform doesn't support speedbin which is
-	 * fine
-	 */
-	if (ret == -ENOENT) {
+	/* Some platforms have an unbinned frequency table. */
+	if (ret == -ENOENT && !(info->quirks & ADRENO_QUIRK_REQUIRE_SPEEDBIN))
 		return 0;
-	} else if (ret) {
+	if (ret) {
 		dev_err_probe(dev, ret,
 			      "failed to read speed-bin. Some OPPs may not be supported by hardware\n");
 		return ret;
@@ -2522,6 +2523,10 @@ static int a6xx_set_supported_hw(struct device *dev, const struct adreno_info *i
 	supp_hw = fuse_to_supp_hw(info, speedbin);
 
 	if (supp_hw == UINT_MAX) {
+		/* On Pearl the default index includes the highest 825 MHz OPP. */
+		if (info->quirks & ADRENO_QUIRK_REQUIRE_SPEEDBIN)
+			return dev_err_probe(dev, -ENODEV, "Unknown GPU speed bin %u\n",
+					     speedbin);
 		DRM_DEV_ERROR(dev,
 			"missing support for speed-bin: %u. Some OPPs may not be supported by hardware\n",
 			speedbin);

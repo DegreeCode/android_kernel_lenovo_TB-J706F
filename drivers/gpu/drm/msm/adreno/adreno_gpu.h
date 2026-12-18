@@ -60,6 +60,8 @@ enum adreno_family {
 #define ADRENO_QUIRK_PREEMPTION			BIT(5)
 #define ADRENO_QUIRK_4GB_VA			BIT(6)
 #define ADRENO_QUIRK_IFPC			BIT(7)
+#define ADRENO_QUIRK_REQUIRE_SPEEDBIN		BIT(8)
+#define ADRENO_QUIRK_REQUIRE_ZAP		BIT(9)
 
 /* Helper for formating the chip_id in the way that userspace tools like
  * crashdec expect.
