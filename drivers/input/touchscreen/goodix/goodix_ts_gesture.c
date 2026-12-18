@@ -28,6 +28,8 @@
 #include "goodix_ts_core.h"
 #include <linux/irqnr.h>
 #ifdef CONFIG_TB_J706F_ZUI12
+#include <linux/cred.h>
+#include <linux/fs.h>
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
 #endif
@@ -248,7 +250,12 @@ static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
 		const char *buf, size_t count)
 {
 #ifdef CONFIG_TB_J706F_ZUI12
-	return zui_gesture_store(buf, count);
+	ssize_t ret = zui_gesture_store(buf, count);
+
+	if (ret > 0 && buf[0] == '1' &&
+	    uid_eq(current_fsuid(), KUIDT_INIT(1000)))
+		pr_info_once("Goodix: system enabled gesture wake\n");
+	return ret;
 #else
 	unsigned int tmp;
 	int ret;
@@ -364,6 +371,31 @@ static int gsx_switch_gesture_mode(struct goodix_ts_device *ts_dev, int flag)
 	return r;
 }
 
+#if defined(CONFIG_TB_J706F_ZUI12) && !defined(MODULE)
+/*
+ * The ROW Android service uses gesture/enable, not the ZUI proc node.
+ * Keep ownership with root and let the system group switch wake only.
+ * This tree's kernfs_setattr() is available to built-in drivers only.
+ */
+static int gsx_allow_system_wake(struct kobject *kobj)
+{
+	struct kernfs_node *kn;
+	struct iattr attrs = {
+		.ia_valid = ATTR_GID | ATTR_MODE,
+		.ia_gid = KGIDT_INIT(1000),
+	};
+	int ret;
+
+	kn = sysfs_get_dirent(kobj->sd, "enable");
+	if (!kn)
+		return -ENOENT;
+	attrs.ia_mode = (kn->mode & S_IFMT) | 0664;
+	ret = kernfs_setattr(kn, &attrs);
+	sysfs_put(kn);
+	return ret;
+}
+#endif
+
 static int gsx_gesture_init(struct goodix_ts_core *core_data,
 		struct goodix_ext_module *module)
 {
@@ -408,6 +440,10 @@ static int gsx_gesture_init(struct goodix_ts_core *core_data,
 		goto exit_gesture_init;
 	}
 
+#if defined(CONFIG_TB_J706F_ZUI12) && !defined(MODULE)
+	if (gsx_allow_system_wake(&module->kobj))
+		ts_err("Cannot grant system access to gesture wake");
+#endif
 	gsx_gesture->kobj_initialized = 1;
 
 exit_gesture_init:
@@ -531,10 +567,13 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *core_data,
 		return EVT_CONTINUE;
 
 	ret = enable_irq_wake(core_data->irq);
-	if (ret)
+	if (ret) {
+		ts_err("enable irq wake fail: %d", ret);
 		return EVT_CONTINUE;
+	}
 	ret = gsx_switch_gesture_mode(core_data->ts_dev, ENTER_GESTURE_MODE);
 	if (ret) {
+		ts_err("failed enter gesture mode: %d", ret);
 		disable_irq_wake(core_data->irq);
 		return EVT_CONTINUE;
 	}
