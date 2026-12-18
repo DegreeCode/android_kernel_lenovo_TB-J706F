@@ -15,6 +15,7 @@ scripts/tb-j706f/build-android17.sh "$out" verify
 python3 -B scripts/tb-j706f/tests/gt7386.py "$out/tests"
 python3 -B scripts/tb-j706f/tests/gt7386-pm.py "$out/tests"
 python3 -B scripts/tb-j706f/tests/bq27541.py "$out/tests"
+python3 -B scripts/tb-j706f/tests/adreno.py "$out/tests"
 scripts/tb-j706f/build-android17.sh "$out" vm
 ```
 
@@ -48,7 +49,7 @@ The host test requires an original merged ROW DTB and libfdt. It models bootload
 - The CPU frequency tables match the observed ROW operating points up to 1804.8 and 2208 MHz. The board checks cover the two GENI DMA providers and their SMMU links, 25 thermal sensor connections, CPU cooling maps and two PMIC temperature alarms. These are wiring checks. Actual throttling and alarm handling require a hardware test.
 - The external TI BQ27541 on SE9 reports battery measurements. The pack retains its factory calibration. DT-based data memory updates are disabled. The bus is also shared with charging hardware, which this board description leaves unbound. Gauge telemetry alone cannot manage charging or protect a battery.
 - The EDO RM69380 command-mode panel uses two 4-lane links, 2560 by 1600 at 60 Hz. Panel reset, supplies and commands come from the J706F hardware description. The GT7386 I2C input driver checks the controller identity and parses finger and stylus reports. It uses the controller's resident firmware. The optional double-tap wake path follows the display panel and system sleep state. It defaults to disabled. Android needs to set the I2C device's standard power/wakeup policy. No raw register or firmware write interface is exposed. The wake path requires physical confirmation on this firmware.
-- The GPU and remote processors remain disabled pending firmware and memory validation. The board-specific GPU entry selects the A618 GMU and A630 SQE. Keep the signed a615_zap.mdt and its segments together under the board firmware path, from the same firmware revision as the tablet. Wireless modules alone do not provide working wireless service. Audio, cameras, secure biometric services, cover, charging control, hardware acceleration and suspend/wake require further integration. Never assume a successful compile establishes safe operation.
+- The GPU and remote processors remain disabled pending firmware and memory validation. The board-specific GPU entry selects the A618 GMU and A630 SQE and requires both a known speed bin and successful ZAP initialization. An unreadable fuse must never select the fastest table. The GPU, GMU and dedicated SMMU are kept off together until hardware validation. Keep the signed a615_zap.mdt and its segments together under the board firmware path, from the same firmware revision as the tablet. Wireless modules alone do not provide working wireless service. Audio, cameras, secure biometric services, cover, charging control, hardware acceleration and suspend/wake require further integration. Never assume a successful compile establishes safe operation.
 
 ## Provenance
 

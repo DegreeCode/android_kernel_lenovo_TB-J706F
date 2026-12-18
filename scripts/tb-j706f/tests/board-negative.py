@@ -15,6 +15,11 @@ ZONE = '/thermal-zones/'
 GAUGE = SOC + 'geniqup@ac0000/i2c@a8c000'
 CPU = '/cpus/cpu@700'
 CASES = [
+    ('graphics', SOC + 'gpu@5000000', 'iommus', [1, 0, 0]),
+    ('graphics', SOC + 'gpu@5000000', 'status', 'okay'),
+    ('graphics', SOC + 'gpu@5000000/opp-table/opp-825000000', 'opp-supported-hw', [31]),
+    ('graphics', SOC + 'gmu@506a000', 'iommus', [1, 0]),
+    ('graphics', SOC + 'remoteproc@8300000', 'firmware-name', 'adsp.mdt'),
     ('cpus', CPU, 'reg', [0, 0x600]),
     ('cpus', CPU, 'enable-method', 'spin-table'),
     ('cpus', '/opp-table-cpu6/opp-2208000000', 'opp-hz', [0, 2304000000]),

@@ -2854,7 +2854,7 @@
 					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
 			interconnect-names = "gfx-mem";
 
-			iommus = <&adreno_smmu 0 0x0>;
+			iommus = <&adreno_smmu 0>;
 
 			operating-points-v2 = <&gpu_opp_table>;
 

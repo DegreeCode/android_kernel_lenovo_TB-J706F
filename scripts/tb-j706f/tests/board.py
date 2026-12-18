@@ -250,6 +250,49 @@ def thermals(soc):
     print('PASS 25 TSENS channels, 20 CPU cooling maps and both PMIC alarms')
 
 
+def graphics(soc):
+    # The regular bring-up profile has no firmware-bearing ramdisk.
+    gpu = soc + 'gpu@5000000'
+    gmu = soc + 'gmu@506a000'
+    smmu = soc + 'iommu@5040000'
+    nvmem = soc + 'efuse@784000/gpu-speed-bin@1a2'
+    fw = 'qcom/sm7150/lenovo/tb-j706f/'
+    for path in (gpu, gmu, smmu):
+        equal(path, 'status', 'disabled')
+    equal(smmu, '#iommu-cells', [1])
+    equal(gpu, 'iommus', get(smmu, 'phandle') + [0])
+    equal(gmu, 'iommus', get(smmu, 'phandle') + [5])
+    linked(gpu, 'qcom,gmu', gmu)
+    linked(gpu, 'nvmem-cells', nvmem)
+    equal(nvmem, 'reg', [0x1a2, 2])
+    equal(nvmem, 'bits', [5, 8])
+    equal(gpu + '/zap-shader', 'firmware-name', fw + 'a615_zap.mdt')
+    linked(gpu + '/zap-shader', 'memory-region', '/reserved-memory/gpu@97715000')
+    equal(gmu + '/opp-table/opp-200000000', 'opp-hz', [0, 200000000])
+    common = [180, 267, 355, 430, 565]
+    rates = [[650, 800, 825], [610], [650, 700], [650, 800], [650, 800, 825]]
+    table = gpu + '/opp-table'
+    linked(gpu, 'operating-points-v2', table)
+    masks = {}
+    for child in children(table):
+        opp = table + '/' + child
+        hi, lo = get(opp, 'opp-hz')
+        mask, = get(opp, 'opp-supported-hw')
+        require(not hi and 0 < mask < 32 and lo not in masks, 'invalid GPU OPP')
+        masks[lo] = mask
+    for i, bins in enumerate(rates):
+        found = sorted(hz for hz, mask in masks.items() if mask & (1 << i))
+        require(found == [mhz * 1000000 for mhz in common + bins], 'GPU speed bin mismatch')
+    for addr, name, reserved in [('62400000', 'adsp', 'adsp@95700000'),
+                                 ('8300000', 'cdsp', 'cdsp@93900000'),
+                                 ('4080000', 'modem', 'mpss@8b000000')]:
+        dsp = soc + 'remoteproc@' + addr
+        equal(dsp, 'status', 'disabled')
+        equal(dsp, 'firmware-name', fw + name + '.mdt')
+        linked(dsp, 'memory-region', '/reserved-memory/' + reserved)
+    print('PASS five Adreno speed bins, GPU and GMU stream IDs, ZAP and PAS bindings')
+
+
 def board():
     equal('/', 'compatible', 'lenovo,tb-j706f qcom,sm7150')
     equal('/', 'qcom,msm-id', [366, 0])
@@ -258,6 +301,7 @@ def board():
     soc = '/soc@0/'
     cpus(soc)
     thermals(soc)
+    graphics(soc)
     geni_dma(soc)
     fuel_gauge(soc)
     tlmm = get(soc + 'pinctrl@3500000', 'phandle')[0]

@@ -177,6 +177,15 @@
 	status = "okay";
 };
 
+/* The GPU, GMU and dedicated SMMU must be brought up together. */
+&adreno_smmu {
+	status = "disabled";
+};
+
+&gmu {
+	status = "disabled";
+};
+
 &gpu {
 	status = "disabled";
 
@@ -326,6 +335,22 @@
 	drive-strength = <2>;
 	bias-disable;
 	output-disable;
+};
+
+/* Keep the PAS processors off until their platform services are ready. */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm7150/lenovo/tb-j706f/adsp.mdt";
+	status = "disabled";
+};
+
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm7150/lenovo/tb-j706f/cdsp.mdt";
+	status = "disabled";
+};
+
+&remoteproc_mpss {
+	firmware-name = "qcom/sm7150/lenovo/tb-j706f/modem.mdt";
+	status = "disabled";
 };
 
 &sdhc_2 {
