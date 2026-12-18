@@ -972,6 +972,9 @@ static void goodix_ts_report_pen(struct input_dev *dev,
 		input_report_abs(dev, ABS_X, pen_data->coords.x);
 		input_report_abs(dev, ABS_Y, pen_data->coords.y);
 		input_report_abs(dev, ABS_PRESSURE, pen_data->coords.p);
+#ifdef CONFIG_TB_J706F_ZUI12
+		goodix_zui_pen_report(&pen_data->coords);
+#endif
 		input_report_abs(dev, ABS_TILT_X, pen_data->coords.tilt_x);
 		input_report_abs(dev, ABS_TILT_Y, pen_data->coords.tilt_y);
 	}
@@ -2009,6 +2012,15 @@ int goodix_ts_stage2_init(struct goodix_ts_core *core_data)
 		goto exit;
 	}
 	ts_info("success register irq");
+
+#ifdef CONFIG_TB_J706F_ZUI12
+	if (ts_dev->board_data.pen_enable) {
+		r = goodix_zui_pen_register(&core_data->pdev->dev);
+		if (r)
+			dev_warn(&core_data->pdev->dev,
+				 "Cannot register ZUI pen device: %d\n", r);
+	}
+#endif
 
 /*#ifdef CONFIG_FB
 	core_data->fb_notifier.notifier_call = goodix_ts_fb_notifier_callback;

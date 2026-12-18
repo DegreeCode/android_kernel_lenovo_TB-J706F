@@ -259,6 +259,11 @@ struct goodix_touch_data {
 	struct goodix_ts_key keys[GOODIX_MAX_TP_KEY];
 };
 
+#ifdef CONFIG_TB_J706F_ZUI12
+void goodix_zui_pen_report(const struct goodix_pen_coords *coords);
+int goodix_zui_pen_register(struct device *dev);
+#endif
+
 struct goodix_pen_data {
 	struct goodix_pen_coords coords;
 	struct goodix_ts_key keys[GOODIX_MAX_PEN_KEY];
