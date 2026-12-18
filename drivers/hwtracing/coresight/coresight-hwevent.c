@@ -10,6 +10,7 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/capability.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -97,6 +98,9 @@ static ssize_t hwevent_store_setreg(struct device *dev,
 	unsigned long long addr;
 	unsigned long val;
 	int ret, i;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
 
 	if (sscanf(buf, "%llx %lx", &addr, &val) != 2)
 		return -EINVAL;

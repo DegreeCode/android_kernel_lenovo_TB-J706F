@@ -12,6 +12,7 @@
  *
  */
 
+#include <linux/capability.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -791,6 +792,9 @@ static int rdbg_open(struct inode *inode, struct file *filp)
 	struct rdbg_data *rdbgdata = NULL;
 	int err = 0;
 
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+
 	if (!inode || !device->rdbg_data) {
 		pr_err("Memory not allocated yet\n");
 		err = -ENODEV;
@@ -798,6 +802,8 @@ static int rdbg_open(struct inode *inode, struct file *filp)
 	}
 
 	device_id = MINOR(inode->i_rdev);
+	if (device_id >= device->num_devices || !proc_info[device_id].name)
+		return -ENODEV;
 	rdbgdata = &device->rdbg_data[device_id];
 
 	if (rdbgdata->device_opened) {
