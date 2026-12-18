@@ -19226,6 +19226,44 @@ static int dbmdx_va_capture_on_detect_set(struct snd_kcontrol *kcontrol,
 }
 
 #ifdef DBMDX_VA_VE_SUPPORT
+static struct dbmdx_private *dbmdx_screen_data(struct snd_kcontrol *kcontrol)
+{
+#if defined(SOC_CONTROLS_FOR_DBMDX_CODEC_ONLY)
+	struct snd_soc_codec *codec = snd_kcontrol_chip(kcontrol);
+
+	return snd_soc_codec_get_drvdata(codec);
+#else
+	return dbmdx_data;
+#endif
+}
+
+static int dbmdx_screen_status_get(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct dbmdx_private *p = dbmdx_screen_data(kcontrol);
+
+	if (!p)
+		return -EAGAIN;
+
+	ucontrol->value.integer.value[0] = READ_ONCE(p->screen_status);
+	return 0;
+}
+
+static int dbmdx_screen_status_set(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct dbmdx_private *p = dbmdx_screen_data(kcontrol);
+	long value = ucontrol->value.integer.value[0];
+
+	if (!p || !p->device_ready)
+		return -EAGAIN;
+	if (value < 0 || value > 0x7fffffff)
+		return -EINVAL;
+
+	WRITE_ONCE(p->screen_status, (unsigned int)value);
+	return 0;
+}
+
 static int dbmdx_usecase_manager_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
@@ -19335,6 +19373,8 @@ static const struct snd_kcontrol_new dbmdx_va_ve_snd_controls[] = {
 #endif
 	SOC_SINGLE_EXT("Usecase Manager", 0, 0, 0x7FFFFFFF, 0,
 		dbmdx_usecase_manager_get, dbmdx_usecase_manager_set),
+	SOC_SINGLE_EXT("Screen Status", 0, 0, 0x7FFFFFFF, 0,
+		dbmdx_screen_status_get, dbmdx_screen_status_set),
 };
 #endif
 

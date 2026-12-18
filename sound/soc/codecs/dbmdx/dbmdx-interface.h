@@ -811,6 +811,7 @@ struct dbmdx_private {
 	struct chip_interface		**interfaces;
 	enum dbmdx_bus_interface	*interface_types;
 	unsigned int			nr_of_interfaces;
+	unsigned int			screen_status;
 
 };
 
