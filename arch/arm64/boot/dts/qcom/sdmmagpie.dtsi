@@ -662,6 +662,12 @@
 			size = <0 0x2000000>;
 			linux,cma-default;
 		};
+
+		pstore_reserve_mem: pstore_reserve_mem_region@fff00000 {
+			compatible = "removed-dma-pool";
+			no-map;
+			reg = <0 0xfff00000 0 0x100000>;
+		};
 	};
 };
 
@@ -3463,3 +3469,8 @@
 };
 
 #include "sdmmagpie-npu.dtsi"
+
+/* TB-J706F defaults shared by the SDMMAGPIE and SDMMAGPIEP base trees. */
+&pm6150_pdphy {
+	qcom,default-sink-caps = <5000 3000>;
+};
