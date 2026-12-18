@@ -330,7 +330,10 @@ void ipc_log_write(void *ctxt, struct encode_context *ectxt)
 	}
 	ilctxt->write_page->hdr.write_offset += bytes_to_write;
 	ilctxt->write_avail -= ectxt->offset;
-	complete(&ilctxt->read_avail);
+	/* Only debugfs log_cont waits on this private completion. */
+	if (!IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) ||
+	    IS_ENABLED(CONFIG_DEBUG_FS))
+		complete(&ilctxt->read_avail);
 	spin_unlock(&ilctxt->context_lock_lhb1);
 	read_unlock_irqrestore(&context_list_lock_lha1, flags);
 }
@@ -497,6 +500,22 @@ int tsv_byte_array_write(struct encode_context *ectxt,
 }
 EXPORT_SYMBOL(tsv_byte_array_write);
 
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+/*
+ * Fixed prefix of the existing TSV string format. Encode in place so the
+ * common path avoids six tiny memcpy calls and repeated bounds checks.
+ * The packed members can be unaligned inside encode_context::buff.
+ */
+struct ipc_string_header {
+	struct tsv_header message;
+	struct tsv_header timestamp;
+	u64 time;
+	struct tsv_header qtimer;
+	u64 counter;
+	struct tsv_header text;
+} __packed;
+#endif
+
 /*
  * Helper function to log a string
  *
@@ -506,12 +525,36 @@ EXPORT_SYMBOL(tsv_byte_array_write);
 int ipc_log_string(void *ilctxt, const char *fmt, ...)
 {
 	struct encode_context ectxt;
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+	struct ipc_string_header *hdr = (void *)ectxt.buff;
+	int data_size;
+#else
 	int avail_size, data_size, hdr_size = sizeof(struct tsv_header);
+#endif
 	va_list arg_list;
 
 	if (!ilctxt)
 		return -EINVAL;
 
+#ifdef CONFIG_TB_J706F_OPTIMIZED
+	BUILD_BUG_ON(sizeof(*hdr) >= MAX_MSG_SIZE);
+	hdr->timestamp.type = TSV_TYPE_TIMESTAMP;
+	hdr->timestamp.size = sizeof(hdr->time);
+	hdr->time = sched_clock();
+	hdr->qtimer.type = TSV_TYPE_QTIMER;
+	hdr->qtimer.size = sizeof(hdr->counter);
+	hdr->counter = arch_counter_get_cntvct();
+	va_start(arg_list, fmt);
+	data_size = vscnprintf(ectxt.buff + sizeof(*hdr),
+			       MAX_MSG_SIZE - sizeof(*hdr), fmt, arg_list);
+	va_end(arg_list);
+	hdr->text.type = TSV_TYPE_BYTE_ARRAY;
+	hdr->text.size = data_size;
+	ectxt.offset = sizeof(*hdr) + data_size;
+	hdr->message.type = TSV_TYPE_STRING;
+	hdr->message.size = ectxt.offset - sizeof(hdr->message);
+	ectxt.hdr = hdr->message;
+#else
 	msg_encode_start(&ectxt, TSV_TYPE_STRING);
 	tsv_timestamp_write(&ectxt);
 	tsv_qtimer_write(&ectxt);
@@ -523,6 +566,7 @@ int ipc_log_string(void *ilctxt, const char *fmt, ...)
 	tsv_write_header(&ectxt, TSV_TYPE_BYTE_ARRAY, data_size);
 	ectxt.offset += data_size;
 	msg_encode_end(&ectxt);
+#endif
 	ipc_log_write(ilctxt, &ectxt);
 	return 0;
 }
