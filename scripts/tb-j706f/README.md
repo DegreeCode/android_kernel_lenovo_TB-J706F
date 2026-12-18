@@ -13,6 +13,7 @@ out=../out-pearl-6.18
 scripts/tb-j706f/build-android17.sh "$out" full
 scripts/tb-j706f/build-android17.sh "$out" verify
 python3 -B scripts/tb-j706f/tests/gt7386.py "$out/tests"
+python3 -B scripts/tb-j706f/tests/bq27541.py "$out/tests"
 scripts/tb-j706f/build-android17.sh "$out" vm
 ```
 
@@ -23,8 +24,9 @@ Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules fr
 ## Scope
 
 - PM6150 and PM6150L, RPMh, CPU frequency, thermal sensors, power/volume keys, SM7150 interconnects and UFS are described by the board tree. The clock table stops at 200 MHz. The removable slot is limited to 25 MHz pending BH201 support. USB is limited to high-speed peripheral mode pending Type-C orientation and SuperSpeed validation.
+- The external TI BQ27541 on SE9 reports battery measurements. The pack retains its factory calibration. DT-based data memory updates are disabled. The bus is also shared with charging hardware, which this board description leaves unbound. Gauge telemetry alone cannot manage charging or protect a battery.
 - The EDO RM69380 command-mode panel uses two 4-lane links, 2560 by 1600 at 60 Hz. Panel reset, supplies and commands come from the J706F hardware description. The GT7386 I2C input driver checks the controller identity and parses finger and stylus reports. It does not flash firmware, expose raw register access or implement wake gestures.
-- The GPU and remote processors remain disabled pending firmware and memory validation. The board-specific GPU entry selects the A618 GMU and A630 SQE. Keep the signed a615_zap.mdt and its segments together under the board firmware path, from the same firmware revision as the tablet. Wireless modules alone do not provide working wireless service. Audio, cameras, secure biometric services, cover, battery reporting, charging control, hardware acceleration and suspend/wake require further integration. Never assume a successful compile establishes safe operation.
+- The GPU and remote processors remain disabled pending firmware and memory validation. The board-specific GPU entry selects the A618 GMU and A630 SQE. Keep the signed a615_zap.mdt and its segments together under the board firmware path, from the same firmware revision as the tablet. Wireless modules alone do not provide working wireless service. Audio, cameras, secure biometric services, cover, charging control, hardware acceleration and suspend/wake require further integration. Never assume a successful compile establishes safe operation.
 
 ## Provenance
 

@@ -292,6 +292,25 @@
 	};
 };
 
+&i2c9 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&gauge_bus_sleep>;
+	status = "okay";
+
+	/* The pack has a separate gauge. Preserve its factory calibration. */
+	fuel-gauge@55 {
+		compatible = "ti,bq27541";
+		reg = <0x55>;
+	};
+};
+
+&qup_i2c9_default {
+	drive-strength = <2>;
+	bias-disable;
+	input-enable;
+};
+
 &sdhc_2 {
 	vmmc-supply = <&vreg_l9c>;
 	vqmmc-supply = <&vreg_l6c>;
@@ -308,6 +327,14 @@
 };
 
 &tlmm {
+	gauge_bus_sleep: gauge-bus-sleep-state {
+		pins = "gpio46", "gpio47";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
 	panel_te: panel-te-state {
 		pins = "gpio10";
 		function = "mdp_vsync";

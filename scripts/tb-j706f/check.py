@@ -42,6 +42,7 @@ def configuration(data):
         DM_CRYPT DM_VERITY BLK_INLINE_ENCRYPTION BOOT_CONFIG IKCONFIG_PROC
         SCSI_UFSHCD SCSI_UFS_CRYPTO SCSI_UFS_QCOM PHY_QCOM_QMP_UFS
         INTERCONNECT_QCOM_SM7150 SM_GCC_7150 PINCTRL_SM7150 QCOM_RPMHPD
+        POWER_SUPPLY I2C_QCOM_GENI BATTERY_BQ27XXX BATTERY_BQ27XXX_I2C
         USB_DWC3_QCOM USB_CONFIGFS_F_FS DRM_MSM_DPU DRM_MSM_DSI_10NM_PHY
         DRM_PANEL_RAYDIUM_RM69380 TOUCHSCREEN_GOODIX_GT7386
     """.split()
@@ -68,7 +69,7 @@ def image(out, config):
     require(dec.eof and dec.unused_data.startswith(b'IKCFG_ED') and embedded == config,
             'Embedded config mismatch')
     for token in (b'lenovo,j706f-edo-rm69380', b'goodix,gt7386', b'qcom,sm7150-tlmm',
-                  b'qcom,sm7150-gcc', b'qcom,sm7150-qmp-ufs-phy'):
+                  b'qcom,sm7150-gcc', b'qcom,sm7150-qmp-ufs-phy', b'ti,bq27541'):
         require(token in raw, f'Missing driver: {token!r}')
     print(f'PASS {release} Image {len(raw)} bytes, gzip {len(payload)} bytes')
     modules = (out / 'modules.order').read_text().splitlines()

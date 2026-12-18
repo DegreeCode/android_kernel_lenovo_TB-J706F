@@ -69,6 +69,30 @@ def memory():
     print(f'PASS {len(actual)} disjoint reservations cover the Lenovo fixed regions')
 
 
+def fuel_gauge(soc):
+    bus = soc + 'geniqup@ac0000/i2c@a8c000'
+    child = bus + '/fuel-gauge@55'
+    enabled(bus)
+    enabled(child)
+    equal(bus, 'clock-frequency', [400000])
+    equal(bus, 'pinctrl-names', 'default sleep')
+    equal(child, 'compatible', 'ti,bq27541')
+    equal(child, 'reg', [0x55])
+    props = subprocess.check_output(['fdtget', '-p', dtb, child], text=True).splitlines()
+    require(set(props) <= {'compatible', 'reg', 'phandle', 'status'}, 'unexpected gauge settings')
+    for n, (name, func, bias) in enumerate((
+            ('qup-i2c9-default-state', 'qup13', 'bias-disable'),
+            ('gauge-bus-sleep-state', 'gpio', 'bias-pull-up'))):
+        state = soc + 'pinctrl@3500000/' + name
+        linked(bus, 'pinctrl-' + str(n), state)
+        equal(state, 'function', func)
+        equal(state, 'pins', 'gpio46 gpio47')
+        equal(state, 'drive-strength', [2])
+        equal(state, 'input-enable', [])
+        equal(state, bias, [])
+    print('PASS BQ27541 on SE9 with both pin states and no pack overrides')
+
+
 def board():
     equal('/', 'compatible', 'lenovo,tb-j706f qcom,sm7150')
     equal('/', 'qcom,msm-id', [366, 0])
@@ -76,6 +100,7 @@ def board():
     require(len([c for c in children('/cpus') if c.startswith('cpu@')]) == 8, 'CPU count')
     memory()
     soc = '/soc@0/'
+    fuel_gauge(soc)
     tlmm = get(soc + 'pinctrl@3500000', 'phandle')[0]
     rpmh = soc + 'rsc@18200000/regulators-'
     ufs = soc + 'ufshc@1d84000'
