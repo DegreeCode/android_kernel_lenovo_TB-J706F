@@ -1481,6 +1481,21 @@ static const struct l2cap_ops l2cap_chan_ops = {
 	.alloc_skb		= l2cap_sock_alloc_skb_cb,
 };
 
+int l2cap_sock_filter(struct l2cap_chan *chan, struct sk_buff *skb)
+{
+	/* Only the socket channel operations use a sock as private data. */
+	if (chan->ops != &l2cap_chan_ops)
+		return 0;
+
+	switch (chan->mode) {
+	case L2CAP_MODE_ERTM:
+	case L2CAP_MODE_STREAMING:
+		return sk_filter(chan->data, skb);
+	}
+
+	return 0;
+}
+
 static void l2cap_sock_destruct(struct sock *sk)
 {
 	BT_DBG("sk %p", sk);

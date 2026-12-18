@@ -6678,8 +6678,7 @@ static int l2cap_data_rcv(struct l2cap_chan *chan, struct sk_buff *skb)
 		goto drop;
 	}
 
-	if ((chan->mode == L2CAP_MODE_ERTM ||
-	     chan->mode == L2CAP_MODE_STREAMING) && sk_filter(chan->data, skb))
+	if (l2cap_sock_filter(chan, skb))
 		goto drop;
 
 	if (!control->sframe) {
