@@ -13,17 +13,7 @@
 
 /dts-v1/;
 /plugin/;
-/*
-#include <dt-bindings/interrupt-controller/arm-gic.h>
 
-#include "sdmmagpie-idp.dtsi"
-#include "sdmmagpie-ext-codec-audio-overlay.dtsi"
-#include "sdmmagpie-external-codec.dtsi"
-
+/* The S630601 overlay table reserves this slot with an empty tree. */
 / {
-	model = "External Audio Codec IDP";
-	compatible = "qcom,sdmmagpie-idp", "qcom,sdmmagpie", "qcom,idp";
-	qcom,msm-id = <365 0x0>;
-	qcom,board-id = <34 1>;
 };
-*/
