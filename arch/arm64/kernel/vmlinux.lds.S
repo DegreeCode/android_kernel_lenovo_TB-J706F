@@ -5,6 +5,14 @@
  * Written by Martin Mares <mj@atrey.karlin.mff.cuni.cz>
  */
 
+#if defined(CONFIG_RELR) || defined(CONFIG_LTO_CLANG)
+/*
+ * LLD places a second .bss after the zero-address debug sections.
+ * Keep RTIC inside the range cleared by head.S and collect .bss.rtic
+ * before the wildcard used by Clang LTO.
+ */
+#define BSS_FIRST_SECTIONS RTIC_BSS
+#endif
 #include <asm-generic/vmlinux.lds.h>
 #include <asm/cache.h>
 #include <asm/kernel-pgtable.h>
@@ -254,9 +262,11 @@ SECTIONS
 
 	HEAD_SYMBOLS
 
+#if !defined(CONFIG_RELR) && !defined(CONFIG_LTO_CLANG)
 	.bss : {			/* bss segment		*/
          RTIC_BSS
 	}
+#endif
 }
 
 /*
