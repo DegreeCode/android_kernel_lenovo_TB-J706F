@@ -113,8 +113,11 @@ ARM64 LSE uses boot-time alternatives with LL/SC fallback.
 
 The profile retains PAN, UAO, EL0 isolation, SSBD, module region
 randomization, stack and list checks, full refcounts and slab hardening.
-It favors LZ4 for ZRAM and enables SCSI blk-mq, writeback throttling,
-FQ-CoDel and optional BBR. The default TCP congestion control is CUBIC.
+It favors LZ4 for ZRAM and enables FQ-CoDel and optional BBR. The
+default TCP congestion control is CUBIC. UFS uses the single-queue
+SCSI path with deadline scheduling and writeback throttling. Selecting
+SCSI blk-mq disables disk runtime PM in this tree's blk_pm_runtime_init().
+Keep the guard until the block layer supports runtime PM for blk-mq.
 Removing unused drivers changes the available kernel exports. Check the
 actual module versions for the target firmware before booting.
 

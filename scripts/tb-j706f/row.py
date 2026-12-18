@@ -47,7 +47,7 @@ ZUI_DISABLED = (
 )
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
 # Pin the entire resolved optimized configuration, including explicit exclusions.
-OPTIMIZED_HASH = "245b763483686c808090b0188b3ffd529cb059c2a0c6625ad448e0297a01c1fd"
+OPTIMIZED_HASH = "51f75c43cd5ac1f15d104c921ba2dcb644afa3d15f131f3f42e79bcad9e87ba9"
 OPTIMIZED_MODULE_ORDER = "18a6dc095db9fdac5a7c93393418068a0511bf64631572d5962c2069ba6e1b3c"
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
