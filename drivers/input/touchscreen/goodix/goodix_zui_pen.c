@@ -48,7 +48,7 @@ static int penraw_open(struct inode *inode, struct file *file)
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&pen_lock, flags);
-	readers++;
+	WRITE_ONCE(readers, readers + 1);
 	spin_unlock_irqrestore(&pen_lock, flags);
 	return 0;
 }
@@ -58,7 +58,8 @@ static int penraw_release(struct inode *inode, struct file *file)
 	unsigned long flags;
 
 	spin_lock_irqsave(&pen_lock, flags);
-	if (!--readers) {
+	WRITE_ONCE(readers, readers - 1);
+	if (!readers) {
 		memset(&history, 0, sizeof(history));
 		next_sample = 0;
 		sequence = 0;
@@ -71,6 +72,10 @@ void goodix_zui_pen_report(const struct goodix_pen_coords *coords)
 {
 	struct zui_pen_sample *sample;
 	unsigned long flags;
+
+	/* Last close can still race this hint. Recheck under pen_lock. */
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) && !READ_ONCE(readers))
+		return;
 
 	spin_lock_irqsave(&pen_lock, flags);
 	if (!readers)
