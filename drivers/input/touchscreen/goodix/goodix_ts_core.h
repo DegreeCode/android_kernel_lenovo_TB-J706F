@@ -260,6 +260,7 @@ struct goodix_touch_data {
 };
 
 #ifdef CONFIG_TB_J706F_ZUI12
+void gsx_gesture_enable_ext(int enable);
 void goodix_zui_pen_report(const struct goodix_pen_coords *coords);
 int goodix_zui_pen_register(struct device *dev);
 #endif

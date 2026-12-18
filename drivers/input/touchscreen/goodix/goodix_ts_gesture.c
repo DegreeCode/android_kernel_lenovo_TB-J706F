@@ -27,6 +27,10 @@
 #include <linux/atomic.h>
 #include "goodix_ts_core.h"
 #include <linux/irqnr.h>
+#ifdef CONFIG_TB_J706F_ZUI12
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
+#endif
 #define GSX_GESTURE_CMD				0x08
 #define GSX_GESTURE_EXIT_CMD			0x0A
 
@@ -60,6 +64,118 @@ struct gesture_module {
 
 static int gsx_switch_gesture_mode(struct goodix_ts_device *ts_dev, int flag);
 static struct gesture_module *gsx_gesture; /*allocated in gesture init module*/
+
+#ifdef CONFIG_TB_J706F_ZUI12
+/*
+ * Keep the extension on the core list. Only change the requested mode
+ * here, so a write while asleep cannot remove the paired resume callback.
+ * The core holds goodix_modules.mutex across suspend, resume and IRQ hooks.
+ */
+static bool gesture_requested;
+static bool gesture_armed;
+static struct proc_dir_entry *gesture_control;
+static struct class *touch_class;
+static struct device *touch_device;
+
+void gsx_gesture_enable_ext(int enable)
+{
+	if (enable == 0 || enable == 1)
+		WRITE_ONCE(gesture_requested, enable != 0);
+}
+EXPORT_SYMBOL_GPL(gsx_gesture_enable_ext);
+
+static ssize_t zui_gesture_store(const char *buf, size_t count)
+{
+	unsigned int enable;
+
+	if (!count || count > 2 || (count == 2 && buf[1] != '\n') ||
+	    kstrtouint(buf, 10, &enable) || enable > 1)
+		return -EINVAL;
+
+	gsx_gesture_enable_ext(enable);
+	return count;
+}
+
+static ssize_t gesture_on_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(gesture_requested));
+}
+
+static ssize_t gesture_on_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	return zui_gesture_store(buf, count);
+}
+static DEVICE_ATTR_RW(gesture_on);
+
+static struct attribute *zui_touch_attrs[] = {
+	&dev_attr_gesture_on.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(zui_touch);
+
+static ssize_t zui_gesture_read(struct file *file, char __user *buf,
+				size_t count, loff_t *pos)
+{
+	const char *value = READ_ONCE(gesture_requested) ? "1\n" : "0\n";
+
+	return simple_read_from_buffer(buf, count, pos, value, 2);
+}
+
+static ssize_t zui_gesture_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *pos)
+{
+	char value[3];
+
+	if (!count || count >= sizeof(value))
+		return -EINVAL;
+	if (copy_from_user(value, buf, count))
+		return -EFAULT;
+	value[count] = '\0';
+	return zui_gesture_store(value, count);
+}
+
+static const struct file_operations zui_gesture_fops = {
+	.owner = THIS_MODULE,
+	.read = zui_gesture_read,
+	.write = zui_gesture_write,
+	.llseek = default_llseek,
+};
+
+static void zui_controls_init(void)
+{
+	gesture_control = proc_create("gesture_control", 0660, NULL,
+				      &zui_gesture_fops);
+	if (gesture_control)
+		proc_set_user(gesture_control, KUIDT_INIT(1000),
+			      KGIDT_INIT(1000));
+	else
+		ts_err("Cannot create gesture_control");
+
+	touch_class = class_create(THIS_MODULE, "touch");
+	if (IS_ERR(touch_class)) {
+		ts_err("Cannot create ZUI touch class");
+		return;
+	}
+
+	touch_device = device_create_with_groups(touch_class, NULL, 0, NULL,
+						 zui_touch_groups, "tp_dev");
+	if (IS_ERR(touch_device))
+		ts_err("Cannot create ZUI touch controls");
+}
+
+static void zui_controls_exit(void)
+{
+	if (!IS_ERR_OR_NULL(touch_device))
+		device_unregister(touch_device);
+	if (!IS_ERR_OR_NULL(touch_class))
+		class_destroy(touch_class);
+	if (gesture_control)
+		proc_remove(gesture_control);
+}
+#endif
 
 /**
  * gsx_gesture_type_show - show valid gesture type
@@ -127,13 +243,20 @@ static ssize_t gsx_gesture_type_store(struct goodix_ext_module *module,
 static ssize_t gsx_gesture_enable_show(struct goodix_ext_module *module,
 		char *buf)
 {
+#ifdef CONFIG_TB_J706F_ZUI12
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(gesture_requested));
+#else
 	return scnprintf(buf, PAGE_SIZE, "%d\n",
 			 atomic_read(&gsx_gesture->registered));
+#endif
 }
 
 static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
 		const char *buf, size_t count)
 {
+#ifdef CONFIG_TB_J706F_ZUI12
+	return zui_gesture_store(buf, count);
+#else
 	unsigned int tmp;
 	int ret;
 
@@ -175,6 +298,7 @@ static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
 		return -EINVAL;
 	}
 	return count;
+#endif
 }
 
 static ssize_t gsx_gesture_data_show(struct goodix_ext_module *module,
@@ -300,6 +424,12 @@ exit_gesture_init:
 static int gsx_gesture_exit(struct goodix_ts_core *core_data,
 		struct goodix_ext_module *module)
 {
+#ifdef CONFIG_TB_J706F_ZUI12
+	if (gesture_armed) {
+		disable_irq_wake(core_data->irq);
+		gesture_armed = false;
+	}
+#endif
 	atomic_set(&gsx_gesture->registered, 0);
 	return 0;
 }
@@ -324,6 +454,10 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 	u8 temp_data[GSX_MAX_KEY_DATA_LEN];
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 
+#ifdef CONFIG_TB_J706F_ZUI12
+	if (!gesture_armed)
+		return EVT_CONTINUE;
+#endif
 	if (atomic_read(&core_data->suspended) == 0)
 		return EVT_CONTINUE;
 
@@ -358,6 +492,10 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 
 	gsx_type = temp_data[2];
 
+	#ifdef CONFIG_TB_J706F_ZUI12
+	if (!READ_ONCE(gesture_requested))
+		goto gesture_ist_exit;
+#endif
 	if (QUERYBIT(gsx_gesture->gesture_type, gsx_type)) {
 		/* do resume routine */
 		ts_info("Gesture match success, resume IC");
@@ -397,6 +535,24 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *core_data,
 		ts_err("Uninitialized  hw_ops");
 		return 0;
 	}
+#ifdef CONFIG_TB_J706F_ZUI12
+	if (gesture_armed)
+		return EVT_CANCEL_SUSPEND;
+	if (!READ_ONCE(gesture_requested))
+		return EVT_CONTINUE;
+
+	ret = enable_irq_wake(core_data->irq);
+	if (ret)
+		return EVT_CONTINUE;
+	ret = gsx_switch_gesture_mode(core_data->ts_dev, ENTER_GESTURE_MODE);
+	if (ret) {
+		disable_irq_wake(core_data->irq);
+		return EVT_CONTINUE;
+	}
+
+	gesture_armed = true;
+	atomic_set(&core_data->suspended, 1);
+#else
 	ts_info("Try set IC in gesture mode");
 	atomic_set(&core_data->suspended, 1);
 
@@ -407,6 +563,7 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *core_data,
 	ret = gsx_switch_gesture_mode(core_data->ts_dev, ENTER_GESTURE_MODE);
 	if (ret != 0)
 		ts_err("failed enter gesture mode");
+#endif
 	return EVT_CANCEL_SUSPEND;
 }
 
@@ -415,6 +572,16 @@ static int gsx_gesture_before_resume(struct goodix_ts_core *core_data,
 {
 	int ret;
 	const struct goodix_ts_hw_ops *hw_ops = core_data->ts_dev->hw_ops;
+#ifdef CONFIG_TB_J706F_ZUI12
+	if (!gesture_armed)
+		return EVT_CONTINUE;
+	gesture_armed = false;
+	ret = disable_irq_wake(core_data->irq);
+	if (ret)
+		ts_err("disable irq wake failed: %d", ret);
+	if (!hw_ops || !hw_ops->resume)
+		return EVT_CONTINUE;
+#else
 	struct irq_desc *desc = irq_to_desc(core_data->irq);
 	if (hw_ops == NULL) {
 		ts_err("Uninitialized hw_ops");
@@ -429,6 +596,7 @@ static int gsx_gesture_before_resume(struct goodix_ts_core *core_data,
 		ts_err("disable irq wake fail");
 	}
 
+#endif
 	core_data->ts_dev->hw_ops->resume(core_data->ts_dev);
 	ts_info("Exit from gesture mode");
 	atomic_set(&core_data->suspended, 0);
@@ -450,7 +618,7 @@ static int __init goodix_gsx_gesture_init(void)
 	ts_info("gesture module init");
 	gsx_gesture = kzalloc(sizeof(struct gesture_module), GFP_KERNEL);
 	if (!gsx_gesture)
-		result = -ENOMEM;
+		return -ENOMEM;
 	gsx_gesture->module.funcs = &gsx_gesture_funcs;
 	gsx_gesture->module.priority = EXTMOD_PRIO_GESTURE;
 	gsx_gesture->module.name = "Goodix_gsx_gesture";
@@ -459,8 +627,15 @@ static int __init goodix_gsx_gesture_init(void)
 	atomic_set(&gsx_gesture->registered, 0);
 	rwlock_init(&gsx_gesture->rwlock);
 	result = goodix_register_ext_module(&(gsx_gesture->module));
-	if (result == 0)
-		atomic_set(&gsx_gesture->registered, 1);
+	if (result) {
+		kfree(gsx_gesture);
+		gsx_gesture = NULL;
+		return result;
+	}
+	atomic_set(&gsx_gesture->registered, 1);
+#ifdef CONFIG_TB_J706F_ZUI12
+	zui_controls_init();
+#endif
 
 	return result;
 }
@@ -469,6 +644,10 @@ static void __exit goodix_gsx_gesture_exit(void)
 {
 	int i, ret;
 	ts_info("gesture module exit");
+#ifdef CONFIG_TB_J706F_ZUI12
+	zui_controls_exit();
+	cancel_work_sync(&gsx_gesture->module.work);
+#endif
 	if (atomic_read(&gsx_gesture->registered)) {
 		ret = goodix_unregister_ext_module(&gsx_gesture->module);
 		atomic_set(&gsx_gesture->registered, 0);
