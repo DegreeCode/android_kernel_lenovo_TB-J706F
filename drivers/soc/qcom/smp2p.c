@@ -158,6 +158,7 @@ struct qcom_smp2p {
 	unsigned remote_pid;
 
 	int irq;
+	bool wake_enabled;
 	struct regmap *ipc_regmap;
 	int ipc_offset;
 	int ipc_bit;
@@ -604,6 +605,35 @@ static int qcom_smp2p_alloc_item(struct platform_device *pdev,
 	return ret;
 }
 
+static unsigned long qcom_smp2p_irq_flags(void)
+{
+	/*
+	 * On Pearl the parent IRQ is a wake source. Let the IRQ core latch
+	 * the edge and replay it on resume, before dispatching nested IRQs.
+	 * IRQF_NO_SUSPEND would prevent the wake IRQ from being armed.
+	 */
+	if (IS_ENABLED(CONFIG_TB_J706F_ZUI12))
+		return IRQF_ONESHOT;
+
+	return IRQF_NO_SUSPEND | IRQF_ONESHOT;
+}
+
+static void qcom_smp2p_set_wake(struct qcom_smp2p *smp2p, bool enable)
+{
+	int ret;
+
+	if (smp2p->wake_enabled == enable)
+		return;
+
+	ret = irq_set_irq_wake(smp2p->irq, enable);
+	if (ret) {
+		dev_warn(smp2p->dev, "cannot set IRQ wake to %d: %d\n",
+			 enable, ret);
+		return;
+	}
+	smp2p->wake_enabled = enable;
+}
+
 static int qcom_smp2p_probe(struct platform_device *pdev)
 {
 	struct smp2p_entry *entry;
@@ -665,25 +695,23 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	}
 
 	ret = qcom_smp2p_alloc_item(pdev, smp2p);
-	if (ret < 0 && ret != -EEXIST) {
-		if (ret != -EPROBE_DEFER) {
-			dev_err(&pdev->dev, "failed to alloc outbound items\n");
-			goto release_mbox;
-		}
-	} else if (ret) {
-		dev_err(&pdev->dev, "failed to get smp2p entries\n");
+	if (ret) {
+		if (ret != -EPROBE_DEFER)
+			dev_err(&pdev->dev, "failed to get smp2p entries: %d\n",
+				ret);
 		goto unwind_interfaces;
 	}
 
 	ret = devm_request_threaded_irq(&pdev->dev, smp2p->irq,
 					qcom_smp2p_isr, qcom_smp2p_intr,
-					IRQF_NO_SUSPEND | IRQF_ONESHOT,
+					qcom_smp2p_irq_flags(),
 					"smp2p", (void *)smp2p);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to request interrupt\n");
+		wakeup_source_trash(&smp2p->ws);
 		goto unwind_interfaces;
 	}
-	enable_irq_wake(smp2p->irq);
+	qcom_smp2p_set_wake(smp2p, true);
 
 	return 0;
 
@@ -694,9 +722,9 @@ unwind_interfaces:
 	list_for_each_entry(entry, &smp2p->outbound, node)
 		qcom_smem_state_unregister(entry->state);
 
-	smp2p->out->valid_entries = 0;
+	if (smp2p->out)
+		smp2p->out->valid_entries = 0;
 
-release_mbox:
 	mbox_free_channel(smp2p->mbox_chan);
 
 	return ret;
@@ -706,6 +734,10 @@ static int qcom_smp2p_remove(struct platform_device *pdev)
 {
 	struct qcom_smp2p *smp2p = platform_get_drvdata(pdev);
 	struct smp2p_entry *entry;
+
+	qcom_smp2p_set_wake(smp2p, false);
+	devm_free_irq(&pdev->dev, smp2p->irq, smp2p);
+	wakeup_source_trash(&smp2p->ws);
 
 	list_for_each_entry(entry, &smp2p->inbound, node)
 		irq_domain_remove(entry->domain);
@@ -757,7 +789,7 @@ static int qcom_smp2p_restore(struct device *dev)
 	}
 	wakeup_source_init(&smp2p->ws, "smp2p");
 
-	enable_irq_wake(smp2p->irq);
+	qcom_smp2p_set_wake(smp2p, true);
 	/* Kick the outgoing edge after allocating entries */
 	qcom_smp2p_kick(smp2p);
 
@@ -774,7 +806,7 @@ static int qcom_smp2p_freeze(struct device *dev)
 	struct smp2p_entry *entry;
 	struct smp2p_entry *next_entry;
 
-	disable_irq_wake(smp2p->irq);
+	qcom_smp2p_set_wake(smp2p, false);
 	/* Walk through the out bound list and release state and entry */
 	list_for_each_entry_safe(entry, next_entry, &smp2p->outbound, node) {
 		qcom_smem_state_unregister(entry->state);
