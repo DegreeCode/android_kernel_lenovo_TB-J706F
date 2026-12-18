@@ -56,6 +56,10 @@ properties:
           - qcom,sm8550-ipa
       - items:
           - enum:
+              - qcom,sm7150-ipa
+          - const: qcom,sc7180-ipa
+      - items:
+          - enum:
               - qcom,sm8650-ipa
           - const: qcom,sm8550-ipa
 
@@ -121,10 +125,12 @@ properties:
 
   qcom,smem-states:
     $ref: /schemas/types.yaml#/definitions/phandle-array
-    description: State bits used in by the AP to signal the modem.
+    description: State bits used by the AP to signal the modem.
     items:
       - description: Whether the "ipa-clock-enabled" state bit is valid
+        maxItems: 2
       - description: Whether the IPA clock is enabled (if valid)
+        maxItems: 2
 
   qcom,smem-state-names:
     description: The names of the state bits used for SMP2P output

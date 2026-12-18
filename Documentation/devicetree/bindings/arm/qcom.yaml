@@ -964,6 +964,7 @@ properties:
       - items:
           - enum:
               - google,sunfish
+              - lenovo,tb-j706f
           - const: qcom,sm7150
 
       - items:
@@ -1163,6 +1164,8 @@ allOf:
         compatible:
           contains:
             enum:
+              # The Lenovo ROW loader still selects a legacy base and overlay.
+              - lenovo,tb-j706f
               - qcom,apq8026
               - qcom,apq8094
               - qcom,apq8096
