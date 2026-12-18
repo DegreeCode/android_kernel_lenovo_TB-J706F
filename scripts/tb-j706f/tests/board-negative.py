@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Prove that the board checks catch incorrect DT wiring and policies."""
+import argparse
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import subprocess
+import tempfile
+
+import board
+
+SOC = '/soc@0/'
+ZONE = '/thermal-zones/'
+GAUGE = SOC + 'geniqup@ac0000/i2c@a8c000'
+CPU = '/cpus/cpu@700'
+CASES = [
+    ('cpus', CPU, 'reg', [0, 0x600]),
+    ('cpus', CPU, 'enable-method', 'spin-table'),
+    ('cpus', '/opp-table-cpu6/opp-2208000000', 'opp-hz', [0, 2304000000]),
+    ('cpus', '/cpus/cpu@200/l2-cache', 'next-level-cache', [0]),
+    ('thermals', ZONE + 'cpu0-thermal', 'thermal-sensors', [0, 1]),
+    ('thermals', ZONE + 'cpu0-thermal/trips/cpu-crit', 'temperature', [150000]),
+    ('thermals', ZONE + 'cpu0-thermal/cooling-maps/map0', 'cooling-device', [0]),
+    ('thermals', ZONE + 'pm6150l-thermal/trips/trip2', 'type', 'passive'),
+    ('fuel_gauge', GAUGE, 'clock-frequency', [1000000]),
+    ('fuel_gauge', GAUGE + '/fuel-gauge@55', 'monitored-battery', [1]),
+    ('fuel_gauge', GAUGE + '/fuel-gauge@55', 'reg', [0x56]),
+    ('fuel_gauge', SOC + 'pinctrl@3500000/gauge-bus-sleep-state', 'function', 'qup13'),
+]
+
+
+def check(dtb, test):
+    board.get.cache_clear()
+    board.dtb = dtb
+    with redirect_stdout(StringIO()):
+        getattr(board, test)(SOC)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('dtb', type=Path)
+    parser.add_argument('out', type=Path)
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    original = args.dtb.read_bytes()
+    for test in sorted({case[0] for case in CASES}):
+        check(args.dtb, test)
+    with tempfile.TemporaryDirectory(dir=args.out) as tmp:
+        bad = Path(tmp) / 'invalid.dtb'
+        for test, node, prop, value in CASES:
+            bad.write_bytes(original)
+            data = ['-t', 's', bad, node, prop, value] if isinstance(value, str) else [
+                '-t', 'x', bad, node, prop, *(hex(n) for n in value)]
+            subprocess.run(['fdtput', *data], check=True)
+            try:
+                check(bad, test)
+            except ValueError:
+                continue
+            raise AssertionError(f'accepted invalid {node}/{prop}')
+    if args.dtb.read_bytes() != original:
+        raise AssertionError('board test modified its input')
+    print(f'PASS rejected all {len(CASES)} invalid board fixtures')
+
+
+if __name__ == '__main__':
+    main()

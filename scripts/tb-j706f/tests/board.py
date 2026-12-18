@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the TB-J706F DTB, independent of board hardware."""
 import argparse
+from functools import lru_cache
 from pathlib import Path
 import subprocess
 
@@ -11,6 +12,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
+@lru_cache(maxsize=None)
 def get(path, key, fmt='x'):
     result = subprocess.check_output(['fdtget', '-t', fmt, dtb, path, key], text=True)
     if fmt == 'x':
@@ -93,13 +95,108 @@ def fuel_gauge(soc):
     print('PASS BQ27541 on SE9 with both pin states and no pack overrides')
 
 
+def cpus(soc):
+    # kHz as reported by the original ROW frequency policies (no boost).
+    speeds = (
+        [300000, 576000, 768000, 1017600, 1248000, 1324800, 1497600, 1612800, 1708800, 1804800],
+        [300000, 652800, 806400, 979200, 1094400, 1209600, 1324800, 1555200,
+         1708800, 1843200, 1939200, 2169600, 2208000],
+    )
+    freq = soc + 'cpufreq@18323000'
+    enabled(freq)
+    equal(freq, 'reg', [0, 0x18323000, 0, 0x1400, 0, 0x18325800, 0, 0x1400])
+    clock = get(freq, 'phandle')[0]
+    l3 = '/cpus/cpu@0/l2-cache/l3-cache'
+    equal(l3, 'cache-level', [3])
+    equal(l3, 'cache-unified', [])
+    groups = (range(6), range(6, 8))
+    require(len([c for c in children('/cpus') if c.startswith('cpu@')]) == 8, 'CPU count')
+    for index, group in enumerate(groups):
+        table = f'/opp-table-cpu{group.start}'
+        equal(table, 'opp-shared', [])
+        require(len(children(table)) == len(speeds[index]), 'unexpected CPU OPP count')
+        for rate in speeds[index]:
+            node = table + '/opp-' + str(rate * 1000)
+            enabled(node)
+            equal(node, 'opp-hz', [0, rate * 1000])
+            peak = get(node, 'opp-peak-kBps')
+            require(len(peak) == 2 and all(peak), 'missing DDR or L3 vote')
+        for cpu in group:
+            path = f'/cpus/cpu@{cpu << 8:x}'
+            enabled(path)
+            equal(path, 'reg', [0, cpu << 8])
+            equal(path, 'enable-method', 'psci')
+            equal(path, 'clocks', [clock, index])
+            equal(path, 'qcom,freq-domain', [clock, index])
+            equal(path, '#cooling-cells', [2])
+            linked(path, 'operating-points-v2', table)
+            l2 = path + '/l2-cache'
+            linked(path, 'next-level-cache', l2)
+            equal(l2, 'cache-level', [2])
+            equal(l2, 'cache-unified', [])
+            linked(l2, 'next-level-cache', l3)
+    print('PASS eight PSCI affinities, cache hierarchy and 23 ROW operating points')
+
+
+def thermals(soc):
+    # On each performance core there are two distinct sensing locations.
+    names = (
+        ('aoss0', 'cpu0', 'cpu1', 'cpu2', 'cpu3', 'cpu4', 'cpu5', 'cpuss0',
+         'cpuss1', 'cpu6', 'cpu7', 'cpu8', 'cpu9', 'gpuss0', 'gpuss1'),
+        ('aoss1', 'cwlan', 'audio', 'ddr', 'q6-hvx', 'camera', 'mdm-core',
+         'mdm-dsp', 'npu', 'video'),
+    )
+    for bank, zones in enumerate(names):
+        addr = 0xc263000 + 0x2000 * bank
+        tsens = soc + f'thermal-sensor@{addr:x}'
+        enabled(tsens)
+        equal(tsens, 'reg', [0, addr, 0, 0x1ff, 0, 0xc222000 + bank * 0x1000, 0, 0x1ff])
+        equal(tsens, 'interrupts', [0, 506 + bank, 4, 0, 508 + bank, 4])
+        equal(tsens, '#qcom,sensors', [len(zones)])
+        for channel, name in enumerate(zones):
+            zone = '/thermal-zones/' + name + '-thermal'
+            enabled(zone)
+            equal(zone, 'thermal-sensors', get(tsens, 'phandle') + [channel])
+            trips = zone + '/trips'
+            crit = [trips + '/' + n for n in children(trips)
+                    if get(trips + '/' + n, 'type', 's') == 'critical']
+            require(len(crit) == 1, 'missing critical trip for ' + name)
+            equal(crit[0], 'temperature', [110000])
+            if not name.startswith('cpu') or name.startswith('cpuss'):
+                continue
+            cluster = range(6) if channel <= 6 else range(6, 8)
+            limits = []
+            for core in cluster:
+                limits += get(f'/cpus/cpu@{core << 8:x}', 'phandle') + [0xffffffff] * 2
+            equal(zone, 'polling-delay-passive', [250])
+            for index, temp in enumerate((90000, 95000)):
+                trip = trips + '/trip-point' + str(index)
+                cooling = zone + '/cooling-maps/map' + str(index)
+                equal(trip, 'type', 'passive')
+                equal(trip, 'temperature', [temp])
+                equal(trip, 'hysteresis', [2000])
+                linked(cooling, 'trip', trip)
+                equal(cooling, 'cooling-device', limits)
+    for pmic, sid, limit in [('pm6150', 0, 115000), ('pm6150l', 4, 125000)]:
+        zone = '/thermal-zones/' + pmic + '-thermal'
+        alarm = soc + f'spmi@c440000/pmic@{sid}/temp-alarm@2400'
+        enabled(alarm)
+        linked(zone, 'thermal-sensors', alarm)
+        trips = zone + '/trips/'
+        values = [get(trips + n, 'temperature') for n in children(trips)
+                  if get(trips + n, 'type', 's') == 'critical']
+        require(values == [[limit]], 'unexpected PMIC alarm trip on ' + pmic)
+    print('PASS 25 TSENS channels, 20 CPU cooling maps and both PMIC alarms')
+
+
 def board():
     equal('/', 'compatible', 'lenovo,tb-j706f qcom,sm7150')
     equal('/', 'qcom,msm-id', [366, 0])
     equal('/', 'qcom,board-id', [34, 0])
-    require(len([c for c in children('/cpus') if c.startswith('cpu@')]) == 8, 'CPU count')
     memory()
     soc = '/soc@0/'
+    cpus(soc)
+    thermals(soc)
     fuel_gauge(soc)
     tlmm = get(soc + 'pinctrl@3500000', 'phandle')[0]
     rpmh = soc + 'rsc@18200000/regulators-'
