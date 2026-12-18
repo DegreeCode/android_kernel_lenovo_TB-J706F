@@ -299,6 +299,11 @@ static int mem_dump_probe(struct platform_device *pdev)
 			continue;
 		}
 
+		/* Avoid pinning 32 MiB for the optional RPMh crash dump. */
+		if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) &&
+		    id == MSM_DUMP_DATA_RPMH)
+			continue;
+
 		dump_vaddr = (void *) dma_alloc_coherent(&pdev->dev, size,
 						&dump_addr, GFP_KERNEL);
 
@@ -338,6 +343,10 @@ static int mem_dump_probe(struct platform_device *pdev)
 			i++;
 		}
 	}
+	/* A skipped entry would otherwise appear as CPU context (ID 0). */
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED))
+		vaddr_tbl.num_node = i;
+
 	return 0;
 }
 

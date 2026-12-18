@@ -33,6 +33,7 @@
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
+#include <linux/crypto.h>
 
 #include "zram_drv.h"
 
@@ -41,7 +42,15 @@ static DEFINE_IDR(zram_index_idr);
 static DEFINE_MUTEX(zram_index_mutex);
 
 static int zram_major;
-static const char *default_compressor = "lzo";
+
+static const char *zram_default_compressor(void)
+{
+	/* Use only a registered built-in backend for the boot swap device. */
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) &&
+	    IS_BUILTIN(CONFIG_CRYPTO_LZ4) && crypto_has_comp("lz4", 0, 0))
+		return "lz4";
+	return "lzo";
+}
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
@@ -2073,10 +2082,10 @@ static int zram_add(void)
 
 	zram->disk->queue->backing_dev_info->capabilities |=
 			(BDI_CAP_STABLE_WRITES | BDI_CAP_SYNCHRONOUS_IO);
+	strlcpy(zram->compressor, zram_default_compressor(),
+		sizeof(zram->compressor));
 	disk_to_dev(zram->disk)->groups = zram_disk_attr_groups;
 	add_disk(zram->disk);
-
-	strlcpy(zram->compressor, default_compressor, sizeof(zram->compressor));
 
 	zram_debugfs_register(zram);
 	pr_info("Added device: %s\n", zram->disk->disk_name);

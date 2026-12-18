@@ -1012,6 +1012,12 @@ void __init swap_setup(void)
 {
 	unsigned long megs = totalram_pages >> (20 - PAGE_SHIFT);
 
+	/* ZRAM can service a single page without seek latency. */
+	if (IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) && IS_BUILTIN(CONFIG_ZRAM)) {
+		page_cluster = 0;
+		return;
+	}
+
 	/* Use a smaller cluster for small-memory machines */
 	if (megs < 16)
 		page_cluster = 2;
