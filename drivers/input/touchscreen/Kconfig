@@ -398,6 +398,15 @@ config TOUCHSCREEN_GOODIX
 	  To compile this driver as a module, choose M here: the
 	  module will be called goodix.
 
+config TOUCHSCREEN_GOODIX_GT7386
+	tristate "Goodix GT7386 I2C touchscreen and stylus"
+	depends on I2C && GPIOLIB
+	select REGMAP_I2C
+	help
+	  Say Y to enable the GT7386 controller found in the Lenovo
+	  Tab P11 Pro (TB-J706F). Requires working resident firmware.
+	  If built as a module, the module is called goodix_gt7386.
+
 config TOUCHSCREEN_GOODIX_BERLIN_CORE
 	tristate
 
