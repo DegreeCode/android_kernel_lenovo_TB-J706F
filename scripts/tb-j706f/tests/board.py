@@ -293,6 +293,32 @@ def graphics(soc):
     print('PASS five Adreno speed bins, GPU and GMU stream IDs, ZAP and PAS bindings')
 
 
+def input_power(soc):
+    pmic = soc + 'spmi@c440000/pmic@0/'
+    aux = soc + 'spmi@c440000/pmic@4/'
+    usb = pmic + 'usb-input@1300'
+    enabled(usb)
+    equal(usb, 'compatible', 'qcom,pm6150-usbin')
+    equal(usb, 'reg', [0x1300, 0x1100])
+    equal(usb, 'reg-names', 'usbin dcdc')
+    equal(usb, 'interrupts', [0, 0x13, 4, 3, 0, 0x13, 6, 1, 0, 0x13, 7, 1])
+    equal(usb, 'interrupt-names', 'plugin source-change icl-change')
+    equal(pmic + 'typec@1500', 'status', 'disabled')
+    equal(pmic + 'usb-vbus-regulator@1100', 'status', 'disabled')
+    adc, adc_l = pmic + 'adc@3100', aux + 'adc@3100'
+    a, b = get(adc, 'phandle')[0], get(adc_l, 'phandle')[0]
+    equal('/iio-hwmon', 'io-channels', [a, 9, b, 0x4d, b, 0x0e])
+    equal(aux + 'temp-alarm@2400', 'io-channels', [b, 6])
+    equal(adc + '/channel@9', 'label', 'chg_temp')
+    for number, label in [(0x4d, 'conn_therm'), (0xe, 'smb_therm')]:
+        path = adc_l + f'/channel@{number:x}'
+        equal(path, 'reg', [number])
+        equal(path, 'label', label)
+        equal(path, 'qcom,hw-settle-time', [200])
+    equal(adc_l + '/channel@4d', 'qcom,ratiometric', [])
+    print('PASS PM6150 USB input status, inactive VBUS source and board temperature channels')
+
+
 def board():
     equal('/', 'compatible', 'lenovo,tb-j706f qcom,sm7150')
     equal('/', 'qcom,msm-id', [366, 0])
@@ -301,6 +327,7 @@ def board():
     soc = '/soc@0/'
     cpus(soc)
     thermals(soc)
+    input_power(soc)
     graphics(soc)
     geni_dma(soc)
     fuel_gauge(soc)

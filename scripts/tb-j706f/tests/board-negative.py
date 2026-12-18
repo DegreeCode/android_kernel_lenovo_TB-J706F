@@ -14,7 +14,13 @@ SOC = '/soc@0/'
 ZONE = '/thermal-zones/'
 GAUGE = SOC + 'geniqup@ac0000/i2c@a8c000'
 CPU = '/cpus/cpu@700'
+PMIC = SOC + 'spmi@c440000/pmic@'
 CASES = [
+    ('input_power', PMIC + '0/usb-input@1300', 'reg', [0x1100, 0x1300]),
+    ('input_power', PMIC + '0/typec@1500', 'status', 'okay'),
+    ('input_power', PMIC + '0/usb-vbus-regulator@1100', 'status', 'okay'),
+    ('input_power', PMIC + '4/adc@3100/channel@4d', 'qcom,hw-settle-time', [700]),
+    ('input_power', '/iio-hwmon', 'io-channels', [1, 9]),
     ('graphics', SOC + 'gpu@5000000', 'iommus', [1, 0, 0]),
     ('graphics', SOC + 'gpu@5000000', 'status', 'okay'),
     ('graphics', SOC + 'gpu@5000000/opp-table/opp-825000000', 'opp-supported-hw', [31]),

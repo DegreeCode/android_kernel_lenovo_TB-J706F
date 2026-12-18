@@ -27,6 +27,8 @@ if [[ "$mode" == verify || "$mode" == vm ]]; then
         board="$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb"
         python3 -B "$here/tests/board-negative.py" "$board" "$out/tests"
         python3 -B "$here/tests/qusb2.py" "$board" "$out/tests"
+        python3 -B "$here/tests/pm6150.py" "$out/tests" \
+            --object "$out/drivers/power/supply/qcom_pm6150_usbin.o"
         python3 -B "$here/tests/qmp-combo.py" \
             --object "$out/drivers/phy/qualcomm/phy-qcom-qmp-combo.o"
     fi

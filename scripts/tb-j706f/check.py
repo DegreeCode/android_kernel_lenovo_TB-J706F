@@ -50,6 +50,7 @@ def configuration(data):
         QCOM_SPMI_TEMP_ALARM QCOM_SPMI_ADC5 POWER_RESET_QCOM_PON
         QCOM_GENI_SE QCOM_GPI_DMA ARM_SMMU ARM_SMMU_QCOM
         ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT IOMMU_DEFAULT_DMA_STRICT
+        SPMI_MSM_PMIC_ARB MFD_SPMI_PMIC QCOM_PM6150_USBIN SENSORS_IIO_HWMON
         POWER_SUPPLY I2C_QCOM_GENI BATTERY_BQ27XXX BATTERY_BQ27XXX_I2C
         PHY_QCOM_QUSB2 PHY_QCOM_QMP_COMBO USB_DWC3_QCOM USB_CONFIGFS_F_FS USB_CONFIGFS_RNDIS
         USB_CONFIGFS_NCM USB_CONFIGFS_F_HID USB_CONFIGFS_MASS_STORAGE DRM_MSM_DPU DRM_MSM_DSI_10NM_PHY
@@ -116,7 +117,7 @@ def image(out, config):
             'Embedded config mismatch')
     for token in (b'lenovo,j706f-edo-rm69380', b'goodix,gt7386', b'qcom,sm7150-tlmm',
                   b'qcom,sm7150-gcc', b'qcom,sm7150-qmp-ufs-phy', b'ti,bq27541',
-                  b'qcom,sm7150-qmp-usb3-dp-phy'):
+                  b'qcom,sm7150-qmp-usb3-dp-phy', b'qcom,pm6150-usbin'):
         require(token in raw, f'Missing driver: {token!r}')
     print(f'PASS {release} Image {len(raw)} bytes, gzip {len(payload)} bytes')
     certificates(out, raw)

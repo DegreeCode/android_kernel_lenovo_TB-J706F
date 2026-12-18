@@ -16,6 +16,13 @@
 	qcom,msm-id = <366 0>;
 	qcom,board-id = <34 0>;
 
+	iio-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pm6150_adc ADC5_CHG_TEMP>,
+			      <&pm6150l_adc ADC5_AMUX_THM1_100K_PU>,
+			      <&pm6150l_adc ADC5_AMUX_THM2>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -264,6 +271,45 @@
 &mdss_dsi1_phy {
 	vdds-supply = <&vreg_l4a>;
 	status = "okay";
+};
+
+&pm6150_adc {
+	channel@9 {
+		reg = <ADC5_CHG_TEMP>;
+		label = "chg_temp";
+	};
+};
+
+&pm6150_lsid0 {
+	usb-input@1300 {
+		compatible = "qcom,pm6150-usbin";
+		reg = <0x1300>, <0x1100>;
+		reg-names = "usbin", "dcdc";
+		interrupts = <0 0x13 4 IRQ_TYPE_EDGE_BOTH>,
+			     <0 0x13 6 IRQ_TYPE_EDGE_RISING>,
+			     <0 0x13 7 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "plugin", "source-change", "icl-change";
+	};
+};
+
+&pm6150l_adc {
+	channel@4d {
+		reg = <ADC5_AMUX_THM1_100K_PU>;
+		label = "conn_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+
+	channel@e {
+		reg = <ADC5_AMUX_THM2>;
+		label = "smb_therm";
+		qcom,hw-settle-time = <200>;
+	};
+};
+
+&pm6150l_temp {
+	io-channels = <&pm6150l_adc ADC5_DIE_TEMP>;
+	io-channel-names = "thermal";
 };
 
 &pm6150_resin {
