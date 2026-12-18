@@ -29,6 +29,19 @@ ZUI_LOCAL_VALUES = (
     (ZUI_SELECTOR, None),
     (b"CONFIG_SECURITY_DMESG_RESTRICT=y", None),
     (b"CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x0", b"CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x1"),
+    (b"CONFIG_UNMAP_KERNEL_AT_EL0=y", None),
+    (b"CONFIG_ARM64_SSBD=y", None),
+    (b"CONFIG_INIT_STACK_ALL=y", None),
+    (b"CONFIG_REFCOUNT_FULL=y", None),
+    (b"CONFIG_SCHED_STACK_END_CHECK=y", None),
+    (b"CONFIG_BUG_ON_DATA_CORRUPTION=y", None),
+)
+ZUI_DISABLED = (
+    b"CONFIG_SLAB_MERGE_DEFAULT",
+    b"CONFIG_BT_HS",
+    b"CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS",
+    b"CONFIG_SECURITY_SMACK",
+    b"CONFIG_INIT_STACK_NONE",
 )
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
 
@@ -86,18 +99,25 @@ def check_config(data, zui12=False, built=False):
     values = config_values(data)
     if zui12 and built:
         # Require each deliberate change before comparing the stock digest.
+        lines = data.splitlines()
         for local, stock in ZUI_LOCAL_VALUES:
             key = local.split(b"=", 1)[0] + b"="
-            if [v for v in values if v.startswith(key)] != [local]:
+            if ([v for v in values if v.startswith(key)] != [local]
+                    or b"# " + key[:-1] + b" is not set" in lines):
                 raise ValueError(f"Expected exactly one {local.decode()}")
             values.remove(local)
             if stock is not None:
                 values.append(stock)
+        for key in ZUI_DISABLED:
+            if (lines.count(b"# " + key + b" is not set") != 1
+                    or any(v.startswith(key + b"=") for v in values)):
+                raise ValueError(f"Expected disabled {key.decode()}")
+            values.append(key + b"=y")
         values.sort()
     expect(b"\n".join(values), ZUI_CONFIG_HASH if zui12 else CONFIG_HASH,
            "kernel configuration")
     if zui12 and built:
-        print("Verified ZUI selector, restricted dmesg and disabled SysRq mask")
+        print(f"Verified {len(ZUI_LOCAL_VALUES)} ZUI settings and {len(ZUI_DISABLED)} disabled options")
         print(f"Verified {len(values)} stock values after accounting for local changes")
     else:
         print(f"Matched {len(values)} assigned Kconfig values")

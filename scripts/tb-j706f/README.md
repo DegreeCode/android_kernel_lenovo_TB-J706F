@@ -70,12 +70,24 @@ python3 scripts/tb-j706f/row.py extract "$build/reference" --zui12 --stock "$sto
 scripts/tb-j706f/build.sh --zui12 "$build" verify "$stock"
 ```
 
-The PRC profile selects vendor/pearl_prc_wifi-perf_defconfig. It verifies
-three local settings and compares the remaining configuration against the
-1,804 assigned values from IKCONFIG. CONFIG_TB_J706F_ZUI12 selects the PRC
-input interfaces. CONFIG_SECURITY_DMESG_RESTRICT starts enabled.
-CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE starts at 0x0 instead of the stock 0x1.
-Android userspace can change the two runtime settings.
+The PRC profile selects vendor/pearl_prc_wifi-perf_defconfig. It checks
+the explicit settings in ZUI_LOCAL_VALUES and ZUI_DISABLED before comparing
+the normalized configuration against all 1,804 assigned IKCONFIG values.
+The unmodified input firmware is always checked with the original hash.
+
+* CONFIG_TB_J706F_ZUI12 selects the PRC input interfaces. The factory
+  touchscreen tool is disabled. Automatic firmware loading remains enabled.
+* CONFIG_SECURITY_DMESG_RESTRICT starts enabled and the default SysRq
+  keyboard mask is zero. Android can change both at runtime.
+* The profile enables EL0 kernel isolation, SSBD support, Clang stack
+  initialization, full reference count validation, stack-end checks and
+  corruption checks. Hardware-specific mitigations depend on CPU support.
+* Slab merging, Bluetooth High Speed (AMP) and Smack are disabled.
+  SECURITY_NETWORK and NETLABEL are explicit to retain the stock SELinux
+  and network settings. SCTP remains enabled for the vendor network ABI.
+* Full reference counting adds seven refcount exports. Validate the stock
+  module imports and the nonzero stock symbol versions independently.
+
 The PRC tables use DTB/DTBO indices 11/19 and 12/13
 (zero-based) for the two Wi-Fi boards. Do not mix the two profiles.
 Outputs go to out-zui12/arch/arm64/boot and out-zui12/zui12-trees.
