@@ -33,6 +33,8 @@ properties:
     description: Active-low controller reset.
     maxItems: 1
 
+  panel: true
+  wakeup-source: true
   touchscreen-size-x: true
   touchscreen-size-y: true
   touchscreen-inverted-x: true
