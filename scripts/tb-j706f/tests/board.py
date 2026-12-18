@@ -116,7 +116,18 @@ def usb_device(soc):
                         ('charge-ctrl-value', 3), ('hstx-trim-value', 7),
                         ('preemphasis-level', 3), ('preemphasis-width', 1)]:
         equal(phy, 'qcom,' + name, [value])
-    print('PASS peripheral USB, UTMI clock, QUSB2 v2 supplies and six tuning fields')
+    combo = soc + 'phy@88e8000'
+    equal(combo, 'status', 'disabled')
+    equal(combo, 'compatible', 'qcom,sm7150-qmp-usb3-dp-phy')
+    equal(combo, 'reg', [0, 0x088e8000, 0, 0x3000])
+    equal(combo, 'clock-names', 'aux ref com_aux usb3_pipe cfg_ahb')
+    gcc = get(soc + 'clock-controller@100000', 'phandle')[0]
+    equal(combo, 'clocks', [gcc, 135, gcc, 134, gcc, 137, gcc, 138, gcc, 139])
+    equal(combo, 'resets', [gcc, 7, gcc, 5])
+    equal(combo, 'reset-names', 'phy common')
+    linked(combo, 'vdda-phy-supply', soc + 'rsc@18200000/regulators-1/ldo3')
+    linked(combo, 'vdda-pll-supply', supplies + '4')
+    print('PASS peripheral USB, QUSB2 v2 tuning and inactive USB3 PHY resources')
 
 
 def geni_dma(soc):

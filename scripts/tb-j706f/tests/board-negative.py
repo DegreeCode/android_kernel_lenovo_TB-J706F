@@ -27,6 +27,8 @@ CASES = [
     ('usb_device', SOC + 'usb@a6f8800/usb@a600000', 'maximum-speed', 'super-speed'),
     ('usb_device', SOC + 'phy@88e2000', 'qcom,hstx-trim-value', [3]),
     ('usb_device', SOC + 'phy@88e2000', 'vdd-supply', [0]),
+    ('usb_device', SOC + 'phy@88e8000', 'status', 'okay'),
+    ('usb_device', SOC + 'phy@88e8000', 'vdda-phy-supply', [0]),
     ('geni_dma', SOC + 'dma-controller@a00000', 'status', 'disabled'),
     ('geni_dma', SOC + 'dma-controller@800000', 'dma-channel-mask', [0xff]),
     ('geni_dma', SOC + 'geniqup@ac0000', 'iommus', [0, 0x4c3, 0]),
