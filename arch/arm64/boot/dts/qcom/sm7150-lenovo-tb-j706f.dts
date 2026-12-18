@@ -308,7 +308,7 @@
 &qup_i2c9_default {
 	drive-strength = <2>;
 	bias-disable;
-	input-enable;
+	output-disable;
 };
 
 &sdhc_2 {
@@ -332,7 +332,7 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
-		input-enable;
+		output-disable;
 	};
 
 	panel_te: panel-te-state {
@@ -340,7 +340,7 @@
 		function = "mdp_vsync";
 		bias-pull-down;
 		drive-strength = <2>;
-		input-enable;
+		output-disable;
 	};
 
 	sd_active: sd-active-state {

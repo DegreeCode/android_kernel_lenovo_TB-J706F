@@ -88,7 +88,7 @@ def fuel_gauge(soc):
         equal(state, 'function', func)
         equal(state, 'pins', 'gpio46 gpio47')
         equal(state, 'drive-strength', [2])
-        equal(state, 'input-enable', [])
+        equal(state, 'output-disable', [])
         equal(state, bias, [])
     print('PASS BQ27541 on SE9 with both pin states and no pack overrides')
 
@@ -131,6 +131,11 @@ def board():
     linked(touch, 'avdd-supply', rpmh + '1/ldo7')
     equal(touch, 'touchscreen-size-x', [2561])
     equal(touch, 'touchscreen-size-y', [1601])
+    te = soc + 'pinctrl@3500000/panel-te-state'
+    linked(display + 'dsi@ae94000', 'pinctrl-0', te)
+    equal(te, 'pins', 'gpio10')
+    equal(te, 'function', 'mdp_vsync')
+    equal(te, 'output-disable', [])
     linked(panel, 'vddio-supply', rpmh + '0/ldo13')
     linked(panel, 'avdd-supply', rpmh + '0/ldo18')
     equal(panel, 'compatible', 'lenovo,j706f-edo-rm69380 raydium,rm69380')
