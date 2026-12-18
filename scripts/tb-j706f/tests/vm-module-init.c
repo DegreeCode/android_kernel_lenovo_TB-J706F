@@ -13,9 +13,9 @@ void _start(void)
 	check("reject unsigned module", rc == -EKEYREJECTED ? 0 : -EINVAL);
 	call(close, fd, 0, 0, 0, 0);
 	fd = open_file("/signed.ko", O_RDONLY);
-	check("signed gauge module", call(finit_module, fd, "", 0, 0, 0));
+	check("signed test module", call(finit_module, fd, "", 0, 0, 0));
 	call(close, fd, 0, 0, 0, 0);
-	check("unload test module", call(delete_module, "vm_bq27541", O_NONBLOCK, 0, 0, 0));
+	check("unload test module", call(delete_module, VM_MODULE, O_NONBLOCK, 0, 0, 0));
 	write_str("J706F MODULE PASS\n");
 	finish();
 }
