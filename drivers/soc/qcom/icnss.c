@@ -257,33 +257,45 @@ err_unmap:
 	return ret;
 }
 
+/* Serialize the first and last references with the wakeup source itself. */
 static void icnss_pm_stay_awake(struct icnss_priv *priv)
 {
-	if (atomic_inc_return(&priv->pm_count) != 1)
-		return;
+	unsigned long flags;
 
-	icnss_pr_vdbg("PM stay awake, state: 0x%lx, count: %d\n", priv->state,
-		     atomic_read(&priv->pm_count));
-
-	pm_stay_awake(&priv->pdev->dev);
-
-	priv->stats.pm_stay_awake++;
+	spin_lock_irqsave(&priv->pm_lock, flags);
+	if (!priv->pm_count++) {
+		pm_stay_awake(&priv->pdev->dev);
+		priv->stats.pm_stay_awake++;
+	}
+	spin_unlock_irqrestore(&priv->pm_lock, flags);
 }
 
 static void icnss_pm_relax(struct icnss_priv *priv)
 {
-	int r = atomic_dec_return(&priv->pm_count);
+	unsigned long flags;
 
-	WARN_ON(r < 0);
+	spin_lock_irqsave(&priv->pm_lock, flags);
+	if (WARN_ON_ONCE(!priv->pm_count))
+		goto out;
 
-	if (r != 0)
-		return;
+	if (!--priv->pm_count) {
+		pm_relax(&priv->pdev->dev);
+		priv->stats.pm_relax++;
+	}
+out:
+	spin_unlock_irqrestore(&priv->pm_lock, flags);
+}
 
-	icnss_pr_vdbg("PM relax, state: 0x%lx, count: %d\n", priv->state,
-		     atomic_read(&priv->pm_count));
-
-	pm_relax(&priv->pdev->dev);
-	priv->stats.pm_relax++;
+static void icnss_queue_event_work(struct icnss_priv *priv)
+{
+	/*
+	 * An async poster can return before the worker starts. Take the
+	 * worker's reference before queueing and drop it at the end of the
+	 * work function. A coalesced event already has a pending worker.
+	 */
+	icnss_pm_stay_awake(priv);
+	if (!queue_work(priv->event_wq, &priv->event_work))
+		icnss_pm_relax(priv);
 }
 
 static char *icnss_driver_event_to_str(enum icnss_driver_event_type type)
@@ -354,7 +366,7 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 	spin_unlock_irqrestore(&penv->event_lock, irq_flags);
 
 	penv->stats.events[type].posted++;
-	queue_work(penv->event_wq, &penv->event_work);
+	icnss_queue_event_work(penv);
 
 	if (!(flags & ICNSS_EVENT_SYNC))
 		goto out;
@@ -1480,8 +1492,6 @@ static void icnss_driver_event_work(struct work_struct *work)
 	struct icnss_driver_event *event;
 	unsigned long flags;
 	int ret;
-
-	icnss_pm_stay_awake(penv);
 
 	spin_lock_irqsave(&penv->event_lock, flags);
 
@@ -3859,6 +3869,7 @@ static int icnss_probe(struct platform_device *pdev)
 			goto out_unregister_ext_modem;
 	}
 
+	spin_lock_init(&priv->pm_lock);
 	spin_lock_init(&priv->event_lock);
 	spin_lock_init(&priv->on_off_lock);
 	mutex_init(&priv->dev_lock);

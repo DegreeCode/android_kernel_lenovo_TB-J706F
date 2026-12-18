@@ -357,7 +357,8 @@ struct icnss_priv {
 	uint32_t diag_reg_read_mem_type;
 	uint32_t diag_reg_read_len;
 	uint8_t *diag_reg_read_buf;
-	atomic_t pm_count;
+	spinlock_t pm_lock;
+	unsigned int pm_count;
 	struct ramdump_device *msa0_dump_dev;
 	bool bypass_s1_smmu;
 	bool force_err_fatal;
