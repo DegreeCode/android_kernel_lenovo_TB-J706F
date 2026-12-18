@@ -55,10 +55,10 @@ static void irqtime_account_delta(struct irqtime *irqtime, u64 delta,
 void irqtime_account_irq(struct task_struct *curr)
 {
 	struct irqtime *irqtime = this_cpu_ptr(&cpu_irqtime);
+	u64 wallclock;
 	s64 delta;
 	int cpu;
 #ifdef CONFIG_SCHED_WALT
-	u64 wallclock;
 	bool account = true;
 #endif
 
@@ -66,11 +66,9 @@ void irqtime_account_irq(struct task_struct *curr)
 		return;
 
 	cpu = smp_processor_id();
-#ifdef CONFIG_SCHED_WALT
 	wallclock = sched_clock_cpu(cpu);
-#endif
-	delta = sched_clock_cpu(cpu) - irqtime->irq_start_time;
-	irqtime->irq_start_time += delta;
+	delta = wallclock - irqtime->irq_start_time;
+	irqtime->irq_start_time = wallclock;
 
 	/*
 	 * We do not account for softirq time from ksoftirqd here.

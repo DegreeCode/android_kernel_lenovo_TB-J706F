@@ -165,7 +165,7 @@ static inline u64 sched_irqload(int cpu)
 	struct rq *rq = cpu_rq(cpu);
 	s64 delta;
 
-	delta = get_jiffies_64() - rq->irqload_ts;
+	delta = get_jiffies_64() - READ_ONCE(rq->irqload_ts);
 	/*
 	 * Current context can be preempted by irq and rq->irqload_ts can be
 	 * updated by irq context so that delta can be negative.
@@ -173,10 +173,12 @@ static inline u64 sched_irqload(int cpu)
 	 * was recent irq occurrence.
 	 */
 
-	if (delta < SCHED_HIGH_IRQ_TIMEOUT)
-		return rq->avg_irqload;
-	else
+	if (delta >= SCHED_HIGH_IRQ_TIMEOUT)
 		return 0;
+
+	/* Pair with sched_account_irqtime() before sampling this window. */
+	smp_rmb();
+	return READ_ONCE(rq->avg_irqload);
 }
 
 static inline int sched_cpu_high_irqload(int cpu)

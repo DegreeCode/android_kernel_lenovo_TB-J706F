@@ -448,40 +448,47 @@ void sched_account_irqtime(int cpu, struct task_struct *curr,
 				 u64 delta, u64 wallclock)
 {
 	struct rq *rq = cpu_rq(cpu);
-	unsigned long flags, nr_windows;
-	u64 cur_jiffies_ts;
-
-	raw_spin_lock_irqsave(&rq->lock, flags);
+	bool idle = is_idle_task(curr);
+	bool lock_rq = !IS_ENABLED(CONFIG_TB_J706F_OPTIMIZED) || idle;
+	u64 cur_jiffies_ts, nr_windows;
 
 	/*
-	 * cputime (wallclock) uses sched_clock so use the same here for
-	 * consistency.
+	 * irqtime_account_irq() is the sole writer of the local IRQ load,
+	 * with IRQs disabled. sched_irqload() already samples it locklessly.
+	 * Only idle accounting updates the task and runqueue together.
 	 */
-	delta += sched_clock() - wallclock;
+	if (lock_rq) {
+		raw_spin_lock(&rq->lock);
+		/* Include the lock wait in the same clock as irq_start_time. */
+		delta += sched_clock_cpu(cpu) - wallclock;
+	}
 	cur_jiffies_ts = get_jiffies_64();
 
-	if (is_idle_task(curr))
+	if (idle)
 		update_task_ravg(curr, rq, IRQ_UPDATE, sched_ktime_clock(),
 				 delta);
 
 	nr_windows = cur_jiffies_ts - rq->irqload_ts;
 
 	if (nr_windows) {
+		u64 avg = 0;
+
 		if (nr_windows < 10) {
-			/* Decay CPU's irqload by 3/4 for each window. */
-			rq->avg_irqload *= (3 * nr_windows);
-			rq->avg_irqload = div64_u64(rq->avg_irqload,
-						    4 * nr_windows);
-		} else {
-			rq->avg_irqload = 0;
+			/* Only the first window contains pending IRQs. */
+			avg = ((rq->avg_irqload * 3) >> 2) + rq->cur_irqload;
+			while (--nr_windows)
+				avg = (avg * 3) >> 2;
 		}
-		rq->avg_irqload += rq->cur_irqload;
 		rq->cur_irqload = 0;
+		WRITE_ONCE(rq->avg_irqload, avg);
+		/* Publish the load before its timestamp for sched_irqload(). */
+		smp_wmb();
+		WRITE_ONCE(rq->irqload_ts, cur_jiffies_ts);
 	}
 
 	rq->cur_irqload += delta;
-	rq->irqload_ts = cur_jiffies_ts;
-	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	if (lock_rq)
+		raw_spin_unlock(&rq->lock);
 }
 
 /*
@@ -2031,10 +2038,10 @@ void init_new_task_load(struct task_struct *p)
 	memset(&p->ravg, 0, sizeof(struct ravg));
 	p->cpu_cycles = 0;
 
-	p->ravg.curr_window_cpu = kcalloc(nr_cpu_ids, sizeof(u32),
+	/* Rollover copies the window contents and never swaps the pointers. */
+	p->ravg.curr_window_cpu = kcalloc(nr_cpu_ids, 2 * sizeof(u32),
 					  GFP_KERNEL | __GFP_NOFAIL);
-	p->ravg.prev_window_cpu = kcalloc(nr_cpu_ids, sizeof(u32),
-					  GFP_KERNEL | __GFP_NOFAIL);
+	p->ravg.prev_window_cpu = p->ravg.curr_window_cpu + nr_cpu_ids;
 
 	if (init_load_pct) {
 		init_load_windows = div64_u64((u64)init_load_pct *
@@ -2059,7 +2066,6 @@ void init_new_task_load(struct task_struct *p)
 void free_task_load_ptrs(struct task_struct *p)
 {
 	kfree(p->ravg.curr_window_cpu);
-	kfree(p->ravg.prev_window_cpu);
 
 	/*
 	 * update_task_ravg() can be called for exiting tasks. While the
