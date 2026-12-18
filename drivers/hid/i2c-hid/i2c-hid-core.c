@@ -56,6 +56,7 @@ extern void report_powerkey(void);
 //extern void report_mousekey(char lr );
 /* quirks to control the device */
 #define I2C_HID_QUIRK_SET_PWR_WAKEUP_DEV	BIT(0)
+#define I2C_HID_QUIRK_ELAN_RESUME		BIT(1)
 
 /* flags */
 #define I2C_HID_STARTED		0
@@ -193,6 +194,7 @@ static const struct i2c_hid_quirks {
 	__u16 idProduct;
 	__u32 quirks;
 } i2c_hid_quirks[] = {
+	{ USB_VENDOR_ID_ELAN, 0x3164, I2C_HID_QUIRK_ELAN_RESUME },
 	{ USB_VENDOR_ID_WEIDA, USB_DEVICE_ID_WEIDA_8752,
 		I2C_HID_QUIRK_SET_PWR_WAKEUP_DEV },
 	{ USB_VENDOR_ID_WEIDA, USB_DEVICE_ID_WEIDA_8755,
@@ -1387,6 +1389,55 @@ dbg_hid("i2c_hid disable irq .\n");
 	return 0;
 }
 
+/*
+ * The Pearl touchpad controller can NACK its first transfer after sleep.
+ * GENI reports a NACK as -ENOTCONN. Retry only the command that was not
+ * acknowledged and never reset a controller that failed to power up.
+ */
+static int i2c_hid_elan_wake_cmd(struct i2c_client *client,
+				 const struct i2c_hid_cmd *cmd)
+{
+	int ret, attempt;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			usleep_range(10000, 12000);
+
+		/* SET_POWER(ON) and RESET both have a zero report ID. */
+		ret = i2c_hid_command(client, cmd, NULL, 0);
+		if (ret != -ENOTCONN)
+			break;
+	}
+
+	if (ret)
+		dev_err(&client->dev, "resume command %#x failed: %d\n",
+			cmd->opcode, ret);
+	else if (attempt)
+		dev_info_ratelimited(&client->dev,
+			"resume command %#x recovered after %d retries\n",
+			cmd->opcode, attempt);
+
+	return ret;
+}
+
+static int i2c_hid_elan_resume(struct i2c_hid *ihid)
+{
+	int ret;
+
+	mutex_lock(&ihid->reset_lock);
+	usleep_range(4000, 5000);
+	ret = i2c_hid_elan_wake_cmd(ihid->client, &hid_set_power_cmd);
+	if (!ret) {
+		/* Match the power-on settling time used by i2c_hid_hwreset. */
+		usleep_range(1000, 5000);
+		ret = i2c_hid_elan_wake_cmd(ihid->client,
+					     &hid_reset_nowait_cmd);
+	}
+	mutex_unlock(&ihid->reset_lock);
+
+	return ret;
+}
+
 static int i2c_hid_resume(struct device *dev)
 {
 	int ret;
@@ -1417,16 +1468,15 @@ dbg_hid("i2c_hid_resume .\n");
 	pm_runtime_enable(dev);
 
 	enable_irq(client->irq);
-//	ret = i2c_hid_hwreset(client);
-	mdelay(4);
-	ret = i2c_hid_set_power(client, I2C_HID_PWR_ON);
-	ret = i2c_hid_command(client, &hid_reset_nowait_cmd, NULL, 0);
-	if (ret) {
-		dev_err(&client->dev, "failed to reset device.\n");
+	if (ihid->quirks & I2C_HID_QUIRK_ELAN_RESUME) {
+		ret = i2c_hid_elan_resume(ihid);
+	} else {
+		mdelay(4);
+		i2c_hid_set_power(client, I2C_HID_PWR_ON);
+		ret = i2c_hid_command(client, &hid_reset_nowait_cmd, NULL, 0);
+		if (ret)
+			dev_err(&client->dev, "failed to reset device.\n");
 	}
-
-	dbg_hid("i2c_hid_resume poweron,reset nowait .\n");
-
 	if (ret)
 		return ret;
 
