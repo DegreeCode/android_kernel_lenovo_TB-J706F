@@ -10862,46 +10862,36 @@ static void ufshcd_remove_desc_sysfs_nodes(struct device *dev)
 	sysfs_remove_groups(&dev->kobj, ufs_sysfs_groups);
 }
 
-static int next_power_of_2(int num)
-{
-	if (num <= 0 || num > (1<<30)) {
-                pr_err("max:%d, min:0\n", (1<<30));
-		return -1;
-        }
-
-	num -= 1;
-	num |= num >> 16;
-	num |= num >> 8;
-	num |= num >> 4;
-	num |= num >> 2;
-	num |= num >> 1;
-
-	return num+1;
-}
-
 static ssize_t ufshcd_size_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
-	int i = 0, err;
-	int buff_len = QUERY_DESC_GEOMETRY_DEF_SIZE;
-	u8 desc_buf[QUERY_DESC_GEOMETRY_DEF_SIZE], temp;
-        u64 val = 0, temp_size;
+	/* qTotalRawDeviceCapacity occupies bytes 4..11. */
+	u8 desc[4 + sizeof(u64)] = { 0 };
+	u64 gib;
+	int ret;
 
-	pm_runtime_get_sync(hba->dev);
-        err = ufshcd_read_desc(hba, QUERY_DESC_IDN_GEOMETRY, 0, desc_buf, buff_len);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
+
+	ret = ufshcd_read_desc(hba, QUERY_DESC_IDN_GEOMETRY, 0, desc,
+			       sizeof(desc));
 	pm_runtime_put_sync(hba->dev);
+	if (ret)
+		return ret;
+	if (desc[QUERY_DESC_LENGTH_OFFSET] < sizeof(desc))
+		return -EINVAL;
 
-        for (i = 0; i < 8; i++) {
-            temp = *(u8 *)&desc_buf[i+4];
-            val += (temp << (7-i)*8);
-            //pr_err("===== %x, %x, %d, %x\n", temp, (temp << (7-i)*8), (7-i)*8, val);
-        }
+	/* Convert 512-byte units to GiB before rounding to the nominal size. */
+	gib = get_unaligned_be64(desc + 4) >> 21;
+	if (!gib || gib > (1ULL << 30))
+		return -ERANGE;
 
-        temp_size = (val * 512)/(1024*1024*1024);
-        pr_err("=====%x %d, %d\n", val, temp_size, next_power_of_2(temp_size));
-
-        return sprintf(buf, "%d", next_power_of_2(temp_size));
+	return scnprintf(buf, PAGE_SIZE, "%lu",
+			 roundup_pow_of_two((unsigned long)gib));
 }
 
 static void ufshcd_add_size_sysfs_nodes(struct ufs_hba *hba)
