@@ -1,652 +1,381 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+ * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
  */
 
-#define pr_fmt(fmt)	"[drm-dp]: %s: " fmt, __func__
-
+#include <linux/string_choices.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
+#include <drm/drm_bridge_connector.h>
 #include <drm/drm_crtc.h>
 
 #include "msm_drv.h"
 #include "msm_kms.h"
-#include "sde_connector.h"
+#include "dp_audio.h"
 #include "dp_drm.h"
-#include "dp_debug.h"
 
-#define DP_MST_DEBUG(fmt, ...) pr_debug(fmt, ##__VA_ARGS__)
-
-#define to_dp_bridge(x)     container_of((x), struct dp_bridge, base)
-
-void convert_to_drm_mode(const struct dp_display_mode *dp_mode,
-				struct drm_display_mode *drm_mode)
+/**
+ * msm_dp_bridge_detect - callback to determine if connector is connected
+ * @bridge: Pointer to drm bridge structure
+ * Returns: Bridge's 'is connected' status
+ */
+static enum drm_connector_status
+msm_dp_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
 {
-	u32 flags = 0;
+	struct msm_dp *dp;
 
-	memset(drm_mode, 0, sizeof(*drm_mode));
+	dp = to_dp_bridge(bridge)->msm_dp_display;
 
-	drm_mode->hdisplay = dp_mode->timing.h_active;
-	drm_mode->hsync_start = drm_mode->hdisplay +
-				dp_mode->timing.h_front_porch;
-	drm_mode->hsync_end = drm_mode->hsync_start +
-			      dp_mode->timing.h_sync_width;
-	drm_mode->htotal = drm_mode->hsync_end + dp_mode->timing.h_back_porch;
-	drm_mode->hskew = dp_mode->timing.h_skew;
+	drm_dbg_dp(dp->drm_dev, "link_ready = %s\n",
+		str_true_false(dp->link_ready));
 
-	drm_mode->vdisplay = dp_mode->timing.v_active;
-	drm_mode->vsync_start = drm_mode->vdisplay +
-				dp_mode->timing.v_front_porch;
-	drm_mode->vsync_end = drm_mode->vsync_start +
-			      dp_mode->timing.v_sync_width;
-	drm_mode->vtotal = drm_mode->vsync_end + dp_mode->timing.v_back_porch;
-
-	drm_mode->vrefresh = dp_mode->timing.refresh_rate;
-	drm_mode->clock = dp_mode->timing.pixel_clk_khz;
-
-	if (dp_mode->timing.h_active_low)
-		flags |= DRM_MODE_FLAG_NHSYNC;
-	else
-		flags |= DRM_MODE_FLAG_PHSYNC;
-
-	if (dp_mode->timing.v_active_low)
-		flags |= DRM_MODE_FLAG_NVSYNC;
-	else
-		flags |= DRM_MODE_FLAG_PVSYNC;
-
-	drm_mode->flags = flags;
-
-	drm_mode->type = 0x48;
-	drm_mode_set_name(drm_mode);
+	return (dp->link_ready) ? connector_status_connected :
+					connector_status_disconnected;
 }
 
-static int dp_bridge_attach(struct drm_bridge *dp_bridge)
+static int msm_dp_bridge_atomic_check(struct drm_bridge *bridge,
+			    struct drm_bridge_state *bridge_state,
+			    struct drm_crtc_state *crtc_state,
+			    struct drm_connector_state *conn_state)
 {
-	struct dp_bridge *bridge = to_dp_bridge(dp_bridge);
+	struct msm_dp *dp;
 
-	if (!dp_bridge) {
-		pr_err("Invalid params\n");
-		return -EINVAL;
-	}
+	dp = to_dp_bridge(bridge)->msm_dp_display;
 
-	pr_debug("[%d] attached\n", bridge->id);
+	drm_dbg_dp(dp->drm_dev, "link_ready = %s\n",
+		str_true_false(dp->link_ready));
+
+	/*
+	 * There is no protection in the DRM framework to check if the display
+	 * pipeline has been already disabled before trying to disable it again.
+	 * Hence if the sink is unplugged, the pipeline gets disabled, but the
+	 * crtc->active is still true. Any attempt to set the mode or manually
+	 * disable this encoder will result in the crash.
+	 *
+	 * TODO: add support for telling the DRM subsystem that the pipeline is
+	 * disabled by the hardware and thus all access to it should be forbidden.
+	 * After that this piece of code can be removed.
+	 */
+	if (bridge->ops & DRM_BRIDGE_OP_HPD)
+		return (dp->link_ready) ? 0 : -ENOTCONN;
 
 	return 0;
 }
 
-static void dp_bridge_pre_enable(struct drm_bridge *drm_bridge)
+
+/**
+ * msm_dp_bridge_get_modes - callback to add drm modes via drm_mode_probed_add()
+ * @bridge: Poiner to drm bridge
+ * @connector: Pointer to drm connector structure
+ * Returns: Number of modes added
+ */
+static int msm_dp_bridge_get_modes(struct drm_bridge *bridge, struct drm_connector *connector)
 {
 	int rc = 0;
-	struct dp_bridge *bridge;
-	struct dp_display *dp;
+	struct msm_dp *dp;
 
-	if (!drm_bridge) {
-		pr_err("Invalid params\n");
-		return;
+	if (!connector)
+		return 0;
+
+	dp = to_dp_bridge(bridge)->msm_dp_display;
+
+	/* pluggable case assumes EDID is read when HPD */
+	if (dp->link_ready) {
+		rc = msm_dp_display_get_modes(dp);
+		if (rc <= 0) {
+			DRM_ERROR("failed to get DP sink modes, rc=%d\n", rc);
+			return rc;
+		}
+	} else {
+		drm_dbg_dp(connector->dev, "No sink connected\n");
 	}
-
-	bridge = to_dp_bridge(drm_bridge);
-	dp = bridge->display;
-
-	if (!bridge->connector) {
-		pr_err("Invalid connector\n");
-		return;
-	}
-
-	if (!bridge->dp_panel) {
-		pr_err("Invalid dp_panel\n");
-		return;
-	}
-
-	/* By this point mode should have been validated through mode_fixup */
-	rc = dp->set_mode(dp, bridge->dp_panel, &bridge->dp_mode);
-	if (rc) {
-		pr_err("[%d] failed to perform a mode set, rc=%d\n",
-		       bridge->id, rc);
-		return;
-	}
-
-	rc = dp->prepare(dp, bridge->dp_panel);
-	if (rc) {
-		pr_err("[%d] DP display prepare failed, rc=%d\n",
-		       bridge->id, rc);
-		return;
-	}
-
-	/* for SST force stream id, start slot and total slots to 0 */
-	dp->set_stream_info(dp, bridge->dp_panel, 0, 0, 0, 0, 0);
-
-	rc = dp->enable(dp, bridge->dp_panel);
-	if (rc) {
-		pr_err("[%d] DP display enable failed, rc=%d\n",
-		       bridge->id, rc);
-		dp->unprepare(dp, bridge->dp_panel);
-	}
-}
-
-static void dp_bridge_enable(struct drm_bridge *drm_bridge)
-{
-	int rc = 0;
-	struct dp_bridge *bridge;
-	struct dp_display *dp;
-
-	if (!drm_bridge) {
-		pr_err("Invalid params\n");
-		return;
-	}
-
-	bridge = to_dp_bridge(drm_bridge);
-	if (!bridge->connector) {
-		pr_err("Invalid connector\n");
-		return;
-	}
-
-	if (!bridge->dp_panel) {
-		pr_err("Invalid dp_panel\n");
-		return;
-	}
-
-	dp = bridge->display;
-
-	rc = dp->post_enable(dp, bridge->dp_panel);
-	if (rc)
-		pr_err("[%d] DP display post enable failed, rc=%d\n",
-		       bridge->id, rc);
-}
-
-static void dp_bridge_disable(struct drm_bridge *drm_bridge)
-{
-	int rc = 0;
-	struct dp_bridge *bridge;
-	struct dp_display *dp;
-
-	if (!drm_bridge) {
-		pr_err("Invalid params\n");
-		return;
-	}
-
-	bridge = to_dp_bridge(drm_bridge);
-	if (!bridge->connector) {
-		pr_err("Invalid connector\n");
-		return;
-	}
-
-	if (!bridge->dp_panel) {
-		pr_err("Invalid dp_panel\n");
-		return;
-	}
-
-	dp = bridge->display;
-
-	if (!dp) {
-		pr_err("dp is null\n");
-		return;
-	}
-
-	if (dp)
-		sde_connector_helper_bridge_disable(bridge->connector);
-
-	rc = dp->pre_disable(dp, bridge->dp_panel);
-	if (rc) {
-		pr_err("[%d] DP display pre disable failed, rc=%d\n",
-		       bridge->id, rc);
-	}
-}
-
-static void dp_bridge_post_disable(struct drm_bridge *drm_bridge)
-{
-	int rc = 0;
-	struct dp_bridge *bridge;
-	struct dp_display *dp;
-
-	if (!drm_bridge) {
-		pr_err("Invalid params\n");
-		return;
-	}
-
-	bridge = to_dp_bridge(drm_bridge);
-	if (!bridge->connector) {
-		pr_err("Invalid connector\n");
-		return;
-	}
-
-	if (!bridge->dp_panel) {
-		pr_err("Invalid dp_panel\n");
-		return;
-	}
-
-	dp = bridge->display;
-
-	rc = dp->disable(dp, bridge->dp_panel);
-	if (rc) {
-		pr_err("[%d] DP display disable failed, rc=%d\n",
-		       bridge->id, rc);
-		return;
-	}
-
-	rc = dp->unprepare(dp, bridge->dp_panel);
-	if (rc) {
-		pr_err("[%d] DP display unprepare failed, rc=%d\n",
-		       bridge->id, rc);
-		return;
-	}
-}
-
-static void dp_bridge_mode_set(struct drm_bridge *drm_bridge,
-				struct drm_display_mode *mode,
-				struct drm_display_mode *adjusted_mode)
-{
-	struct dp_bridge *bridge;
-	struct dp_display *dp;
-
-	if (!drm_bridge || !mode || !adjusted_mode) {
-		pr_err("Invalid params\n");
-		return;
-	}
-
-	bridge = to_dp_bridge(drm_bridge);
-	if (!bridge->connector) {
-		pr_err("Invalid connector\n");
-		return;
-	}
-
-	if (!bridge->dp_panel) {
-		pr_err("Invalid dp_panel\n");
-		return;
-	}
-
-	dp = bridge->display;
-
-	dp->convert_to_dp_mode(dp, bridge->dp_panel, adjusted_mode,
-			&bridge->dp_mode);
-}
-
-static bool dp_bridge_mode_fixup(struct drm_bridge *drm_bridge,
-				  const struct drm_display_mode *mode,
-				  struct drm_display_mode *adjusted_mode)
-{
-	bool ret = true;
-	struct dp_display_mode dp_mode;
-	struct dp_bridge *bridge;
-	struct dp_display *dp;
-
-	if (!drm_bridge || !mode || !adjusted_mode) {
-		pr_err("Invalid params\n");
-		ret = false;
-		goto end;
-	}
-
-	bridge = to_dp_bridge(drm_bridge);
-	if (!bridge->connector) {
-		pr_err("Invalid connector\n");
-		ret = false;
-		goto end;
-	}
-
-	if (!bridge->dp_panel) {
-		pr_err("Invalid dp_panel\n");
-		ret = false;
-		goto end;
-	}
-
-	dp = bridge->display;
-
-	dp->convert_to_dp_mode(dp, bridge->dp_panel, mode, &dp_mode);
-	convert_to_drm_mode(&dp_mode, adjusted_mode);
-end:
-	return ret;
-}
-
-static const struct drm_bridge_funcs dp_bridge_ops = {
-	.attach       = dp_bridge_attach,
-	.mode_fixup   = dp_bridge_mode_fixup,
-	.pre_enable   = dp_bridge_pre_enable,
-	.enable       = dp_bridge_enable,
-	.disable      = dp_bridge_disable,
-	.post_disable = dp_bridge_post_disable,
-	.mode_set     = dp_bridge_mode_set,
-};
-
-int dp_connector_config_hdr(struct drm_connector *connector, void *display,
-	struct sde_connector_state *c_state)
-{
-	struct dp_display *dp = display;
-	struct sde_connector *sde_conn;
-
-	if (!display || !c_state || !connector) {
-		pr_err("invalid params\n");
-		return -EINVAL;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid dp panel\n");
-		return -EINVAL;
-	}
-
-	return dp->config_hdr(dp, sde_conn->drv_panel, &c_state->hdr_meta);
-}
-
-int dp_connector_post_init(struct drm_connector *connector, void *display)
-{
-	int rc;
-	struct dp_display *dp_display = display;
-	struct sde_connector *sde_conn;
-
-	if (!dp_display || !connector)
-		return -EINVAL;
-
-	dp_display->base_connector = connector;
-	dp_display->bridge->connector = connector;
-
-	if (dp_display->post_init) {
-		rc = dp_display->post_init(dp_display);
-		if (rc)
-			goto end;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	dp_display->bridge->dp_panel = sde_conn->drv_panel;
-
-	rc = dp_mst_init(dp_display);
-end:
 	return rc;
 }
 
-int dp_connector_get_mode_info(struct drm_connector *connector,
-		const struct drm_display_mode *drm_mode,
-		struct msm_mode_info *mode_info,
-		u32 max_mixer_width, void *display)
+static void msm_dp_bridge_debugfs_init(struct drm_bridge *bridge, struct dentry *root)
 {
-	const u32 single_intf = 1;
-	const u32 no_enc = 0;
-	struct msm_display_topology *topology;
-	struct sde_connector *sde_conn;
-	struct dp_panel *dp_panel;
-	struct dp_display_mode dp_mode;
-	struct dp_display *dp_disp = display;
-	struct msm_drm_private *priv;
-	int rc = 0;
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
 
-	if (!drm_mode || !mode_info || !max_mixer_width || !connector ||
-			!display) {
-		pr_err("invalid params\n");
+	msm_dp_display_debugfs_init(dp, root, false);
+}
+
+static const struct drm_bridge_funcs msm_dp_bridge_ops = {
+	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+	.atomic_destroy_state   = drm_atomic_helper_bridge_destroy_state,
+	.atomic_reset           = drm_atomic_helper_bridge_reset,
+	.atomic_enable          = msm_dp_bridge_atomic_enable,
+	.atomic_disable         = msm_dp_bridge_atomic_disable,
+	.atomic_post_disable    = msm_dp_bridge_atomic_post_disable,
+	.mode_set     = msm_dp_bridge_mode_set,
+	.mode_valid   = msm_dp_bridge_mode_valid,
+	.get_modes    = msm_dp_bridge_get_modes,
+	.detect       = msm_dp_bridge_detect,
+	.atomic_check = msm_dp_bridge_atomic_check,
+	.hpd_enable   = msm_dp_bridge_hpd_enable,
+	.hpd_disable  = msm_dp_bridge_hpd_disable,
+	.hpd_notify   = msm_dp_bridge_hpd_notify,
+	.debugfs_init = msm_dp_bridge_debugfs_init,
+
+	.dp_audio_prepare = msm_dp_audio_prepare,
+	.dp_audio_shutdown = msm_dp_audio_shutdown,
+};
+
+static int msm_edp_bridge_atomic_check(struct drm_bridge *drm_bridge,
+				   struct drm_bridge_state *bridge_state,
+				   struct drm_crtc_state *crtc_state,
+				   struct drm_connector_state *conn_state)
+{
+	struct msm_dp *dp = to_dp_bridge(drm_bridge)->msm_dp_display;
+
+	if (WARN_ON(!conn_state))
+		return -ENODEV;
+
+	conn_state->self_refresh_aware = dp->psr_supported;
+
+	if (!conn_state->crtc || !crtc_state)
+		return 0;
+
+	if (crtc_state->self_refresh_active && !dp->psr_supported)
+		return -EINVAL;
+
+	return 0;
+}
+
+static void msm_edp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
+					 struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_crtc_state;
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(drm_bridge);
+	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+
+	/*
+	 * Check the old state of the crtc to determine if the panel
+	 * was put into psr state previously by the msm_edp_bridge_atomic_disable.
+	 * If the panel is in psr, just exit psr state and skip the full
+	 * bridge enable sequence.
+	 */
+	crtc = drm_atomic_get_new_crtc_for_encoder(state,
+						   drm_bridge->encoder);
+	if (!crtc)
+		return;
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+
+	if (old_crtc_state && old_crtc_state->self_refresh_active) {
+		msm_dp_display_set_psr(dp, false);
+		return;
+	}
+
+	msm_dp_bridge_atomic_enable(drm_bridge, state);
+}
+
+static void msm_edp_bridge_atomic_disable(struct drm_bridge *drm_bridge,
+					  struct drm_atomic_state *atomic_state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *new_crtc_state = NULL, *old_crtc_state = NULL;
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(drm_bridge);
+	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+
+	crtc = drm_atomic_get_old_crtc_for_encoder(atomic_state,
+						   drm_bridge->encoder);
+	if (!crtc)
+		goto out;
+
+	new_crtc_state = drm_atomic_get_new_crtc_state(atomic_state, crtc);
+	if (!new_crtc_state)
+		goto out;
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(atomic_state, crtc);
+	if (!old_crtc_state)
+		goto out;
+
+	/*
+	 * Set self refresh mode if current crtc state is active.
+	 *
+	 * If old crtc state is active, then this is a display disable
+	 * call while the sink is in psr state. So, exit psr here.
+	 * The eDP controller will be disabled in the
+	 * msm_edp_bridge_atomic_post_disable function.
+	 *
+	 * We observed sink is stuck in self refresh if psr exit is skipped
+	 * when display disable occurs while the sink is in psr state.
+	 */
+	if (new_crtc_state->self_refresh_active) {
+		msm_dp_display_set_psr(dp, true);
+		return;
+	} else if (old_crtc_state->self_refresh_active) {
+		msm_dp_display_set_psr(dp, false);
+		return;
+	}
+
+out:
+	msm_dp_bridge_atomic_disable(drm_bridge, atomic_state);
+}
+
+static void msm_edp_bridge_atomic_post_disable(struct drm_bridge *drm_bridge,
+					       struct drm_atomic_state *atomic_state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *new_crtc_state = NULL;
+
+	crtc = drm_atomic_get_old_crtc_for_encoder(atomic_state,
+						   drm_bridge->encoder);
+	if (!crtc)
+		return;
+
+	new_crtc_state = drm_atomic_get_new_crtc_state(atomic_state, crtc);
+	if (!new_crtc_state)
+		return;
+
+	/*
+	 * Self refresh mode is already set in msm_edp_bridge_atomic_disable.
+	 */
+	if (new_crtc_state->self_refresh_active)
+		return;
+
+	msm_dp_bridge_atomic_post_disable(drm_bridge, atomic_state);
+}
+
+/**
+ * msm_edp_bridge_mode_valid - callback to determine if specified mode is valid
+ * @bridge: Pointer to drm bridge structure
+ * @info: display info
+ * @mode: Pointer to drm mode structure
+ * Returns: Validity status for specified mode
+ */
+static enum drm_mode_status msm_edp_bridge_mode_valid(struct drm_bridge *bridge,
+					  const struct drm_display_info *info,
+					  const struct drm_display_mode *mode)
+{
+	struct msm_dp *dp;
+	int mode_pclk_khz = mode->clock;
+
+	dp = to_dp_bridge(bridge)->msm_dp_display;
+
+	if (!dp || !mode_pclk_khz || !dp->connector) {
+		DRM_ERROR("invalid params\n");
 		return -EINVAL;
 	}
 
-	memset(mode_info, 0, sizeof(*mode_info));
+	if (msm_dp_wide_bus_available(dp))
+		mode_pclk_khz /= 2;
 
-	sde_conn = to_sde_connector(connector);
-	dp_panel = sde_conn->drv_panel;
-	priv = connector->dev->dev_private;
+	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
+		return MODE_CLOCK_HIGH;
 
-	topology = &mode_info->topology;
+	/*
+	 * The eDP controller currently does not have a reliable way of
+	 * enabling panel power to read sink capabilities. So, we rely
+	 * on the panel driver to populate only supported modes for now.
+	 */
+	return MODE_OK;
+}
 
-	rc = msm_get_mixer_count(priv, drm_mode, max_mixer_width,
-			&topology->num_lm);
+static void msm_edp_bridge_debugfs_init(struct drm_bridge *bridge, struct dentry *root)
+{
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
+
+	msm_dp_display_debugfs_init(dp, root, true);
+}
+
+static const struct drm_bridge_funcs msm_edp_bridge_ops = {
+	.atomic_enable = msm_edp_bridge_atomic_enable,
+	.atomic_disable = msm_edp_bridge_atomic_disable,
+	.atomic_post_disable = msm_edp_bridge_atomic_post_disable,
+	.mode_set = msm_dp_bridge_mode_set,
+	.mode_valid = msm_edp_bridge_mode_valid,
+	.atomic_reset = drm_atomic_helper_bridge_reset,
+	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+	.atomic_check = msm_edp_bridge_atomic_check,
+	.debugfs_init = msm_edp_bridge_debugfs_init,
+};
+
+int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
+		   struct drm_encoder *encoder, bool yuv_supported)
+{
+	int rc;
+	struct msm_dp_bridge *msm_dp_bridge;
+	struct drm_bridge *bridge;
+
+	msm_dp_bridge = devm_drm_bridge_alloc(dev->dev, struct msm_dp_bridge, bridge,
+					      msm_dp_display->is_edp ? &msm_edp_bridge_ops :
+					      &msm_dp_bridge_ops);
+	if (IS_ERR(msm_dp_bridge))
+		return PTR_ERR(msm_dp_bridge);
+
+	msm_dp_bridge->msm_dp_display = msm_dp_display;
+
+	bridge = &msm_dp_bridge->bridge;
+	bridge->type = msm_dp_display->connector_type;
+	bridge->ycbcr_420_allowed = yuv_supported;
+
+	/*
+	 * Many ops only make sense for DP. Why?
+	 * - Detect/HPD are used by DRM to know if a display is _physically_
+	 *   there, not whether the display is powered on / finished initting.
+	 *   On eDP we assume the display is always there because you can't
+	 *   know until power is applied. If we don't implement the ops DRM will
+	 *   assume our display is always there.
+	 * - Currently eDP mode reading is driven by the panel driver. This
+	 *   allows the panel driver to properly power itself on to read the
+	 *   modes.
+	 */
+	if (!msm_dp_display->is_edp) {
+		bridge->ops =
+			DRM_BRIDGE_OP_DP_AUDIO |
+			DRM_BRIDGE_OP_DETECT |
+			DRM_BRIDGE_OP_HPD |
+			DRM_BRIDGE_OP_MODES;
+		bridge->hdmi_audio_dev = &msm_dp_display->pdev->dev;
+		bridge->hdmi_audio_max_i2s_playback_channels = 8;
+		bridge->hdmi_audio_dai_port = -1;
+	}
+
+	rc = devm_drm_bridge_add(dev->dev, bridge);
 	if (rc) {
-		pr_err("error getting mixer count, rc:%d\n", rc);
+		DRM_ERROR("failed to add bridge, rc=%d\n", rc);
+
 		return rc;
 	}
 
-	topology->num_enc = no_enc;
-	topology->num_intf = single_intf;
-
-	mode_info->frame_rate = drm_mode->vrefresh;
-	mode_info->vtotal = drm_mode->vtotal;
-
-	mode_info->wide_bus_en = dp_panel->widebus_en;
-
-	dp_disp->convert_to_dp_mode(dp_disp, dp_panel, drm_mode, &dp_mode);
-
-	if (dp_mode.timing.comp_info.comp_ratio) {
-		memcpy(&mode_info->comp_info,
-			&dp_mode.timing.comp_info,
-			sizeof(mode_info->comp_info));
-
-		topology->num_enc = topology->num_lm;
-	}
-
-	return 0;
-}
-
-int dp_connector_get_info(struct drm_connector *connector,
-		struct msm_display_info *info, void *data)
-{
-	struct dp_display *display = data;
-
-	if (!info || !display || !display->drm_dev) {
-		pr_err("invalid params\n");
-		return -EINVAL;
-	}
-
-	info->intf_type = DRM_MODE_CONNECTOR_DisplayPort;
-
-	info->num_of_h_tiles = 1;
-	info->h_tile_instance[0] = 0;
-	info->is_connected = display->is_sst_connected;
-	info->capabilities = MSM_DISPLAY_CAP_VID_MODE | MSM_DISPLAY_CAP_EDID |
-		MSM_DISPLAY_CAP_HOT_PLUG;
-
-	return 0;
-}
-
-enum drm_connector_status dp_connector_detect(struct drm_connector *conn,
-		bool force,
-		void *display)
-{
-	enum drm_connector_status status = connector_status_unknown;
-	struct msm_display_info info;
-	int rc;
-
-	if (!conn || !display)
-		return status;
-
-	/* get display dp_info */
-	memset(&info, 0x0, sizeof(info));
-	rc = dp_connector_get_info(conn, &info, display);
+	rc = drm_bridge_attach(encoder, bridge, NULL, DRM_BRIDGE_ATTACH_NO_CONNECTOR);
 	if (rc) {
-		pr_err("failed to get display info, rc=%d\n", rc);
-		return connector_status_disconnected;
+		DRM_ERROR("failed to attach bridge, rc=%d\n", rc);
+
+		return rc;
 	}
 
-	if (info.capabilities & MSM_DISPLAY_CAP_HOT_PLUG)
-		status = (info.is_connected ? connector_status_connected :
-					      connector_status_disconnected);
-	else
-		status = connector_status_connected;
-
-	conn->display_info.width_mm = info.width_mm;
-	conn->display_info.height_mm = info.height_mm;
-
-	return status;
-}
-
-void dp_connector_post_open(struct drm_connector *connector, void *display)
-{
-	struct dp_display *dp;
-
-	if (!display) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	dp = display;
-
-	if (dp->post_open)
-		dp->post_open(dp);
-}
-
-int dp_connector_get_modes(struct drm_connector *connector,
-		void *display)
-{
-	int rc = 0;
-	struct dp_display *dp;
-	struct dp_display_mode *dp_mode = NULL;
-	struct drm_display_mode *m, drm_mode;
-	struct sde_connector *sde_conn;
-
-	if (!connector || !display)
-		return 0;
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid dp panel\n");
-		return 0;
-	}
-
-	dp = display;
-
-	dp_mode = kzalloc(sizeof(*dp_mode),  GFP_KERNEL);
-	if (!dp_mode)
-		return 0;
-
-	/* pluggable case assumes EDID is read when HPD */
-	if (dp->is_sst_connected) {
-		rc = dp->get_modes(dp, sde_conn->drv_panel, dp_mode);
-		if (!rc)
-			pr_err("failed to get DP sink modes, rc=%d\n", rc);
-
-		if (dp_mode->timing.pixel_clk_khz) { /* valid DP mode */
-			memset(&drm_mode, 0x0, sizeof(drm_mode));
-			convert_to_drm_mode(dp_mode, &drm_mode);
-			m = drm_mode_duplicate(connector->dev, &drm_mode);
-			if (!m) {
-				pr_err("failed to add mode %ux%u\n",
-				       drm_mode.hdisplay,
-				       drm_mode.vdisplay);
-				kfree(dp_mode);
-				return 0;
-			}
-			m->width_mm = connector->display_info.width_mm;
-			m->height_mm = connector->display_info.height_mm;
-			drm_mode_probed_add(connector, m);
+	if (msm_dp_display->next_bridge) {
+		rc = drm_bridge_attach(encoder,
+					msm_dp_display->next_bridge, bridge,
+					DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+		if (rc < 0) {
+			DRM_ERROR("failed to attach panel bridge: %d\n", rc);
+			return rc;
 		}
-	} else {
-		pr_err("No sink connected\n");
 	}
-	kfree(dp_mode);
-
-	return rc;
-}
-
-int dp_connnector_set_info_blob(struct drm_connector *connector,
-		void *info, void *display, struct msm_mode_info *mode_info)
-{
-	struct dp_display *dp_display = display;
-	const char *display_type = NULL;
-
-	dp_display->get_display_type(dp_display, &display_type);
-	sde_kms_info_add_keystr(info,
-		"display type", display_type);
 
 	return 0;
 }
 
-int dp_drm_bridge_init(void *data, struct drm_encoder *encoder)
+/* connector initialization */
+struct drm_connector *msm_dp_drm_connector_init(struct msm_dp *msm_dp_display,
+					    struct drm_encoder *encoder)
 {
-	int rc = 0;
-	struct dp_bridge *bridge;
-	struct drm_device *dev;
-	struct dp_display *display = data;
-	struct msm_drm_private *priv = NULL;
+	struct drm_connector *connector = NULL;
 
-	bridge = kzalloc(sizeof(*bridge), GFP_KERNEL);
-	if (!bridge) {
-		rc = -ENOMEM;
-		goto error;
-	}
+	connector = drm_bridge_connector_init(msm_dp_display->drm_dev, encoder);
+	if (IS_ERR(connector))
+		return connector;
 
-	dev = display->drm_dev;
-	bridge->display = display;
-	bridge->base.funcs = &dp_bridge_ops;
-	bridge->base.encoder = encoder;
+	if (!msm_dp_display->is_edp)
+		drm_connector_attach_dp_subconnector_property(connector);
 
-	priv = dev->dev_private;
+	drm_connector_attach_encoder(connector, encoder);
 
-	rc = drm_bridge_attach(encoder, &bridge->base, NULL);
-	if (rc) {
-		pr_err("failed to attach bridge, rc=%d\n", rc);
-		goto error_free_bridge;
-	}
-
-	rc = display->request_irq(display);
-	if (rc) {
-		pr_err("request_irq failed, rc=%d\n", rc);
-		goto error_free_bridge;
-	}
-
-	encoder->bridge = &bridge->base;
-	priv->bridges[priv->num_bridges++] = &bridge->base;
-	display->bridge = bridge;
-
-	return 0;
-error_free_bridge:
-	kfree(bridge);
-error:
-	return rc;
-}
-
-void dp_drm_bridge_deinit(void *data)
-{
-	struct dp_display *display = data;
-	struct dp_bridge *bridge = display->bridge;
-
-	if (bridge && bridge->base.encoder)
-		bridge->base.encoder->bridge = NULL;
-
-	kfree(bridge);
-}
-
-enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
-		struct drm_display_mode *mode, void *display)
-{
-	struct dp_display *dp_disp;
-	struct sde_connector *sde_conn;
-
-	if (!mode || !display || !connector) {
-		pr_err("invalid params\n");
-		return MODE_ERROR;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid dp panel\n");
-		return MODE_ERROR;
-	}
-
-	dp_disp = display;
-	mode->vrefresh = drm_mode_vrefresh(mode);
-
-	return dp_disp->validate_mode(dp_disp, sde_conn->drv_panel, mode);
-}
-
-int dp_connector_update_pps(struct drm_connector *connector,
-		char *pps_cmd, void *display)
-{
-	struct dp_display *dp_disp;
-	struct sde_connector *sde_conn;
-
-	if (!display || !connector) {
-		pr_err("invalid params\n");
-		return -EINVAL;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid dp panel\n");
-		return MODE_ERROR;
-	}
-
-	dp_disp = display;
-	return dp_disp->update_pps(dp_disp, connector, pps_cmd);
+	return connector;
 }

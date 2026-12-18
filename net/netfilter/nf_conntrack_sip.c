@@ -1,14 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /* SIP extension for IP connection tracking.
  *
- * Copyright (c) 2015,2017-2019 The Linux Foundation. All rights reserved.
  * (C) 2005 by Christian Hentschel <chentschel@arnet.com.ar>
  * based on RR's ip_conntrack_ftp.c and other modules.
  * (C) 2007 United Security Providers
  * (C) 2007, 2008 Patrick McHardy <kaber@trash.net>
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 as
- * published by the Free Software Foundation.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -21,24 +17,23 @@
 #include <linux/udp.h>
 #include <linux/tcp.h>
 #include <linux/netfilter.h>
-#include <net/tcp.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/netfilter_ipv6.h>
+
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_expect.h>
 #include <net/netfilter/nf_conntrack_helper.h>
 #include <net/netfilter/nf_conntrack_zones.h>
 #include <linux/netfilter/nf_conntrack_sip.h>
-#include <net/netfilter/nf_nat.h>
-#include <net/netfilter/nf_nat_l3proto.h>
-#include <net/netfilter/nf_nat_l4proto.h>
-#include <net/netfilter/nf_queue.h>
 
+#define HELPER_NAME "sip"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Christian Hentschel <chentschel@arnet.com.ar>");
 MODULE_DESCRIPTION("SIP connection tracking helper");
 MODULE_ALIAS("ip_conntrack_sip");
-MODULE_ALIAS_NFCT_HELPER("sip");
+MODULE_ALIAS_NFCT_HELPER(HELPER_NAME);
 
 #define MAX_PORTS	8
 static unsigned short ports[MAX_PORTS];
@@ -55,314 +50,18 @@ module_param(sip_direct_signalling, int, 0600);
 MODULE_PARM_DESC(sip_direct_signalling, "expect incoming calls from registrar "
 					"only (default 1)");
 
-const struct nf_nat_sip_hooks *nf_nat_sip_hooks;
+static int sip_direct_media __read_mostly = 1;
+module_param(sip_direct_media, int, 0600);
+MODULE_PARM_DESC(sip_direct_media, "Expect Media streams between signalling "
+				   "endpoints only (default 1)");
+
+static int sip_external_media __read_mostly = 0;
+module_param(sip_external_media, int, 0600);
+MODULE_PARM_DESC(sip_external_media, "Expect Media streams between external "
+				     "endpoints (default 0)");
+
+const struct nf_nat_sip_hooks __rcu *nf_nat_sip_hooks;
 EXPORT_SYMBOL_GPL(nf_nat_sip_hooks);
-static struct ctl_table_header *sip_sysctl_header;
-static unsigned int nf_ct_disable_sip_alg;
-static int sip_direct_media = 1;
-static unsigned int nf_ct_enable_sip_segmentation;
-static int packet_count;
-static
-int proc_sip_segment(struct ctl_table *ctl, int write,
-		     void __user *buffer, size_t *lenp, loff_t *ppos);
-
-static struct ctl_table sip_sysctl_tbl[] = {
-	{
-		.procname     = "nf_conntrack_disable_sip_alg",
-		.data         = &nf_ct_disable_sip_alg,
-		.maxlen       = sizeof(unsigned int),
-		.mode         = 0644,
-		.proc_handler = proc_dointvec,
-	},
-	{
-		.procname     = "nf_conntrack_sip_direct_media",
-		.data         = &sip_direct_media,
-		.maxlen       = sizeof(int),
-		.mode         = 0644,
-		.proc_handler = proc_dointvec,
-	},
-	{
-		.procname     = "nf_conntrack_enable_sip_segmentation",
-		.data         = &nf_ct_enable_sip_segmentation,
-		.maxlen       = sizeof(unsigned int),
-		.mode         = 0644,
-		.proc_handler = proc_sip_segment,
-	},
-	{}
-};
-
-static unsigned int (*nf_nat_sip_hook)
-					(struct sk_buff *skb,
-					unsigned int protoff,
-					unsigned int dataoff,
-					const char **dptr,
-					unsigned int *datalen)
-					__read_mostly;
-EXPORT_SYMBOL(nf_nat_sip_hook);
-static void sip_calculate_parameters(s16 *diff, s16 *tdiff,
-				     unsigned int *dataoff, const char **dptr,
-				     unsigned int *datalen,
-				     unsigned int msglen, unsigned int origlen)
-{
-	*diff	 = msglen - origlen;
-	*tdiff	+= *diff;
-	*dataoff += msglen;
-	*dptr	+= msglen;
-	*datalen  = *datalen + *diff - msglen;
-}
-
-static void sip_update_params(enum ip_conntrack_dir dir,
-			      unsigned int *msglen, unsigned int *origlen,
-			      const char **dptr, unsigned int *datalen,
-			      bool skb_is_combined, struct nf_conn *ct)
-{
-	if (skb_is_combined) {
-		/* The msglen of first skb has the total msg length of
-		 * the two fragments. hence after combining,we update
-		 * the msglen to that of the msglen of first skb
-		 */
-		*msglen = (dir == IP_CT_DIR_ORIGINAL) ?
-		  ct->segment.msg_length[0] : ct->segment.msg_length[1];
-		*origlen = *msglen;
-		*dptr = ct->dptr_prev;
-		*datalen = *msglen;
-	}
-}
-
-/* This function is to save all the information of the first segment
- * that will be needed for combining the two segments
- */
-static bool sip_save_segment_info(struct nf_conn *ct, struct sk_buff *skb,
-				  unsigned int msglen, unsigned int datalen,
-				  const char *dptr,
-				  enum ip_conntrack_info ctinfo)
-{
-	enum ip_conntrack_dir dir = IP_CT_DIR_MAX;
-	bool skip = false;
-
-	/* one set of information is saved per direction ,also only one segment
-	 * per direction is queued based on the assumption that after the first
-	 * complete message leaves the kernel, only then the next fragmented
-	 * segment will reach the kernel
-	 */
-	dir = CTINFO2DIR(ctinfo);
-	if (dir == IP_CT_DIR_ORIGINAL) {
-		/* here we check if there is already an element queued for this
-		 * direction, in that case we do not queue the next element,we
-		 * make skip 1.ideally this scenario should never be hit
-		 */
-		if (ct->sip_original_dir == 1) {
-			skip = true;
-		} else {
-			ct->segment.msg_length[0] = msglen;
-			ct->segment.data_len[0] = datalen;
-			ct->segment.skb_len[0] = skb->len;
-			ct->dptr_prev = dptr;
-			ct->sip_original_dir = 1;
-			skip = false;
-		}
-	} else {
-		if (ct->sip_reply_dir == 1) {
-			skip = true;
-		} else {
-			if (ct->sip_reply_dir == 1) {
-				skip = true;
-			} else {
-				ct->segment.msg_length[1] = msglen;
-				ct->segment.data_len[1] = datalen;
-				ct->segment.skb_len[1] = skb->len;
-				ct->dptr_prev = dptr;
-				ct->sip_reply_dir = 1;
-				skip = false;
-			}
-		}
-	}
-	return skip;
-}
-
-static struct sip_list *sip_coalesce_segments(struct nf_conn *ct,
-					      struct sk_buff **skb_ref,
-					      unsigned int dataoff,
-					      struct sk_buff **combined_skb_ref,
-					      bool *skip_sip_process,
-					      bool do_not_process,
-					      enum ip_conntrack_info ctinfo,
-					      bool *success)
-
-{
-	struct list_head *list_trav_node;
-	struct list_head *list_backup_node;
-	struct nf_conn *ct_list;
-	enum ip_conntrack_info ctinfo_list;
-	enum ip_conntrack_dir dir_list;
-	enum ip_conntrack_dir dir = IP_CT_DIR_MAX;
-	const struct tcphdr *th_old;
-	unsigned int prev_data_len;
-	unsigned int seq_no, seq_old, exp_seq_no;
-	const struct tcphdr *th_new;
-	bool fragstolen = false;
-	int delta_truesize = 0;
-	struct sip_list *sip_entry = NULL;
-
-	th_new = (struct tcphdr *)(skb_network_header(*skb_ref) +
-		ip_hdrlen(*skb_ref));
-	seq_no = ntohl(th_new->seq);
-
-	if (ct) {
-		dir = CTINFO2DIR(ctinfo);
-		/* traverse the list it would have 1 or 2 elements. 1 element
-		 * per direction at max
-		 */
-		list_for_each_safe(list_trav_node, list_backup_node,
-				   &ct->sip_segment_list){
-			sip_entry = list_entry(list_trav_node, struct sip_list,
-					       list);
-			ct_list = nf_ct_get(sip_entry->entry->skb,
-					    &ctinfo_list);
-			dir_list = CTINFO2DIR(ctinfo_list);
-			/* take an element and check if its direction matches
-			 * with the current one
-			 */
-			if (dir_list == dir) {
-				/* once we have the two elements to be combined
-				 * we do another check. match the next expected
-				 * seq no of the packet in the list with the
-				 * seq no of the current packet.this is to be
-				 * protected  against out of order fragments
-				 */
-				th_old = ((struct tcphdr *)(skb_network_header
-					(sip_entry->entry->skb) +
-					ip_hdrlen(sip_entry->entry->skb)));
-
-				prev_data_len = (dir == IP_CT_DIR_ORIGINAL) ?
-				 ct->segment.data_len[0] :
-				 ct->segment.data_len[1];
-				seq_old = (ntohl(th_old->seq));
-				exp_seq_no = seq_old + prev_data_len;
-
-				if (exp_seq_no == seq_no) {
-					/* Found packets to be combined.Pull
-					 * header from second skb when
-					 * preparing combined skb.This shifts
-					 * the second skb start pointer to its
-					 * data that was initially at the start
-					 * of its headers.This so that the
-					 * combined skb has the tcp ip headerof
-					 * the first skb followed by the data
-					 * of first skb followed by the data
-					 * of second skb.
-					 */
-					skb_pull(*skb_ref, dataoff);
-					if (skb_try_coalesce(
-							sip_entry->entry->skb,
-							*skb_ref, &fragstolen,
-							&delta_truesize)) {
-						pr_debug(" Combining segments\n");
-						*combined_skb_ref =
-						sip_entry->entry->skb;
-						*success = true;
-						list_del(list_trav_node);
-					} else{
-						skb_push(*skb_ref, dataoff);
-					}
-				}
-			} else if (do_not_process) {
-				*skip_sip_process = true;
-			}
-		}
-	}
-	return sip_entry;
-}
-
-static void recalc_header(struct sk_buff *skb, unsigned int skblen,
-			  unsigned int oldlen, unsigned int protoff)
-{
-	unsigned int datalen;
-	struct tcphdr *tcph;
-	const struct nf_nat_l3proto *l3proto;
-
-	/* here we recalculate ip and tcp headers */
-	if (nf_ct_l3num((struct nf_conn *)skb->_nfct) == NFPROTO_IPV4) {
-		/* fix IP hdr checksum information */
-		ip_hdr(skb)->tot_len = htons(skblen);
-		ip_send_check(ip_hdr(skb));
-	} else {
-		ipv6_hdr(skb)->payload_len =
-				htons(skblen - sizeof(struct ipv6hdr));
-	}
-	datalen = skb->len - protoff;
-	tcph = (struct tcphdr *)((void *)skb->data + protoff);
-	l3proto = __nf_nat_l3proto_find(nf_ct_l3num
-					((struct nf_conn *)skb->_nfct));
-	l3proto->csum_recalc(skb, IPPROTO_TCP, tcph, &tcph->check,
-			     datalen, oldlen);
-}
-
-void (*nf_nat_sip_seq_adjust_hook)
-			(struct sk_buff *skb,
-			unsigned int protoff,
-			s16 off);
-
-static unsigned int (*nf_nat_sip_expect_hook)
-					(struct sk_buff *skb,
-					unsigned int protoff,
-					unsigned int dataoff,
-					const char **dptr,
-					unsigned int *datalen,
-					struct nf_conntrack_expect *exp,
-					unsigned int matchoff,
-					unsigned int matchlen)
-					__read_mostly;
-EXPORT_SYMBOL(nf_nat_sip_expect_hook);
-
-static unsigned int (*nf_nat_sdp_addr_hook)
-					(struct sk_buff *skb,
-					unsigned int protoff,
-					unsigned int dataoff,
-					const char **dptr,
-					unsigned int *datalen,
-					unsigned int sdpoff,
-					enum sdp_header_types type,
-					enum sdp_header_types term,
-					const union nf_inet_addr *addr)
-					__read_mostly;
-EXPORT_SYMBOL(nf_nat_sdp_addr_hook);
-
-static unsigned int (*nf_nat_sdp_port_hook)
-					(struct sk_buff *skb,
-					unsigned int protoff,
-					unsigned int dataoff,
-					const char **dptr,
-					unsigned int *datalen,
-					unsigned int matchoff,
-					unsigned int matchlen,
-					u_int16_t port) __read_mostly;
-EXPORT_SYMBOL(nf_nat_sdp_port_hook);
-
-static unsigned int (*nf_nat_sdp_session_hook)
-					(struct sk_buff *skb,
-					unsigned int protoff,
-					unsigned int dataoff,
-					const char **dptr,
-					unsigned int *datalen,
-					unsigned int sdpoff,
-					const union nf_inet_addr *addr)
-					__read_mostly;
-EXPORT_SYMBOL(nf_nat_sdp_session_hook);
-
-static unsigned int (*nf_nat_sdp_media_hook)
-					(struct sk_buff *skb,
-					unsigned int protoff,
-					unsigned int dataoff,
-					const char **dptr,
-					unsigned int *datalen,
-					struct nf_conntrack_expect *rtp_exp,
-					struct nf_conntrack_expect *rtcp_exp,
-					unsigned int mediaoff,
-					unsigned int medialen,
-					union nf_inet_addr *rtp_addr)
-					__read_mostly;
-EXPORT_SYMBOL(nf_nat_sdp_media_hook);
 
 static int string_len(const struct nf_conn *ct, const char *dptr,
 		      const char *limit, int *shift)
@@ -374,52 +73,6 @@ static int string_len(const struct nf_conn *ct, const char *dptr,
 		len++;
 	}
 	return len;
-}
-
-static int nf_sip_enqueue_packet(struct nf_queue_entry *entry,
-				 unsigned int queuenum)
-{
-	enum ip_conntrack_info ctinfo_list;
-	struct nf_conn *ct_temp;
-	struct sip_list *node = kzalloc(sizeof(*node),
-			GFP_ATOMIC | __GFP_NOWARN);
-	if (!node)
-		return XT_CONTINUE;
-
-	ct_temp = nf_ct_get(entry->skb, &ctinfo_list);
-	node->entry = entry;
-	list_add(&node->list, &ct_temp->sip_segment_list);
-	return 0;
-}
-
-static unsigned int nf_hook_drop_sip(struct net *net)
-{
-	return 0;
-}
-
-static const struct nf_queue_handler nf_sip_qh = {
-	.outfn	= &nf_sip_enqueue_packet,
-	.nf_hook_drop	= &nf_hook_drop_sip,
-};
-
-static
-int proc_sip_segment(struct ctl_table *ctl, int write,
-		     void __user *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret;
-
-	ret = proc_dointvec(ctl, write, buffer, lenp, ppos);
-	if (nf_ct_enable_sip_segmentation) {
-		pr_debug("de-registering queue handler before register for sip\n");
-		nf_unregister_queue_handler(&init_net);
-
-		pr_debug("registering queue handler\n");
-		nf_register_queue_handler(&init_net, &nf_sip_qh);
-	} else {
-		pr_debug("de-registering queue handler\n");
-		nf_unregister_queue_handler(&init_net);
-	}
-	return ret;
 }
 
 static int digits_len(const struct nf_conn *ct, const char *dptr,
@@ -528,6 +181,57 @@ static int sip_parse_addr(const struct nf_conn *ct, const char *cp,
 	return 1;
 }
 
+/* Parse optional port number after IP address.
+ * Returns false on malformed input, true otherwise.
+ * If port is non-NULL, stores parsed port in network byte order.
+ * If no port is present, sets *port to default SIP port.
+ */
+static bool sip_parse_port(const char *dptr, const char **endp,
+			   const char *limit, __be16 *port)
+{
+	unsigned int p = 0;
+	int len = 0;
+
+	if (dptr >= limit)
+		return false;
+
+	if (*dptr != ':') {
+		if (port)
+			*port = htons(SIP_PORT);
+		if (endp)
+			*endp = dptr;
+		return true;
+	}
+
+	dptr++; /* skip ':' */
+
+	while (dptr < limit && isdigit(*dptr)) {
+		p = p * 10 + (*dptr - '0');
+		dptr++;
+		len++;
+		if (len > 5) /* max "65535" */
+			return false;
+	}
+
+	if (len == 0)
+		return false;
+
+	/* reached limit while parsing port */
+	if (dptr >= limit)
+		return false;
+
+	if (p < 1024 || p > 65535)
+		return false;
+
+	if (port)
+		*port = htons(p);
+
+	if (endp)
+		*endp = dptr;
+
+	return true;
+}
+
 /* skip ip address. returns its length. */
 static int epaddr_len(const struct nf_conn *ct, const char *dptr,
 		      const char *limit, int *shift)
@@ -540,11 +244,8 @@ static int epaddr_len(const struct nf_conn *ct, const char *dptr,
 		return 0;
 	}
 
-	/* Port number */
-	if (*dptr == ':') {
-		dptr++;
-		dptr += digits_len(ct, dptr, limit, shift);
-	}
+	if (!sip_parse_port(dptr, &dptr, limit, NULL))
+		return 0;
 	return dptr - aux;
 }
 
@@ -575,6 +276,51 @@ static int skp_epaddr_len(const struct nf_conn *ct, const char *dptr,
 	return epaddr_len(ct, dptr, limit, shift);
 }
 
+/* simple_strtoul stops after first non-number character.
+ * But as we're not dealing with c-strings, we can't rely on
+ * hitting \r,\n,\0 etc. before moving past end of buffer.
+ *
+ * This is a variant of simple_strtoul, but doesn't require
+ * a c-string.
+ *
+ * If value exceeds UINT_MAX, 0 is returned.
+ */
+static unsigned int sip_strtouint(const char *cp, unsigned int len, char **endp)
+{
+	const unsigned int max = sizeof("4294967295");
+	unsigned int olen = len;
+	const char *s = cp;
+	u64 result = 0;
+
+	if (len > max)
+		len = max;
+
+	while (olen > 0 && isdigit(*s)) {
+		unsigned int value;
+
+		if (len == 0)
+			goto err;
+
+		value = *s - '0';
+		result = result * 10 + value;
+
+		if (result > UINT_MAX)
+			goto err;
+		s++;
+		len--;
+		olen--;
+	}
+
+	if (endp)
+		*endp = (char *)s;
+
+	return result;
+err:
+	if (endp)
+		*endp = (char *)cp;
+	return 0;
+}
+
 /* Parse a SIP request line of the form:
  *
  * Request-Line = Method SP Request-URI SP SIP-Version CRLF
@@ -588,7 +334,6 @@ int ct_sip_parse_request(const struct nf_conn *ct,
 {
 	const char *start = dptr, *limit = dptr + datalen, *end;
 	unsigned int mlen;
-	unsigned int p;
 	int shift = 0;
 
 	/* Skip method and following whitespace */
@@ -614,14 +359,8 @@ int ct_sip_parse_request(const struct nf_conn *ct,
 
 	if (!sip_parse_addr(ct, dptr, &end, addr, limit, true))
 		return -1;
-	if (end < limit && *end == ':') {
-		end++;
-		p = simple_strtoul(end, (char **)&end, 10);
-		if (p < 1024 || p > 65535)
-			return -1;
-		*port = htons(p);
-	} else
-		*port = htons(SIP_PORT);
+	if (!sip_parse_port(end, &end, limit, port))
+		return -1;
 
 	if (end == dptr)
 		return 0;
@@ -824,7 +563,7 @@ static int ct_sip_walk_headers(const struct nf_conn *ct, const char *dptr,
 				return ret;
 			if (ret == 0)
 				break;
-			dataoff += *matchoff;
+			dataoff = *matchoff;
 		}
 		*in_header = 0;
 	}
@@ -836,7 +575,7 @@ static int ct_sip_walk_headers(const struct nf_conn *ct, const char *dptr,
 			break;
 		if (ret == 0)
 			return ret;
-		dataoff += *matchoff;
+		dataoff = *matchoff;
 	}
 
 	if (in_header)
@@ -856,7 +595,6 @@ int ct_sip_parse_header_uri(const struct nf_conn *ct, const char *dptr,
 			    union nf_inet_addr *addr, __be16 *port)
 {
 	const char *c, *limit = dptr + datalen;
-	unsigned int p;
 	int ret;
 
 	ret = ct_sip_walk_headers(ct, dptr, dataoff ? *dataoff : 0, datalen,
@@ -867,14 +605,8 @@ int ct_sip_parse_header_uri(const struct nf_conn *ct, const char *dptr,
 
 	if (!sip_parse_addr(ct, dptr + *matchoff, &c, addr, limit, true))
 		return -1;
-	if (*c == ':') {
-		c++;
-		p = simple_strtoul(c, (char **)&c, 10);
-		if (p < 1024 || p > 65535)
-			return -1;
-		*port = htons(p);
-	} else
-		*port = htons(SIP_PORT);
+	if (!sip_parse_port(c, &c, limit, port))
+		return -1;
 
 	if (dataoff)
 		*dataoff = c - dptr;
@@ -956,9 +688,9 @@ int ct_sip_parse_numerical_param(const struct nf_conn *ct, const char *dptr,
 		return 0;
 
 	start += strlen(name);
-	*val = simple_strtoul(start, &end, 0);
+	*val = sip_strtouint(start, limit - start, (char **)&end);
 	if (start == end)
-		return 0;
+		return -1;
 	if (matchoff && matchlen) {
 		*matchoff = start - dptr;
 		*matchlen = end - start;
@@ -1214,6 +946,36 @@ static int set_expected_rtp_rtcp(struct sk_buff *skb, unsigned int protoff,
 		if (!nf_inet_addr_cmp(daddr, &ct->tuplehash[dir].tuple.src.u3))
 			return NF_ACCEPT;
 		saddr = &ct->tuplehash[!dir].tuple.src.u3;
+	} else if (sip_external_media) {
+		struct net_device *dev = skb_dst(skb)->dev;
+		struct net *net = dev_net(dev);
+		struct flowi fl;
+		struct dst_entry *dst = NULL;
+
+		memset(&fl, 0, sizeof(fl));
+
+		switch (nf_ct_l3num(ct)) {
+			case NFPROTO_IPV4:
+				fl.u.ip4.daddr = daddr->ip;
+				nf_ip_route(net, &dst, &fl, false);
+				break;
+
+			case NFPROTO_IPV6:
+				fl.u.ip6.daddr = daddr->in6;
+				nf_ip6_route(net, &dst, &fl, false);
+				break;
+		}
+
+		/* Don't predict any conntracks when media endpoint is reachable
+		 * through the same interface as the signalling peer.
+		 */
+		if (dst) {
+			bool external_media = (dst->dev == dev);
+
+			dst_release(dst);
+			if (external_media)
+				return NF_ACCEPT;
+		}
 	}
 
 	/* We need to check whether the registration exists before attempting
@@ -1241,10 +1003,10 @@ static int set_expected_rtp_rtcp(struct sk_buff *skb, unsigned int protoff,
 		exp = __nf_ct_expect_find(net, nf_ct_zone(ct), &tuple);
 
 		if (!exp || exp->master == ct ||
-		    nfct_help(exp->master)->helper != nfct_help(ct)->helper ||
+		    exp->helper != nfct_help(ct)->helper ||
 		    exp->class != class)
 			break;
-#ifdef CONFIG_NF_NAT_NEEDED
+#if IS_ENABLED(CONFIG_NF_NAT)
 		if (!direct_rtp &&
 		    (!nf_inet_addr_cmp(&exp->saved_addr, &exp->tuple.dst.u3) ||
 		     exp->saved_proto.udp.port != exp->tuple.dst.u.udp.port) &&
@@ -1291,11 +1053,23 @@ static int set_expected_rtp_rtcp(struct sk_buff *skb, unsigned int protoff,
 				       datalen, rtp_exp, rtcp_exp,
 				       mediaoff, medialen, daddr);
 	else {
-		if (nf_ct_expect_related(rtp_exp) == 0) {
-			if (nf_ct_expect_related(rtcp_exp) != 0)
-				nf_ct_unexpect_related(rtp_exp);
-			else
+		/* -EALREADY handling works around end-points that send
+		 * SDP messages with identical port but different media type,
+		 * we pretend expectation was set up.
+		 * It also works in the case that SDP messages are sent with
+		 * identical expect tuples but for different master conntracks.
+		 */
+		int errp = nf_ct_expect_related(rtp_exp,
+						NF_CT_EXP_F_SKIP_MASTER);
+
+		if (errp == 0 || errp == -EALREADY) {
+			int errcp = nf_ct_expect_related(rtcp_exp,
+						NF_CT_EXP_F_SKIP_MASTER);
+
+			if (errcp == 0 || errcp == -EALREADY)
 				ret = NF_ACCEPT;
+			else if (errp == 0)
+				nf_ct_unexpect_related(rtp_exp);
 		}
 	}
 	nf_ct_expect_put(rtcp_exp);
@@ -1345,6 +1119,7 @@ static int process_sdp(struct sk_buff *skb, unsigned int protoff,
 	unsigned int port;
 	const struct sdp_media_type *t;
 	int ret = NF_ACCEPT;
+	bool have_rtp_addr = false;
 
 	hooks = rcu_dereference(nf_nat_sip_hooks);
 
@@ -1361,11 +1136,16 @@ static int process_sdp(struct sk_buff *skb, unsigned int protoff,
 	caddr_len = 0;
 	if (ct_sip_parse_sdp_addr(ct, *dptr, sdpoff, *datalen,
 				  SDP_HDR_CONNECTION, SDP_HDR_MEDIA,
-				  &matchoff, &matchlen, &caddr) > 0)
+				  &matchoff, &matchlen, &caddr) > 0) {
 		caddr_len = matchlen;
+		memcpy(&rtp_addr, &caddr, sizeof(rtp_addr));
+		have_rtp_addr = true;
+	}
 
 	mediaoff = sdpoff;
 	for (i = 0; i < ARRAY_SIZE(sdp_media_types); ) {
+		char *end;
+
 		if (ct_sip_get_sdp_header(ct, *dptr, mediaoff, *datalen,
 					  SDP_HDR_MEDIA, SDP_HDR_UNSPEC,
 					  &mediaoff, &medialen) <= 0)
@@ -1381,8 +1161,8 @@ static int process_sdp(struct sk_buff *skb, unsigned int protoff,
 		mediaoff += t->len;
 		medialen -= t->len;
 
-		port = simple_strtoul(*dptr + mediaoff, NULL, 10);
-		if (port == 0)
+		port = sip_strtouint(*dptr + mediaoff, *datalen - mediaoff, (char **)&end);
+		if (port == 0 || *dptr + mediaoff == end)
 			continue;
 		if (port < 1024 || port > 65535) {
 			nf_ct_helper_log(skb, ct, "wrong port %u", port);
@@ -1396,9 +1176,11 @@ static int process_sdp(struct sk_buff *skb, unsigned int protoff,
 					  &matchoff, &matchlen, &maddr) > 0) {
 			maddr_len = matchlen;
 			memcpy(&rtp_addr, &maddr, sizeof(rtp_addr));
-		} else if (caddr_len)
+			have_rtp_addr = true;
+		} else if (caddr_len) {
 			memcpy(&rtp_addr, &caddr, sizeof(rtp_addr));
-		else {
+			have_rtp_addr = true;
+		} else {
 			nf_ct_helper_log(skb, ct, "cannot parse SDP message");
 			return NF_DROP;
 		}
@@ -1430,7 +1212,7 @@ static int process_sdp(struct sk_buff *skb, unsigned int protoff,
 
 	/* Update session connection and owner addresses */
 	hooks = rcu_dereference(nf_nat_sip_hooks);
-	if (hooks && ct->status & IPS_NAT_MASK)
+	if (hooks && ct->status & IPS_NAT_MASK && have_rtp_addr)
 		ret = hooks->sdp_session(skb, protoff, dataoff,
 					 dptr, datalen, sdpoff,
 					 &rtp_addr);
@@ -1534,6 +1316,7 @@ static int process_register_request(struct sk_buff *skb, unsigned int protoff,
 	struct nf_conntrack_expect *exp;
 	union nf_inet_addr *saddr, daddr;
 	const struct nf_nat_sip_hooks *hooks;
+	struct nf_conntrack_helper *helper;
 	__be16 port;
 	u8 proto;
 	unsigned int expires = 0;
@@ -1553,7 +1336,7 @@ static int process_register_request(struct sk_buff *skb, unsigned int protoff,
 	 */
 	if (ct_sip_get_header(ct, *dptr, 0, *datalen, SIP_HDR_EXPIRES,
 			      &matchoff, &matchlen) > 0)
-		expires = simple_strtoul(*dptr + matchoff, NULL, 10);
+		expires = sip_strtouint(*dptr + matchoff, *datalen - matchoff, NULL);
 
 	ret = ct_sip_parse_header_uri(ct, *dptr, NULL, *datalen,
 				      SIP_HDR_CONTACT, NULL,
@@ -1584,6 +1367,10 @@ static int process_register_request(struct sk_buff *skb, unsigned int protoff,
 		goto store_cseq;
 	}
 
+	helper = rcu_dereference(nfct_help(ct)->helper);
+	if (!helper)
+		return NF_DROP;
+
 	exp = nf_ct_expect_alloc(ct);
 	if (!exp) {
 		nf_ct_helper_log(skb, ct, "cannot alloc expectation");
@@ -1597,7 +1384,7 @@ static int process_register_request(struct sk_buff *skb, unsigned int protoff,
 	nf_ct_expect_init(exp, SIP_EXPECT_SIGNALLING, nf_ct_l3num(ct),
 			  saddr, &daddr, proto, NULL, &port);
 	exp->timeout.expires = sip_timeout * HZ;
-	exp->helper = nfct_help(ct)->helper;
+	rcu_assign_pointer(exp->helper, helper);
 	exp->flags = NF_CT_EXPECT_PERMANENT | NF_CT_EXPECT_INACTIVE;
 
 	hooks = rcu_dereference(nf_nat_sip_hooks);
@@ -1605,7 +1392,7 @@ static int process_register_request(struct sk_buff *skb, unsigned int protoff,
 		ret = hooks->expect(skb, protoff, dataoff, dptr, datalen,
 				    exp, matchoff, matchlen);
 	else {
-		if (nf_ct_expect_related(exp) != 0) {
+		if (nf_ct_expect_related(exp, 0) != 0) {
 			nf_ct_helper_log(skb, ct, "cannot add expectation");
 			ret = NF_DROP;
 		} else
@@ -1653,7 +1440,7 @@ static int process_register_response(struct sk_buff *skb, unsigned int protoff,
 
 	if (ct_sip_get_header(ct, *dptr, 0, *datalen, SIP_HDR_EXPIRES,
 			      &matchoff, &matchlen) > 0)
-		expires = simple_strtoul(*dptr + matchoff, NULL, 10);
+		expires = sip_strtouint(*dptr + matchoff, *datalen - matchoff, NULL);
 
 	while (1) {
 		unsigned int c_expires = expires;
@@ -1713,10 +1500,12 @@ static int process_sip_response(struct sk_buff *skb, unsigned int protoff,
 	struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
 	unsigned int matchoff, matchlen, matchend;
 	unsigned int code, cseq, i;
+	char *end;
 
 	if (*datalen < strlen("SIP/2.0 200"))
 		return NF_ACCEPT;
-	code = simple_strtoul(*dptr + strlen("SIP/2.0 "), NULL, 10);
+	code = sip_strtouint(*dptr + strlen("SIP/2.0 "),
+			     *datalen - strlen("SIP/2.0 "), NULL);
 	if (!code) {
 		nf_ct_helper_log(skb, ct, "cannot get code");
 		return NF_DROP;
@@ -1727,8 +1516,8 @@ static int process_sip_response(struct sk_buff *skb, unsigned int protoff,
 		nf_ct_helper_log(skb, ct, "cannot parse cseq");
 		return NF_DROP;
 	}
-	cseq = simple_strtoul(*dptr + matchoff, NULL, 10);
-	if (!cseq && *(*dptr + matchoff) != '0') {
+	cseq = sip_strtouint(*dptr + matchoff, *datalen - matchoff, (char **)&end);
+	if (*dptr + matchoff == end) {
 		nf_ct_helper_log(skb, ct, "cannot get cseq");
 		return NF_DROP;
 	}
@@ -1777,6 +1566,7 @@ static int process_sip_request(struct sk_buff *skb, unsigned int protoff,
 
 	for (i = 0; i < ARRAY_SIZE(sip_handlers); i++) {
 		const struct sip_handler *handler;
+		char *end;
 
 		handler = &sip_handlers[i];
 		if (handler->request == NULL)
@@ -1793,8 +1583,8 @@ static int process_sip_request(struct sk_buff *skb, unsigned int protoff,
 			nf_ct_helper_log(skb, ct, "cannot parse cseq");
 			return NF_DROP;
 		}
-		cseq = simple_strtoul(*dptr + matchoff, NULL, 10);
-		if (!cseq && *(*dptr + matchoff) != '0') {
+		cseq = sip_strtouint(*dptr + matchoff, *datalen - matchoff, (char **)&end);
+		if (*dptr + matchoff == end) {
 			nf_ct_helper_log(skb, ct, "cannot get cseq");
 			return NF_DROP;
 		}
@@ -1812,8 +1602,6 @@ static int process_sip_msg(struct sk_buff *skb, struct nf_conn *ct,
 	const struct nf_nat_sip_hooks *hooks;
 	int ret;
 
-	if (nf_ct_disable_sip_alg)
-		return NF_ACCEPT;
 	if (strncasecmp(*dptr, "SIP/2.0 ", strlen("SIP/2.0 ")) != 0)
 		ret = process_sip_request(skb, protoff, dataoff, dptr, datalen);
 	else
@@ -1835,29 +1623,14 @@ static int sip_help_tcp(struct sk_buff *skb, unsigned int protoff,
 			struct nf_conn *ct, enum ip_conntrack_info ctinfo)
 {
 	struct tcphdr *th, _tcph;
-	unsigned int dataoff;
-	unsigned int matchoff, matchlen, clen;
+	unsigned int dataoff, datalen;
+	unsigned int matchoff, matchlen;
+	unsigned int msglen, origlen;
 	const char *dptr, *end;
 	s16 diff, tdiff = 0;
 	int ret = NF_ACCEPT;
+	unsigned long clen;
 	bool term;
-	unsigned int datalen = 0, msglen = 0, origlen = 0;
-	unsigned int dataoff_orig = 0;
-	unsigned int splitlen, oldlen, oldlen1;
-	struct sip_list *sip_entry = NULL;
-	bool skip_sip_process = false;
-	bool do_not_process = false;
-	bool skip = false;
-	bool skb_is_combined = false;
-	enum ip_conntrack_dir dir = IP_CT_DIR_MAX;
-	struct sk_buff *combined_skb = NULL;
-	bool content_len_exists = 1;
-
-	packet_count++;
-	pr_debug("packet count %d\n", packet_count);
-
-	if (nf_ct_disable_sip_alg)
-		return NF_ACCEPT;
 
 	if (ctinfo != IP_CT_ESTABLISHED &&
 	    ctinfo != IP_CT_ESTABLISHED_REPLY)
@@ -1871,7 +1644,7 @@ static int sip_help_tcp(struct sk_buff *skb, unsigned int protoff,
 	if (dataoff >= skb->len)
 		return NF_ACCEPT;
 
-	nf_ct_refresh(ct, skb, sip_timeout * HZ);
+	nf_ct_refresh(ct, sip_timeout * HZ);
 
 	if (unlikely(skb_linearize(skb)))
 		return NF_DROP;
@@ -1881,33 +1654,17 @@ static int sip_help_tcp(struct sk_buff *skb, unsigned int protoff,
 	if (datalen < strlen("SIP/2.0 200"))
 		return NF_ACCEPT;
 
-	/* Check if the header contains SIP version */
-	if (!strnstr(dptr, "SIP/2.0", datalen))
-		return NF_ACCEPT;
-
-	/* here we save the original datalength and data offset of the skb, this
-	 * is needed later to split combined skbs
-	 */
-	oldlen1 = skb->len - protoff;
-	dataoff_orig = dataoff;
-
-	if (!ct)
-		return NF_DROP;
 	while (1) {
 		if (ct_sip_get_header(ct, dptr, 0, datalen,
 				      SIP_HDR_CONTENT_LENGTH,
-				      &matchoff, &matchlen) <= 0){
-			if (nf_ct_enable_sip_segmentation) {
-				do_not_process = true;
-				content_len_exists = 0;
-				goto destination;
-			} else {
-				break;
-			}
-		}
+				      &matchoff, &matchlen) <= 0)
+			break;
 
-		clen = simple_strtoul(dptr + matchoff, (char **)&end, 10);
+		clen = sip_strtouint(dptr + matchoff, datalen - matchoff, (char **)&end);
 		if (dptr + matchoff == end)
+			break;
+
+		if (clen > datalen)
 			break;
 
 		term = false;
@@ -1920,111 +1677,26 @@ static int sip_help_tcp(struct sk_buff *skb, unsigned int protoff,
 		}
 		if (!term)
 			break;
-
 		end += strlen("\r\n\r\n") + clen;
-destination:
 
-		if (content_len_exists == 0) {
-			origlen = datalen;
-			msglen = origlen;
-		} else {
-			origlen = end - dptr;
-			msglen = origlen;
-		}
-		pr_debug("mslgen %d datalen %d\n", msglen, datalen);
-		dir = CTINFO2DIR(ctinfo);
-		combined_skb = skb;
-		if (nf_ct_enable_sip_segmentation) {
-			/* Segmented Packet */
-			if (msglen > datalen) {
-				skip = sip_save_segment_info(ct, skb, msglen,
-							     datalen, dptr,
-							     ctinfo);
-				if (!skip)
-					return NF_QUEUE;
-			}
-			/* Traverse list to find prev segment */
-			/*Traverse the list if list non empty */
-			if (ct->sip_segment_list.next !=
-				&ct->sip_segment_list) {
-				/* Combine segments if they are fragments of
-				 *  the same message.
-				 */
-				sip_entry = sip_coalesce_segments(ct, &skb,
-								  dataoff,
-								  &combined_skb,
-							&skip_sip_process,
-								do_not_process,
-								  ctinfo,
-							&skb_is_combined);
-				sip_update_params(dir, &msglen, &origlen, &dptr,
-						  &datalen,
-						  skb_is_combined, ct);
-
-				if (skip_sip_process)
-					goto here;
-				} else if (do_not_process) {
-					goto here;
-				}
-		} else if (msglen > datalen) {
+		msglen = origlen = end - dptr;
+		if (msglen > datalen)
 			return NF_ACCEPT;
-		}
-		/* process the combined skb having the complete SIP message */
-		ret = process_sip_msg(combined_skb, ct, protoff, dataoff,
-				      &dptr, &msglen);
 
+		ret = process_sip_msg(skb, ct, protoff, dataoff,
+				      &dptr, &msglen);
 		/* process_sip_* functions report why this packet is dropped */
 		if (ret != NF_ACCEPT)
 			break;
-		sip_calculate_parameters(&diff, &tdiff, &dataoff, &dptr,
-					 &datalen, msglen, origlen);
-		if (nf_ct_enable_sip_segmentation && skb_is_combined)
-			break;
-	}
-	if (skb_is_combined) {
-		/* once combined skb is processed, split the skbs again The
-		 * length to split at is the same as length of first skb. Any
-		 * changes in the combined skb length because of SIP processing
-		 * will reflect in the second fragment
-		 */
-		splitlen = (dir == IP_CT_DIR_ORIGINAL) ?
-				ct->segment.skb_len[0] : ct->segment.skb_len[1];
-		oldlen = combined_skb->len - protoff;
-		skb_split(combined_skb, skb, splitlen);
-		/* Headers need to be recalculated since during SIP processing
-		 * headers are calculated based on the change in length of the
-		 * combined message
-		 */
-		recalc_header(combined_skb, splitlen, oldlen, protoff);
-		/* Reinject the first skb now that the processing is complete */
-		if (sip_entry) {
-			nf_reinject(sip_entry->entry, NF_ACCEPT);
-			kfree(sip_entry);
-		}
-		skb->len = (oldlen1 + protoff) + tdiff - dataoff_orig;
-		/* After splitting, push the headers back to the first skb which
-		 * were removed before combining the skbs.This moves the skb
-		 * begin pointer back to the beginning of its headers
-		 */
-		skb_push(skb, dataoff_orig);
-		/* Since the length of this second segment willbe affected
-		 * because of SIP processing,we need to recalculate its header
-		 * as well.
-		 */
-		recalc_header(skb, skb->len, oldlen1, protoff);
-		/* Now that the processing is done and the first skb reinjected.
-		 * We allow addition of fragmented skbs to the list for this
-		 * direction
-		 */
-		if (dir == IP_CT_DIR_ORIGINAL)
-			ct->sip_original_dir = 0;
-		else
-			ct->sip_reply_dir = 0;
+		diff     = msglen - origlen;
+		tdiff   += diff;
+
+		dataoff += msglen;
+		dptr    += msglen;
+		datalen  = datalen + diff - msglen;
 	}
 
-here:
-
-	if (ret == NF_ACCEPT && ct &&  ct->status & IPS_NAT_MASK) {
+	if (ret == NF_ACCEPT && ct->status & IPS_NAT_MASK) {
 		const struct nf_nat_sip_hooks *hooks;
 
 		hooks = rcu_dereference(nf_nat_sip_hooks);
@@ -2046,7 +1718,7 @@ static int sip_help_udp(struct sk_buff *skb, unsigned int protoff,
 	if (dataoff >= skb->len)
 		return NF_ACCEPT;
 
-	nf_ct_refresh(ct, skb, sip_timeout * HZ);
+	nf_ct_refresh(ct, sip_timeout * HZ);
 
 	if (unlikely(skb_linearize(skb)))
 		return NF_DROP;
@@ -2054,10 +1726,6 @@ static int sip_help_udp(struct sk_buff *skb, unsigned int protoff,
 	dptr = skb->data + dataoff;
 	datalen = skb->len - dataoff;
 	if (datalen < strlen("SIP/2.0 200"))
-		return NF_ACCEPT;
-
-	/* Check if the header contains SIP version */
-	if (!strnstr(dptr, "SIP/2.0", datalen))
 		return NF_ACCEPT;
 
 	return process_sip_msg(skb, ct, protoff, dataoff, &dptr, &datalen);
@@ -2088,7 +1756,7 @@ static const struct nf_conntrack_expect_policy sip_exp_policy[SIP_EXPECT_MAX + 1
 	},
 };
 
-static void nf_conntrack_sip_fini(void)
+static void __exit nf_conntrack_sip_fini(void)
 {
 	nf_conntrack_helpers_unregister(sip, ports_c * 4);
 }
@@ -2098,35 +1766,26 @@ static int __init nf_conntrack_sip_init(void)
 	int i, ret;
 
 	NF_CT_HELPER_BUILD_BUG_ON(sizeof(struct nf_ct_sip_master));
-	sip_sysctl_header = register_net_sysctl(&init_net, "net/netfilter",
-						sip_sysctl_tbl);
-	if (!sip_sysctl_header)
-		pr_debug("nf_ct_sip:Unable to register SIP systbl\n");
-
-	if (nf_ct_disable_sip_alg)
-		pr_debug("nf_ct_sip: SIP ALG disabled\n");
-	else
-		pr_debug("nf_ct_sip: SIP ALG enabled\n");
 
 	if (ports_c == 0)
 		ports[ports_c++] = SIP_PORT;
 
 	for (i = 0; i < ports_c; i++) {
-		nf_ct_helper_init(&sip[4 * i], AF_INET, IPPROTO_UDP, "sip",
-				  SIP_PORT, ports[i], i, sip_exp_policy,
-				  SIP_EXPECT_MAX, sip_help_udp,
+		nf_ct_helper_init(&sip[4 * i], AF_INET, IPPROTO_UDP,
+				  HELPER_NAME, SIP_PORT, ports[i], i,
+				  sip_exp_policy, SIP_EXPECT_MAX, sip_help_udp,
 				  NULL, THIS_MODULE);
-		nf_ct_helper_init(&sip[4 * i + 1], AF_INET, IPPROTO_TCP, "sip",
-				  SIP_PORT, ports[i], i, sip_exp_policy,
-				  SIP_EXPECT_MAX, sip_help_tcp,
+		nf_ct_helper_init(&sip[4 * i + 1], AF_INET, IPPROTO_TCP,
+				  HELPER_NAME, SIP_PORT, ports[i], i,
+				  sip_exp_policy, SIP_EXPECT_MAX, sip_help_tcp,
 				  NULL, THIS_MODULE);
-		nf_ct_helper_init(&sip[4 * i + 2], AF_INET6, IPPROTO_UDP, "sip",
-				  SIP_PORT, ports[i], i, sip_exp_policy,
-				  SIP_EXPECT_MAX, sip_help_udp,
+		nf_ct_helper_init(&sip[4 * i + 2], AF_INET6, IPPROTO_UDP,
+				  HELPER_NAME, SIP_PORT, ports[i], i,
+				  sip_exp_policy, SIP_EXPECT_MAX, sip_help_udp,
 				  NULL, THIS_MODULE);
-		nf_ct_helper_init(&sip[4 * i + 3], AF_INET6, IPPROTO_TCP, "sip",
-				  SIP_PORT, ports[i], i, sip_exp_policy,
-				  SIP_EXPECT_MAX, sip_help_tcp,
+		nf_ct_helper_init(&sip[4 * i + 3], AF_INET6, IPPROTO_TCP,
+				  HELPER_NAME, SIP_PORT, ports[i], i,
+				  sip_exp_policy, SIP_EXPECT_MAX, sip_help_tcp,
 				  NULL, THIS_MODULE);
 	}
 

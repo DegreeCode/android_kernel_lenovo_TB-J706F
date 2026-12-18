@@ -1,210 +1,212 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2012-2019, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+ * Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
  */
 
-#define pr_fmt(fmt)	"[drm-dp] %s: " fmt, __func__
-
-#include <linux/usb/ssusb_redriver.h>
-#include <linux/usb/usbpd.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
+#include <linux/phy/phy.h>
+#include <drm/drm_print.h>
 
+#include "dp_reg.h"
 #include "dp_aux.h"
 
-#define DP_AUX_ENUM_STR(x)		#x
-
-enum {
-	DP_AUX_DATA_INDEX_WRITE = BIT(31),
+enum msm_dp_aux_err {
+	DP_AUX_ERR_NONE,
+	DP_AUX_ERR_ADDR,
+	DP_AUX_ERR_TOUT,
+	DP_AUX_ERR_NACK,
+	DP_AUX_ERR_DEFER,
+	DP_AUX_ERR_NACK_DEFER,
+	DP_AUX_ERR_PHY,
 };
 
-struct dp_aux_private {
+struct msm_dp_aux_private {
 	struct device *dev;
-	struct dp_aux dp_aux;
-	struct dp_catalog_aux *catalog;
-	struct dp_aux_cfg *cfg;
-	struct device_node *aux_switch_node;
+	void __iomem *aux_base;
+
+	struct phy *phy;
+
 	struct mutex mutex;
 	struct completion comp;
-	struct drm_dp_aux drm_aux;
 
-	struct msm_dp_aux_bridge *aux_bridge;
-	struct msm_dp_aux_bridge *sim_bridge;
-	bool bridge_in_transfer;
-
+	enum msm_dp_aux_err aux_error_num;
+	u32 retry_cnt;
 	bool cmd_busy;
 	bool native;
 	bool read;
 	bool no_send_addr;
 	bool no_send_stop;
-	bool enabled;
-
+	bool initted;
+	bool is_edp;
+	bool enable_xfers;
 	u32 offset;
 	u32 segment;
-	u32 aux_error_num;
-	u32 retry_cnt;
 
-	atomic_t aborted;
-
-	u8 *dpcd;
-	u8 *edid;
+	struct drm_dp_aux msm_dp_aux;
 };
 
-#ifdef CONFIG_DYNAMIC_DEBUG
-static void dp_aux_hex_dump(struct drm_dp_aux *drm_aux,
-		struct drm_dp_aux_msg *msg)
+static inline u32 msm_dp_read_aux(struct msm_dp_aux_private *aux, u32 offset)
 {
-	char prefix[64];
-	int i, linelen, remaining = msg->size;
-	const int rowsize = 16;
-	u8 linebuf[64];
-	struct dp_aux_private *aux = container_of(drm_aux,
-		struct dp_aux_private, drm_aux);
-
-	snprintf(prefix, sizeof(prefix), "%s %s %4xh(%2zu): ",
-		aux->native ? "NAT" : "I2C",
-		aux->read ? "RD" : "WR",
-		msg->address, msg->size);
-
-	for (i = 0; i < msg->size; i += rowsize) {
-		linelen = min(remaining, rowsize);
-		remaining -= rowsize;
-
-		hex_dump_to_buffer(msg->buffer + i, linelen, rowsize, 1,
-			linebuf, sizeof(linebuf), false);
-
-		pr_debug("%s%s\n", prefix, linebuf);
-	}
-}
-#else
-static void dp_aux_hex_dump(struct drm_dp_aux *drm_aux,
-		struct drm_dp_aux_msg *msg)
-{
-}
-#endif
-
-static char *dp_aux_get_error(u32 aux_error)
-{
-	switch (aux_error) {
-	case DP_AUX_ERR_NONE:
-		return DP_AUX_ENUM_STR(DP_AUX_ERR_NONE);
-	case DP_AUX_ERR_ADDR:
-		return DP_AUX_ENUM_STR(DP_AUX_ERR_ADDR);
-	case DP_AUX_ERR_TOUT:
-		return DP_AUX_ENUM_STR(DP_AUX_ERR_TOUT);
-	case DP_AUX_ERR_NACK:
-		return DP_AUX_ENUM_STR(DP_AUX_ERR_NACK);
-	case DP_AUX_ERR_DEFER:
-		return DP_AUX_ENUM_STR(DP_AUX_ERR_DEFER);
-	case DP_AUX_ERR_NACK_DEFER:
-		return DP_AUX_ENUM_STR(DP_AUX_ERR_NACK_DEFER);
-	default:
-		return "unknown";
-	}
+	return readl_relaxed(aux->aux_base + offset);
 }
 
-static u32 dp_aux_write(struct dp_aux_private *aux,
-		struct drm_dp_aux_msg *msg)
+static inline void msm_dp_write_aux(struct msm_dp_aux_private *aux,
+				u32 offset, u32 data)
 {
-	u32 data[4], reg, len;
+	/*
+	 * To make sure aux reg writes happens before any other operation,
+	 * this function uses writel() instread of writel_relaxed()
+	 */
+	writel(data, aux->aux_base + offset);
+}
+
+static void msm_dp_aux_clear_hw_interrupts(struct msm_dp_aux_private *aux)
+{
+	msm_dp_read_aux(aux, REG_DP_PHY_AUX_INTERRUPT_STATUS);
+	msm_dp_write_aux(aux, REG_DP_PHY_AUX_INTERRUPT_CLEAR, 0x1f);
+	msm_dp_write_aux(aux, REG_DP_PHY_AUX_INTERRUPT_CLEAR, 0x9f);
+	msm_dp_write_aux(aux, REG_DP_PHY_AUX_INTERRUPT_CLEAR, 0);
+}
+
+/*
+ * NOTE: resetting AUX controller will also clear any pending HPD related interrupts
+ */
+static void msm_dp_aux_reset(struct msm_dp_aux_private *aux)
+{
+	u32 aux_ctrl;
+
+	aux_ctrl = msm_dp_read_aux(aux, REG_DP_AUX_CTRL);
+
+	aux_ctrl |= DP_AUX_CTRL_RESET;
+	msm_dp_write_aux(aux, REG_DP_AUX_CTRL, aux_ctrl);
+	usleep_range(1000, 1100); /* h/w recommended delay */
+
+	aux_ctrl &= ~DP_AUX_CTRL_RESET;
+	msm_dp_write_aux(aux, REG_DP_AUX_CTRL, aux_ctrl);
+}
+
+static void msm_dp_aux_enable(struct msm_dp_aux_private *aux)
+{
+	u32 aux_ctrl;
+
+	aux_ctrl = msm_dp_read_aux(aux, REG_DP_AUX_CTRL);
+
+	msm_dp_write_aux(aux, REG_DP_TIMEOUT_COUNT, 0xffff);
+	msm_dp_write_aux(aux, REG_DP_AUX_LIMITS, 0xffff);
+
+	aux_ctrl |= DP_AUX_CTRL_ENABLE;
+	msm_dp_write_aux(aux, REG_DP_AUX_CTRL, aux_ctrl);
+}
+
+static void msm_dp_aux_disable(struct msm_dp_aux_private *aux)
+{
+	u32 aux_ctrl;
+
+	aux_ctrl = msm_dp_read_aux(aux, REG_DP_AUX_CTRL);
+	aux_ctrl &= ~DP_AUX_CTRL_ENABLE;
+	msm_dp_write_aux(aux, REG_DP_AUX_CTRL, aux_ctrl);
+}
+
+static int msm_dp_aux_wait_for_hpd_connect_state(struct msm_dp_aux_private *aux,
+					     unsigned long wait_us)
+{
+	u32 state;
+
+	/* poll for hpd connected status every 2ms and timeout after wait_us */
+	return readl_poll_timeout(aux->aux_base +
+				  REG_DP_DP_HPD_INT_STATUS,
+				  state, state & DP_DP_HPD_STATE_STATUS_CONNECTED,
+				  min(wait_us, 2000), wait_us);
+}
+
+#define MAX_AUX_RETRIES			5
+
+static ssize_t msm_dp_aux_write(struct msm_dp_aux_private *aux,
+			struct drm_dp_aux_msg *msg)
+{
+	u8 data[4];
+	u32 reg;
+	ssize_t len;
 	u8 *msgdata = msg->buffer;
-	int const aux_cmd_fifo_len = 128;
+	int const AUX_CMD_FIFO_LEN = 128;
 	int i = 0;
 
 	if (aux->read)
-		len = 4;
+		len = 0;
 	else
-		len = msg->size + 4;
+		len = msg->size;
 
 	/*
 	 * cmd fifo only has depth of 144 bytes
 	 * limit buf length to 128 bytes here
 	 */
-	if (len > aux_cmd_fifo_len) {
-		pr_err("buf len error\n");
-		return 0;
+	if (len > AUX_CMD_FIFO_LEN - 4) {
+		DRM_ERROR("buf size greater than allowed size of 128 bytes\n");
+		return -EINVAL;
 	}
 
 	/* Pack cmd and write to HW */
-	data[0] = (msg->address >> 16) & 0xf; /* addr[19:16] */
+	data[0] = (msg->address >> 16) & 0xf;	/* addr[19:16] */
 	if (aux->read)
-		data[0] |=  BIT(4); /* R/W */
+		data[0] |=  BIT(4);		/* R/W */
 
-	data[1] = (msg->address >> 8) & 0xff;	/* addr[15:8] */
-	data[2] = msg->address & 0xff;		/* addr[7:0] */
-	data[3] = (msg->size - 1) & 0xff;	/* len[7:0] */
+	data[1] = msg->address >> 8;		/* addr[15:8] */
+	data[2] = msg->address;			/* addr[7:0] */
+	data[3] = msg->size - 1;		/* len[7:0] */
 
-	for (i = 0; i < len; i++) {
+	for (i = 0; i < len + 4; i++) {
 		reg = (i < 4) ? data[i] : msgdata[i - 4];
-		reg = ((reg) << 8) & 0x0000ff00; /* index = 0, write */
+		reg <<= DP_AUX_DATA_OFFSET;
+		reg &= DP_AUX_DATA_MASK;
+		reg |= DP_AUX_DATA_WRITE;
+		/* index = 0, write */
 		if (i == 0)
 			reg |= DP_AUX_DATA_INDEX_WRITE;
-		aux->catalog->data = reg;
-		aux->catalog->write_data(aux->catalog);
+		msm_dp_write_aux(aux, REG_DP_AUX_DATA, reg);
 	}
 
-	aux->catalog->clear_trans(aux->catalog, false);
-	aux->catalog->clear_hw_interrupts(aux->catalog);
+	msm_dp_write_aux(aux, REG_DP_AUX_TRANS_CTRL, 0);
+	msm_dp_aux_clear_hw_interrupts(aux);
 
 	reg = 0; /* Transaction number == 1 */
 	if (!aux->native) { /* i2c */
-		reg |= BIT(8);
+		reg |= DP_AUX_TRANS_CTRL_I2C;
 
 		if (aux->no_send_addr)
-			reg |= BIT(10);
+			reg |= DP_AUX_TRANS_CTRL_NO_SEND_ADDR;
 
 		if (aux->no_send_stop)
-			reg |= BIT(11);
+			reg |= DP_AUX_TRANS_CTRL_NO_SEND_STOP;
 	}
 
-	reg |= BIT(9);
-	aux->catalog->data = reg;
-	aux->catalog->write_trans(aux->catalog);
+	reg |= DP_AUX_TRANS_CTRL_GO;
+	msm_dp_write_aux(aux, REG_DP_AUX_TRANS_CTRL, reg);
 
 	return len;
 }
 
-static int dp_aux_cmd_fifo_tx(struct dp_aux_private *aux,
-		struct drm_dp_aux_msg *msg)
+static ssize_t msm_dp_aux_cmd_fifo_tx(struct msm_dp_aux_private *aux,
+			      struct drm_dp_aux_msg *msg)
 {
-	u32 ret = 0, len = 0, timeout;
-	int const aux_timeout_ms = HZ/4;
+	ssize_t ret;
+	unsigned long time_left;
 
 	reinit_completion(&aux->comp);
 
-	len = dp_aux_write(aux, msg);
-	if (len == 0) {
-		pr_err("DP AUX write failed\n");
-		return -EINVAL;
-	}
+	ret = msm_dp_aux_write(aux, msg);
+	if (ret < 0)
+		return ret;
 
-	timeout = wait_for_completion_timeout(&aux->comp, aux_timeout_ms);
-	if (!timeout) {
-		pr_err("aux %s timeout\n", (aux->read ? "read" : "write"));
+	time_left = wait_for_completion_timeout(&aux->comp,
+						msecs_to_jiffies(250));
+	if (!time_left)
 		return -ETIMEDOUT;
-	}
-
-	if (aux->aux_error_num == DP_AUX_ERR_NONE) {
-		ret = len;
-	} else {
-		pr_err_ratelimited("aux err: %s\n",
-			dp_aux_get_error(aux->aux_error_num));
-
-		ret = -EINVAL;
-	}
 
 	return ret;
 }
 
-static void dp_aux_cmd_fifo_rx(struct dp_aux_private *aux,
+static ssize_t msm_dp_aux_cmd_fifo_rx(struct msm_dp_aux_private *aux,
 		struct drm_dp_aux_msg *msg)
 {
 	u32 data;
@@ -212,140 +214,40 @@ static void dp_aux_cmd_fifo_rx(struct dp_aux_private *aux,
 	u32 i, actual_i;
 	u32 len = msg->size;
 
-	aux->catalog->clear_trans(aux->catalog, true);
+	data = msm_dp_read_aux(aux, REG_DP_AUX_TRANS_CTRL);
+	data &= ~DP_AUX_TRANS_CTRL_GO;
+	msm_dp_write_aux(aux, REG_DP_AUX_TRANS_CTRL, data);
 
-	data = 0;
-	data |= DP_AUX_DATA_INDEX_WRITE; /* INDEX_WRITE */
-	data |= BIT(0);  /* read */
+	data = DP_AUX_DATA_INDEX_WRITE; /* INDEX_WRITE */
+	data |= DP_AUX_DATA_READ;  /* read */
 
-	aux->catalog->data = data;
-	aux->catalog->write_data(aux->catalog);
+	msm_dp_write_aux(aux, REG_DP_AUX_DATA, data);
 
 	dp = msg->buffer;
 
 	/* discard first byte */
-	data = aux->catalog->read_data(aux->catalog);
+	data = msm_dp_read_aux(aux, REG_DP_AUX_DATA);
 
 	for (i = 0; i < len; i++) {
-		data = aux->catalog->read_data(aux->catalog);
-		*dp++ = (u8)((data >> 8) & 0xff);
+		data = msm_dp_read_aux(aux, REG_DP_AUX_DATA);
+		*dp++ = (u8)((data >> DP_AUX_DATA_OFFSET) & 0xff);
 
-		actual_i = (data >> 16) & 0xFF;
+		actual_i = (data >> DP_AUX_DATA_INDEX_OFFSET) & 0xFF;
 		if (i != actual_i)
-			pr_warn("Index mismatch: expected %d, found %d\n",
-				i, actual_i);
-	}
-}
-
-static void dp_aux_native_handler(struct dp_aux_private *aux)
-{
-	u32 isr = aux->catalog->isr;
-
-	if (isr & DP_INTR_AUX_I2C_DONE)
-		aux->aux_error_num = DP_AUX_ERR_NONE;
-	else if (isr & DP_INTR_WRONG_ADDR)
-		aux->aux_error_num = DP_AUX_ERR_ADDR;
-	else if (isr & DP_INTR_TIMEOUT)
-		aux->aux_error_num = DP_AUX_ERR_TOUT;
-	if (isr & DP_INTR_NACK_DEFER)
-		aux->aux_error_num = DP_AUX_ERR_NACK;
-	if (isr & DP_INTR_AUX_ERROR) {
-		aux->aux_error_num = DP_AUX_ERR_PHY;
-		aux->catalog->clear_hw_interrupts(aux->catalog);
+			break;
 	}
 
-	complete(&aux->comp);
+	return i;
 }
 
-static void dp_aux_i2c_handler(struct dp_aux_private *aux)
+static void msm_dp_aux_update_offset_and_segment(struct msm_dp_aux_private *aux,
+					     struct drm_dp_aux_msg *input_msg)
 {
-	u32 isr = aux->catalog->isr;
-
-	if (isr & DP_INTR_AUX_I2C_DONE) {
-		if (isr & (DP_INTR_I2C_NACK | DP_INTR_I2C_DEFER))
-			aux->aux_error_num = DP_AUX_ERR_NACK;
-		else
-			aux->aux_error_num = DP_AUX_ERR_NONE;
-	} else {
-		if (isr & DP_INTR_WRONG_ADDR)
-			aux->aux_error_num = DP_AUX_ERR_ADDR;
-		else if (isr & DP_INTR_TIMEOUT)
-			aux->aux_error_num = DP_AUX_ERR_TOUT;
-		if (isr & DP_INTR_NACK_DEFER)
-			aux->aux_error_num = DP_AUX_ERR_NACK_DEFER;
-		if (isr & DP_INTR_I2C_NACK)
-			aux->aux_error_num = DP_AUX_ERR_NACK;
-		if (isr & DP_INTR_I2C_DEFER)
-			aux->aux_error_num = DP_AUX_ERR_DEFER;
-		if (isr & DP_INTR_AUX_ERROR) {
-			aux->aux_error_num = DP_AUX_ERR_PHY;
-			aux->catalog->clear_hw_interrupts(aux->catalog);
-		}
-	}
-
-	complete(&aux->comp);
-}
-
-static void dp_aux_isr(struct dp_aux *dp_aux)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-
-	aux->catalog->get_irq(aux->catalog, aux->cmd_busy);
-
-	if (!aux->cmd_busy)
-		return;
-
-	if (aux->native)
-		dp_aux_native_handler(aux);
-	else
-		dp_aux_i2c_handler(aux);
-}
-
-static void dp_aux_reconfig(struct dp_aux *dp_aux)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-
-	aux->catalog->update_aux_cfg(aux->catalog,
-			aux->cfg, PHY_AUX_CFG1);
-	aux->catalog->reset(aux->catalog);
-}
-
-static void dp_aux_abort_transaction(struct dp_aux *dp_aux, bool reset)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-
-	atomic_set(&aux->aborted, !reset);
-}
-
-static void dp_aux_update_offset_and_segment(struct dp_aux_private *aux,
-		struct drm_dp_aux_msg *input_msg)
-{
-	u32 const edid_address = 0x50;
-	u32 const segment_address = 0x30;
+	u32 edid_address = 0x50;
+	u32 segment_address = 0x30;
 	bool i2c_read = input_msg->request &
 		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
-	u8 *data = NULL;
+	u8 *data;
 
 	if (aux->native || i2c_read || ((input_msg->address != edid_address) &&
 		(input_msg->address != segment_address)))
@@ -360,23 +262,24 @@ static void dp_aux_update_offset_and_segment(struct dp_aux_private *aux,
 }
 
 /**
- * dp_aux_transfer_helper() - helper function for EDID read transactions
+ * msm_dp_aux_transfer_helper() - helper function for EDID read transactions
  *
  * @aux: DP AUX private structure
  * @input_msg: input message from DRM upstream APIs
- * @send_seg: send the seg to sink
+ * @send_seg: send the segment to sink
  *
  * return: void
  *
  * This helper function is used to fix EDID reads for non-compliant
  * sinks that do not handle the i2c middle-of-transaction flag correctly.
  */
-static void dp_aux_transfer_helper(struct dp_aux_private *aux,
-		struct drm_dp_aux_msg *input_msg, bool send_seg)
+static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
+				   struct drm_dp_aux_msg *input_msg,
+				   bool send_seg)
 {
 	struct drm_dp_aux_msg helper_msg;
-	u32 const message_size = 0x10;
-	u32 const segment_address = 0x30;
+	u32 message_size = 0x10;
+	u32 segment_address = 0x30;
 	u32 const edid_block_length = 0x80;
 	bool i2c_mot = input_msg->request & DP_AUX_I2C_MOT;
 	bool i2c_read = input_msg->request &
@@ -400,18 +303,19 @@ static void dp_aux_transfer_helper(struct dp_aux_private *aux,
 	aux->no_send_stop = true;
 
 	/*
-	 * Send the segment address for i2c reads for segment > 0 and for which
-	 * the middle-of-transaction flag is set. This is required to support
-	 * EDID reads of more than 2 blocks as the segment address is reset to 0
+	 * Send the segment address for every i2c read in which the
+	 * middle-of-tranaction flag is set. This is required to support EDID
+	 * reads of more than 2 blocks as the segment address is reset to 0
 	 * since we are overriding the middle-of-transaction flag for read
 	 * transactions.
 	 */
+
 	if (aux->segment) {
 		memset(&helper_msg, 0, sizeof(helper_msg));
 		helper_msg.address = segment_address;
 		helper_msg.buffer = &aux->segment;
 		helper_msg.size = 1;
-		dp_aux_cmd_fifo_tx(aux, &helper_msg);
+		msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
 	}
 
 	/*
@@ -425,48 +329,72 @@ static void dp_aux_transfer_helper(struct dp_aux_private *aux,
 	helper_msg.address = input_msg->address;
 	helper_msg.buffer = &aux->offset;
 	helper_msg.size = 1;
-	dp_aux_cmd_fifo_tx(aux, &helper_msg);
+	msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
+
 end:
 	aux->offset += message_size;
 	if (aux->offset == 0x80 || aux->offset == 0x100)
 		aux->segment = 0x0; /* reset segment at end of block */
 }
 
-static int dp_aux_transfer_ready(struct dp_aux_private *aux,
-		struct drm_dp_aux_msg *msg, bool send_seg)
+/*
+ * This function does the real job to process an AUX transaction.
+ * It will call aux_reset() function to reset the AUX channel,
+ * if the waiting is timeout.
+ */
+static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+			       struct drm_dp_aux_msg *msg)
 {
-	int ret = 0;
+	ssize_t ret;
 	int const aux_cmd_native_max = 16;
 	int const aux_cmd_i2c_max = 128;
+	struct msm_dp_aux_private *aux;
 
-	if (atomic_read(&aux->aborted)) {
-		ret = -ETIMEDOUT;
-		goto error;
-	}
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
 	aux->native = msg->request & (DP_AUX_NATIVE_WRITE & DP_AUX_NATIVE_READ);
 
 	/* Ignore address only message */
-	if ((msg->size == 0) || (msg->buffer == NULL)) {
+	if (msg->size == 0 || !msg->buffer) {
 		msg->reply = aux->native ?
 			DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
-		goto error;
+		return msg->size;
 	}
 
 	/* msg sanity check */
-	if ((aux->native && (msg->size > aux_cmd_native_max)) ||
-		(msg->size > aux_cmd_i2c_max)) {
-		pr_err("%s: invalid msg: size(%zu), request(%x)\n",
+	if ((aux->native && msg->size > aux_cmd_native_max) ||
+	    msg->size > aux_cmd_i2c_max) {
+		DRM_ERROR("%s: invalid msg: size(%zu), request(%x)\n",
 			__func__, msg->size, msg->request);
-		ret = -EINVAL;
-		goto error;
+		return -EINVAL;
 	}
 
-	dp_aux_update_offset_and_segment(aux, msg);
+	ret = pm_runtime_resume_and_get(msm_dp_aux->dev);
+	if (ret)
+		return  ret;
 
-	dp_aux_transfer_helper(aux, msg, send_seg);
+	mutex_lock(&aux->mutex);
+	if (!aux->initted) {
+		ret = -EIO;
+		goto exit;
+	}
+
+	/*
+	 * If we're using DP and an external display isn't connected then the
+	 * transfer won't succeed. Return right away. If we don't do this we
+	 * can end up with long timeouts if someone tries to access the DP AUX
+	 * character device when no DP device is connected.
+	 */
+	if (!aux->is_edp && !aux->enable_xfers) {
+		ret = -ENXIO;
+		goto exit;
+	}
+
+	msm_dp_aux_update_offset_and_segment(aux, msg);
+	msm_dp_aux_transfer_helper(aux, msg, true);
 
 	aux->read = msg->request & (DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
+	aux->cmd_busy = true;
 
 	if (aux->read) {
 		aux->no_send_addr = true;
@@ -476,447 +404,324 @@ static int dp_aux_transfer_ready(struct dp_aux_private *aux,
 		aux->no_send_stop = true;
 	}
 
-	aux->cmd_busy = true;
-error:
-	return ret;
-}
-
-static inline bool dp_aux_is_sideband_msg(u32 address, size_t size)
-{
-	return (address >= 0x1000 && address + size < 0x1800) ||
-			(address >= 0x2000 && address + size < 0x2200);
-}
-
-static ssize_t dp_aux_transfer_debug(struct drm_dp_aux *drm_aux,
-		struct drm_dp_aux_msg *msg)
-{
-	u32 timeout;
-	ssize_t ret;
-	struct dp_aux_private *aux = container_of(drm_aux,
-		struct dp_aux_private, drm_aux);
-
-	mutex_lock(&aux->mutex);
-
-	ret = dp_aux_transfer_ready(aux, msg, false);
-	if (ret)
-		goto end;
-
-	aux->aux_error_num = DP_AUX_ERR_NONE;
-
-	if (!aux->dpcd || !aux->edid) {
-		pr_err("invalid aux/dpcd structure\n");
-		goto end;
-	}
-
-	if ((msg->address + msg->size) > SZ_4K &&
-		!dp_aux_is_sideband_msg(msg->address, msg->size)) {
-		pr_debug("invalid dpcd access: addr=0x%x, size=0x%lx\n",
-				msg->address, msg->size);
-		goto address_error;
-	}
-
-	if (aux->native) {
-		aux->dp_aux.reg = msg->address;
-		aux->dp_aux.read = aux->read;
-		aux->dp_aux.size = msg->size;
-
-		reinit_completion(&aux->comp);
-
-		if (dp_aux_is_sideband_msg(msg->address, msg->size)) {
-			if (!aux->sim_bridge || !aux->sim_bridge->transfer) {
-				pr_err("no mst bridge available\n");
-				atomic_set(&aux->aborted, 1);
-				ret = -ETIMEDOUT;
-				goto end;
-			}
-
-			ret = aux->sim_bridge->transfer(aux->sim_bridge,
-				drm_aux, msg);
-		} else if (aux->read) {
-			timeout = wait_for_completion_timeout(&aux->comp, HZ);
-			if (!timeout) {
-				pr_err("read timeout 0x%x\n", msg->address);
-				atomic_set(&aux->aborted, 1);
-				ret = -ETIMEDOUT;
-				goto end;
-			}
-
-			memcpy(msg->buffer, aux->dpcd + msg->address,
-				msg->size);
-		} else {
-			memcpy(aux->dpcd + msg->address, msg->buffer,
-				msg->size);
-
-			timeout = wait_for_completion_timeout(&aux->comp, HZ);
-			if (!timeout) {
-				pr_err("write timeout 0x%x\n", msg->address);
-				atomic_set(&aux->aborted, 1);
-				ret = -ETIMEDOUT;
-				goto end;
-			}
+	ret = msm_dp_aux_cmd_fifo_tx(aux, msg);
+	if (ret < 0) {
+		if (aux->native) {
+			aux->retry_cnt++;
+			if (!(aux->retry_cnt % MAX_AUX_RETRIES))
+				phy_calibrate(aux->phy);
 		}
-
-		aux->aux_error_num = DP_AUX_ERR_NONE;
+		/* reset aux if link is in connected state */
+		if (msm_dp_aux_is_link_connected(msm_dp_aux))
+			msm_dp_aux_reset(aux);
 	} else {
-		if (aux->read && msg->address == 0x50) {
-			memcpy(msg->buffer,
-				aux->edid + aux->offset - 16,
-				msg->size);
+		aux->retry_cnt = 0;
+		switch (aux->aux_error_num) {
+		case DP_AUX_ERR_NONE:
+			if (aux->read)
+				ret = msm_dp_aux_cmd_fifo_rx(aux, msg);
+			msg->reply = aux->native ? DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
+			break;
+		case DP_AUX_ERR_DEFER:
+			msg->reply = aux->native ? DP_AUX_NATIVE_REPLY_DEFER : DP_AUX_I2C_REPLY_DEFER;
+			break;
+		case DP_AUX_ERR_PHY:
+		case DP_AUX_ERR_ADDR:
+		case DP_AUX_ERR_NACK:
+		case DP_AUX_ERR_NACK_DEFER:
+			msg->reply = aux->native ? DP_AUX_NATIVE_REPLY_NACK : DP_AUX_I2C_REPLY_NACK;
+			break;
+		case DP_AUX_ERR_TOUT:
+			ret = -ETIMEDOUT;
+			break;
 		}
 	}
 
-	if (aux->aux_error_num == DP_AUX_ERR_NONE) {
-		dp_aux_hex_dump(drm_aux, msg);
+	aux->cmd_busy = false;
 
-		if (!aux->read)
-			memset(msg->buffer, 0, msg->size);
-
-		msg->reply = aux->native ?
-			DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
-	} else {
-		/* Reply defer to retry */
-		msg->reply = aux->native ?
-			DP_AUX_NATIVE_REPLY_DEFER : DP_AUX_I2C_REPLY_DEFER;
-	}
-
-	ret = msg->size;
-	goto end;
-
-address_error:
-	memset(msg->buffer, 0, msg->size);
-	ret = msg->size;
-end:
-	if (ret == -ETIMEDOUT)
-		aux->dp_aux.state |= DP_STATE_AUX_TIMEOUT;
-	aux->dp_aux.reg = 0xFFFF;
-	aux->dp_aux.read = true;
-	aux->dp_aux.size = 0;
-
+exit:
 	mutex_unlock(&aux->mutex);
+	pm_runtime_put_sync(msm_dp_aux->dev);
+
 	return ret;
 }
 
-/*
- * This function does the real job to process an AUX transaction.
- * It will call aux_reset() function to reset the AUX channel,
- * if the waiting is timeout.
- */
-static ssize_t dp_aux_transfer(struct drm_dp_aux *drm_aux,
-		struct drm_dp_aux_msg *msg)
+irqreturn_t msm_dp_aux_isr(struct drm_dp_aux *msm_dp_aux, u32 isr)
 {
-	ssize_t ret;
-	int const retry_count = 5;
-	struct dp_aux_private *aux = container_of(drm_aux,
-		struct dp_aux_private, drm_aux);
+	struct msm_dp_aux_private *aux;
 
-	mutex_lock(&aux->mutex);
+	if (!msm_dp_aux) {
+		DRM_ERROR("invalid input\n");
+		return IRQ_NONE;
+	}
 
-	ret = dp_aux_transfer_ready(aux, msg, true);
-	if (ret)
-		goto unlock_exit;
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
 	if (!aux->cmd_busy) {
-		ret = msg->size;
-		goto unlock_exit;
+		DRM_ERROR("Unexpected DP AUX IRQ %#010x when not busy\n", isr);
+		return IRQ_NONE;
 	}
 
-	ret = dp_aux_cmd_fifo_tx(aux, msg);
-	if ((ret < 0) && !atomic_read(&aux->aborted)) {
-		aux->retry_cnt++;
-		if (!(aux->retry_cnt % retry_count))
-			aux->catalog->update_aux_cfg(aux->catalog,
-				aux->cfg, PHY_AUX_CFG1);
-		aux->catalog->reset(aux->catalog);
-		goto unlock_exit;
-	} else if (ret < 0) {
-		goto unlock_exit;
-	}
+	/*
+	 * The logic below assumes only one error bit is set (other than "done"
+	 * which can apparently be set at the same time as some of the other
+	 * bits). Warn if more than one get set so we know we need to improve
+	 * the logic.
+	 */
+	if (hweight32(isr & ~DP_INTR_AUX_XFER_DONE) > 1)
+		DRM_WARN("Some DP AUX interrupts unhandled: %#010x\n", isr);
 
-	if (aux->aux_error_num == DP_AUX_ERR_NONE) {
-		if (aux->read)
-			dp_aux_cmd_fifo_rx(aux, msg);
-
-		dp_aux_hex_dump(drm_aux, msg);
-
-		msg->reply = aux->native ?
-			DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
+	if (isr & DP_INTR_AUX_ERROR) {
+		aux->aux_error_num = DP_AUX_ERR_PHY;
+		msm_dp_aux_clear_hw_interrupts(aux);
+	} else if (isr & DP_INTR_NACK_DEFER) {
+		aux->aux_error_num = DP_AUX_ERR_NACK_DEFER;
+	} else if (isr & DP_INTR_WRONG_ADDR) {
+		aux->aux_error_num = DP_AUX_ERR_ADDR;
+	} else if (isr & DP_INTR_TIMEOUT) {
+		aux->aux_error_num = DP_AUX_ERR_TOUT;
+	} else if (!aux->native && (isr & DP_INTR_I2C_NACK)) {
+		aux->aux_error_num = DP_AUX_ERR_NACK;
+	} else if (!aux->native && (isr & DP_INTR_I2C_DEFER)) {
+		if (isr & DP_INTR_AUX_XFER_DONE)
+			aux->aux_error_num = DP_AUX_ERR_NACK;
+		else
+			aux->aux_error_num = DP_AUX_ERR_DEFER;
+	} else if (isr & DP_INTR_AUX_XFER_DONE) {
+		aux->aux_error_num = DP_AUX_ERR_NONE;
 	} else {
-		/* Reply defer to retry */
-		msg->reply = aux->native ?
-			DP_AUX_NATIVE_REPLY_DEFER : DP_AUX_I2C_REPLY_DEFER;
+		DRM_WARN("Unexpected interrupt: %#010x\n", isr);
+		return IRQ_NONE;
 	}
-
-	/* Return requested size for success or retry */
-	ret = msg->size;
-	aux->retry_cnt = 0;
-
-unlock_exit:
-	aux->cmd_busy = false;
-	mutex_unlock(&aux->mutex);
-	return ret;
-}
-
-static ssize_t dp_aux_bridge_transfer(struct drm_dp_aux *drm_aux,
-		struct drm_dp_aux_msg *msg)
-{
-	struct dp_aux_private *aux = container_of(drm_aux,
-			struct dp_aux_private, drm_aux);
-	ssize_t size;
-
-	if (aux->bridge_in_transfer) {
-		size = dp_aux_transfer(drm_aux, msg);
-	} else {
-		aux->bridge_in_transfer = true;
-		size = aux->aux_bridge->transfer(aux->aux_bridge,
-				drm_aux, msg);
-		aux->bridge_in_transfer = false;
-	}
-
-	return size;
-}
-
-static void dp_aux_reset_phy_config_indices(struct dp_aux_cfg *aux_cfg)
-{
-	int i = 0;
-
-	for (i = 0; i < PHY_AUX_CFG_MAX; i++)
-		aux_cfg[i].current_index = 0;
-}
-
-static void dp_aux_init(struct dp_aux *dp_aux, struct dp_aux_cfg *aux_cfg)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux || !aux_cfg) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-
-	if (aux->enabled)
-		return;
-
-	dp_aux_reset_phy_config_indices(aux_cfg);
-	aux->catalog->setup(aux->catalog, aux_cfg);
-	aux->catalog->reset(aux->catalog);
-	aux->catalog->enable(aux->catalog, true);
-	atomic_set(&aux->aborted, 0);
-	aux->retry_cnt = 0;
-	aux->enabled = true;
-}
-
-static void dp_aux_deinit(struct dp_aux *dp_aux)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-
-	if (!aux->enabled)
-		return;
-
-	atomic_set(&aux->aborted, 1);
-	aux->catalog->enable(aux->catalog, false);
-	aux->enabled = false;
-}
-
-static int dp_aux_register(struct dp_aux *dp_aux)
-{
-	struct dp_aux_private *aux;
-	int ret = 0;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		ret = -EINVAL;
-		goto exit;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-
-	aux->drm_aux.name = "sde_dp_aux";
-	aux->drm_aux.dev = aux->dev;
-	aux->drm_aux.transfer = dp_aux_transfer;
-	ret = drm_dp_aux_register(&aux->drm_aux);
-	if (ret) {
-		pr_err("%s: failed to register drm aux: %d\n", __func__, ret);
-		goto exit;
-	}
-	dp_aux->drm_aux = &aux->drm_aux;
-
-	/* if bridge is defined, override transfer function */
-	if (aux->aux_bridge && aux->aux_bridge->transfer)
-		aux->drm_aux.transfer = dp_aux_bridge_transfer;
-exit:
-	return ret;
-}
-
-static void dp_aux_deregister(struct dp_aux *dp_aux)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
-	drm_dp_aux_unregister(&aux->drm_aux);
-}
-
-static void dp_aux_dpcd_updated(struct dp_aux *dp_aux)
-{
-	struct dp_aux_private *aux;
-
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
 
 	complete(&aux->comp);
+
+	return IRQ_HANDLED;
 }
 
-static void dp_aux_set_sim_mode(struct dp_aux *dp_aux, bool en,
-		u8 *edid, u8 *dpcd, struct msm_dp_aux_bridge *sim_bridge)
+void msm_dp_aux_enable_xfers(struct drm_dp_aux *msm_dp_aux, bool enabled)
 {
-	struct dp_aux_private *aux;
+	struct msm_dp_aux_private *aux;
 
-	if (!dp_aux) {
-		pr_err("invalid input\n");
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	aux->enable_xfers = enabled;
+}
+
+void msm_dp_aux_reconfig(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux;
+
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	phy_calibrate(aux->phy);
+	msm_dp_aux_reset(aux);
+}
+
+void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux;
+
+	if (!msm_dp_aux) {
+		DRM_ERROR("invalid input\n");
 		return;
 	}
 
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
 	mutex_lock(&aux->mutex);
 
-	aux->edid = edid;
-	aux->dpcd = dpcd;
-	aux->sim_bridge = sim_bridge;
-
-	if (en) {
-		atomic_set(&aux->aborted, 0);
-		aux->drm_aux.transfer = dp_aux_transfer_debug;
-	} else if (aux->aux_bridge && aux->aux_bridge->transfer) {
-		aux->drm_aux.transfer = dp_aux_bridge_transfer;
-	} else {
-		aux->drm_aux.transfer = dp_aux_transfer;
-	}
+	msm_dp_aux_enable(aux);
+	aux->retry_cnt = 0;
+	aux->initted = true;
 
 	mutex_unlock(&aux->mutex);
 }
 
-static int dp_aux_configure_aux_switch(struct dp_aux *dp_aux,
-		bool enable, int orientation)
+void msm_dp_aux_deinit(struct drm_dp_aux *msm_dp_aux)
 {
-	struct dp_aux_private *aux;
-	int rc = 0;
-	enum ssusb_redriver_function event = USBC_DISPLAYPORT_DISCONNECTED;
-	if (!dp_aux) {
-		pr_err("invalid input\n");
-		rc = -EINVAL;
-		goto end;
-	}
+	struct msm_dp_aux_private *aux;
 
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
-	if (!aux->aux_switch_node) {
-		pr_debug("undefined fsa4480 handle\n");
-		rc = -EINVAL;
-		goto end;
-	}
+	mutex_lock(&aux->mutex);
 
-	if (enable) {
-		switch (orientation) {
-		case ORIENTATION_CC1:
-			event = USBC_ORIENTATION_CC1;
-			break;
-		case ORIENTATION_CC2:
-			event = USBC_ORIENTATION_CC2;
-			break;
-		default:
-			pr_err("invalid orientation\n");
-			rc = -EINVAL;
-			goto end;
-		}
-	}
+	aux->initted = false;
+	msm_dp_aux_disable(aux);
 
-	pr_err("enable=%d, orientation=%d, event=%d\n",
-			enable, orientation, event);
-
-	rc = ssusb_redriver_event(aux->aux_switch_node, event);
-	if (rc)
-		pr_err("failed to configure fsa4480 i2c device (%d)\n", rc);
-end:
-	return rc;
+	mutex_unlock(&aux->mutex);
 }
 
-struct dp_aux *dp_aux_get(struct device *dev, struct dp_catalog_aux *catalog,
-		struct dp_parser *parser, struct device_node *aux_switch,
-		struct msm_dp_aux_bridge *aux_bridge)
+int msm_dp_aux_register(struct drm_dp_aux *msm_dp_aux)
 {
-	int rc = 0;
-	struct dp_aux_private *aux;
-	struct dp_aux *dp_aux;
+	int ret;
 
-	if (!catalog || !parser ||
-			(!parser->no_aux_switch &&
-				!aux_switch &&
-				!parser->gpio_aux_switch)) {
-		pr_err("invalid input\n");
-		rc = -ENODEV;
-		goto error;
+	if (!msm_dp_aux) {
+		DRM_ERROR("invalid input\n");
+		return -EINVAL;
 	}
+
+	ret = drm_dp_aux_register(msm_dp_aux);
+	if (ret) {
+		DRM_ERROR("%s: failed to register drm aux: %d\n", __func__,
+				ret);
+		return ret;
+	}
+
+	return 0;
+}
+
+void msm_dp_aux_unregister(struct drm_dp_aux *msm_dp_aux)
+{
+	drm_dp_aux_unregister(msm_dp_aux);
+}
+
+static int msm_dp_wait_hpd_asserted(struct drm_dp_aux *msm_dp_aux,
+				 unsigned long wait_us)
+{
+	int ret;
+	struct msm_dp_aux_private *aux;
+
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	ret = pm_runtime_resume_and_get(aux->dev);
+	if (ret)
+		return ret;
+
+	ret = msm_dp_aux_wait_for_hpd_connect_state(aux, wait_us);
+	pm_runtime_put_sync(aux->dev);
+
+	return ret;
+}
+
+void msm_dp_aux_hpd_enable(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	u32 reg;
+
+	/* Configure REFTIMER and enable it */
+	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_REFTIMER);
+	reg |= DP_DP_HPD_REFTIMER_ENABLE;
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_REFTIMER, reg);
+
+	/* Enable HPD */
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_CTRL, DP_DP_HPD_CTRL_HPD_EN);
+}
+
+void msm_dp_aux_hpd_disable(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	u32 reg;
+
+	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_REFTIMER);
+	reg &= ~DP_DP_HPD_REFTIMER_ENABLE;
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_REFTIMER, reg);
+
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_CTRL, 0);
+}
+
+void msm_dp_aux_hpd_intr_enable(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	u32 reg;
+
+	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_MASK);
+	reg |= DP_DP_HPD_INT_MASK;
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_INT_MASK,
+		     reg & DP_DP_HPD_INT_MASK);
+}
+
+void msm_dp_aux_hpd_intr_disable(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	u32 reg;
+
+	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_MASK);
+	reg &= ~DP_DP_HPD_INT_MASK;
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_INT_MASK,
+		     reg & DP_DP_HPD_INT_MASK);
+}
+
+u32 msm_dp_aux_get_hpd_intr_status(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	int isr, mask;
+
+	isr = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_STATUS);
+	msm_dp_write_aux(aux, REG_DP_DP_HPD_INT_ACK,
+				 (isr & DP_DP_HPD_INT_MASK));
+	mask = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_MASK);
+
+	/*
+	 * We only want to return interrupts that are unmasked to the caller.
+	 * However, the interrupt status field also contains other
+	 * informational bits about the HPD state status, so we only mask
+	 * out the part of the register that tells us about which interrupts
+	 * are pending.
+	 */
+	return isr & (mask | ~DP_DP_HPD_INT_MASK);
+}
+
+u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	u32 status;
+
+	status = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_STATUS);
+	status >>= DP_DP_HPD_STATE_STATUS_BITS_SHIFT;
+	status &= DP_DP_HPD_STATE_STATUS_BITS_MASK;
+
+	return status;
+}
+
+struct drm_dp_aux *msm_dp_aux_get(struct device *dev,
+			      struct phy *phy,
+			      bool is_edp,
+			      void __iomem *aux_base)
+{
+	struct msm_dp_aux_private *aux;
 
 	aux = devm_kzalloc(dev, sizeof(*aux), GFP_KERNEL);
-	if (!aux) {
-		rc = -ENOMEM;
-		goto error;
-	}
+	if (!aux)
+		return ERR_PTR(-ENOMEM);
 
 	init_completion(&aux->comp);
 	aux->cmd_busy = false;
+	aux->is_edp = is_edp;
 	mutex_init(&aux->mutex);
 
 	aux->dev = dev;
-	aux->catalog = catalog;
-	aux->cfg = parser->aux_cfg;
-	aux->aux_switch_node = aux_switch;
-	aux->aux_bridge = aux_bridge;
-	dp_aux = &aux->dp_aux;
+	aux->phy = phy;
 	aux->retry_cnt = 0;
-	aux->dp_aux.reg = 0xFFFF;
+	aux->aux_base = aux_base;
 
-	dp_aux->isr     = dp_aux_isr;
-	dp_aux->init    = dp_aux_init;
-	dp_aux->deinit  = dp_aux_deinit;
-	dp_aux->drm_aux_register = dp_aux_register;
-	dp_aux->drm_aux_deregister = dp_aux_deregister;
-	dp_aux->reconfig = dp_aux_reconfig;
-	dp_aux->abort = dp_aux_abort_transaction;
-	dp_aux->dpcd_updated = dp_aux_dpcd_updated;
-	dp_aux->set_sim_mode = dp_aux_set_sim_mode;
-	dp_aux->aux_switch = dp_aux_configure_aux_switch;
+	/*
+	 * Use the drm_dp_aux_init() to use the aux adapter
+	 * before registering AUX with the DRM device so that
+	 * msm eDP panel can be detected by generic_dep_panel_probe().
+	 */
+	aux->msm_dp_aux.name = "dpu_dp_aux";
+	aux->msm_dp_aux.dev = dev;
+	aux->msm_dp_aux.transfer = msm_dp_aux_transfer;
+	aux->msm_dp_aux.wait_hpd_asserted = msm_dp_wait_hpd_asserted;
+	drm_dp_aux_init(&aux->msm_dp_aux);
 
-	return dp_aux;
-error:
-	return ERR_PTR(rc);
+	return &aux->msm_dp_aux;
 }
 
-void dp_aux_put(struct dp_aux *dp_aux)
+void msm_dp_aux_put(struct drm_dp_aux *msm_dp_aux)
 {
-	struct dp_aux_private *aux;
+	struct msm_dp_aux_private *aux;
 
-	if (!dp_aux)
+	if (!msm_dp_aux)
 		return;
 
-	aux = container_of(dp_aux, struct dp_aux_private, dp_aux);
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
 	mutex_destroy(&aux->mutex);
 

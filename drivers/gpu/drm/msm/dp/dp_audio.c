@@ -1,339 +1,180 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2016-2019, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+ * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
  */
+
 
 #define pr_fmt(fmt)	"[drm-dp] %s: " fmt, __func__
 
-#include <linux/of_platform.h>
-#include <linux/msm_ext_display.h>
+#include <linux/platform_device.h>
 
-#include <drm/drm_dp_helper.h>
+#include <drm/display/drm_dp_helper.h>
+#include <drm/drm_edid.h>
 
-#include "dp_catalog.h"
 #include "dp_audio.h"
+#include "dp_drm.h"
 #include "dp_panel.h"
+#include "dp_reg.h"
+#include "dp_display.h"
+#include "dp_utils.h"
 
-struct dp_audio_private {
-	struct platform_device *ext_pdev;
+struct msm_dp_audio_private {
 	struct platform_device *pdev;
-	struct dp_catalog_audio *catalog;
-	struct msm_ext_disp_init_data ext_audio_data;
-	struct dp_panel *panel;
-
-	bool ack_enabled;
-	atomic_t session_on;
-	bool engine_on;
+	struct drm_device *drm_dev;
+	void __iomem *link_base;
 
 	u32 channels;
 
-	struct completion hpd_comp;
-	struct workqueue_struct *notify_workqueue;
-	struct delayed_work notify_delayed_work;
-	struct mutex ops_lock;
-
-	struct dp_audio dp_audio;
-
-	atomic_t acked;
+	struct msm_dp_audio msm_dp_audio;
 };
 
-static u32 dp_audio_get_header(struct dp_catalog_audio *catalog,
-		enum dp_catalog_audio_sdp_type sdp,
-		enum dp_catalog_audio_header_type header)
+static inline u32 msm_dp_read_link(struct msm_dp_audio_private *audio, u32 offset)
 {
-	catalog->sdp_type = sdp;
-	catalog->sdp_header = header;
-	catalog->get_header(catalog);
-
-	return catalog->data;
+	return readl_relaxed(audio->link_base + offset);
 }
 
-static void dp_audio_set_header(struct dp_catalog_audio *catalog,
-		u32 data,
-		enum dp_catalog_audio_sdp_type sdp,
-		enum dp_catalog_audio_header_type header)
+static inline void msm_dp_write_link(struct msm_dp_audio_private *audio,
+			       u32 offset, u32 data)
 {
-	catalog->sdp_type = sdp;
-	catalog->sdp_header = header;
-	catalog->data = data;
-	catalog->set_header(catalog);
+	/*
+	 * To make sure link reg writes happens before any other operation,
+	 * this function uses writel() instread of writel_relaxed()
+	 */
+	writel(data, audio->link_base + offset);
 }
 
-static void dp_audio_stream_sdp(struct dp_audio_private *audio)
+static void msm_dp_audio_stream_sdp(struct msm_dp_audio_private *audio)
 {
-	struct dp_catalog_audio *catalog = audio->catalog;
-	u32 value, new_value;
-	u8 parity_byte;
+	struct dp_sdp_header sdp_hdr = {
+		.HB0 = 0x00,
+		.HB1 = 0x02,
+		.HB2 = 0x00,
+		.HB3 = audio->channels - 1,
+	};
+	u32 header[2];
 
-	/* Config header and parity byte 1 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_STREAM, DP_AUDIO_SDP_HEADER_1);
-	value &= 0x0000ffff;
+	msm_dp_utils_pack_sdp_header(&sdp_hdr, header);
 
-	new_value = 0x02;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_1_BIT)
-			| (parity_byte << PARITY_BYTE_1_BIT));
-	pr_debug("Header Byte 1: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_STREAM, DP_AUDIO_SDP_HEADER_1);
-
-	/* Config header and parity byte 2 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_STREAM, DP_AUDIO_SDP_HEADER_2);
-	value &= 0xffff0000;
-	new_value = 0x0;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_2_BIT)
-			| (parity_byte << PARITY_BYTE_2_BIT));
-	pr_debug("Header Byte 2: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_STREAM, DP_AUDIO_SDP_HEADER_2);
-
-	/* Config header and parity byte 3 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_STREAM, DP_AUDIO_SDP_HEADER_3);
-	value &= 0x0000ffff;
-
-	new_value = audio->channels - 1;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_3_BIT)
-			| (parity_byte << PARITY_BYTE_3_BIT));
-	pr_debug("Header Byte 3: value = 0x%x, parity_byte = 0x%x\n",
-		value, parity_byte);
-
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_STREAM, DP_AUDIO_SDP_HEADER_3);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_STREAM_0, header[0]);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_STREAM_1, header[1]);
 }
 
-static void dp_audio_timestamp_sdp(struct dp_audio_private *audio)
+static void msm_dp_audio_timestamp_sdp(struct msm_dp_audio_private *audio)
 {
-	struct dp_catalog_audio *catalog = audio->catalog;
-	u32 value, new_value;
-	u8 parity_byte;
+	struct dp_sdp_header sdp_hdr = {
+		.HB0 = 0x00,
+		.HB1 = 0x01,
+		.HB2 = 0x17,
+		.HB3 = 0x0 | (0x11 << 2),
+	};
+	u32 header[2];
 
-	/* Config header and parity byte 1 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_TIMESTAMP, DP_AUDIO_SDP_HEADER_1);
-	value &= 0x0000ffff;
+	msm_dp_utils_pack_sdp_header(&sdp_hdr, header);
 
-	new_value = 0x1;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_1_BIT)
-			| (parity_byte << PARITY_BYTE_1_BIT));
-	pr_debug("Header Byte 1: value = 0x%x, parity_byte = 0x%x\n",
-		value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_TIMESTAMP, DP_AUDIO_SDP_HEADER_1);
-
-	/* Config header and parity byte 2 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_TIMESTAMP, DP_AUDIO_SDP_HEADER_2);
-	value &= 0xffff0000;
-
-	new_value = 0x17;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_2_BIT)
-			| (parity_byte << PARITY_BYTE_2_BIT));
-	pr_debug("Header Byte 2: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_TIMESTAMP, DP_AUDIO_SDP_HEADER_2);
-
-	/* Config header and parity byte 3 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_TIMESTAMP, DP_AUDIO_SDP_HEADER_3);
-	value &= 0x0000ffff;
-
-	new_value = (0x0 | (0x11 << 2));
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_3_BIT)
-			| (parity_byte << PARITY_BYTE_3_BIT));
-	pr_debug("Header Byte 3: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_TIMESTAMP, DP_AUDIO_SDP_HEADER_3);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_TIMESTAMP_0, header[0]);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_TIMESTAMP_1, header[1]);
 }
 
-static void dp_audio_infoframe_sdp(struct dp_audio_private *audio)
+static void msm_dp_audio_infoframe_sdp(struct msm_dp_audio_private *audio)
 {
-	struct dp_catalog_audio *catalog = audio->catalog;
-	u32 value, new_value;
-	u8 parity_byte;
+	struct dp_sdp_header sdp_hdr = {
+		.HB0 = 0x00,
+		.HB1 = 0x84,
+		.HB2 = 0x1b,
+		.HB3 = 0x0 | (0x11 << 2),
+	};
+	u32 header[2];
 
-	/* Config header and parity byte 1 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_INFOFRAME, DP_AUDIO_SDP_HEADER_1);
-	value &= 0x0000ffff;
+	msm_dp_utils_pack_sdp_header(&sdp_hdr, header);
 
-	new_value = 0x84;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_1_BIT)
-			| (parity_byte << PARITY_BYTE_1_BIT));
-	pr_debug("Header Byte 1: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_INFOFRAME, DP_AUDIO_SDP_HEADER_1);
-
-	/* Config header and parity byte 2 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_INFOFRAME, DP_AUDIO_SDP_HEADER_2);
-	value &= 0xffff0000;
-
-	new_value = 0x1b;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_2_BIT)
-			| (parity_byte << PARITY_BYTE_2_BIT));
-	pr_debug("Header Byte 2: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_INFOFRAME, DP_AUDIO_SDP_HEADER_2);
-
-	/* Config header and parity byte 3 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_INFOFRAME, DP_AUDIO_SDP_HEADER_3);
-	value &= 0x0000ffff;
-
-	new_value = (0x0 | (0x11 << 2));
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_3_BIT)
-			| (parity_byte << PARITY_BYTE_3_BIT));
-	pr_debug("Header Byte 3: value = 0x%x, parity_byte = 0x%x\n",
-			new_value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_INFOFRAME, DP_AUDIO_SDP_HEADER_3);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_INFOFRAME_0, header[0]);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_INFOFRAME_1, header[1]);
 }
 
-static void dp_audio_copy_management_sdp(struct dp_audio_private *audio)
+static void msm_dp_audio_copy_management_sdp(struct msm_dp_audio_private *audio)
 {
-	struct dp_catalog_audio *catalog = audio->catalog;
-	u32 value, new_value;
-	u8 parity_byte;
+	struct dp_sdp_header sdp_hdr = {
+		.HB0 = 0x00,
+		.HB1 = 0x05,
+		.HB2 = 0x0f,
+		.HB3 = 0x00,
+	};
+	u32 header[2];
 
-	/* Config header and parity byte 1 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_COPYMANAGEMENT, DP_AUDIO_SDP_HEADER_1);
-	value &= 0x0000ffff;
+	msm_dp_utils_pack_sdp_header(&sdp_hdr, header);
 
-	new_value = 0x05;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_1_BIT)
-			| (parity_byte << PARITY_BYTE_1_BIT));
-	pr_debug("Header Byte 1: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_COPYMANAGEMENT, DP_AUDIO_SDP_HEADER_1);
-
-	/* Config header and parity byte 2 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_COPYMANAGEMENT, DP_AUDIO_SDP_HEADER_2);
-	value &= 0xffff0000;
-
-	new_value = 0x0F;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_2_BIT)
-			| (parity_byte << PARITY_BYTE_2_BIT));
-	pr_debug("Header Byte 2: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_COPYMANAGEMENT, DP_AUDIO_SDP_HEADER_2);
-
-	/* Config header and parity byte 3 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_COPYMANAGEMENT, DP_AUDIO_SDP_HEADER_3);
-	value &= 0x0000ffff;
-
-	new_value = 0x0;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_3_BIT)
-			| (parity_byte << PARITY_BYTE_3_BIT));
-	pr_debug("Header Byte 3: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_COPYMANAGEMENT, DP_AUDIO_SDP_HEADER_3);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_COPYMANAGEMENT_0, header[0]);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_COPYMANAGEMENT_1, header[1]);
 }
 
-static void dp_audio_isrc_sdp(struct dp_audio_private *audio)
+static void msm_dp_audio_isrc_sdp(struct msm_dp_audio_private *audio)
 {
-	struct dp_catalog_audio *catalog = audio->catalog;
-	u32 value, new_value;
-	u8 parity_byte;
+	struct dp_sdp_header sdp_hdr = {
+		.HB0 = 0x00,
+		.HB1 = 0x06,
+		.HB2 = 0x0f,
+		.HB3 = 0x00,
+	};
+	u32 header[2];
+	u32 reg;
 
-	/* Config header and parity byte 1 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_ISRC, DP_AUDIO_SDP_HEADER_1);
-	value &= 0x0000ffff;
+	/* XXX: is it necessary to preserve this field? */
+	reg = msm_dp_read_link(audio, MMSS_DP_AUDIO_ISRC_1);
+	sdp_hdr.HB3 = FIELD_GET(HEADER_3_MASK, reg);
 
-	new_value = 0x06;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_1_BIT)
-			| (parity_byte << PARITY_BYTE_1_BIT));
-	pr_debug("Header Byte 1: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_ISRC, DP_AUDIO_SDP_HEADER_1);
+	msm_dp_utils_pack_sdp_header(&sdp_hdr, header);
 
-	/* Config header and parity byte 2 */
-	value = dp_audio_get_header(catalog,
-			DP_AUDIO_SDP_ISRC, DP_AUDIO_SDP_HEADER_2);
-	value &= 0xffff0000;
-
-	new_value = 0x0F;
-	parity_byte = dp_header_get_parity(new_value);
-	value |= ((new_value << HEADER_BYTE_2_BIT)
-			| (parity_byte << PARITY_BYTE_2_BIT));
-	pr_debug("Header Byte 2: value = 0x%x, parity_byte = 0x%x\n",
-			value, parity_byte);
-	dp_audio_set_header(catalog, value,
-		DP_AUDIO_SDP_ISRC, DP_AUDIO_SDP_HEADER_2);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_ISRC_0, header[0]);
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_ISRC_1, header[1]);
 }
 
-static void dp_audio_setup_sdp(struct dp_audio_private *audio)
+static void msm_dp_audio_config_sdp(struct msm_dp_audio_private *audio)
 {
-	if (!atomic_read(&audio->session_on)) {
-		pr_warn("session inactive\n");
-		return;
-	}
+	u32 sdp_cfg, sdp_cfg2;
 
-	/* always program stream 0 first before actual stream cfg */
-	audio->catalog->stream_id = DP_STREAM_0;
-	audio->catalog->config_sdp(audio->catalog);
+	sdp_cfg = msm_dp_read_link(audio, MMSS_DP_SDP_CFG);
+	/* AUDIO_TIMESTAMP_SDP_EN */
+	sdp_cfg |= BIT(1);
+	/* AUDIO_STREAM_SDP_EN */
+	sdp_cfg |= BIT(2);
+	/* AUDIO_COPY_MANAGEMENT_SDP_EN */
+	sdp_cfg |= BIT(5);
+	/* AUDIO_ISRC_SDP_EN  */
+	sdp_cfg |= BIT(6);
+	/* AUDIO_INFOFRAME_SDP_EN  */
+	sdp_cfg |= BIT(20);
 
-	if (audio->panel->stream_id == DP_STREAM_1) {
-		audio->catalog->stream_id = DP_STREAM_1;
-		audio->catalog->config_sdp(audio->catalog);
-	}
+	drm_dbg_dp(audio->drm_dev, "sdp_cfg = 0x%x\n", sdp_cfg);
 
-	dp_audio_stream_sdp(audio);
-	dp_audio_timestamp_sdp(audio);
-	dp_audio_infoframe_sdp(audio);
-	dp_audio_copy_management_sdp(audio);
-	dp_audio_isrc_sdp(audio);
+	msm_dp_write_link(audio, MMSS_DP_SDP_CFG, sdp_cfg);
+
+	sdp_cfg2 = msm_dp_read_link(audio, MMSS_DP_SDP_CFG2);
+	/* IFRM_REGSRC -> Do not use reg values */
+	sdp_cfg2 &= ~BIT(0);
+	/* AUDIO_STREAM_HB3_REGSRC-> Do not use reg values */
+	sdp_cfg2 &= ~BIT(1);
+
+	drm_dbg_dp(audio->drm_dev, "sdp_cfg2 = 0x%x\n", sdp_cfg2);
+
+	msm_dp_write_link(audio, MMSS_DP_SDP_CFG2, sdp_cfg2);
 }
 
-static void dp_audio_setup_acr(struct dp_audio_private *audio)
+static void msm_dp_audio_setup_sdp(struct msm_dp_audio_private *audio)
 {
-	u32 select = 0;
-	struct dp_catalog_audio *catalog = audio->catalog;
+	msm_dp_audio_config_sdp(audio);
 
-	if (!atomic_read(&audio->session_on)) {
-		pr_warn("session inactive\n");
-		return;
-	}
+	msm_dp_audio_stream_sdp(audio);
+	msm_dp_audio_timestamp_sdp(audio);
+	msm_dp_audio_infoframe_sdp(audio);
+	msm_dp_audio_copy_management_sdp(audio);
+	msm_dp_audio_isrc_sdp(audio);
+}
 
-	switch (audio->dp_audio.bw_code) {
+static void msm_dp_audio_setup_acr(struct msm_dp_audio_private *audio)
+{
+	u32 select, acr_ctrl;
+
+	switch (audio->msm_dp_audio.bw_code) {
 	case DP_LINK_BW_1_62:
 		select = 0;
 		break;
@@ -347,480 +188,164 @@ static void dp_audio_setup_acr(struct dp_audio_private *audio)
 		select = 3;
 		break;
 	default:
-		pr_debug("Unknown link rate\n");
+		drm_dbg_dp(audio->drm_dev, "Unknown link rate\n");
 		select = 0;
 		break;
 	}
 
-	catalog->data = select;
-	catalog->config_acr(catalog);
+	acr_ctrl = select << 4 | BIT(31) | BIT(8) | BIT(14);
+
+	drm_dbg_dp(audio->drm_dev, "select: %#x, acr_ctrl: %#x\n",
+		   select, acr_ctrl);
+
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_ACR_CTRL, acr_ctrl);
 }
 
-static void dp_audio_enable(struct dp_audio_private *audio, bool enable)
+static void msm_dp_audio_safe_to_exit_level(struct msm_dp_audio_private *audio)
 {
-	struct dp_catalog_audio *catalog = audio->catalog;
+	u32 safe_to_exit_level, mainlink_levels;
 
-	audio->engine_on = enable;
-	if (!atomic_read(&audio->session_on)) {
-		pr_warn("session inactive. enable=%d\n", enable);
-		return;
+	switch (audio->msm_dp_audio.lane_count) {
+	case 1:
+		safe_to_exit_level = 14;
+		break;
+	case 2:
+		safe_to_exit_level = 8;
+		break;
+	case 4:
+		safe_to_exit_level = 5;
+		break;
+	default:
+		safe_to_exit_level = 14;
+		drm_dbg_dp(audio->drm_dev,
+				"setting the default safe_to_exit_level = %u\n",
+				safe_to_exit_level);
+		break;
 	}
 
-	catalog->data = enable;
-	catalog->enable(catalog);
+	mainlink_levels = msm_dp_read_link(audio, REG_DP_MAINLINK_LEVELS);
+	mainlink_levels &= 0xFE0;
+	mainlink_levels |= safe_to_exit_level;
+
+	drm_dbg_dp(audio->drm_dev,
+		   "mainlink_level = 0x%x, safe_to_exit_level = 0x%x\n",
+		   mainlink_levels, safe_to_exit_level);
+
+	msm_dp_write_link(audio, REG_DP_MAINLINK_LEVELS, mainlink_levels);
 }
 
-static struct dp_audio_private *dp_audio_get_data(struct platform_device *pdev)
+static void msm_dp_audio_enable(struct msm_dp_audio_private *audio, bool enable)
 {
-	struct msm_ext_disp_data *ext_data;
-	struct dp_audio *dp_audio;
+	u32 audio_ctrl;
 
-	if (!pdev) {
-		pr_err("invalid input\n");
-		return ERR_PTR(-ENODEV);
-	}
+	audio_ctrl = msm_dp_read_link(audio, MMSS_DP_AUDIO_CFG);
 
-	ext_data = platform_get_drvdata(pdev);
-	if (!ext_data) {
-		pr_err("invalid ext disp data\n");
+	if (enable)
+		audio_ctrl |= BIT(0);
+	else
+		audio_ctrl &= ~BIT(0);
+
+	drm_dbg_dp(audio->drm_dev, "dp_audio_cfg = 0x%x\n", audio_ctrl);
+
+	msm_dp_write_link(audio, MMSS_DP_AUDIO_CFG, audio_ctrl);
+	/* make sure audio engine is disabled */
+	wmb();
+}
+
+static struct msm_dp_audio_private *msm_dp_audio_get_data(struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_audio *msm_dp_audio;
+
+	msm_dp_audio = msm_dp_display->msm_dp_audio;
+	if (!msm_dp_audio) {
+		DRM_ERROR("invalid msm_dp_audio data\n");
 		return ERR_PTR(-EINVAL);
 	}
 
-	dp_audio = ext_data->intf_data;
-	if (!ext_data) {
-		pr_err("invalid intf data\n");
-		return ERR_PTR(-EINVAL);
-	}
-
-	return container_of(dp_audio, struct dp_audio_private, dp_audio);
+	return container_of(msm_dp_audio, struct msm_dp_audio_private, msm_dp_audio);
 }
 
-static int dp_audio_info_setup(struct platform_device *pdev,
-	struct msm_ext_disp_audio_setup_params *params)
+int msm_dp_audio_prepare(struct drm_bridge *bridge,
+			 struct drm_connector *connector,
+			 struct hdmi_codec_daifmt *daifmt,
+			 struct hdmi_codec_params *params)
 {
 	int rc = 0;
-	struct dp_audio_private *audio;
+	struct msm_dp_audio_private *audio;
+	struct msm_dp *msm_dp_display;
 
-	audio = dp_audio_get_data(pdev);
-	if (IS_ERR(audio)) {
-		rc = PTR_ERR(audio);
-		return rc;
-	}
+	msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
 
-	mutex_lock(&audio->ops_lock);
-
-	audio->channels = params->num_of_channels;
-
-	if (audio->panel->stream_id >= DP_STREAM_MAX) {
-		pr_err("invalid stream id: %d\n", audio->panel->stream_id);
-		rc = -EINVAL;
-		mutex_unlock(&audio->ops_lock);
-		return rc;
-	}
-
-	dp_audio_setup_sdp(audio);
-	dp_audio_setup_acr(audio);
-	dp_audio_enable(audio, true);
-
-	mutex_unlock(&audio->ops_lock);
-	return rc;
-}
-
-static int dp_audio_get_edid_blk(struct platform_device *pdev,
-		struct msm_ext_disp_audio_edid_blk *blk)
-{
-	int rc = 0;
-	struct dp_audio_private *audio;
-	struct sde_edid_ctrl *edid;
-
-	audio = dp_audio_get_data(pdev);
-	if (IS_ERR(audio)) {
-		rc = PTR_ERR(audio);
-		goto end;
-	}
-
-	if (!audio->panel || !audio->panel->edid_ctrl) {
-		pr_err("invalid panel data\n");
+	/*
+	 * there could be cases where sound card can be opened even
+	 * before OR even when DP is not connected . This can cause
+	 * unclocked access as the audio subsystem relies on the DP
+	 * driver to maintain the correct state of clocks. To protect
+	 * such cases check for connection status and bail out if not
+	 * connected.
+	 */
+	if (!msm_dp_display->power_on) {
 		rc = -EINVAL;
 		goto end;
 	}
 
-	edid = audio->panel->edid_ctrl;
-
-	blk->audio_data_blk = edid->audio_data_block;
-	blk->audio_data_blk_size = edid->adb_size;
-
-	blk->spk_alloc_data_blk = edid->spkr_alloc_data_block;
-	blk->spk_alloc_data_blk_size = edid->sadb_size;
-end:
-	return rc;
-}
-
-static int dp_audio_get_cable_status(struct platform_device *pdev, u32 vote)
-{
-	int rc = 0;
-	struct dp_audio_private *audio;
-
-	audio = dp_audio_get_data(pdev);
+	audio = msm_dp_audio_get_data(msm_dp_display);
 	if (IS_ERR(audio)) {
 		rc = PTR_ERR(audio);
 		goto end;
 	}
 
-	return atomic_read(&audio->session_on);
+	audio->channels = params->channels;
+
+	msm_dp_audio_setup_sdp(audio);
+	msm_dp_audio_setup_acr(audio);
+	msm_dp_audio_safe_to_exit_level(audio);
+	msm_dp_audio_enable(audio, true);
+	msm_dp_display_signal_audio_start(msm_dp_display);
+	msm_dp_display->audio_enabled = true;
+
 end:
 	return rc;
 }
 
-static int dp_audio_get_intf_id(struct platform_device *pdev)
+void msm_dp_audio_shutdown(struct drm_bridge *bridge,
+			   struct drm_connector *connecter)
 {
-	int rc = 0;
-	struct dp_audio_private *audio;
+	struct msm_dp_audio_private *audio;
+	struct msm_dp *msm_dp_display;
 
-	audio = dp_audio_get_data(pdev);
+	msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
+	audio = msm_dp_audio_get_data(msm_dp_display);
 	if (IS_ERR(audio)) {
-		rc = PTR_ERR(audio);
-		goto end;
-	}
-
-	return EXT_DISPLAY_TYPE_DP;
-end:
-	return rc;
-}
-
-static void dp_audio_teardown_done(struct platform_device *pdev)
-{
-	struct dp_audio_private *audio;
-
-	audio = dp_audio_get_data(pdev);
-	if (IS_ERR(audio))
+		DRM_ERROR("failed to get audio data\n");
 		return;
-
-	mutex_lock(&audio->ops_lock);
-	dp_audio_enable(audio, false);
-	mutex_unlock(&audio->ops_lock);
-
-	atomic_set(&audio->acked, 1);
-	complete_all(&audio->hpd_comp);
-
-	pr_debug("audio engine disabled\n");
-}
-
-static int dp_audio_ack_done(struct platform_device *pdev, u32 ack)
-{
-	int rc = 0, ack_hpd;
-	struct dp_audio_private *audio;
-
-	audio = dp_audio_get_data(pdev);
-	if (IS_ERR(audio)) {
-		rc = PTR_ERR(audio);
-		goto end;
-	}
-
-	if (ack & AUDIO_ACK_SET_ENABLE) {
-		audio->ack_enabled = ack & AUDIO_ACK_ENABLE ?
-			true : false;
-
-		pr_debug("audio ack feature %s\n",
-			audio->ack_enabled ? "enabled" : "disabled");
-		goto end;
-	}
-
-	if (!audio->ack_enabled)
-		goto end;
-
-	ack_hpd = ack & AUDIO_ACK_CONNECT;
-
-	pr_debug("acknowledging audio (%d)\n", ack_hpd);
-
-	if (!audio->engine_on) {
-		atomic_set(&audio->acked, 1);
-		complete_all(&audio->hpd_comp);
-	}
-end:
-	return rc;
-}
-
-static int dp_audio_codec_ready(struct platform_device *pdev)
-{
-	int rc = 0;
-	struct dp_audio_private *audio;
-
-	audio = dp_audio_get_data(pdev);
-	if (IS_ERR(audio)) {
-		pr_err("invalid input\n");
-		rc = PTR_ERR(audio);
-		goto end;
-	}
-
-	queue_delayed_work(audio->notify_workqueue,
-			&audio->notify_delayed_work, HZ/4);
-end:
-	return rc;
-}
-
-static int dp_audio_register_ext_disp(struct dp_audio_private *audio)
-{
-	int rc = 0;
-	struct device_node *pd = NULL;
-	const char *phandle = "qcom,ext-disp";
-	struct msm_ext_disp_init_data *ext;
-	struct msm_ext_disp_audio_codec_ops *ops;
-
-	ext = &audio->ext_audio_data;
-	ops = &ext->codec_ops;
-
-	ext->codec.type = EXT_DISPLAY_TYPE_DP;
-	ext->codec.ctrl_id = 0;
-	ext->codec.stream_id = audio->panel->stream_id;
-	ext->pdev = audio->pdev;
-	ext->intf_data = &audio->dp_audio;
-
-	ops->audio_info_setup   = dp_audio_info_setup;
-	ops->get_audio_edid_blk = dp_audio_get_edid_blk;
-	ops->cable_status       = dp_audio_get_cable_status;
-	ops->get_intf_id        = dp_audio_get_intf_id;
-	ops->teardown_done      = dp_audio_teardown_done;
-	ops->acknowledge        = dp_audio_ack_done;
-	ops->ready              = dp_audio_codec_ready;
-
-	if (!audio->pdev->dev.of_node) {
-		pr_err("cannot find audio dev.of_node\n");
-		rc = -ENODEV;
-		goto end;
-	}
-
-	pd = of_parse_phandle(audio->pdev->dev.of_node, phandle, 0);
-	if (!pd) {
-		pr_err("cannot parse %s handle\n", phandle);
-		rc = -ENODEV;
-		goto end;
-	}
-
-	audio->ext_pdev = of_find_device_by_node(pd);
-	if (!audio->ext_pdev) {
-		pr_err("cannot find %s pdev\n", phandle);
-		rc = -ENODEV;
-		goto end;
-	}
-
-	rc = msm_ext_disp_register_intf(audio->ext_pdev, ext);
-	if (rc)
-		pr_err("failed to register disp\n");
-end:
-	if (pd)
-		of_node_put(pd);
-
-	return rc;
-}
-
-static int dp_audio_deregister_ext_disp(struct dp_audio_private *audio)
-{
-	int rc = 0;
-	struct device_node *pd = NULL;
-	const char *phandle = "qcom,ext-disp";
-	struct msm_ext_disp_init_data *ext;
-
-	ext = &audio->ext_audio_data;
-
-	if (!audio->pdev->dev.of_node) {
-		pr_err("cannot find audio dev.of_node\n");
-		rc = -ENODEV;
-		goto end;
-	}
-
-	pd = of_parse_phandle(audio->pdev->dev.of_node, phandle, 0);
-	if (!pd) {
-		pr_err("cannot parse %s handle\n", phandle);
-		rc = -ENODEV;
-		goto end;
-	}
-
-	audio->ext_pdev = of_find_device_by_node(pd);
-	if (!audio->ext_pdev) {
-		pr_err("cannot find %s pdev\n", phandle);
-		rc = -ENODEV;
-		goto end;
-	}
-
-	rc = msm_ext_disp_deregister_intf(audio->ext_pdev, ext);
-	if (rc)
-		pr_err("failed to deregister disp\n");
-
-end:
-	return rc;
-}
-
-static int dp_audio_notify(struct dp_audio_private *audio, u32 state)
-{
-	int rc = 0;
-	struct msm_ext_disp_init_data *ext = &audio->ext_audio_data;
-
-	atomic_set(&audio->acked, 0);
-
-	if (!ext->intf_ops.audio_notify) {
-		pr_err("audio notify not defined\n");
-		goto end;
-	}
-
-	reinit_completion(&audio->hpd_comp);
-	rc = ext->intf_ops.audio_notify(audio->ext_pdev,
-			&ext->codec, state);
-	if (rc)
-		goto end;
-
-	if (atomic_read(&audio->acked))
-		goto end;
-
-	if (state == EXT_DISPLAY_CABLE_CONNECT)
-		goto end;
-
-	rc = wait_for_completion_timeout(&audio->hpd_comp, HZ * 4);
-	if (!rc) {
-		pr_err("timeout. state=%d err=%d\n", state, rc);
-		rc = -ETIMEDOUT;
-		goto end;
-	}
-
-	pr_debug("success\n");
-end:
-	return rc;
-}
-
-static int dp_audio_config(struct dp_audio_private *audio, u32 state)
-{
-	int rc = 0;
-	struct msm_ext_disp_init_data *ext = &audio->ext_audio_data;
-
-	if (!ext || !ext->intf_ops.audio_config) {
-		pr_err("audio_config not defined\n");
-		goto end;
 	}
 
 	/*
-	 * DP Audio sets default STREAM_0 only, other streams are
-	 * set by audio driver based on the hardware/software support.
+	 * if audio was not enabled there is no need
+	 * to execute the shutdown and we can bail out early.
+	 * This also makes sure that we dont cause an unclocked
+	 * access when audio subsystem calls this without DP being
+	 * connected. is_connected cannot be used here as its set
+	 * to false earlier than this call
 	 */
-	if (audio->panel->stream_id == DP_STREAM_0) {
-		rc = ext->intf_ops.audio_config(audio->ext_pdev,
-				&ext->codec, state);
-		if (rc)
-			pr_err("failed to config audio, err=%d\n", rc);
-	}
-end:
-	return rc;
+	if (!msm_dp_display->audio_enabled)
+		return;
+
+	msm_dp_audio_enable(audio, false);
+	/* signal the dp display to safely shutdown clocks */
+	msm_dp_display_signal_audio_complete(msm_dp_display);
 }
 
-static int dp_audio_on(struct dp_audio *dp_audio)
+struct msm_dp_audio *msm_dp_audio_get(struct platform_device *pdev,
+			      void __iomem *link_base)
 {
 	int rc = 0;
-	struct dp_audio_private *audio;
-	struct msm_ext_disp_init_data *ext;
+	struct msm_dp_audio_private *audio;
+	struct msm_dp_audio *msm_dp_audio;
 
-	if (!dp_audio) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	audio = container_of(dp_audio, struct dp_audio_private, dp_audio);
-	if (IS_ERR(audio)) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp_audio_register_ext_disp(audio);
-
-	ext = &audio->ext_audio_data;
-
-	atomic_set(&audio->session_on, 1);
-
-	rc = dp_audio_config(audio, EXT_DISPLAY_CABLE_CONNECT);
-	if (rc)
-		goto end;
-
-	rc = dp_audio_notify(audio, EXT_DISPLAY_CABLE_CONNECT);
-	if (rc)
-		goto end;
-
-	pr_debug("success\n");
-end:
-	return rc;
-}
-
-static int dp_audio_off(struct dp_audio *dp_audio)
-{
-	int rc = 0;
-	struct dp_audio_private *audio;
-	struct msm_ext_disp_init_data *ext;
-	bool work_pending = false;
-
-	if (!dp_audio) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	audio = container_of(dp_audio, struct dp_audio_private, dp_audio);
-	ext = &audio->ext_audio_data;
-
-	work_pending = cancel_delayed_work_sync(&audio->notify_delayed_work);
-	if (work_pending)
-		pr_debug("pending notification work completed\n");
-
-	rc = dp_audio_notify(audio, EXT_DISPLAY_CABLE_DISCONNECT);
-	if (rc)
-		goto end;
-
-	pr_debug("success\n");
-end:
-	dp_audio_config(audio, EXT_DISPLAY_CABLE_DISCONNECT);
-
-	atomic_set(&audio->session_on, 0);
-	audio->engine_on  = false;
-
-	dp_audio_deregister_ext_disp(audio);
-
-	return rc;
-}
-
-static void dp_audio_notify_work_fn(struct work_struct *work)
-{
-	struct dp_audio_private *audio;
-	struct delayed_work *dw = to_delayed_work(work);
-
-	audio = container_of(dw, struct dp_audio_private, notify_delayed_work);
-
-	dp_audio_notify(audio, EXT_DISPLAY_CABLE_CONNECT);
-}
-
-static int dp_audio_create_notify_workqueue(struct dp_audio_private *audio)
-{
-	audio->notify_workqueue = create_workqueue("sdm_dp_audio_notify");
-	if (IS_ERR_OR_NULL(audio->notify_workqueue)) {
-		pr_err("Error creating notify_workqueue\n");
-		return -EPERM;
-	}
-
-	INIT_DELAYED_WORK(&audio->notify_delayed_work, dp_audio_notify_work_fn);
-
-	return 0;
-}
-
-static void dp_audio_destroy_notify_workqueue(struct dp_audio_private *audio)
-{
-	if (audio->notify_workqueue)
-		destroy_workqueue(audio->notify_workqueue);
-}
-
-struct dp_audio *dp_audio_get(struct platform_device *pdev,
-			struct dp_panel *panel,
-			struct dp_catalog_audio *catalog)
-{
-	int rc = 0;
-	struct dp_audio_private *audio;
-	struct dp_audio *dp_audio;
-
-	if (!pdev || !panel || !catalog) {
-		pr_err("invalid input\n");
+	if (!pdev) {
+		DRM_ERROR("invalid input\n");
 		rc = -EINVAL;
 		goto error;
 	}
@@ -831,47 +356,24 @@ struct dp_audio *dp_audio_get(struct platform_device *pdev,
 		goto error;
 	}
 
-	rc = dp_audio_create_notify_workqueue(audio);
-	if (rc)
-		goto error_notify_workqueue;
-
-	init_completion(&audio->hpd_comp);
-
 	audio->pdev = pdev;
-	audio->panel = panel;
-	audio->catalog = catalog;
+	audio->link_base = link_base;
 
-	atomic_set(&audio->acked, 0);
+	msm_dp_audio = &audio->msm_dp_audio;
 
-	dp_audio = &audio->dp_audio;
-
-	mutex_init(&audio->ops_lock);
-
-	dp_audio->on  = dp_audio_on;
-	dp_audio->off = dp_audio_off;
-
-	catalog->init(catalog);
-
-	return dp_audio;
-
-error_notify_workqueue:
-	devm_kfree(&pdev->dev, audio);
+	return msm_dp_audio;
 error:
 	return ERR_PTR(rc);
 }
 
-void dp_audio_put(struct dp_audio *dp_audio)
+void msm_dp_audio_put(struct msm_dp_audio *msm_dp_audio)
 {
-	struct dp_audio_private *audio;
+	struct msm_dp_audio_private *audio;
 
-	if (!dp_audio)
+	if (!msm_dp_audio)
 		return;
 
-	audio = container_of(dp_audio, struct dp_audio_private, dp_audio);
-
-	mutex_destroy(&audio->ops_lock);
-
-	dp_audio_destroy_notify_workqueue(audio);
+	audio = container_of(msm_dp_audio, struct msm_dp_audio_private, msm_dp_audio);
 
 	devm_kfree(&audio->pdev->dev, audio);
 }

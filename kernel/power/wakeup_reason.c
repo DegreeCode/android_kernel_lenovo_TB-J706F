@@ -27,6 +27,7 @@
 #include <linux/notifier.h>
 #include <linux/suspend.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 /*
  * struct wakeup_irq_node - stores data and relationships for IRQs logged as
@@ -41,6 +42,13 @@ struct wakeup_irq_node {
 	const char *irq_name;
 };
 
+enum wakeup_reason_flag {
+	RESUME_NONE = 0,
+	RESUME_IRQ,
+	RESUME_ABORT,
+	RESUME_ABNORMAL,
+};
+
 static DEFINE_SPINLOCK(wakeup_reason_lock);
 
 static LIST_HEAD(leaf_irqs);   /* kept in ascending IRQ sorted order */
@@ -53,8 +61,7 @@ static const char *default_irq_name = "(unnamed)";
 static struct kobject *kobj;
 
 static bool capture_reasons;
-static bool suspend_abort;
-static bool abnormal_wake;
+static int wakeup_reason;
 static char non_irq_wake_reason[MAX_SUSPEND_ABORT_LEN];
 
 static ktime_t last_monotime; /* monotonic time before last suspend */
@@ -147,6 +154,10 @@ void log_irq_wakeup_reason(int irq)
 	unsigned long flags;
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
+	if (wakeup_reason == RESUME_ABNORMAL || wakeup_reason == RESUME_ABORT) {
+		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
+		return;
+	}
 
 	if (!capture_reasons) {
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
@@ -156,6 +167,7 @@ void log_irq_wakeup_reason(int irq)
 	if (find_node_in_list(&parent_irqs, irq) == NULL)
 		add_sibling_node_sorted(&leaf_irqs, irq);
 
+	wakeup_reason = RESUME_IRQ;
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 }
 
@@ -176,6 +188,11 @@ void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
+	if (wakeup_reason == RESUME_ABNORMAL || wakeup_reason == RESUME_ABORT) {
+		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
+		return;
+	}
+
 	if (!capture_reasons || (find_node_in_list(&leaf_irqs, irq) != NULL)) {
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		return;
@@ -195,6 +212,7 @@ void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 }
+EXPORT_SYMBOL_GPL(log_threaded_irq_wakeup_reason);
 
 static void __log_abort_or_abnormal_wake(bool abort, const char *fmt,
 					 va_list args)
@@ -204,13 +222,16 @@ static void __log_abort_or_abnormal_wake(bool abort, const char *fmt,
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
 	/* Suspend abort or abnormal wake reason has already been logged. */
-	if (suspend_abort || abnormal_wake) {
+	if (wakeup_reason != RESUME_NONE) {
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		return;
 	}
 
-	suspend_abort = abort;
-	abnormal_wake = !abort;
+	if (abort)
+		wakeup_reason = RESUME_ABORT;
+	else
+		wakeup_reason = RESUME_ABNORMAL;
+
 	vsnprintf(non_irq_wake_reason, MAX_SUSPEND_ABORT_LEN, fmt, args);
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
@@ -224,6 +245,7 @@ void log_suspend_abort_reason(const char *fmt, ...)
 	__log_abort_or_abnormal_wake(true, fmt, args);
 	va_end(args);
 }
+EXPORT_SYMBOL_GPL(log_suspend_abort_reason);
 
 void log_abnormal_wakeup_reason(const char *fmt, ...)
 {
@@ -233,6 +255,7 @@ void log_abnormal_wakeup_reason(const char *fmt, ...)
 	__log_abort_or_abnormal_wake(false, fmt, args);
 	va_end(args);
 }
+EXPORT_SYMBOL_GPL(log_abnormal_wakeup_reason);
 
 void clear_wakeup_reasons(void)
 {
@@ -242,8 +265,7 @@ void clear_wakeup_reasons(void)
 
 	delete_list(&leaf_irqs);
 	delete_list(&parent_irqs);
-	suspend_abort = false;
-	abnormal_wake = false;
+	wakeup_reason = RESUME_NONE;
 	capture_reasons = true;
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
@@ -253,27 +275,53 @@ static void print_wakeup_sources(void)
 {
 	struct wakeup_irq_node *n;
 	unsigned long flags;
+	int reason;
+	char non_irq_buf[MAX_SUSPEND_ABORT_LEN];
+	struct {
+		int irq;
+		char irq_name[MAX_WAKEUP_REASON_IRQ_NAME_LEN];
+	} irqs[8];
+	int count = 0;
+	bool truncated = false;
+	int i;
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
 	capture_reasons = false;
+	reason = wakeup_reason;
 
-	if (suspend_abort) {
-		pr_info("Abort: %s\n", non_irq_wake_reason);
-		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
-		return;
+	if (reason == RESUME_ABORT || reason == RESUME_ABNORMAL) {
+		strscpy(non_irq_buf, non_irq_wake_reason, sizeof(non_irq_buf));
+	} else if (reason == RESUME_IRQ) {
+		list_for_each_entry(n, &leaf_irqs, siblings) {
+			if (count < ARRAY_SIZE(irqs)) {
+				irqs[count].irq = n->irq;
+				strscpy(irqs[count].irq_name, n->irq_name,
+					sizeof(irqs[count].irq_name));
+				count++;
+			} else {
+				truncated = true;
+			}
+		}
 	}
 
-	if (!list_empty(&leaf_irqs))
-		list_for_each_entry(n, &leaf_irqs, siblings)
-			pr_info("Resume caused by IRQ %d, %s\n", n->irq,
-				n->irq_name);
-	else if (abnormal_wake)
-		pr_info("Resume caused by %s\n", non_irq_wake_reason);
-	else
-		pr_info("Resume cause unknown\n");
-
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
+
+	if (truncated)
+		pr_warn_once("Truncated wakeup IRQ list (exceeded %zu)\n",
+			     ARRAY_SIZE(irqs));
+
+	if (reason == RESUME_ABORT) {
+		pr_info("Abort: %s\n", non_irq_buf);
+	} else if (reason == RESUME_IRQ && count > 0) {
+		for (i = 0; i < count; i++)
+			pr_info("Resume caused by IRQ %d, %s\n", irqs[i].irq,
+				irqs[i].irq_name);
+	} else if (reason == RESUME_ABNORMAL) {
+		pr_info("Resume caused by %s\n", non_irq_buf);
+	} else {
+		pr_info("Resume cause unknown\n");
+	}
 }
 
 static ssize_t last_resume_reason_show(struct kobject *kobj,
@@ -285,19 +333,19 @@ static ssize_t last_resume_reason_show(struct kobject *kobj,
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
-	if (suspend_abort) {
+	if (wakeup_reason == RESUME_ABORT) {
 		buf_offset = scnprintf(buf, PAGE_SIZE, "Abort: %s",
 				       non_irq_wake_reason);
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		return buf_offset;
 	}
 
-	if (!list_empty(&leaf_irqs))
+	if (wakeup_reason == RESUME_IRQ && !list_empty(&leaf_irqs))
 		list_for_each_entry(n, &leaf_irqs, siblings)
 			buf_offset += scnprintf(buf + buf_offset,
 						PAGE_SIZE - buf_offset,
 						"%d %s\n", n->irq, n->irq_name);
-	else if (abnormal_wake)
+	else if (wakeup_reason == RESUME_ABNORMAL)
 		buf_offset = scnprintf(buf, PAGE_SIZE, "-1 %s",
 				       non_irq_wake_reason);
 
@@ -329,11 +377,17 @@ static ssize_t last_suspend_time_show(struct kobject *kobj,
 	/* sleep_time = total_time - suspend_resume_time */
 	sleep_time = timespec64_sub(total_time, suspend_resume_time);
 
+	/* Prevent negative durations caused by mismatched clock interval races. */
+	if (suspend_resume_time.tv_sec < 0)
+		suspend_resume_time = ns_to_timespec64(0);
+	if (sleep_time.tv_sec < 0)
+		sleep_time = ns_to_timespec64(0);
+
 	/* Export suspend_resume_time and sleep_time in pair here. */
-	return sprintf(buf, "%llu.%09lu %llu.%09lu\n",
-		       (unsigned long long)suspend_resume_time.tv_sec,
+	return sprintf(buf, "%lld.%09ld %lld.%09ld\n",
+		       (long long)suspend_resume_time.tv_sec,
 		       suspend_resume_time.tv_nsec,
-		       (unsigned long long)sleep_time.tv_sec,
+		       (long long)sleep_time.tv_sec,
 		       sleep_time.tv_nsec);
 }
 

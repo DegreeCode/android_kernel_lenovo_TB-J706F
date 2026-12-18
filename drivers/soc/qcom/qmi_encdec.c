@@ -1,24 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2012-2015, 2017, 2019 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2012-2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
  */
-
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
-#include <linux/io.h>
 #include <linux/string.h>
 #include <linux/soc/qcom/qmi.h>
 
@@ -68,11 +57,11 @@ do { \
 #define TLV_TYPE_SIZE sizeof(u8)
 #define OPTIONAL_TLV_TYPE_START 0x10
 
-static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
+static int qmi_encode(const struct qmi_elem_info *ei_array, void *out_buf,
 		      const void *in_c_struct, u32 out_buf_len,
 		      int enc_level);
 
-static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
+static int qmi_decode(const struct qmi_elem_info *ei_array, void *out_c_struct,
 		      const void *in_buf, u32 in_buf_len, int dec_level);
 
 /**
@@ -80,17 +69,17 @@ static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
  * @ei_array: Struct info describing the element to be skipped.
  * @level: Depth level of encoding/decoding to identify nested structures.
  *
- * Returns struct info of the next element that can be encoded.
- *
  * This function is used while encoding optional elements. If the flag
  * corresponding to an optional element is not set, then encoding the
  * optional element can be skipped. This function can be used to perform
  * that operation.
+ *
+ * Return: struct info of the next element that can be encoded.
  */
-static struct qmi_elem_info *skip_to_next_elem(struct qmi_elem_info *ei_array,
-					       int level)
+static const struct qmi_elem_info *
+skip_to_next_elem(const struct qmi_elem_info *ei_array, int level)
 {
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 	u8 tlv_type;
 
 	if (level > 1) {
@@ -110,13 +99,13 @@ static struct qmi_elem_info *skip_to_next_elem(struct qmi_elem_info *ei_array,
  * @ei_array: Struct info array describing the structure.
  * @level: Level to identify the depth of the nested structures.
  *
- * Returns expected minimum length of the QMI message or 0 on error.
+ * Return: Expected minimum length of the QMI message or 0 on error.
  */
-static int qmi_calc_min_msg_len(struct qmi_elem_info *ei_array,
+static int qmi_calc_min_msg_len(const struct qmi_elem_info *ei_array,
 				int level)
 {
 	int min_msg_len = 0;
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 
 	if (!ei_array)
 		return min_msg_len;
@@ -155,6 +144,7 @@ static int qmi_calc_min_msg_len(struct qmi_elem_info *ei_array,
 		if (level == 1)
 			min_msg_len += (TLV_TYPE_SIZE + TLV_LEN_SIZE);
 	}
+
 	return min_msg_len;
 }
 
@@ -165,13 +155,13 @@ static int qmi_calc_min_msg_len(struct qmi_elem_info *ei_array,
  * @elem_len: Number of elements, in the buf_src, to be encoded.
  * @elem_size: Size of a single instance of the element to be encoded.
  *
- * Returns the number of bytes of encoded information.
- *
  * This function encodes the "elem_len" number of data elements, each of
  * size "elem_size" bytes from the source buffer "buf_src" and stores the
  * encoded information in the destination buffer "buf_dst". The elements are
  * of primary data type which include u8 - u64 or similar. This
  * function returns the number of bytes of encoded information.
+ *
+ * Return: The number of bytes of encoded information.
  */
 static int qmi_encode_basic_elem(void *buf_dst, const void *buf_src,
 				 u32 elem_len, u32 elem_size)
@@ -195,22 +185,22 @@ static int qmi_encode_basic_elem(void *buf_dst, const void *buf_src,
  * @out_buf_len: Available space in the encode buffer.
  * @enc_level: Depth of the nested structure from the main structure.
  *
- * Returns the number of bytes of encoded information on success or negative
- * errno on error.
- *
  * This function encodes the "elem_len" number of struct elements, each of
  * size "ei_array->elem_size" bytes from the source buffer "buf_src" and
  * stores the encoded information in the destination buffer "buf_dst". The
  * elements are of struct data type which includes any C structure. This
  * function returns the number of bytes of encoded information.
+ *
+ * Return: The number of bytes of encoded information on success or negative
+ * errno on error.
  */
-static int qmi_encode_struct_elem(struct qmi_elem_info *ei_array,
+static int qmi_encode_struct_elem(const struct qmi_elem_info *ei_array,
 				  void *buf_dst, const void *buf_src,
 				  u32 elem_len, u32 out_buf_len,
 				  int enc_level)
 {
 	int i, rc, encoded_bytes = 0;
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 
 	for (i = 0; i < elem_len; i++) {
 		rc = qmi_encode(temp_ei->ei_array, buf_dst, buf_src,
@@ -235,21 +225,21 @@ static int qmi_encode_struct_elem(struct qmi_elem_info *ei_array,
  * @out_buf_len: Available space in the encode buffer.
  * @enc_level: Depth of the string element from the main structure.
  *
- * Returns the number of bytes of encoded information on success or negative
- * errno on error.
- *
  * This function encodes a string element of maximum length "ei_array->elem_len"
  * bytes from the source buffer "buf_src" and stores the encoded information in
  * the destination buffer "buf_dst". This function returns the number of bytes
  * of encoded information.
+ *
+ * Return: The number of bytes of encoded information on success or negative
+ * errno on error.
  */
-static int qmi_encode_string_elem(struct qmi_elem_info *ei_array,
+static int qmi_encode_string_elem(const struct qmi_elem_info *ei_array,
 				  void *buf_dst, const void *buf_src,
 				  u32 out_buf_len, int enc_level)
 {
 	int rc;
 	int encoded_bytes = 0;
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 	u32 string_len = 0;
 	u32 string_len_sz = 0;
 
@@ -283,6 +273,7 @@ static int qmi_encode_string_elem(struct qmi_elem_info *ei_array,
 	rc = qmi_encode_basic_elem(buf_dst + encoded_bytes, buf_src,
 				   string_len, temp_ei->elem_size);
 	encoded_bytes += rc;
+
 	return encoded_bytes;
 }
 
@@ -295,14 +286,14 @@ static int qmi_encode_string_elem(struct qmi_elem_info *ei_array,
  * @enc_level: Encode level to indicate the depth of the nested structure,
  *             within the main structure, being encoded.
  *
- * Returns the number of bytes of encoded information on success or negative
+ * Return: The number of bytes of encoded information on success or negative
  * errno on error.
  */
-static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
+static int qmi_encode(const struct qmi_elem_info *ei_array, void *out_buf,
 		      const void *in_c_struct, u32 out_buf_len,
 		      int enc_level)
 {
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 	u8 opt_flag_value = 0;
 	u32 data_len_value = 0, data_len_sz;
 	u8 *buf_dst = (u8 *)out_buf;
@@ -313,8 +304,10 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
 	const void *buf_src;
 	int encode_tlv = 0;
 	int rc;
+	u8 val8;
+	u16 val16;
 
-	if (!ei_array || !in_c_struct)
+	if (!ei_array)
 		return 0;
 
 	tlv_pointer = buf_dst;
@@ -326,9 +319,9 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
 		buf_src = in_c_struct + temp_ei->offset;
 		tlv_type = temp_ei->tlv_type;
 
-		if (temp_ei->is_array == NO_ARRAY) {
+		if (temp_ei->array_type == NO_ARRAY) {
 			data_len_value = 1;
-		} else if (temp_ei->is_array == STATIC_ARRAY) {
+		} else if (temp_ei->array_type == STATIC_ARRAY) {
 			data_len_value = temp_ei->elem_len;
 		} else if (data_len_value <= 0 ||
 			    temp_ei->elem_len < data_len_value) {
@@ -347,7 +340,6 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
 			break;
 
 		case QMI_DATA_LEN:
-			memcpy(&data_len_value, buf_src, temp_ei->elem_size);
 			data_len_sz = temp_ei->elem_size == sizeof(u8) ?
 					sizeof(u8) : sizeof(u16);
 			/* Check to avoid out of range buffer access */
@@ -357,8 +349,17 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
 				       __func__);
 				return -ETOOSMALL;
 			}
-			rc = qmi_encode_basic_elem(buf_dst, &data_len_value,
-						   1, data_len_sz);
+			if (data_len_sz == sizeof(u8)) {
+				val8 = *(u8 *)buf_src;
+				data_len_value = (u32)val8;
+				rc = qmi_encode_basic_elem(buf_dst, &val8,
+							   1, data_len_sz);
+			} else {
+				val16 = *(u16 *)buf_src;
+				data_len_value = (u32)le16_to_cpu(val16);
+				rc = qmi_encode_basic_elem(buf_dst, &val16,
+							   1, data_len_sz);
+			}
 			UPDATE_ENCODE_VARIABLES(temp_ei, buf_dst,
 						encoded_bytes, tlv_len,
 						encode_tlv, rc);
@@ -426,6 +427,7 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
 			encode_tlv = 0;
 		}
 	}
+
 	return encoded_bytes;
 }
 
@@ -436,13 +438,13 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
  * @elem_len: Number of elements to be decoded.
  * @elem_size: Size of a single instance of the element to be decoded.
  *
- * Returns the total size of the decoded data elements, in bytes.
- *
  * This function decodes the "elem_len" number of elements in QMI wire format,
  * each of size "elem_size" bytes from the source buffer "buf_src" and stores
  * the decoded elements in the destination buffer "buf_dst". The elements are
  * of primary data type which include u8 - u64 or similar. This
  * function returns the number of bytes of decoded information.
+ *
+ * Return: The total size of the decoded data elements, in bytes.
  */
 static int qmi_decode_basic_elem(void *buf_dst, const void *buf_src,
 				 u32 elem_len, u32 elem_size)
@@ -459,30 +461,30 @@ static int qmi_decode_basic_elem(void *buf_dst, const void *buf_src,
 
 /**
  * qmi_decode_struct_elem() - Decodes elements of struct data type
- * @ei_array: Struct info array descibing the struct element.
+ * @ei_array: Struct info array describing the struct element.
  * @buf_dst: Buffer to store the decoded element.
  * @buf_src: Buffer containing the elements in QMI wire format.
  * @elem_len: Number of elements to be decoded.
- * @tlv_len: Total size of the encoded inforation corresponding to
+ * @tlv_len: Total size of the encoded information corresponding to
  *           this struct element.
  * @dec_level: Depth of the nested structure from the main structure.
- *
- * Returns the total size of the decoded data elements on success, negative
- * errno on error.
  *
  * This function decodes the "elem_len" number of elements in QMI wire format,
  * each of size "(tlv_len/elem_len)" bytes from the source buffer "buf_src"
  * and stores the decoded elements in the destination buffer "buf_dst". The
  * elements are of struct data type which includes any C structure. This
  * function returns the number of bytes of decoded information.
+ *
+ * Return: The total size of the decoded data elements on success, negative
+ * errno on error.
  */
-static int qmi_decode_struct_elem(struct qmi_elem_info *ei_array,
+static int qmi_decode_struct_elem(const struct qmi_elem_info *ei_array,
 				  void *buf_dst, const void *buf_src,
 				  u32 elem_len, u32 tlv_len,
 				  int dec_level)
 {
 	int i, rc, decoded_bytes = 0;
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 
 	for (i = 0; i < elem_len && decoded_bytes < tlv_len; i++) {
 		rc = qmi_decode(temp_ei->ei_array, buf_dst, buf_src,
@@ -501,29 +503,28 @@ static int qmi_decode_struct_elem(struct qmi_elem_info *ei_array,
 		       i, elem_len);
 		return -EFAULT;
 	}
+
 	return decoded_bytes;
 }
 
 /**
  * qmi_decode_string_elem() - Decodes elements of string data type
- * @ei_array: Struct info array descibing the string element.
+ * @ei_array: Struct info array describing the string element.
  * @buf_dst: Buffer to store the decoded element.
  * @buf_src: Buffer containing the elements in QMI wire format.
- * @tlv_len: Total size of the encoded inforation corresponding to
+ * @tlv_len: Total size of the encoded information corresponding to
  *           this string element.
  * @dec_level: Depth of the string element from the main structure.
- *
-
- * Returns the total size of the decoded data elements on success, negative
- * errno on error.
-
  *
  * This function decodes the string element of maximum length
  * "ei_array->elem_len" from the source buffer "buf_src" and puts it into
  * the destination buffer "buf_dst". This function returns number of bytes
  * decoded from the input buffer.
+ *
+ * Return: The total size of the decoded data elements on success, negative
+ * errno on error.
  */
-static int qmi_decode_string_elem(struct qmi_elem_info *ei_array,
+static int qmi_decode_string_elem(const struct qmi_elem_info *ei_array,
 				  void *buf_dst, const void *buf_src,
 				  u32 tlv_len, int dec_level)
 {
@@ -531,15 +532,24 @@ static int qmi_decode_string_elem(struct qmi_elem_info *ei_array,
 	int decoded_bytes = 0;
 	u32 string_len = 0;
 	u32 string_len_sz = 0;
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
+	u8 val8;
+	u16 val16;
 
 	if (dec_level == 1) {
 		string_len = tlv_len;
 	} else {
 		string_len_sz = temp_ei->elem_len <= U8_MAX ?
 				sizeof(u8) : sizeof(u16);
-		rc = qmi_decode_basic_elem(&string_len, buf_src,
-					   1, string_len_sz);
+		if (string_len_sz == sizeof(u8)) {
+			rc = qmi_decode_basic_elem(&val8, buf_src,
+						   1, string_len_sz);
+			string_len = (u32)val8;
+		} else {
+			rc = qmi_decode_basic_elem(&val16, buf_src,
+						   1, string_len_sz);
+			string_len = (u32)val16;
+		}
 		decoded_bytes += rc;
 	}
 
@@ -557,6 +567,7 @@ static int qmi_decode_string_elem(struct qmi_elem_info *ei_array,
 				   string_len, temp_ei->elem_size);
 	*((char *)buf_dst + string_len) = '\0';
 	decoded_bytes += rc;
+
 	return decoded_bytes;
 }
 
@@ -565,23 +576,24 @@ static int qmi_decode_string_elem(struct qmi_elem_info *ei_array,
  * @ei_array: Struct info array of the message being decoded.
  * @type: TLV Type of the element being searched.
  *
- * Returns pointer to struct info, if found
- *
  * Every element that got encoded in the QMI message will have a type
  * information associated with it. While decoding the QMI message,
  * this function is used to find the struct info regarding the element
  * that corresponds to the type being decoded.
+ *
+ * Return: Pointer to struct info, if found
  */
-static struct qmi_elem_info *find_ei(struct qmi_elem_info *ei_array,
-				     u32 type)
+static const struct qmi_elem_info *find_ei(const struct qmi_elem_info *ei_array,
+					   u32 type)
 {
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 
 	while (temp_ei->data_type != QMI_EOTI) {
 		if (temp_ei->tlv_type == (u8)type)
 			return temp_ei;
 		temp_ei = temp_ei + 1;
 	}
+
 	return NULL;
 }
 
@@ -594,14 +606,14 @@ static struct qmi_elem_info *find_ei(struct qmi_elem_info *ei_array,
  * @dec_level: Decode level to indicate the depth of the nested structure,
  *             within the main structure, being decoded
  *
- * Returns the number of bytes of decoded information on success, negative
+ * Return: The number of bytes of decoded information on success, negative
  * errno on error.
  */
-static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
+static int qmi_decode(const struct qmi_elem_info *ei_array, void *out_c_struct,
 		      const void *in_buf, u32 in_buf_len,
 		      int dec_level)
 {
-	struct qmi_elem_info *temp_ei = ei_array;
+	const struct qmi_elem_info *temp_ei = ei_array;
 	u8 opt_flag_value = 1;
 	u32 data_len_value = 0, data_len_sz = 0;
 	u8 *buf_dst = out_c_struct;
@@ -611,6 +623,9 @@ static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
 	u32 decoded_bytes = 0;
 	const void *buf_src = in_buf;
 	int rc;
+	u8 val8;
+	u16 val16;
+	u32 val32;
 
 	while (decoded_bytes < in_buf_len) {
 		if (dec_level >= 2 && temp_ei->data_type == QMI_EOTI)
@@ -649,18 +664,26 @@ static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
 		if (temp_ei->data_type == QMI_DATA_LEN) {
 			data_len_sz = temp_ei->elem_size == sizeof(u8) ?
 					sizeof(u8) : sizeof(u16);
-			rc = qmi_decode_basic_elem(&data_len_value, buf_src,
-						   1, data_len_sz);
-			memcpy(buf_dst, &data_len_value, sizeof(u32));
+			if (data_len_sz == sizeof(u8)) {
+				rc = qmi_decode_basic_elem(&val8, buf_src,
+							   1, data_len_sz);
+				data_len_value = (u32)val8;
+			} else {
+				rc = qmi_decode_basic_elem(&val16, buf_src,
+							   1, data_len_sz);
+				data_len_value = (u32)val16;
+			}
+			val32 = cpu_to_le32(data_len_value);
+			memcpy(buf_dst, &val32, sizeof(u32));
 			temp_ei = temp_ei + 1;
 			buf_dst = out_c_struct + temp_ei->offset;
 			tlv_len -= data_len_sz;
 			UPDATE_DECODE_VARIABLES(buf_src, decoded_bytes, rc);
 		}
 
-		if (temp_ei->is_array == NO_ARRAY) {
+		if (temp_ei->array_type == NO_ARRAY) {
 			data_len_value = 1;
-		} else if (temp_ei->is_array == STATIC_ARRAY) {
+		} else if (temp_ei->array_type == STATIC_ARRAY) {
 			data_len_value = temp_ei->elem_len;
 		} else if (data_len_value > temp_ei->elem_len) {
 			pr_err("%s: Data len %d > max spec %d\n",
@@ -704,6 +727,7 @@ static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
 		}
 		temp_ei = temp_ei + 1;
 	}
+
 	return decoded_bytes;
 }
 
@@ -716,10 +740,10 @@ static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
  * @ei:		QMI message descriptor
  * @c_struct:	Reference to structure to encode
  *
- * Returns buffer with encoded message, or negative ERR_PTR() on error
+ * Return: Buffer with encoded message, or negative ERR_PTR() on error
  */
 void *qmi_encode_message(int type, unsigned int msg_id, size_t *len,
-			 unsigned int txn_id, struct qmi_elem_info *ei,
+			 unsigned int txn_id, const struct qmi_elem_info *ei,
 			 const void *c_struct)
 {
 	struct qmi_header *hdr;
@@ -736,8 +760,6 @@ void *qmi_encode_message(int type, unsigned int msg_id, size_t *len,
 			return ERR_PTR(-EINVAL);
 		}
 	}
-	if (WARN_ON(ei && !c_struct))
-		return ERR_PTR(-EINVAL);
 
 	msg = kzalloc(sizeof(*hdr) + *len, GFP_KERNEL);
 	if (!msg)
@@ -754,15 +776,15 @@ void *qmi_encode_message(int type, unsigned int msg_id, size_t *len,
 
 	hdr = msg;
 	hdr->type = type;
-	hdr->txn_id = txn_id;
-	hdr->msg_id = msg_id;
-	hdr->msg_len = msglen;
+	hdr->txn_id = cpu_to_le16(txn_id);
+	hdr->msg_id = cpu_to_le16(msg_id);
+	hdr->msg_len = cpu_to_le16(msglen);
 
 	*len = sizeof(*hdr) + msglen;
 
 	return msg;
 }
-EXPORT_SYMBOL(qmi_encode_message);
+EXPORT_SYMBOL_GPL(qmi_encode_message);
 
 /**
  * qmi_decode_message() - Decode QMI encoded message to C structure
@@ -771,11 +793,11 @@ EXPORT_SYMBOL(qmi_encode_message);
  * @ei:		QMI message descriptor
  * @c_struct:	Reference to structure to decode into
  *
- * Returns the number of bytes of decoded information on success, negative
+ * Return: The number of bytes of decoded information on success, negative
  * errno on error.
  */
 int qmi_decode_message(const void *buf, size_t len,
-		       struct qmi_elem_info *ei, void *c_struct)
+		       const struct qmi_elem_info *ei, void *c_struct)
 {
 	if (!ei)
 		return -EINVAL;
@@ -786,41 +808,39 @@ int qmi_decode_message(const void *buf, size_t len,
 	return qmi_decode(ei, c_struct, buf + sizeof(struct qmi_header),
 			  len - sizeof(struct qmi_header), 1);
 }
-EXPORT_SYMBOL(qmi_decode_message);
+EXPORT_SYMBOL_GPL(qmi_decode_message);
 
 /* Common header in all QMI responses */
-struct qmi_elem_info qmi_response_type_v01_ei[] = {
+const struct qmi_elem_info qmi_response_type_v01_ei[] = {
 	{
 		.data_type	= QMI_SIGNED_2_BYTE_ENUM,
 		.elem_len	= 1,
 		.elem_size	= sizeof(u16),
-		.is_array	= NO_ARRAY,
+		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
-		.offset		= offsetof(struct qmi_response_type_v01,
-					   result),
+		.offset		= offsetof(struct qmi_response_type_v01, result),
 		.ei_array	= NULL,
 	},
 	{
-		.data_type      = QMI_SIGNED_2_BYTE_ENUM,
-		.elem_len       = 1,
-		.elem_size      = sizeof(u16),
-		.is_array       = NO_ARRAY,
-		.tlv_type       = QMI_COMMON_TLV_TYPE,
-		.offset         = offsetof(struct qmi_response_type_v01,
-					   error),
-		.ei_array       = NULL,
+		.data_type	= QMI_SIGNED_2_BYTE_ENUM,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u16),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= QMI_COMMON_TLV_TYPE,
+		.offset		= offsetof(struct qmi_response_type_v01, error),
+		.ei_array	= NULL,
 	},
 	{
 		.data_type	= QMI_EOTI,
 		.elem_len	= 0,
 		.elem_size	= 0,
-		.is_array	= NO_ARRAY,
+		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
 		.offset		= 0,
 		.ei_array	= NULL,
 	},
 };
-EXPORT_SYMBOL(qmi_response_type_v01_ei);
+EXPORT_SYMBOL_GPL(qmi_response_type_v01_ei);
 
 MODULE_DESCRIPTION("QMI encoder/decoder helper");
 MODULE_LICENSE("GPL v2");

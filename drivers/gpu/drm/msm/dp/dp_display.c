@@ -1,18 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
  */
-
-#define pr_fmt(fmt)	"[drm-dp] %s: " fmt, __func__
 
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -20,2966 +9,1784 @@
 #include <linux/debugfs.h>
 #include <linux/component.h>
 #include <linux/of_irq.h>
-#include <linux/extcon.h>
-//#include <linux/soc/qcom/fsa4480-i2c.h>
-
-#include "sde_connector.h"
+#include <linux/phy/phy.h>
+#include <linux/delay.h>
+#include <linux/string_choices.h>
+#include <drm/display/drm_dp_aux_bus.h>
+#include <drm/display/drm_hdmi_audio_helper.h>
+#include <drm/drm_edid.h>
 
 #include "msm_drv.h"
-#include "dp_hpd.h"
-#include "dp_parser.h"
-#include "dp_power.h"
-#include "dp_catalog.h"
+#include "msm_kms.h"
+#include "dp_ctrl.h"
 #include "dp_aux.h"
+#include "dp_reg.h"
 #include "dp_link.h"
 #include "dp_panel.h"
-#include "dp_ctrl.h"
-#include "dp_audio.h"
 #include "dp_display.h"
-#include "sde_hdcp.h"
+#include "dp_drm.h"
+#include "dp_audio.h"
 #include "dp_debug.h"
 
-#define DP_MST_DEBUG(fmt, ...) pr_debug(fmt, ##__VA_ARGS__)
+static bool psr_enabled = false;
+module_param(psr_enabled, bool, 0);
+MODULE_PARM_DESC(psr_enabled, "enable PSR for eDP and DP displays");
 
-static struct dp_display *g_dp_display;
 #define HPD_STRING_SIZE 30
 
-struct dp_hdcp_dev {
-	void *fd;
-	struct sde_hdcp_ops *ops;
-	enum sde_hdcp_version ver;
+enum {
+	ISR_DISCONNECTED,
+	ISR_CONNECT_PENDING,
+	ISR_CONNECTED,
+	ISR_HPD_REPLUG_COUNT,
+	ISR_IRQ_HPD_PULSE_COUNT,
+	ISR_HPD_LO_GLITH_COUNT,
 };
 
-struct dp_hdcp {
-	void *data;
-	struct sde_hdcp_ops *ops;
-
-	u32 source_cap;
-
-	struct dp_hdcp_dev dev[HDCP_VERSION_MAX];
+/* event thread connection state */
+enum {
+	ST_DISCONNECTED,
+	ST_MAINLINK_READY,
+	ST_CONNECTED,
+	ST_DISCONNECT_PENDING,
+	ST_DISPLAY_OFF,
 };
 
-struct dp_mst {
-	bool mst_active;
-
-	bool drm_registered;
-	struct dp_mst_drm_cbs cbs;
+enum {
+	EV_NO_EVENT,
+	/* hpd events */
+	EV_HPD_PLUG_INT,
+	EV_IRQ_HPD_INT,
+	EV_HPD_UNPLUG_INT,
+	EV_USER_NOTIFICATION,
 };
 
-struct dp_display_private {
-	char *name;
+#define EVENT_TIMEOUT	(HZ/10)	/* 100ms */
+#define DP_EVENT_Q_MAX	8
+
+#define DP_TIMEOUT_NONE		0
+
+#define WAIT_FOR_RESUME_TIMEOUT_JIFFIES (HZ / 2)
+
+struct msm_dp_event {
+	u32 event_id;
+	u32 data;
+	u32 delay;
+};
+
+struct msm_dp_display_private {
 	int irq;
+
+	unsigned int id;
 
 	/* state variables */
 	bool core_initialized;
-	bool power_on;
-	bool is_connected;
+	bool phy_initialized;
+	bool audio_supported;
 
-	atomic_t aborted;
+	struct drm_device *drm_dev;
 
-	struct platform_device *pdev;
-	struct usbpd *pd;
-	struct device_node *aux_switch_node;
-	struct msm_dp_aux_bridge *aux_bridge;
-	struct dentry *root;
-	struct completion notification_comp;
+	struct drm_dp_aux *aux;
+	struct msm_dp_link    *link;
+	struct msm_dp_panel   *panel;
+	struct msm_dp_ctrl    *ctrl;
 
-	struct dp_hpd     *hpd;
-	struct dp_parser  *parser;
-	struct dp_power   *power;
-	struct dp_catalog *catalog;
-	struct dp_aux     *aux;
-	struct dp_link    *link;
-	struct dp_panel   *panel;
-	struct dp_ctrl    *ctrl;
-	struct dp_debug   *debug;
+	struct msm_dp_display_mode msm_dp_mode;
+	struct msm_dp msm_dp_display;
 
-	struct dp_panel *active_panels[DP_STREAM_MAX];
-	struct dp_hdcp hdcp;
+	/* wait for audio signaling */
+	struct completion audio_comp;
 
-	struct dp_hpd_cb hpd_cb;
-	struct dp_display_mode mode;
-	struct dp_display dp_display;
-	struct msm_drm_private *priv;
+	/* event related only access by event thread */
+	struct mutex event_mutex;
+	wait_queue_head_t event_q;
+	u32 hpd_state;
+	u32 event_pndx;
+	u32 event_gndx;
+	struct task_struct *ev_tsk;
+	struct msm_dp_event event_list[DP_EVENT_Q_MAX];
+	spinlock_t event_lock;
 
-	struct workqueue_struct *wq;
-	struct delayed_work hdcp_cb_work;
-	struct work_struct connect_work;
-	struct work_struct attention_work;
-	struct mutex session_lock;
-	bool suspended;
-	bool hdcp_delayed_off;
-	bool hdcp_abort;
+	bool wide_bus_supported;
 
-	u32 active_stream_cnt;
-	struct dp_mst mst;
+	struct msm_dp_audio *audio;
 
-	u32 tot_dsc_blks_in_use;
+	void __iomem *ahb_base;
+	size_t ahb_len;
 
-	bool process_hpd_connect;
+	void __iomem *aux_base;
+	size_t aux_len;
 
-	struct notifier_block usb_nb;
+	void __iomem *link_base;
+	size_t link_len;
+
+	void __iomem *p0_base;
+	size_t p0_len;
 };
 
-static const struct of_device_id dp_dt_match[] = {
-	{.compatible = "qcom,dp-display"},
+struct msm_dp_desc {
+	phys_addr_t io_start;
+	unsigned int id;
+	bool wide_bus_supported;
+};
+
+static const struct msm_dp_desc msm_dp_desc_sa8775p[] = {
+	{ .io_start = 0x0af54000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x0af5c000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+	{ .io_start = 0x22154000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x2215c000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
 	{}
 };
 
-static void dp_display_update_hdcp_info(struct dp_display_private *dp);
-
-static inline bool dp_display_is_hdcp_enabled(struct dp_display_private *dp)
-{
-	return dp->link->hdcp_status.hdcp_version && dp->hdcp.ops;
-}
-
-static irqreturn_t dp_display_irq(int irq, void *dev_id)
-{
-	struct dp_display_private *dp = dev_id;
-
-	if (!dp) {
-		pr_err("invalid data\n");
-		return IRQ_NONE;
-	}
-
-	/* DP HPD isr */
-	if (dp->hpd->type ==  DP_HPD_LPHW)
-		dp->hpd->isr(dp->hpd);
-
-	/* DP controller isr */
-	dp->ctrl->isr(dp->ctrl);
-
-	/* DP aux isr */
-	dp->aux->isr(dp->aux);
-
-	/* HDCP isr */
-	if (dp_display_is_hdcp_enabled(dp) && dp->hdcp.ops->isr) {
-		if (dp->hdcp.ops->isr(dp->hdcp.data))
-			pr_err("dp_hdcp_isr failed\n");
-	}
-
-	return IRQ_HANDLED;
-}
-static bool dp_display_is_ds_bridge(struct dp_panel *panel)
-{
-	return (panel->dpcd[DP_DOWNSTREAMPORT_PRESENT] &
-		DP_DWN_STRM_PORT_PRESENT);
-}
-
-static bool dp_display_is_sink_count_zero(struct dp_display_private *dp)
-{
-	return dp_display_is_ds_bridge(dp->panel) &&
-		(dp->link->sink_count.count == 0);
-}
-
-static bool dp_display_is_ready(struct dp_display_private *dp)
-{
-	return dp->hpd->hpd_high && dp->is_connected &&
-		!dp_display_is_sink_count_zero(dp) &&
-		dp->hpd->alt_mode_cfg_done;
-}
-
-static void dp_display_audio_enable(struct dp_display_private *dp, bool enable)
-{
-	struct dp_panel *dp_panel;
-	int idx = 0;
-
-	for (idx = DP_STREAM_0; idx < DP_STREAM_MAX; idx++) {
-		if (!dp->active_panels[idx])
-			continue;
-
-		dp_panel = dp->active_panels[idx];
-
-		if (dp_panel->audio_supported) {
-			if (enable) {
-				dp_panel->audio->bw_code =
-					dp->link->link_params.bw_code;
-				dp_panel->audio->lane_count =
-					dp->link->link_params.lane_count;
-				dp_panel->audio->on(dp_panel->audio);
-			} else {
-				dp_panel->audio->off(dp_panel->audio);
-			}
-		}
-	}
-}
-
-static void dp_display_update_hdcp_status(struct dp_display_private *dp,
-					bool reset)
-{
-	if (reset) {
-		dp->link->hdcp_status.hdcp_state = HDCP_STATE_INACTIVE;
-		dp->link->hdcp_status.hdcp_version = HDCP_VERSION_NONE;
-	}
-
-	memset(dp->debug->hdcp_status, 0, sizeof(dp->debug->hdcp_status));
-
-	snprintf(dp->debug->hdcp_status, sizeof(dp->debug->hdcp_status),
-		"%s: %s\ncaps: %d\n",
-		sde_hdcp_version(dp->link->hdcp_status.hdcp_version),
-		sde_hdcp_state_name(dp->link->hdcp_status.hdcp_state),
-		dp->hdcp.source_cap);
-}
-
-static void dp_display_update_hdcp_info(struct dp_display_private *dp)
-{
-	void *fd = NULL;
-	struct dp_hdcp_dev *dev = NULL;
-	struct sde_hdcp_ops *ops = NULL;
-	int i = HDCP_VERSION_2P2;
-
-	dp_display_update_hdcp_status(dp, true);
-
-	dp->hdcp.data = NULL;
-	dp->hdcp.ops = NULL;
-
-	if (dp->debug->hdcp_disabled || dp->debug->sim_mode)
-		return;
-
-	while (i) {
-		dev = &dp->hdcp.dev[i];
-		ops = dev->ops;
-		fd = dev->fd;
-
-		i >>= 1;
-
-		if (!(dp->hdcp.source_cap & dev->ver))
-			continue;
-
-		if (ops->sink_support(fd)) {
-			dp->hdcp.data = fd;
-			dp->hdcp.ops = ops;
-			dp->link->hdcp_status.hdcp_version = dev->ver;
-			break;
-		}
-	}
-
-	pr_debug("HDCP version supported: %s\n",
-		sde_hdcp_version(dp->link->hdcp_status.hdcp_version));
-}
-
-static void dp_display_check_source_hdcp_caps(struct dp_display_private *dp)
-{
-	int i;
-	struct dp_hdcp_dev *hdcp_dev = dp->hdcp.dev;
-
-	if (dp->debug->hdcp_disabled) {
-		pr_debug("hdcp disabled\n");
-		return;
-	}
-
-	for (i = 0; i < HDCP_VERSION_MAX; i++) {
-		struct dp_hdcp_dev *dev = &hdcp_dev[i];
-		struct sde_hdcp_ops *ops = dev->ops;
-		void *fd = dev->fd;
-
-		if (!fd || !ops)
-			continue;
-
-		if (ops->set_mode && ops->set_mode(fd, dp->mst.mst_active))
-			continue;
-
-		if (!(dp->hdcp.source_cap & dev->ver) &&
-				ops->feature_supported &&
-				ops->feature_supported(fd))
-			dp->hdcp.source_cap |= dev->ver;
-	}
-
-	dp_display_update_hdcp_status(dp, false);
-}
-
-static void dp_display_hdcp_register_streams(struct dp_display_private *dp)
-{
-	int rc;
-	size_t i;
-	struct sde_hdcp_ops *ops = dp->hdcp.ops;
-	void *data = dp->hdcp.data;
-
-	if (dp_display_is_ready(dp) && dp->mst.mst_active && ops &&
-			ops->register_streams){
-		struct stream_info streams[DP_STREAM_MAX];
-		int index = 0;
-
-		pr_debug("Registering all active panel streams with HDCP\n");
-		for (i = DP_STREAM_0; i < DP_STREAM_MAX; i++) {
-			if (!dp->active_panels[i])
-				continue;
-			streams[index].stream_id = i;
-			streams[index].virtual_channel =
-				dp->active_panels[i]->vcpi;
-			index++;
-		}
-
-		if (index > 0) {
-			rc = ops->register_streams(data, index, streams);
-			if (rc)
-				pr_err("failed to register streams. rc = %d\n",
-					rc);
-		}
-	}
-}
-
-static void dp_display_hdcp_deregister_stream(struct dp_display_private *dp,
-		enum dp_stream_id stream_id)
-{
-	if (dp->hdcp.ops->deregister_streams) {
-		struct stream_info stream = {stream_id,
-				dp->active_panels[stream_id]->vcpi};
-
-		pr_debug("Deregistering stream within HDCP library");
-		dp->hdcp.ops->deregister_streams(dp->hdcp.data, 1, &stream);
-	}
-}
-
-static void dp_display_hdcp_cb_work(struct work_struct *work)
-{
-	struct dp_display_private *dp;
-	struct delayed_work *dw = to_delayed_work(work);
-	struct sde_hdcp_ops *ops;
-	struct dp_link_hdcp_status *status;
-	void *data;
-	int rc = 0;
-	u32 hdcp_auth_state;
-	u8 sink_status = 0;
-
-	dp = container_of(dw, struct dp_display_private, hdcp_cb_work);
-
-	dp_display_update_hdcp_info(dp);
-
-	if (!dp_display_is_hdcp_enabled(dp))
-		return;
-
-	dp->link->hdcp_status.hdcp_state = HDCP_STATE_AUTHENTICATING;
-
-	if (!dp->power_on || !dp->is_connected || atomic_read(&dp->aborted) ||
-			dp->hdcp_abort)
-		return;
-
-	if (dp->suspended) {
-		pr_debug("System suspending. Delay HDCP operations\n");
-		queue_delayed_work(dp->wq, &dp->hdcp_cb_work, HZ);
-		return;
-	}
-
-	if (dp->hdcp_delayed_off) {
-		if (dp->hdcp.ops && dp->hdcp.ops->off)
-			dp->hdcp.ops->off(dp->hdcp.data);
-		dp_display_update_hdcp_status(dp, true);
-		dp->hdcp_delayed_off = false;
-	}
-
-	if (dp->debug->hdcp_wait_sink_sync) {
-		drm_dp_dpcd_readb(dp->aux->drm_aux, DP_SINK_STATUS,
-				&sink_status);
-		sink_status &= (DP_RECEIVE_PORT_0_STATUS |
-				DP_RECEIVE_PORT_1_STATUS);
-		if (sink_status < 1) {
-			pr_debug("Sink not synchronized. Queuing again then exiting\n");
-			queue_delayed_work(dp->wq, &dp->hdcp_cb_work, HZ);
-			return;
-		}
-	}
-
-	status = &dp->link->hdcp_status;
-
-	if (status->hdcp_state == HDCP_STATE_INACTIVE) {
-		dp_display_check_source_hdcp_caps(dp);
-		dp_display_update_hdcp_info(dp);
-
-		if (dp_display_is_hdcp_enabled(dp)) {
-			if (dp->hdcp.ops && dp->hdcp.ops->on &&
-					dp->hdcp.ops->on(dp->hdcp.data)) {
-				dp_display_update_hdcp_status(dp, true);
-				return;
-			}
-		} else {
-			dp_display_update_hdcp_status(dp, true);
-			return;
-		}
-	}
-
-	rc = dp->catalog->ctrl.read_hdcp_status(&dp->catalog->ctrl);
-	if (rc >= 0) {
-		hdcp_auth_state = (rc >> 20) & 0x3;
-		pr_debug("hdcp auth state %d\n", hdcp_auth_state);
-	}
-
-	ops = dp->hdcp.ops;
-	data = dp->hdcp.data;
-
-	pr_debug("%s: %s\n", sde_hdcp_version(status->hdcp_version),
-		sde_hdcp_state_name(status->hdcp_state));
-
-	dp_display_update_hdcp_status(dp, false);
-
-	if (status->hdcp_state != HDCP_STATE_AUTHENTICATED &&
-		dp->debug->force_encryption && ops && ops->force_encryption)
-		ops->force_encryption(data, dp->debug->force_encryption);
-
-	switch (status->hdcp_state) {
-	case HDCP_STATE_INACTIVE:
-		dp_display_hdcp_register_streams(dp);
-		if (dp->hdcp.ops && dp->hdcp.ops->authenticate)
-			rc = dp->hdcp.ops->authenticate(data);
-		if (!rc)
-			status->hdcp_state = HDCP_STATE_AUTHENTICATING;
-		break;
-	case HDCP_STATE_AUTH_FAIL:
-		if (dp_display_is_ready(dp) && dp->power_on) {
-			if (ops && ops->on && ops->on(data)) {
-				dp_display_update_hdcp_status(dp, true);
-				return;
-			}
-			dp_display_hdcp_register_streams(dp);
-			status->hdcp_state = HDCP_STATE_AUTHENTICATING;
-			if (ops && ops->reauthenticate) {
-				rc = ops->reauthenticate(data);
-				if (rc)
-					pr_err("failed rc=%d\n", rc);
-			}
-		} else {
-			pr_debug("not reauthenticating, cable disconnected\n");
-		}
-		break;
-	default:
-		dp_display_hdcp_register_streams(dp);
-		break;
-	}
-}
-
-static void dp_display_notify_hdcp_status_cb(void *ptr,
-		enum sde_hdcp_state state)
-{
-	struct dp_display_private *dp = ptr;
-
-	if (!dp) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	dp->link->hdcp_status.hdcp_state = state;
-
-	queue_delayed_work(dp->wq, &dp->hdcp_cb_work, HZ/4);
-}
-
-static void dp_display_deinitialize_hdcp(struct dp_display_private *dp)
-{
-	if (!dp) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	sde_dp_hdcp2p2_deinit(dp->hdcp.data);
-}
-
-static int dp_display_initialize_hdcp(struct dp_display_private *dp)
-{
-	struct sde_hdcp_init_data hdcp_init_data;
-	struct dp_parser *parser;
-	void *fd;
-	int rc = 0;
-
-	if (!dp) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	parser = dp->parser;
-
-	hdcp_init_data.client_id     = HDCP_CLIENT_DP;
-	hdcp_init_data.drm_aux       = dp->aux->drm_aux;
-	hdcp_init_data.cb_data       = (void *)dp;
-	hdcp_init_data.workq         = dp->wq;
-	hdcp_init_data.sec_access    = true;
-	hdcp_init_data.notify_status = dp_display_notify_hdcp_status_cb;
-	hdcp_init_data.dp_ahb        = &parser->get_io(parser, "dp_ahb")->io;
-	hdcp_init_data.dp_aux        = &parser->get_io(parser, "dp_aux")->io;
-	hdcp_init_data.dp_link       = &parser->get_io(parser, "dp_link")->io;
-	hdcp_init_data.dp_p0         = &parser->get_io(parser, "dp_p0")->io;
-	hdcp_init_data.qfprom_io     = &parser->get_io(parser,
-						"qfprom_physical")->io;
-	hdcp_init_data.hdcp_io       = &parser->get_io(parser,
-						"hdcp_physical")->io;
-	hdcp_init_data.revision      = &dp->panel->link_info.revision;
-	hdcp_init_data.msm_hdcp_dev  = dp->parser->msm_hdcp_dev;
-
-	fd = sde_hdcp_1x_init(&hdcp_init_data);
-	if (IS_ERR_OR_NULL(fd)) {
-		pr_err("Error initializing HDCP 1.x\n");
-		rc = -EINVAL;
-		goto error;
-	}
-
-	dp->hdcp.dev[HDCP_VERSION_1X].fd = fd;
-	dp->hdcp.dev[HDCP_VERSION_1X].ops = sde_hdcp_1x_get(fd);
-	dp->hdcp.dev[HDCP_VERSION_1X].ver = HDCP_VERSION_1X;
-	pr_debug("HDCP 1.3 initialized\n");
-
-	fd = sde_dp_hdcp2p2_init(&hdcp_init_data);
-	if (IS_ERR_OR_NULL(fd)) {
-		pr_err("Error initializing HDCP 2.x\n");
-		rc = -EINVAL;
-		goto error;
-	}
-
-	dp->hdcp.dev[HDCP_VERSION_2P2].fd = fd;
-	dp->hdcp.dev[HDCP_VERSION_2P2].ops = sde_dp_hdcp2p2_get(fd);
-	dp->hdcp.dev[HDCP_VERSION_2P2].ver = HDCP_VERSION_2P2;
-	pr_debug("HDCP 2.2 initialized\n");
-
-	return 0;
-error:
-	dp_display_deinitialize_hdcp(dp);
-
-	return rc;
-}
-
-static int dp_display_bind(struct device *dev, struct device *master,
-		void *data)
-{
-	int rc = 0;
-	struct dp_display_private *dp;
-	struct drm_device *drm;
-	struct platform_device *pdev = to_platform_device(dev);
-
-	if (!dev || !pdev || !master) {
-		pr_err("invalid param(s), dev %pK, pdev %pK, master %pK\n",
-				dev, pdev, master);
-		rc = -EINVAL;
-		goto end;
-	}
-
-	drm = dev_get_drvdata(master);
-	dp = platform_get_drvdata(pdev);
-	if (!drm || !dp) {
-		pr_err("invalid param(s), drm %pK, dp %pK\n",
-				drm, dp);
-		rc = -EINVAL;
-		goto end;
-	}
-
-	dp->dp_display.drm_dev = drm;
-	dp->priv = drm->dev_private;
-end:
-	return rc;
-}
-
-static void dp_display_unbind(struct device *dev, struct device *master,
-		void *data)
-{
-	struct dp_display_private *dp;
-	struct platform_device *pdev = to_platform_device(dev);
-
-	if (!dev || !pdev) {
-		pr_err("invalid param(s)\n");
-		return;
-	}
-
-	dp = platform_get_drvdata(pdev);
-	if (!dp) {
-		pr_err("Invalid params\n");
-		return;
-	}
-
-	if (dp->power)
-		(void)dp->power->power_client_deinit(dp->power);
-	if (dp->aux)
-		(void)dp->aux->drm_aux_deregister(dp->aux);
-	dp_display_deinitialize_hdcp(dp);
-}
-
-static const struct component_ops dp_display_comp_ops = {
-	.bind = dp_display_bind,
-	.unbind = dp_display_unbind,
+static const struct msm_dp_desc msm_dp_desc_sdm845[] = {
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0 },
+	{}
 };
 
-static void dp_display_send_hpd_event(struct dp_display_private *dp)
+static const struct msm_dp_desc msm_dp_desc_sc7180[] = {
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{}
+};
+
+static const struct msm_dp_desc msm_dp_desc_sc7280[] = {
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x0aea0000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+	{}
+};
+
+static const struct msm_dp_desc msm_dp_desc_sc8180x[] = {
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x0ae98000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+	{ .io_start = 0x0ae9a000, .id = MSM_DP_CONTROLLER_2, .wide_bus_supported = true },
+	{}
+};
+
+static const struct msm_dp_desc msm_dp_desc_sc8280xp[] = {
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x0ae98000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+	{ .io_start = 0x0ae9a000, .id = MSM_DP_CONTROLLER_2, .wide_bus_supported = true },
+	{ .io_start = 0x0aea0000, .id = MSM_DP_CONTROLLER_3, .wide_bus_supported = true },
+	{ .io_start = 0x22090000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x22098000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+	{ .io_start = 0x2209a000, .id = MSM_DP_CONTROLLER_2, .wide_bus_supported = true },
+	{ .io_start = 0x220a0000, .id = MSM_DP_CONTROLLER_3, .wide_bus_supported = true },
+	{}
+};
+
+static const struct msm_dp_desc msm_dp_desc_sm8650[] = {
+	{ .io_start = 0x0af54000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{}
+};
+
+static const struct msm_dp_desc msm_dp_desc_x1e80100[] = {
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+	{ .io_start = 0x0ae98000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+	{ .io_start = 0x0ae9a000, .id = MSM_DP_CONTROLLER_2, .wide_bus_supported = true },
+	{ .io_start = 0x0aea0000, .id = MSM_DP_CONTROLLER_3, .wide_bus_supported = true },
+	{}
+};
+
+static const struct of_device_id msm_dp_dt_match[] = {
+	{ .compatible = "qcom,sa8775p-dp", .data = &msm_dp_desc_sa8775p },
+	{ .compatible = "qcom,sc7180-dp", .data = &msm_dp_desc_sc7180 },
+	{ .compatible = "qcom,sc7280-dp", .data = &msm_dp_desc_sc7280 },
+	{ .compatible = "qcom,sc7280-edp", .data = &msm_dp_desc_sc7280 },
+	{ .compatible = "qcom,sc8180x-dp", .data = &msm_dp_desc_sc8180x },
+	{ .compatible = "qcom,sc8180x-edp", .data = &msm_dp_desc_sc8180x },
+	{ .compatible = "qcom,sc8280xp-dp", .data = &msm_dp_desc_sc8280xp },
+	{ .compatible = "qcom,sc8280xp-edp", .data = &msm_dp_desc_sc8280xp },
+	{ .compatible = "qcom,sdm845-dp", .data = &msm_dp_desc_sdm845 },
+	{ .compatible = "qcom,sm8350-dp", .data = &msm_dp_desc_sc7180 },
+	{ .compatible = "qcom,sm8650-dp", .data = &msm_dp_desc_sm8650 },
+	{ .compatible = "qcom,x1e80100-dp", .data = &msm_dp_desc_x1e80100 },
+	{}
+};
+MODULE_DEVICE_TABLE(of, msm_dp_dt_match);
+
+static struct msm_dp_display_private *dev_get_dp_display_private(struct device *dev)
 {
-	struct drm_device *dev = NULL;
+	struct msm_dp *dp = dev_get_drvdata(dev);
+
+	return container_of(dp, struct msm_dp_display_private, msm_dp_display);
+}
+
+static int msm_dp_add_event(struct msm_dp_display_private *msm_dp_priv, u32 event,
+						u32 data, u32 delay)
+{
+	unsigned long flag;
+	struct msm_dp_event *todo;
+	int pndx;
+
+	spin_lock_irqsave(&msm_dp_priv->event_lock, flag);
+	pndx = msm_dp_priv->event_pndx + 1;
+	pndx %= DP_EVENT_Q_MAX;
+	if (pndx == msm_dp_priv->event_gndx) {
+		pr_err("event_q is full: pndx=%d gndx=%d\n",
+			msm_dp_priv->event_pndx, msm_dp_priv->event_gndx);
+		spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+		return -EPERM;
+	}
+	todo = &msm_dp_priv->event_list[msm_dp_priv->event_pndx++];
+	msm_dp_priv->event_pndx %= DP_EVENT_Q_MAX;
+	todo->event_id = event;
+	todo->data = data;
+	todo->delay = delay;
+	wake_up(&msm_dp_priv->event_q);
+	spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+
+	return 0;
+}
+
+static int msm_dp_del_event(struct msm_dp_display_private *msm_dp_priv, u32 event)
+{
+	unsigned long flag;
+	struct msm_dp_event *todo;
+	u32	gndx;
+
+	spin_lock_irqsave(&msm_dp_priv->event_lock, flag);
+	if (msm_dp_priv->event_pndx == msm_dp_priv->event_gndx) {
+		spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+		return -ENOENT;
+	}
+
+	gndx = msm_dp_priv->event_gndx;
+	while (msm_dp_priv->event_pndx != gndx) {
+		todo = &msm_dp_priv->event_list[gndx];
+		if (todo->event_id == event) {
+			todo->event_id = EV_NO_EVENT;	/* deleted */
+			todo->delay = 0;
+		}
+		gndx++;
+		gndx %= DP_EVENT_Q_MAX;
+	}
+	spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+
+	return 0;
+}
+
+void msm_dp_display_signal_audio_start(struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_display_private *dp;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	reinit_completion(&dp->audio_comp);
+}
+
+void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_display_private *dp;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	complete_all(&dp->audio_comp);
+}
+
+static int msm_dp_hpd_event_thread_start(struct msm_dp_display_private *msm_dp_priv);
+
+static int msm_dp_display_bind(struct device *dev, struct device *master,
+			   void *data)
+{
+	int rc = 0;
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+	struct msm_drm_private *priv = dev_get_drvdata(master);
+	struct drm_device *drm = priv->dev;
+
+	dp->msm_dp_display.drm_dev = drm;
+	priv->kms->dp[dp->id] = &dp->msm_dp_display;
+
+	dp->drm_dev = drm;
+	dp->aux->drm_dev = drm;
+	rc = msm_dp_aux_register(dp->aux);
+	if (rc) {
+		DRM_ERROR("DRM DP AUX register failed\n");
+		goto end;
+	}
+
+	rc = msm_dp_hpd_event_thread_start(dp);
+	if (rc) {
+		DRM_ERROR("Event thread create failed\n");
+		goto end;
+	}
+
+	return 0;
+end:
+	return rc;
+}
+
+static void msm_dp_display_unbind(struct device *dev, struct device *master,
+			      void *data)
+{
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+	struct msm_drm_private *priv = dev_get_drvdata(master);
+
+	kthread_stop(dp->ev_tsk);
+
+	of_dp_aux_depopulate_bus(dp->aux);
+
+	msm_dp_aux_unregister(dp->aux);
+	dp->drm_dev = NULL;
+	dp->aux->drm_dev = NULL;
+	priv->kms->dp[dp->id] = NULL;
+}
+
+static const struct component_ops msm_dp_display_comp_ops = {
+	.bind = msm_dp_display_bind,
+	.unbind = msm_dp_display_unbind,
+};
+
+static void msm_dp_display_send_hpd_event(struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_display_private *dp;
 	struct drm_connector *connector;
-	char name[HPD_STRING_SIZE], status[HPD_STRING_SIZE],
-		bpp[HPD_STRING_SIZE], pattern[HPD_STRING_SIZE];
-	char *envp[5];
 
-	if (dp->mst.mst_active) {
-		pr_debug("skip notification for mst mode\n");
-		return;
-	}
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
 
-	connector = dp->dp_display.base_connector;
-
-	if (!connector) {
-		pr_err("connector not set\n");
-		return;
-	}
-
-	connector->status = connector->funcs->detect(connector, false);
-
-	dev = connector->dev;
-
-	snprintf(name, HPD_STRING_SIZE, "name=%s", connector->name);
-	snprintf(status, HPD_STRING_SIZE, "status=%s",
-		drm_get_connector_status_name(connector->status));
-	snprintf(bpp, HPD_STRING_SIZE, "bpp=%d",
-		dp_link_bit_depth_to_bpp(
-		dp->link->test_video.test_bit_depth));
-	snprintf(pattern, HPD_STRING_SIZE, "pattern=%d",
-		dp->link->test_video.test_video_pattern);
-
-	pr_debug("[%s]:[%s] [%s] [%s]\n", name, status, bpp, pattern);
-	envp[0] = name;
-	envp[1] = status;
-	envp[2] = bpp;
-	envp[3] = pattern;
-	envp[4] = NULL;
-	kobject_uevent_env(&dev->primary->kdev->kobj, KOBJ_CHANGE,
-			envp);
+	connector = dp->msm_dp_display.connector;
+	drm_helper_hpd_irq_event(connector->dev);
 }
 
-static int dp_display_send_hpd_notification(struct dp_display_private *dp)
+static int msm_dp_display_send_hpd_notification(struct msm_dp_display_private *dp,
+					    bool hpd)
 {
-	int ret = 0;
-	bool hpd = dp->is_connected;
-
-	dp->aux->state |= DP_STATE_NOTIFICATION_SENT;
-
-	if (!dp->mst.mst_active)
-		dp->dp_display.is_sst_connected = hpd;
-	else
-		dp->dp_display.is_sst_connected = false;
-
-	reinit_completion(&dp->notification_comp);
-	dp_display_send_hpd_event(dp);
-
-	if (dp->suspended) {
-		pr_debug("DP in suspend state. Skip wait for notification\n");
-		goto skip_wait;
+	if ((hpd && dp->msm_dp_display.link_ready) ||
+			(!hpd && !dp->msm_dp_display.link_ready)) {
+		drm_dbg_dp(dp->drm_dev, "HPD already %s\n", str_on_off(hpd));
+		return 0;
 	}
 
-	if (hpd && dp->mst.mst_active)
-		goto skip_wait;
-
-	if (!dp->mst.mst_active && (dp->power_on == hpd))
-		goto skip_wait;
-
-	if (!wait_for_completion_timeout(&dp->notification_comp,
-						HZ * 5)) {
-		pr_warn("%s timeout\n", hpd ? "connect" : "disconnect");
-		ret = -EINVAL;
-	}
-skip_wait:
-	return ret;
-}
-
-static void dp_display_update_mst_state(struct dp_display_private *dp,
-					bool state)
-{
-	dp->mst.mst_active = state;
-	dp->panel->mst_state = state;
-}
-
-static void dp_display_process_mst_hpd_high(struct dp_display_private *dp,
-						bool mst_probe)
-{
-	bool is_mst_receiver;
-	const int clear_mstm_ctrl_timeout = 100000;
-	u8 old_mstm_ctrl;
-	int ret;
-
-	if (!dp->parser->has_mst || !dp->mst.drm_registered) {
-		DP_MST_DEBUG("mst not enabled. has_mst:%d, registered:%d\n",
-				dp->parser->has_mst, dp->mst.drm_registered);
-		return;
+	/* reset video pattern flag on disconnect */
+	if (!hpd) {
+		dp->panel->video_test = false;
+		if (!dp->msm_dp_display.is_edp)
+			drm_dp_set_subconnector_property(dp->msm_dp_display.connector,
+							 connector_status_disconnected,
+							 dp->panel->dpcd,
+							 dp->panel->downstream_ports);
 	}
 
-	DP_MST_DEBUG("mst_hpd_high work. mst_probe:%d\n", mst_probe);
+	dp->msm_dp_display.link_ready = hpd;
 
-	if (!dp->mst.mst_active) {
-		is_mst_receiver = dp->panel->read_mst_cap(dp->panel);
-
-		if (!is_mst_receiver) {
-			DP_MST_DEBUG("sink doesn't support mst\n");
-			return;
-		}
-
-		/* clear sink mst state */
-		drm_dp_dpcd_readb(dp->aux->drm_aux, DP_MSTM_CTRL,
-				&old_mstm_ctrl);
-		drm_dp_dpcd_writeb(dp->aux->drm_aux, DP_MSTM_CTRL, 0);
-
-		/* add extra delay if MST state is not cleared */
-		if (old_mstm_ctrl) {
-			DP_MST_DEBUG("MSTM_CTRL is not cleared, wait %dus\n",
-					clear_mstm_ctrl_timeout);
-			usleep_range(clear_mstm_ctrl_timeout,
-				clear_mstm_ctrl_timeout + 1000);
-		}
-
-		ret = drm_dp_dpcd_writeb(dp->aux->drm_aux, DP_MSTM_CTRL,
-				 DP_MST_EN | DP_UP_REQ_EN | DP_UPSTREAM_IS_SRC);
-		if (ret < 0) {
-			pr_err("sink mst enablement failed\n");
-			return;
-		}
-
-		dp_display_update_mst_state(dp, true);
-	} else if (dp->mst.mst_active && mst_probe) {
-		if (dp->mst.cbs.hpd)
-			dp->mst.cbs.hpd(&dp->dp_display, true);
-	}
-
-	DP_MST_DEBUG("mst_hpd_high. mst_active:%d\n", dp->mst.mst_active);
-}
-
-static void dp_display_host_init(struct dp_display_private *dp)
-{
-	bool flip = false;
-	bool reset;
-
-	if (dp->core_initialized)
-		return;
-
-	if (dp->hpd->orientation == ORIENTATION_CC2)
-		flip = true;
-
-	reset = dp->debug->sim_mode ? false :
-		(!dp->hpd->multi_func || !dp->hpd->peer_usb_comm);
-
-	dp->power->init(dp->power, flip);
-	dp->hpd->host_init(dp->hpd, &dp->catalog->hpd);
-	dp->ctrl->init(dp->ctrl, flip, reset);
-	dp->aux->init(dp->aux, dp->parser->aux_cfg);
-	enable_irq(dp->irq);
-	dp->panel->init(dp->panel);
-	dp->core_initialized = true;
-
-	/* log this as it results from user action of cable connection */
-	pr_info("[OK]\n");
-}
-
-static void dp_display_host_deinit(struct dp_display_private *dp)
-{
-	if (!dp->core_initialized)
-		return;
-
-	if (dp->active_stream_cnt) {
-		pr_debug("active stream present\n");
-		return;
-	}
-
-	dp->aux->deinit(dp->aux);
-	dp->ctrl->deinit(dp->ctrl);
-	dp->hpd->host_deinit(dp->hpd, &dp->catalog->hpd);
-	dp->power->deinit(dp->power);
-	disable_irq(dp->irq);
-	dp->core_initialized = false;
-	dp->aux->state = 0;
-
-	/* log this as it results from user action of cable dis-connection */
-	pr_info("[OK]\n");
-}
-
-static int dp_display_process_hpd_high(struct dp_display_private *dp)
-{
-	int rc = -EINVAL;
-
-	mutex_lock(&dp->session_lock);
-
-	if (dp->is_connected) {
-		pr_debug("dp already connected, skipping hpd high processing");
-		mutex_unlock(&dp->session_lock);
-		return -EISCONN;
-	}
-
-	dp->is_connected = true;
-
-	dp->dp_display.max_pclk_khz = min(dp->parser->max_pclk_khz,
-					dp->debug->max_pclk_khz);
-	dp->dp_display.max_hdisplay = dp->parser->max_hdisplay;
-	dp->dp_display.max_vdisplay = dp->parser->max_vdisplay;
-
-	dp_display_host_init(dp);
-
-	dp->link->psm_config(dp->link, &dp->panel->link_info, false);
-	dp->debug->psm_enabled = false;
-
-	if (!dp->dp_display.base_connector)
-		goto end;
-
-	rc = dp->panel->read_sink_caps(dp->panel,
-			dp->dp_display.base_connector, dp->hpd->multi_func);
-	/*
-	 * ETIMEDOUT --> cable may have been removed
-	 * ENOTCONN --> no downstream device connected
-	 */
-	if (rc == -ETIMEDOUT || rc == -ENOTCONN) {
-		dp->is_connected = false;
-		goto end;
-	}
-
-	dp->link->process_request(dp->link);
-	dp->panel->handle_sink_request(dp->panel);
-
-	dp_display_process_mst_hpd_high(dp, false);
-
-	rc = dp->ctrl->on(dp->ctrl, dp->mst.mst_active,
-				dp->panel->fec_en, false);
-	if (rc) {
-		dp->is_connected = false;
-		goto end;
-	}
-
-	dp->process_hpd_connect = false;
-
-	dp_display_process_mst_hpd_high(dp, true);
-end:
-	mutex_unlock(&dp->session_lock);
-
-	if (!rc)
-		dp_display_send_hpd_notification(dp);
-
-	return rc;
-}
-
-static void dp_display_process_mst_hpd_low(struct dp_display_private *dp)
-{
-	if (dp->mst.mst_active) {
-		DP_MST_DEBUG("mst_hpd_low work\n");
-
-		if (dp->mst.cbs.hpd)
-			dp->mst.cbs.hpd(&dp->dp_display, false);
-
-		dp_display_update_mst_state(dp, false);
-	}
-
-	DP_MST_DEBUG("mst_hpd_low. mst_active:%d\n", dp->mst.mst_active);
-}
-
-static int dp_display_process_hpd_low(struct dp_display_private *dp)
-{
-	int rc = 0;
-	struct dp_link_hdcp_status *status;
-
-	mutex_lock(&dp->session_lock);
-
-	status = &dp->link->hdcp_status;
-	dp->is_connected = false;
-	dp->process_hpd_connect = false;
-
-	if (dp_display_is_hdcp_enabled(dp) &&
-			status->hdcp_state != HDCP_STATE_INACTIVE) {
-		cancel_delayed_work_sync(&dp->hdcp_cb_work);
-		if (dp->hdcp.ops->off)
-			dp->hdcp.ops->off(dp->hdcp.data);
-
-		dp_display_update_hdcp_status(dp, true);
-	}
-
-	dp_display_audio_enable(dp, false);
-
-	mutex_unlock(&dp->session_lock);
-
-	dp_display_process_mst_hpd_low(dp);
-
-	rc = dp_display_send_hpd_notification(dp);
-
-	mutex_lock(&dp->session_lock);
-	if (!dp->active_stream_cnt)
-		dp->ctrl->off(dp->ctrl);
-	mutex_unlock(&dp->session_lock);
-
-	dp->panel->video_test = false;
-
-	return rc;
-}
-
-static int dp_display_usbpd_configure_cb(struct device *dev)
-{
-	int rc = 0;
-	struct dp_display_private *dp;
-
-	if (!dev) {
-		pr_err("invalid dev\n");
-		rc = -EINVAL;
-		goto end;
-	}
-
-	dp = dev_get_drvdata(dev);
-	if (!dp) {
-		pr_err("no driver data found\n");
-		rc = -ENODEV;
-		goto end;
-	}
-
-	/*
-	 * When dp is connected during boot, there is a chance that
-	 * configure_cb is called before drm probe is finished and
-	 * cause host_init failure. Here we poll the value of
-	 * poll_enabled and wait until drm driver is ready.
-	 */
-	if (!dp->dp_display.drm_dev->mode_config.poll_enabled) {
-		const int poll_timeout = 10000;
-		int i;
-
-		for (i = 0; !dp->dp_display.drm_dev->mode_config.poll_enabled &&
-				i < poll_timeout; i++)
-			usleep_range(1000, 1100);
-
-		if (i == poll_timeout) {
-			pr_err("driver is not loaded\n");
-			rc = -ENODEV;
-			goto end;
-		}
-	}
-
-	if (!dp->debug->sim_mode && !dp->parser->no_aux_switch
-	    && !dp->parser->gpio_aux_switch) {
-		rc = dp->aux->aux_switch(dp->aux, true, dp->hpd->orientation);
-		if (rc)
-			goto end;
-	}
-
-	mutex_lock(&dp->session_lock);
-	dp_display_host_init(dp);
-
-	/* check for hpd high */
-	if (dp->hpd->hpd_high)
-		queue_work(dp->wq, &dp->connect_work);
-	else
-		dp->process_hpd_connect = true;
-	mutex_unlock(&dp->session_lock);
-end:
-	return rc;
-}
-
-static int dp_display_stream_pre_disable(struct dp_display_private *dp,
-			struct dp_panel *dp_panel)
-{
-	dp->ctrl->stream_pre_off(dp->ctrl, dp_panel);
+	drm_dbg_dp(dp->drm_dev, "type=%d hpd=%d\n",
+			dp->msm_dp_display.connector_type, hpd);
+	msm_dp_display_send_hpd_event(&dp->msm_dp_display);
 
 	return 0;
 }
 
-static void dp_display_stream_disable(struct dp_display_private *dp,
-			struct dp_panel *dp_panel)
+static int msm_dp_display_lttpr_init(struct msm_dp_display_private *dp, u8 *dpcd)
 {
-	if (!dp->active_stream_cnt) {
-		pr_err("invalid active_stream_cnt (%d)\n",
-				dp->active_stream_cnt);
-		return;
-	}
+	int rc, lttpr_count;
 
-	pr_debug("stream_id=%d, active_stream_cnt=%d\n",
-			dp_panel->stream_id, dp->active_stream_cnt);
+	if (drm_dp_read_lttpr_common_caps(dp->aux, dpcd, dp->link->lttpr_common_caps))
+		return 0;
 
-	dp->ctrl->stream_off(dp->ctrl, dp_panel);
-	dp->active_panels[dp_panel->stream_id] = NULL;
-	dp->active_stream_cnt--;
-}
-
-static void dp_display_clean(struct dp_display_private *dp)
-{
-	int idx;
-	struct dp_panel *dp_panel;
-	struct dp_link_hdcp_status *status = &dp->link->hdcp_status;
-
-	if (dp_display_is_hdcp_enabled(dp) &&
-			status->hdcp_state != HDCP_STATE_INACTIVE) {
-		cancel_delayed_work_sync(&dp->hdcp_cb_work);
-		if (dp->hdcp.ops->off)
-			dp->hdcp.ops->off(dp->hdcp.data);
-
-		dp_display_update_hdcp_status(dp, true);
-	}
-
-	for (idx = DP_STREAM_0; idx < DP_STREAM_MAX; idx++) {
-		if (!dp->active_panels[idx])
-			continue;
-
-		dp_panel = dp->active_panels[idx];
-
-		if (dp_panel->audio_supported)
-			dp_panel->audio->off(dp_panel->audio);
-
-		dp_display_stream_pre_disable(dp, dp_panel);
-		dp_display_stream_disable(dp, dp_panel);
-		dp_panel->deinit(dp_panel, 0);
-	}
-
-	dp->power_on = false;
-	dp->is_connected = false;
-	dp->ctrl->off(dp->ctrl);
-}
-
-static int dp_display_handle_disconnect(struct dp_display_private *dp)
-{
-	int rc;
-
-	rc = dp_display_process_hpd_low(dp);
+	lttpr_count = drm_dp_lttpr_count(dp->link->lttpr_common_caps);
+	rc = drm_dp_lttpr_init(dp->aux, lttpr_count);
 	if (rc) {
-		/* cancel any pending request */
-		dp->ctrl->abort(dp->ctrl, false);
-		dp->aux->abort(dp->aux, false);
+		DRM_ERROR("failed to set LTTPRs transparency mode, rc=%d\n", rc);
+		return 0;
 	}
 
-	mutex_lock(&dp->session_lock);
-	if (dp->power_on)
-		dp_display_clean(dp);
-
-	dp_display_host_deinit(dp);
-
-	mutex_unlock(&dp->session_lock);
-
-	return rc;
+	return lttpr_count;
 }
 
-static void dp_display_disconnect_sync(struct dp_display_private *dp)
+static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 {
-	/* cancel any pending request */
-	atomic_set(&dp->aborted, 1);
-	dp->ctrl->abort(dp->ctrl, false);
-	dp->aux->abort(dp->aux, false);
-
-	/* wait for idle state */
-	cancel_work(&dp->connect_work);
-	cancel_work(&dp->attention_work);
-	flush_workqueue(dp->wq);
-
-	dp_display_handle_disconnect(dp);
-
-	/* Reset abort value to allow future connections */
-	atomic_set(&dp->aborted, 0);
-}
-
-static int dp_display_usbpd_disconnect_cb(struct device *dev)
-{
+	struct drm_connector *connector = dp->msm_dp_display.connector;
+	const struct drm_display_info *info = &connector->display_info;
 	int rc = 0;
-	struct dp_display_private *dp;
+	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 
-	if (!dev) {
-		pr_err("invalid dev\n");
-		rc = -EINVAL;
-		goto end;
-	}
-
-	dp = dev_get_drvdata(dev);
-	if (!dp) {
-		pr_err("no driver data found\n");
-		rc = -ENODEV;
-		goto end;
-	}
-
-	if (dp->debug->psm_enabled && dp->core_initialized)
-		dp->link->psm_config(dp->link, &dp->panel->link_info, true);
-
-	dp_display_disconnect_sync(dp);
-
-	if (!dp->debug->sim_mode && !dp->parser->no_aux_switch
-	    && !dp->parser->gpio_aux_switch)
-		dp->aux->aux_switch(dp->aux, false, ORIENTATION_NONE);
-end:
-	return rc;
-}
-
-static int dp_display_stream_enable(struct dp_display_private *dp,
-			struct dp_panel *dp_panel)
-{
-	int rc = 0;
-
-	rc = dp->ctrl->stream_on(dp->ctrl, dp_panel);
-
-	if (dp->debug->tpg_state)
-		dp_panel->tpg_config(dp_panel, true);
-
-	if (!rc) {
-		dp->active_panels[dp_panel->stream_id] = dp_panel;
-		dp->active_stream_cnt++;
-	}
-
-	pr_debug("dp active_stream_cnt:%d\n", dp->active_stream_cnt);
-
-	return rc;
-}
-
-static void dp_display_mst_attention(struct dp_display_private *dp)
-{
-	if (dp->mst.mst_active && dp->mst.cbs.hpd_irq)
-		dp->mst.cbs.hpd_irq(&dp->dp_display);
-
-	DP_MST_DEBUG("mst_attention_work. mst_active:%d\n", dp->mst.mst_active);
-}
-
-static void dp_display_attention_work(struct work_struct *work)
-{
-	struct dp_display_private *dp = container_of(work,
-			struct dp_display_private, attention_work);
-
-	mutex_lock(&dp->session_lock);
-
-	if (dp->debug->mst_hpd_sim || !dp->core_initialized) {
-		mutex_unlock(&dp->session_lock);
-		goto mst_attention;
-	}
-
-	if (dp->link->process_request(dp->link)) {
-		mutex_unlock(&dp->session_lock);
-		goto cp_irq;
-	}
-
-	mutex_unlock(&dp->session_lock);
-
-	if (dp->link->sink_request & DS_PORT_STATUS_CHANGED) {
-		if (dp_display_is_sink_count_zero(dp)) {
-			dp_display_handle_disconnect(dp);
-		} else {
-			if (!dp->mst.mst_active)
-				queue_work(dp->wq, &dp->connect_work);
-		}
-
-		goto mst_attention;
-	}
-
-	if (dp->link->sink_request & DP_TEST_LINK_VIDEO_PATTERN) {
-		dp_display_handle_disconnect(dp);
-
-		dp->panel->video_test = true;
-		queue_work(dp->wq, &dp->connect_work);
-
-		goto mst_attention;
-	}
-
-	if ((dp->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) ||
-			(dp->link->sink_request & DP_TEST_LINK_TRAINING) ||
-			(dp->link->sink_request & DP_LINK_STATUS_UPDATED)) {
-		mutex_lock(&dp->session_lock);
-		dp_display_audio_enable(dp, false);
-		mutex_unlock(&dp->session_lock);
-
-		if (dp->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) {
-			dp->ctrl->process_phy_test_request(dp->ctrl);
-		} else if (dp->link->sink_request & DP_TEST_LINK_TRAINING) {
-			dp->link->send_test_response(dp->link);
-			dp->ctrl->link_maintenance(dp->ctrl);
-		} else if (dp->link->sink_request & DP_LINK_STATUS_UPDATED) {
-			dp->ctrl->link_maintenance(dp->ctrl);
-		}
-
-		mutex_lock(&dp->session_lock);
-		dp_display_audio_enable(dp, true);
-		mutex_unlock(&dp->session_lock);
-		goto mst_attention;
-	}
-cp_irq:
-	if (dp_display_is_hdcp_enabled(dp) && dp->hdcp.ops->cp_irq)
-		dp->hdcp.ops->cp_irq(dp->hdcp.data);
-mst_attention:
-	dp_display_mst_attention(dp);
-}
-
-static int dp_display_usbpd_attention_cb(struct device *dev)
-{
-	struct dp_display_private *dp;
-
-	if (!dev) {
-		pr_err("invalid dev\n");
-		return -EINVAL;
-	}
-
-	dp = dev_get_drvdata(dev);
-	if (!dp) {
-		pr_err("no driver data found\n");
-		return -ENODEV;
-	}
-
-	pr_debug("hpd_irq:%d, hpd_high:%d, power_on:%d, is_connected:%d\n",
-			dp->hpd->hpd_irq, dp->hpd->hpd_high,
-			dp->power_on, dp->is_connected);
-
-	if (!dp->hpd->hpd_high)
-		dp_display_disconnect_sync(dp);
-	else if ((dp->hpd->hpd_irq && dp->core_initialized) ||
-			dp->debug->mst_hpd_sim)
-		queue_work(dp->wq, &dp->attention_work);
-	else if (dp->process_hpd_connect || !dp->is_connected)
-		queue_work(dp->wq, &dp->connect_work);
-	else
-		pr_debug("ignored\n");
-
-	return 0;
-}
-
-static void dp_display_connect_work(struct work_struct *work)
-{
-	int rc = 0;
-	struct dp_display_private *dp = container_of(work,
-			struct dp_display_private, connect_work);
-
-	if (atomic_read(&dp->aborted)) {
-		pr_warn("HPD off requested\n");
-		return;
-	}
-
-	if (!dp->hpd->hpd_high) {
-		pr_warn("Sink disconnected\n");
-		return;
-	}
-
-	rc = dp_display_process_hpd_high(dp);
-
-	if (!rc && dp->panel->video_test)
-		dp->link->send_test_response(dp->link);
-}
-
-static int dp_display_usb_notifier(struct notifier_block *nb,
-	unsigned long event, void *ptr)
-{
-	struct extcon_dev *edev = ptr;
-	struct dp_display_private *dp = container_of(nb,
-			struct dp_display_private, usb_nb);
-	if (!edev)
-		goto end;
-
-	if (!event && dp->debug->sim_mode) {
-		dp_display_disconnect_sync(dp);
-		dp->debug->abort(dp->debug);
-	}
-end:
-	return NOTIFY_DONE;
-}
-
-static int dp_display_get_usb_extcon(struct dp_display_private *dp)
-{
-	struct extcon_dev *edev;
-	int rc;
-
-	edev = extcon_get_edev_by_phandle(&dp->pdev->dev, 0);
-	if (IS_ERR(edev))
-		return PTR_ERR(edev);
-
-	dp->usb_nb.notifier_call = dp_display_usb_notifier;
-	dp->usb_nb.priority = 2;
-	rc = extcon_register_notifier(edev, EXTCON_USB, &dp->usb_nb);
+	rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
 	if (rc)
-		pr_err("failed to register for usb event: %d\n", rc);
+		goto end;
+
+	dp->link->lttpr_count = msm_dp_display_lttpr_init(dp, dpcd);
+
+	rc = msm_dp_panel_read_sink_caps(dp->panel, connector);
+	if (rc)
+		goto end;
+
+	msm_dp_link_process_request(dp->link);
+
+	if (!dp->msm_dp_display.is_edp)
+		drm_dp_set_subconnector_property(connector,
+						 connector_status_connected,
+						 dp->panel->dpcd,
+						 dp->panel->downstream_ports);
+
+	dp->msm_dp_display.psr_supported = dp->panel->psr_cap.version && psr_enabled;
+
+	dp->audio_supported = info->has_audio;
+	msm_dp_panel_handle_sink_request(dp->panel);
+
+	/*
+	 * set sink to normal operation mode -- D0
+	 * before dpcd read
+	 */
+	msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
+
+	msm_dp_link_reset_phy_params_vx_px(dp->link);
+	rc = msm_dp_ctrl_on_link(dp->ctrl);
+	if (rc) {
+		DRM_ERROR("failed to complete DP link training\n");
+		goto end;
+	}
+
+	msm_dp_add_event(dp, EV_USER_NOTIFICATION, true, 0);
+
+end:
+	return rc;
+}
+
+static void msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
+{
+	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+		dp->msm_dp_display.connector_type, dp->core_initialized,
+		dp->phy_initialized);
+
+	if (!dp->phy_initialized) {
+		msm_dp_ctrl_phy_init(dp->ctrl);
+		dp->phy_initialized = true;
+	}
+}
+
+static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
+{
+	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+		dp->msm_dp_display.connector_type, dp->core_initialized,
+		dp->phy_initialized);
+
+	if (dp->phy_initialized) {
+		msm_dp_ctrl_phy_exit(dp->ctrl);
+		dp->phy_initialized = false;
+	}
+}
+
+static void msm_dp_display_host_init(struct msm_dp_display_private *dp)
+{
+	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+		dp->msm_dp_display.connector_type, dp->core_initialized,
+		dp->phy_initialized);
+
+	msm_dp_ctrl_core_clk_enable(dp->ctrl);
+	msm_dp_ctrl_reset(dp->ctrl);
+	msm_dp_ctrl_enable_irq(dp->ctrl);
+	msm_dp_aux_init(dp->aux);
+	dp->core_initialized = true;
+}
+
+static void msm_dp_display_host_deinit(struct msm_dp_display_private *dp)
+{
+	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+		dp->msm_dp_display.connector_type, dp->core_initialized,
+		dp->phy_initialized);
+
+	msm_dp_ctrl_reset(dp->ctrl);
+	msm_dp_ctrl_disable_irq(dp->ctrl);
+	msm_dp_aux_deinit(dp->aux);
+	msm_dp_ctrl_core_clk_disable(dp->ctrl);
+	dp->core_initialized = false;
+}
+
+static int msm_dp_display_usbpd_configure_cb(struct device *dev)
+{
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+
+	msm_dp_display_host_phy_init(dp);
+
+	return msm_dp_display_process_hpd_high(dp);
+}
+
+static int msm_dp_display_notify_disconnect(struct device *dev)
+{
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+
+	msm_dp_add_event(dp, EV_USER_NOTIFICATION, false, 0);
+
+	return 0;
+}
+
+static void msm_dp_display_handle_video_request(struct msm_dp_display_private *dp)
+{
+	if (dp->link->sink_request & DP_TEST_LINK_VIDEO_PATTERN) {
+		dp->panel->video_test = true;
+		msm_dp_link_send_test_response(dp->link);
+	}
+}
+
+static int msm_dp_display_handle_port_status_changed(struct msm_dp_display_private *dp)
+{
+	int rc = 0;
+
+	if (drm_dp_is_branch(dp->panel->dpcd) && dp->link->sink_count == 0) {
+		drm_dbg_dp(dp->drm_dev, "sink count is zero, nothing to do\n");
+		if (dp->hpd_state != ST_DISCONNECTED) {
+			dp->hpd_state = ST_DISCONNECT_PENDING;
+			msm_dp_add_event(dp, EV_USER_NOTIFICATION, false, 0);
+		}
+	} else {
+		if (dp->hpd_state == ST_DISCONNECTED) {
+			dp->hpd_state = ST_MAINLINK_READY;
+			rc = msm_dp_display_process_hpd_high(dp);
+			if (rc)
+				dp->hpd_state = ST_DISCONNECTED;
+		}
+	}
 
 	return rc;
 }
 
-static void dp_display_deinit_sub_modules(struct dp_display_private *dp)
+static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 {
-	dp_audio_put(dp->panel->audio);
-	dp_ctrl_put(dp->ctrl);
-	dp_link_put(dp->link);
-	dp_panel_put(dp->panel);
-	dp_aux_put(dp->aux);
-	dp_power_put(dp->power);
-	dp_catalog_put(dp->catalog);
-	dp_parser_put(dp->parser);
-	dp_hpd_put(dp->hpd);
-	mutex_destroy(&dp->session_lock);
-	dp_debug_put(dp->debug);
+	u32 sink_request = dp->link->sink_request;
+
+	drm_dbg_dp(dp->drm_dev, "%d\n", sink_request);
+	if (dp->hpd_state == ST_DISCONNECTED) {
+		if (sink_request & DP_LINK_STATUS_UPDATED) {
+			drm_dbg_dp(dp->drm_dev, "Disconnected sink_request: %d\n",
+							sink_request);
+			DRM_ERROR("Disconnected, no DP_LINK_STATUS_UPDATED\n");
+			return -EINVAL;
+		}
+	}
+
+	msm_dp_ctrl_handle_sink_request(dp->ctrl);
+
+	if (sink_request & DP_TEST_LINK_VIDEO_PATTERN)
+		msm_dp_display_handle_video_request(dp);
+
+	return 0;
 }
 
-static int dp_init_sub_modules(struct dp_display_private *dp)
+static int msm_dp_display_usbpd_attention_cb(struct device *dev)
 {
 	int rc = 0;
-	bool hdcp_disabled;
-	struct device *dev = &dp->pdev->dev;
-	struct dp_hpd_cb *cb = &dp->hpd_cb;
-	struct dp_ctrl_in ctrl_in = {
-		.dev = dev,
-	};
-	struct dp_panel_in panel_in = {
-		.dev = dev,
-	};
-	struct dp_debug_in debug_in = {
-		.dev = dev,
-	};
+	u32 sink_request;
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
 
-	mutex_init(&dp->session_lock);
+	/* check for any test request issued by sink */
+	rc = msm_dp_link_process_request(dp->link);
+	if (!rc) {
+		sink_request = dp->link->sink_request;
+		drm_dbg_dp(dp->drm_dev, "hpd_state=%d sink_request=%d\n",
+					dp->hpd_state, sink_request);
+		if (sink_request & DS_PORT_STATUS_CHANGED)
+			rc = msm_dp_display_handle_port_status_changed(dp);
+		else
+			rc = msm_dp_display_handle_irq_hpd(dp);
+	}
 
-	dp->parser = dp_parser_get(dp->pdev);
-	if (IS_ERR(dp->parser)) {
-		rc = PTR_ERR(dp->parser);
-		pr_err("failed to initialize parser, rc = %d\n", rc);
-		dp->parser = NULL;
+	return rc;
+}
+
+static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp, u32 data)
+{
+	u32 state;
+	int ret;
+	struct platform_device *pdev = dp->msm_dp_display.pdev;
+
+	msm_dp_aux_enable_xfers(dp->aux, true);
+
+	mutex_lock(&dp->event_mutex);
+
+	state =  dp->hpd_state;
+	drm_dbg_dp(dp->drm_dev, "Before, type=%d hpd_state=%d\n",
+			dp->msm_dp_display.connector_type, state);
+
+	if (state == ST_DISPLAY_OFF) {
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	}
+
+	if (state == ST_MAINLINK_READY || state == ST_CONNECTED) {
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	}
+
+	if (state == ST_DISCONNECT_PENDING) {
+		/* wait until ST_DISCONNECTED */
+		msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 1); /* delay = 1 */
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	}
+
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret) {
+		DRM_ERROR("failed to pm_runtime_resume\n");
+		mutex_unlock(&dp->event_mutex);
+		return ret;
+	}
+
+	ret = msm_dp_display_usbpd_configure_cb(&pdev->dev);
+	if (ret) {	/* link train failed */
+		dp->hpd_state = ST_DISCONNECTED;
+		pm_runtime_put_sync(&pdev->dev);
+	} else {
+		dp->hpd_state = ST_MAINLINK_READY;
+	}
+
+	drm_dbg_dp(dp->drm_dev, "After, type=%d hpd_state=%d\n",
+			dp->msm_dp_display.connector_type, state);
+	mutex_unlock(&dp->event_mutex);
+
+	/* uevent will complete connection part */
+	return 0;
+};
+
+static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
+		bool plugged)
+{
+	struct msm_dp_display_private *dp;
+
+	dp = container_of(msm_dp_display,
+			struct msm_dp_display_private, msm_dp_display);
+
+	/* notify audio subsystem only if sink supports audio */
+	if (dp->audio_supported)
+		drm_connector_hdmi_audio_plugged_notify(msm_dp_display->connector,
+							plugged);
+}
+
+static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
+{
+	u32 state;
+	struct platform_device *pdev = dp->msm_dp_display.pdev;
+
+	msm_dp_aux_enable_xfers(dp->aux, false);
+
+	mutex_lock(&dp->event_mutex);
+
+	state = dp->hpd_state;
+
+	drm_dbg_dp(dp->drm_dev, "Before, type=%d hpd_state=%d\n",
+			dp->msm_dp_display.connector_type, state);
+
+	/* unplugged, no more irq_hpd handle */
+	msm_dp_del_event(dp, EV_IRQ_HPD_INT);
+
+	if (state == ST_DISCONNECTED) {
+		/* triggered by irq_hdp with sink_count = 0 */
+		if (dp->link->sink_count == 0) {
+			msm_dp_display_host_phy_exit(dp);
+		}
+		msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	} else if (state == ST_DISCONNECT_PENDING) {
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	} else if (state == ST_MAINLINK_READY) {
+		msm_dp_ctrl_off_link(dp->ctrl);
+		msm_dp_display_host_phy_exit(dp);
+		dp->hpd_state = ST_DISCONNECTED;
+		msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
+		pm_runtime_put_sync(&pdev->dev);
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	}
+
+	/*
+	 * We don't need separate work for disconnect as
+	 * connect/attention interrupts are disabled
+	 */
+	msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
+
+	if (state == ST_DISPLAY_OFF) {
+		dp->hpd_state = ST_DISCONNECTED;
+	} else {
+		dp->hpd_state = ST_DISCONNECT_PENDING;
+	}
+
+	/* signal the disconnect event early to ensure proper teardown */
+	msm_dp_display_handle_plugged_change(&dp->msm_dp_display, false);
+
+	drm_dbg_dp(dp->drm_dev, "After, type=%d hpd_state=%d\n",
+			dp->msm_dp_display.connector_type, state);
+
+	/* uevent will complete disconnection part */
+	pm_runtime_put_sync(&pdev->dev);
+	mutex_unlock(&dp->event_mutex);
+	return 0;
+}
+
+static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp, u32 data)
+{
+	u32 state;
+
+	mutex_lock(&dp->event_mutex);
+
+	/* irq_hpd can happen at either connected or disconnected state */
+	state =  dp->hpd_state;
+	drm_dbg_dp(dp->drm_dev, "Before, type=%d hpd_state=%d\n",
+			dp->msm_dp_display.connector_type, state);
+
+	if (state == ST_DISPLAY_OFF) {
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	}
+
+	if (state == ST_MAINLINK_READY || state == ST_DISCONNECT_PENDING) {
+		/* wait until ST_CONNECTED */
+		msm_dp_add_event(dp, EV_IRQ_HPD_INT, 0, 1); /* delay = 1 */
+		mutex_unlock(&dp->event_mutex);
+		return 0;
+	}
+
+	msm_dp_display_usbpd_attention_cb(&dp->msm_dp_display.pdev->dev);
+
+	drm_dbg_dp(dp->drm_dev, "After, type=%d hpd_state=%d\n",
+			dp->msm_dp_display.connector_type, state);
+
+	mutex_unlock(&dp->event_mutex);
+
+	return 0;
+}
+
+static void msm_dp_display_deinit_sub_modules(struct msm_dp_display_private *dp)
+{
+	msm_dp_audio_put(dp->audio);
+	msm_dp_panel_put(dp->panel);
+	msm_dp_aux_put(dp->aux);
+}
+
+static int msm_dp_init_sub_modules(struct msm_dp_display_private *dp)
+{
+	int rc = 0;
+	struct device *dev = &dp->msm_dp_display.pdev->dev;
+	struct phy *phy;
+
+	phy = devm_phy_get(dev, "dp");
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+
+	rc = phy_set_mode_ext(phy, PHY_MODE_DP,
+			      dp->msm_dp_display.is_edp ? PHY_SUBMODE_EDP : PHY_SUBMODE_DP);
+	if (rc) {
+		DRM_ERROR("failed to set phy submode, rc = %d\n", rc);
 		goto error;
 	}
 
-	rc = dp->parser->parse(dp->parser);
-	if (rc) {
-		pr_err("device tree parsing failed\n");
-		goto error_catalog;
-	}
-
-	g_dp_display->is_mst_supported = dp->parser->has_mst;
-	g_dp_display->no_mst_encoder = dp->parser->no_mst_encoder;
-
-	dp->catalog = dp_catalog_get(dev, dp->parser);
-	if (IS_ERR(dp->catalog)) {
-		rc = PTR_ERR(dp->catalog);
-		pr_err("failed to initialize catalog, rc = %d\n", rc);
-		dp->catalog = NULL;
-		goto error_catalog;
-	}
-
-	dp->power = dp_power_get(dp->parser);
-	if (IS_ERR(dp->power)) {
-		rc = PTR_ERR(dp->power);
-		pr_err("failed to initialize power, rc = %d\n", rc);
-		dp->power = NULL;
-		goto error_power;
-	}
-
-	rc = dp->power->power_client_init(dp->power, &dp->priv->phandle);
-	if (rc) {
-		pr_err("Power client create failed\n");
-		goto error_aux;
-	}
-
-	dp->aux = dp_aux_get(dev, &dp->catalog->aux, dp->parser,
-			dp->aux_switch_node, dp->aux_bridge);
+	dp->aux = msm_dp_aux_get(dev, phy, dp->msm_dp_display.is_edp, dp->aux_base);
 	if (IS_ERR(dp->aux)) {
 		rc = PTR_ERR(dp->aux);
-		pr_err("failed to initialize aux, rc = %d\n", rc);
+		DRM_ERROR("failed to initialize aux, rc = %d\n", rc);
 		dp->aux = NULL;
-		goto error_aux;
+		goto error;
 	}
 
-	rc = dp->aux->drm_aux_register(dp->aux);
-	if (rc) {
-		pr_err("DRM DP AUX register failed\n");
-		goto error_link;
-	}
-
-	dp->link = dp_link_get(dev, dp->aux);
+	dp->link = msm_dp_link_get(dev, dp->aux);
 	if (IS_ERR(dp->link)) {
 		rc = PTR_ERR(dp->link);
-		pr_err("failed to initialize link, rc = %d\n", rc);
+		DRM_ERROR("failed to initialize link, rc = %d\n", rc);
 		dp->link = NULL;
 		goto error_link;
 	}
 
-	panel_in.aux = dp->aux;
-	panel_in.catalog = &dp->catalog->panel;
-	panel_in.link = dp->link;
-	panel_in.connector = dp->dp_display.base_connector;
-	panel_in.base_panel = NULL;
-	panel_in.parser = dp->parser;
-
-	dp->panel = dp_panel_get(&panel_in);
+	dp->panel = msm_dp_panel_get(dev, dp->aux, dp->link, dp->link_base, dp->p0_base);
 	if (IS_ERR(dp->panel)) {
 		rc = PTR_ERR(dp->panel);
-		pr_err("failed to initialize panel, rc = %d\n", rc);
+		DRM_ERROR("failed to initialize panel, rc = %d\n", rc);
 		dp->panel = NULL;
-		goto error_panel;
+		goto error_link;
 	}
 
-	ctrl_in.link = dp->link;
-	ctrl_in.panel = dp->panel;
-	ctrl_in.aux = dp->aux;
-	ctrl_in.power = dp->power;
-	ctrl_in.catalog = &dp->catalog->ctrl;
-	ctrl_in.parser = dp->parser;
-
-	dp->ctrl = dp_ctrl_get(&ctrl_in);
+	dp->ctrl = msm_dp_ctrl_get(dev, dp->link, dp->panel, dp->aux,
+			       phy, dp->ahb_base, dp->link_base);
 	if (IS_ERR(dp->ctrl)) {
 		rc = PTR_ERR(dp->ctrl);
-		pr_err("failed to initialize ctrl, rc = %d\n", rc);
+		DRM_ERROR("failed to initialize ctrl, rc = %d\n", rc);
 		dp->ctrl = NULL;
 		goto error_ctrl;
 	}
 
-	dp->panel->audio = dp_audio_get(dp->pdev, dp->panel,
-						&dp->catalog->audio);
-	if (IS_ERR(dp->panel->audio)) {
-		rc = PTR_ERR(dp->panel->audio);
+	dp->audio = msm_dp_audio_get(dp->msm_dp_display.pdev, dp->link_base);
+	if (IS_ERR(dp->audio)) {
+		rc = PTR_ERR(dp->audio);
 		pr_err("failed to initialize audio, rc = %d\n", rc);
-		dp->panel->audio = NULL;
-		goto error_audio;
-	}
-
-	memset(&dp->mst, 0, sizeof(dp->mst));
-	dp->active_stream_cnt = 0;
-
-	cb->configure  = dp_display_usbpd_configure_cb;
-	cb->disconnect = dp_display_usbpd_disconnect_cb;
-	cb->attention  = dp_display_usbpd_attention_cb;
-
-	dp->hpd = dp_hpd_get(dev, dp->parser, &dp->catalog->hpd, dp->pd,
-			dp->aux_bridge, cb);
-	if (IS_ERR(dp->hpd)) {
-		rc = PTR_ERR(dp->hpd);
-		pr_err("failed to initialize hpd, rc = %d\n", rc);
-		dp->hpd = NULL;
-		goto error_hpd;
-	}
-
-	hdcp_disabled = !!dp_display_initialize_hdcp(dp);
-
-	debug_in.panel = dp->panel;
-	debug_in.hpd = dp->hpd;
-	debug_in.link = dp->link;
-	debug_in.aux = dp->aux;
-	debug_in.connector = &dp->dp_display.base_connector;
-	debug_in.catalog = dp->catalog;
-	debug_in.parser = dp->parser;
-	debug_in.ctrl = dp->ctrl;
-	debug_in.power = dp->power;
-
-	dp->debug = dp_debug_get(&debug_in);
-	if (IS_ERR(dp->debug)) {
-		rc = PTR_ERR(dp->debug);
-		pr_err("failed to initialize debug, rc = %d\n", rc);
-		dp->debug = NULL;
-		goto error_debug;
-	}
-
-	dp->tot_dsc_blks_in_use = 0;
-
-	dp->debug->hdcp_disabled = hdcp_disabled;
-	dp_display_update_hdcp_status(dp, true);
-
-	dp_display_get_usb_extcon(dp);
-
-	rc = dp->hpd->register_hpd(dp->hpd);
-	if (rc) {
-		pr_err("failed register hpd\n");
-		goto error_hpd_reg;
+		dp->audio = NULL;
+		goto error_ctrl;
 	}
 
 	return rc;
-error_hpd_reg:
-	dp_debug_put(dp->debug);
-error_debug:
-	dp_hpd_put(dp->hpd);
-error_hpd:
-	dp_audio_put(dp->panel->audio);
-error_audio:
-	dp_ctrl_put(dp->ctrl);
+
 error_ctrl:
-	dp_panel_put(dp->panel);
-error_panel:
-	dp_link_put(dp->link);
+	msm_dp_panel_put(dp->panel);
 error_link:
-	dp->aux->drm_aux_deregister(dp->aux);
-	dp_aux_put(dp->aux);
-error_aux:
-	dp_power_put(dp->power);
-error_power:
-	dp_catalog_put(dp->catalog);
-error_catalog:
-	dp_parser_put(dp->parser);
+	msm_dp_aux_put(dp->aux);
 error:
-	mutex_destroy(&dp->session_lock);
 	return rc;
 }
 
-static int dp_display_post_init(struct dp_display *dp_display)
+static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
+			       struct msm_dp_display_mode *mode)
+{
+	struct msm_dp_display_private *dp;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	drm_mode_copy(&dp->panel->msm_dp_mode.drm_mode, &mode->drm_mode);
+	dp->panel->msm_dp_mode.bpp = mode->bpp;
+	dp->panel->msm_dp_mode.out_fmt_is_yuv_420 = mode->out_fmt_is_yuv_420;
+	msm_dp_panel_init_panel_info(dp->panel);
+	return 0;
+}
+
+static int msm_dp_display_enable(struct msm_dp_display_private *dp, bool force_link_train)
 {
 	int rc = 0;
-	struct dp_display_private *dp;
+	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
 
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		rc = -EINVAL;
-		goto end;
+	drm_dbg_dp(dp->drm_dev, "sink_count=%d\n", dp->link->sink_count);
+	if (msm_dp_display->power_on) {
+		drm_dbg_dp(dp->drm_dev, "Link already setup, return\n");
+		return 0;
 	}
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-	if (IS_ERR_OR_NULL(dp)) {
-		pr_err("invalid params\n");
-		rc = -EINVAL;
-		goto end;
-	}
+	rc = msm_dp_ctrl_on_stream(dp->ctrl, force_link_train);
+	if (!rc)
+		msm_dp_display->power_on = true;
 
-	rc = dp_init_sub_modules(dp);
-	if (rc)
-		goto end;
-
-	dp_display->post_init = NULL;
-end:
-	pr_debug("%s\n", rc ? "failed" : "success");
 	return rc;
 }
 
-static int dp_display_set_mode(struct dp_display *dp_display, void *panel,
-		struct dp_display_mode *mode)
+static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_display_private *dp;
+	u32 rate;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	rate = dp->link->link_params.rate;
+
+	if (dp->audio_supported) {
+		dp->audio->bw_code = drm_dp_link_rate_to_bw_code(rate);
+		dp->audio->lane_count = dp->link->link_params.num_lanes;
+	}
+
+	/* signal the connect event late to synchronize video and display */
+	msm_dp_display_handle_plugged_change(msm_dp_display, true);
+
+	if (msm_dp_display->psr_supported)
+		msm_dp_ctrl_config_psr(dp->ctrl);
+
+	return 0;
+}
+
+static int msm_dp_display_disable(struct msm_dp_display_private *dp)
+{
+	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+
+	if (!msm_dp_display->power_on)
+		return 0;
+
+	/* wait only if audio was enabled */
+	if (msm_dp_display->audio_enabled) {
+		/* signal the disconnect event */
+		msm_dp_display_handle_plugged_change(msm_dp_display, false);
+		if (!wait_for_completion_timeout(&dp->audio_comp,
+				HZ * 5))
+			DRM_ERROR("audio comp timeout\n");
+	}
+
+	msm_dp_display->audio_enabled = false;
+
+	if (dp->link->sink_count == 0) {
+		/*
+		 * irq_hpd with sink_count = 0
+		 * hdmi unplugged out of dongle
+		 */
+		msm_dp_ctrl_off_link_stream(dp->ctrl);
+	} else {
+		/*
+		 * unplugged interrupt
+		 * dongle unplugged out of DUT
+		 */
+		msm_dp_ctrl_off(dp->ctrl);
+		msm_dp_display_host_phy_exit(dp);
+	}
+
+	msm_dp_display->power_on = false;
+
+	drm_dbg_dp(dp->drm_dev, "sink count: %d\n", dp->link->sink_count);
+	return 0;
+}
+
+/**
+ * msm_dp_bridge_mode_valid - callback to determine if specified mode is valid
+ * @bridge: Pointer to drm bridge structure
+ * @info: display info
+ * @mode: Pointer to drm mode structure
+ * Returns: Validity status for specified mode
+ */
+enum drm_mode_status msm_dp_bridge_mode_valid(struct drm_bridge *bridge,
+					  const struct drm_display_info *info,
+					  const struct drm_display_mode *mode)
 {
 	const u32 num_components = 3, default_bpp = 24;
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel;
+	struct msm_dp_display_private *msm_dp_display;
+	struct msm_dp_link_info *link_info;
+	u32 mode_rate_khz = 0, supported_rate_khz = 0, mode_bpp = 0;
+	struct msm_dp *dp;
+	int mode_pclk_khz = mode->clock;
 
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
+	dp = to_dp_bridge(bridge)->msm_dp_display;
+
+	if (!dp || !mode_pclk_khz || !dp->connector) {
+		DRM_ERROR("invalid params\n");
 		return -EINVAL;
 	}
 
-	dp_panel = panel;
-	if (!dp_panel->connector) {
-		pr_err("invalid connector input\n");
-		return -EINVAL;
-	}
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+	link_info = &msm_dp_display->panel->link_info;
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
+	if ((drm_mode_is_420_only(&dp->connector->display_info, mode) &&
+	     msm_dp_display->panel->vsc_sdp_supported) ||
+	     msm_dp_wide_bus_available(dp))
+		mode_pclk_khz /= 2;
 
-	mutex_lock(&dp->session_lock);
-	mode->timing.bpp =
-		dp_panel->connector->display_info.bpc * num_components;
-	if (!mode->timing.bpp)
-		mode->timing.bpp = default_bpp;
+	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
+		return MODE_CLOCK_HIGH;
 
-	mode->timing.bpp = dp->panel->get_mode_bpp(dp->panel,
-			mode->timing.bpp, mode->timing.pixel_clk_khz);
+	mode_bpp = dp->connector->display_info.bpc * num_components;
+	if (!mode_bpp)
+		mode_bpp = default_bpp;
 
-	dp_panel->pinfo = mode->timing;
-	mutex_unlock(&dp->session_lock);
+	mode_bpp = msm_dp_panel_get_mode_bpp(msm_dp_display->panel,
+			mode_bpp, mode_pclk_khz);
 
-	return 0;
+	mode_rate_khz = mode_pclk_khz * mode_bpp;
+	supported_rate_khz = link_info->num_lanes * link_info->rate * 8;
+
+	if (mode_rate_khz > supported_rate_khz)
+		return MODE_BAD;
+
+	return MODE_OK;
 }
 
-static int dp_display_prepare(struct dp_display *dp_display, void *panel)
+int msm_dp_display_get_modes(struct msm_dp *dp)
 {
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel;
-	int rc = 0;
+	struct msm_dp_display_private *msm_dp_display;
 
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
+	if (!dp) {
+		DRM_ERROR("invalid params\n");
+		return 0;
 	}
 
-	dp_panel = panel;
-	if (!dp_panel->connector) {
-		pr_err("invalid connector input\n");
-		return -EINVAL;
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+
+	return msm_dp_panel_get_modes(msm_dp_display->panel,
+		dp->connector);
+}
+
+bool msm_dp_display_check_video_test(struct msm_dp *dp)
+{
+	struct msm_dp_display_private *msm_dp_display;
+
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+
+	return msm_dp_display->panel->video_test;
+}
+
+int msm_dp_display_get_test_bpp(struct msm_dp *dp)
+{
+	struct msm_dp_display_private *msm_dp_display;
+
+	if (!dp) {
+		DRM_ERROR("invalid params\n");
+		return 0;
 	}
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
-	mutex_lock(&dp->session_lock);
+	return msm_dp_link_bit_depth_to_bpp(
+		msm_dp_display->link->test_video.test_bit_depth);
+}
 
-	if (atomic_read(&dp->aborted))
-		goto end;
+void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp)
+{
+	struct msm_dp_display_private *msm_dp_display;
 
-	if (dp->power_on)
-		goto end;
-
-	if (!dp_display_is_ready(dp))
-		goto end;
-
-	dp_display_host_init(dp);
-
-	if (dp->debug->psm_enabled) {
-		dp->link->psm_config(dp->link, &dp->panel->link_info, false);
-		dp->debug->psm_enabled = false;
-	}
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
 	/*
-	 * Execute the dp controller power on in shallow mode here.
-	 * In normal cases, controller should have been powered on
-	 * by now. In some cases like suspend/resume or framework
-	 * reboot, we end up here without a powered on controller.
-	 * Cable may have been removed in suspended state. In that
-	 * case, link training is bound to fail on system resume.
-	 * So, we execute in shallow mode here to do only minimal
-	 * and required things.
+	 * if we are reading registers we need the link clocks to be on
+	 * however till DP cable is connected this will not happen as we
+	 * do not know the resolution to power up with. Hence check the
+	 * power_on status before dumping DP registers to avoid crash due
+	 * to unclocked access
 	 */
-	rc = dp->ctrl->on(dp->ctrl, dp->mst.mst_active, dp_panel->fec_en, true);
-	if (rc)
-		goto end;
-
-end:
-	mutex_unlock(&dp->session_lock);
-
-	return 0;
-}
-
-static int dp_display_set_stream_info(struct dp_display *dp_display,
-			void *panel, u32 strm_id, u32 start_slot,
-			u32 num_slots, u32 pbn, int vcpi)
-{
-	int rc = 0;
-	struct dp_panel *dp_panel;
-	struct dp_display_private *dp;
-	const int max_slots = 64;
-
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	if (strm_id >= DP_STREAM_MAX) {
-		pr_err("invalid stream id:%d\n", strm_id);
-		return -EINVAL;
-	}
-
-	if (start_slot + num_slots > max_slots) {
-		pr_err("invalid channel info received. start:%d, slots:%d\n",
-				start_slot, num_slots);
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-
-	dp->ctrl->set_mst_channel_info(dp->ctrl, strm_id,
-			start_slot, num_slots);
-
-	if (panel) {
-		dp_panel = panel;
-		dp_panel->set_stream_info(dp_panel, strm_id, start_slot,
-				num_slots, pbn, vcpi);
-	}
-
-	mutex_unlock(&dp->session_lock);
-
-	return rc;
-}
-
-static void dp_display_update_dsc_resources(struct dp_display_private *dp,
-		struct dp_panel *panel, bool enable)
-{
-	u32 dsc_blk_cnt = 0;
-
-	if (panel->pinfo.comp_info.comp_type == MSM_DISPLAY_COMPRESSION_DSC &&
-		panel->pinfo.comp_info.comp_ratio) {
-		dsc_blk_cnt = panel->pinfo.h_active /
-				dp->parser->max_dp_dsc_input_width_pixs;
-		if (panel->pinfo.h_active %
-				dp->parser->max_dp_dsc_input_width_pixs)
-			dsc_blk_cnt++;
-	}
-
-	if (enable) {
-		dp->tot_dsc_blks_in_use += dsc_blk_cnt;
-		panel->tot_dsc_blks_in_use += dsc_blk_cnt;
-	} else {
-		dp->tot_dsc_blks_in_use -= dsc_blk_cnt;
-		panel->tot_dsc_blks_in_use -= dsc_blk_cnt;
-	}
-}
-
-static int dp_display_enable(struct dp_display *dp_display, void *panel)
-{
-	int rc = 0;
-	struct dp_display_private *dp;
-
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-
-	if (!dp->core_initialized) {
-		pr_err("host not initialized\n");
-		goto end;
-	}
-
-	rc = dp_display_stream_enable(dp, panel);
-	if (rc)
-		goto end;
-
-	dp_display_update_dsc_resources(dp, panel, true);
-	dp->power_on = true;
-end:
-	mutex_unlock(&dp->session_lock);
-	return rc;
-}
-
-static void dp_display_stream_post_enable(struct dp_display_private *dp,
-			struct dp_panel *dp_panel)
-{
-	dp_panel->spd_config(dp_panel);
-	dp_panel->setup_hdr(dp_panel, NULL);
-}
-
-static int dp_display_post_enable(struct dp_display *dp_display, void *panel)
-{
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel;
-
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-	dp_panel = panel;
-
-	mutex_lock(&dp->session_lock);
+	mutex_lock(&msm_dp_display->event_mutex);
 
 	if (!dp->power_on) {
-		pr_debug("stream not setup, return\n");
-		goto end;
+		mutex_unlock(&msm_dp_display->event_mutex);
+		return;
 	}
 
-	if (atomic_read(&dp->aborted))
-		goto end;
+	msm_disp_snapshot_add_block(disp_state, msm_dp_display->ahb_len,
+				    msm_dp_display->ahb_base, "dp_ahb");
+	msm_disp_snapshot_add_block(disp_state, msm_dp_display->aux_len,
+				    msm_dp_display->aux_base, "dp_aux");
+	msm_disp_snapshot_add_block(disp_state, msm_dp_display->link_len,
+				    msm_dp_display->link_base, "dp_link");
+	msm_disp_snapshot_add_block(disp_state, msm_dp_display->p0_len,
+				    msm_dp_display->p0_base, "dp_p0");
 
-	if (!dp_display_is_ready(dp) || !dp->core_initialized) {
-		pr_err("display not ready\n");
-		goto end;
-	}
-
-	dp_display_stream_post_enable(dp, dp_panel);
-
-	if (dp_panel->audio_supported) {
-		dp_panel->audio->bw_code = dp->link->link_params.bw_code;
-		dp_panel->audio->lane_count = dp->link->link_params.lane_count;
-		dp_panel->audio->on(dp_panel->audio);
-	}
-
-	cancel_delayed_work_sync(&dp->hdcp_cb_work);
-	queue_delayed_work(dp->wq, &dp->hdcp_cb_work, HZ);
-end:
-	dp->aux->state |= DP_STATE_CTRL_POWERED_ON;
-
-	complete_all(&dp->notification_comp);
-	mutex_unlock(&dp->session_lock);
-	return 0;
+	mutex_unlock(&msm_dp_display->event_mutex);
 }
 
-static int dp_display_pre_disable(struct dp_display *dp_display, void *panel)
+void msm_dp_display_set_psr(struct msm_dp *msm_dp_display, bool enter)
 {
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel = panel;
-	struct dp_link_hdcp_status *status;
-	int i, rc = 0;
+	struct msm_dp_display_private *dp;
 
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
+	if (!msm_dp_display) {
+		DRM_ERROR("invalid params\n");
+		return;
 	}
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-
-	status = &dp->link->hdcp_status;
-
-	if (!dp->power_on) {
-		pr_debug("stream already powered off, return\n");
-		goto end;
-	}
-
-	dp->hdcp_abort = true;
-	cancel_delayed_work_sync(&dp->hdcp_cb_work);
-	if (dp_display_is_hdcp_enabled(dp) &&
-			status->hdcp_state != HDCP_STATE_INACTIVE) {
-		bool off = true;
-
-		if (dp->suspended) {
-			pr_debug("Can't perform HDCP cleanup while suspended. Defer\n");
-			dp->hdcp_delayed_off = true;
-			goto clean;
-		}
-
-		if (dp->mst.mst_active) {
-			dp_display_hdcp_deregister_stream(dp,
-				dp_panel->stream_id);
-			for (i = DP_STREAM_0; i < DP_STREAM_MAX; i++) {
-				if (i != dp_panel->stream_id &&
-						dp->active_panels[i]) {
-					pr_debug("Streams are still active. Skip disabling HDCP\n");
-					off = false;
-				}
-			}
-		}
-
-		if (off) {
-			if (dp->hdcp.ops->off)
-				dp->hdcp.ops->off(dp->hdcp.data);
-			dp_display_update_hdcp_status(dp, true);
-		}
-	}
-
-clean:
-	if (dp_panel->audio_supported)
-		dp_panel->audio->off(dp_panel->audio);
-
-	rc = dp_display_stream_pre_disable(dp, dp_panel);
-
-end:
-	mutex_unlock(&dp->session_lock);
-	return 0;
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	msm_dp_ctrl_set_psr(dp->ctrl, enter);
 }
 
-static int dp_display_disable(struct dp_display *dp_display, void *panel)
+static int hpd_event_thread(void *data)
 {
-	int i;
-	struct dp_display_private *dp = NULL;
-	struct dp_panel *dp_panel = NULL;
-	struct dp_link_hdcp_status *status;
+	struct msm_dp_display_private *msm_dp_priv;
+	unsigned long flag;
+	struct msm_dp_event *todo;
+	int timeout_mode = 0;
 
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
+	msm_dp_priv = (struct msm_dp_display_private *)data;
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-	dp_panel = panel;
-	status = &dp->link->hdcp_status;
+	while (1) {
+		if (timeout_mode) {
+			wait_event_timeout(msm_dp_priv->event_q,
+				(msm_dp_priv->event_pndx == msm_dp_priv->event_gndx) ||
+					kthread_should_stop(), EVENT_TIMEOUT);
+		} else {
+			wait_event_interruptible(msm_dp_priv->event_q,
+				(msm_dp_priv->event_pndx != msm_dp_priv->event_gndx) ||
+					kthread_should_stop());
+		}
 
-	mutex_lock(&dp->session_lock);
+		if (kthread_should_stop())
+			break;
 
-	if (!dp->power_on || !dp->core_initialized) {
-		pr_debug("Link already powered off, return\n");
-		goto end;
-	}
+		spin_lock_irqsave(&msm_dp_priv->event_lock, flag);
+		todo = &msm_dp_priv->event_list[msm_dp_priv->event_gndx];
+		if (todo->delay) {
+			struct msm_dp_event *todo_next;
 
-	dp_display_stream_disable(dp, dp_panel);
-	dp_display_update_dsc_resources(dp, dp_panel, false);
+			msm_dp_priv->event_gndx++;
+			msm_dp_priv->event_gndx %= DP_EVENT_Q_MAX;
 
-	dp->hdcp_abort = false;
-	for (i = DP_STREAM_0; i < DP_STREAM_MAX; i++) {
-		if (dp->active_panels[i]) {
-			if (status->hdcp_state != HDCP_STATE_AUTHENTICATED)
-				queue_delayed_work(dp->wq, &dp->hdcp_cb_work,
-						HZ/4);
+			/* re enter delay event into q */
+			todo_next = &msm_dp_priv->event_list[msm_dp_priv->event_pndx++];
+			msm_dp_priv->event_pndx %= DP_EVENT_Q_MAX;
+			todo_next->event_id = todo->event_id;
+			todo_next->data = todo->data;
+			todo_next->delay = todo->delay - 1;
+
+			/* clean up older event */
+			todo->event_id = EV_NO_EVENT;
+			todo->delay = 0;
+
+			/* switch to timeout mode */
+			timeout_mode = 1;
+			spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+			continue;
+		}
+
+		/* timeout with no events in q */
+		if (msm_dp_priv->event_pndx == msm_dp_priv->event_gndx) {
+			spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+			continue;
+		}
+
+		msm_dp_priv->event_gndx++;
+		msm_dp_priv->event_gndx %= DP_EVENT_Q_MAX;
+		timeout_mode = 0;
+		spin_unlock_irqrestore(&msm_dp_priv->event_lock, flag);
+
+		switch (todo->event_id) {
+		case EV_HPD_PLUG_INT:
+			msm_dp_hpd_plug_handle(msm_dp_priv, todo->data);
+			break;
+		case EV_HPD_UNPLUG_INT:
+			msm_dp_hpd_unplug_handle(msm_dp_priv, todo->data);
+			break;
+		case EV_IRQ_HPD_INT:
+			msm_dp_irq_hpd_handle(msm_dp_priv, todo->data);
+			break;
+		case EV_USER_NOTIFICATION:
+			msm_dp_display_send_hpd_notification(msm_dp_priv,
+						todo->data);
+			break;
+		default:
 			break;
 		}
 	}
-end:
-	mutex_unlock(&dp->session_lock);
+
 	return 0;
 }
 
-static int dp_request_irq(struct dp_display *dp_display)
+static int msm_dp_hpd_event_thread_start(struct msm_dp_display_private *msm_dp_priv)
+{
+	/* set event q to empty */
+	msm_dp_priv->event_gndx = 0;
+	msm_dp_priv->event_pndx = 0;
+
+	msm_dp_priv->ev_tsk = kthread_run(hpd_event_thread, msm_dp_priv, "dp_hpd_handler");
+	if (IS_ERR(msm_dp_priv->ev_tsk))
+		return PTR_ERR(msm_dp_priv->ev_tsk);
+
+	return 0;
+}
+
+static irqreturn_t msm_dp_display_irq_handler(int irq, void *dev_id)
+{
+	struct msm_dp_display_private *dp = dev_id;
+	irqreturn_t ret = IRQ_NONE;
+	u32 hpd_isr_status;
+
+	if (!dp) {
+		DRM_ERROR("invalid data\n");
+		return IRQ_NONE;
+	}
+
+	hpd_isr_status = msm_dp_aux_get_hpd_intr_status(dp->aux);
+
+	if (hpd_isr_status & 0x0F) {
+		drm_dbg_dp(dp->drm_dev, "type=%d isr=0x%x\n",
+			dp->msm_dp_display.connector_type, hpd_isr_status);
+		/* hpd related interrupts */
+		if (hpd_isr_status & DP_DP_HPD_PLUG_INT_MASK)
+			msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 0);
+
+		if (hpd_isr_status & DP_DP_IRQ_HPD_INT_MASK) {
+			msm_dp_add_event(dp, EV_IRQ_HPD_INT, 0, 0);
+		}
+
+		if (hpd_isr_status & DP_DP_HPD_REPLUG_INT_MASK) {
+			msm_dp_add_event(dp, EV_HPD_UNPLUG_INT, 0, 0);
+			msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 3);
+		}
+
+		if (hpd_isr_status & DP_DP_HPD_UNPLUG_INT_MASK)
+			msm_dp_add_event(dp, EV_HPD_UNPLUG_INT, 0, 0);
+
+		ret = IRQ_HANDLED;
+	}
+
+	/* DP controller isr */
+	ret |= msm_dp_ctrl_isr(dp->ctrl);
+
+	return ret;
+}
+
+static int msm_dp_display_request_irq(struct msm_dp_display_private *dp)
 {
 	int rc = 0;
-	struct dp_display_private *dp;
+	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	dp->irq = irq_of_parse_and_map(dp->pdev->dev.of_node, 0);
+	dp->irq = platform_get_irq(pdev, 0);
 	if (dp->irq < 0) {
-		rc = dp->irq;
-		pr_err("failed to get irq: %d\n", rc);
-		return rc;
+		DRM_ERROR("failed to get irq\n");
+		return dp->irq;
 	}
 
-	rc = devm_request_irq(&dp->pdev->dev, dp->irq, dp_display_irq,
-		IRQF_TRIGGER_HIGH, "dp_display_isr", dp);
+	rc = devm_request_irq(&pdev->dev, dp->irq, msm_dp_display_irq_handler,
+			      IRQF_TRIGGER_HIGH|IRQF_NO_AUTOEN,
+			      "dp_display_isr", dp);
+
 	if (rc < 0) {
-		pr_err("failed to request IRQ%u: %d\n",
+		DRM_ERROR("failed to request IRQ%u: %d\n",
 				dp->irq, rc);
 		return rc;
 	}
-	disable_irq(dp->irq);
 
 	return 0;
 }
 
-static struct dp_debug *dp_get_debug(struct dp_display *dp_display)
+static const struct msm_dp_desc *msm_dp_display_get_desc(struct platform_device *pdev)
 {
-	struct dp_display_private *dp;
+	const struct msm_dp_desc *descs = of_device_get_match_data(&pdev->dev);
+	struct resource *res;
+	int i;
 
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		return ERR_PTR(-EINVAL);
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res)
+		return NULL;
+
+	for (i = 0; i < descs[i].io_start; i++) {
+		if (descs[i].io_start == res->start)
+			return &descs[i];
 	}
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	return dp->debug;
+	dev_err(&pdev->dev, "unknown displayport instance\n");
+	return NULL;
 }
 
-static int dp_display_unprepare(struct dp_display *dp_display, void *panel)
+static int msm_dp_display_probe_tail(struct device *dev)
 {
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel = panel;
-	u32 flags = 0;
-
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
+	struct msm_dp *dp = dev_get_drvdata(dev);
+	int ret;
 
 	/*
-	 * Check if the power off sequence was triggered
-	 * by a source initialated action like framework
-	 * reboot or suspend-resume but not from normal
-	 * hot plug.
+	 * External bridges are mandatory for eDP interfaces: one has to
+	 * provide at least an eDP panel (which gets wrapped into panel-bridge).
+	 *
+	 * For DisplayPort interfaces external bridges are optional, so
+	 * silently ignore an error if one is not present (-ENODEV).
 	 */
-	if (dp_display_is_ready(dp))
-		flags |= DP_PANEL_SRC_INITIATED_POWER_DOWN;
-
-	if (dp->active_stream_cnt)
-		goto end;
-
-	if (flags & DP_PANEL_SRC_INITIATED_POWER_DOWN) {
-		dp->link->psm_config(dp->link, &dp->panel->link_info, true);
-		dp->debug->psm_enabled = true;
-
-		dp->ctrl->off(dp->ctrl);
-		dp_display_host_deinit(dp);
+	dp->next_bridge = devm_drm_of_get_bridge(&dp->pdev->dev, dp->pdev->dev.of_node, 1, 0);
+	if (IS_ERR(dp->next_bridge)) {
+		ret = PTR_ERR(dp->next_bridge);
+		dp->next_bridge = NULL;
+		if (dp->is_edp || ret != -ENODEV)
+			return ret;
 	}
 
-	dp->power_on = false;
-	dp->aux->state = DP_STATE_CTRL_POWERED_OFF;
+	ret = component_add(dev, &msm_dp_display_comp_ops);
+	if (ret)
+		DRM_ERROR("component add failed, rc=%d\n", ret);
 
-	complete_all(&dp->notification_comp);
-
-	/* log this as it results from user action of cable dis-connection */
-	pr_info("[OK]\n");
-end:
-	dp_panel->deinit(dp_panel, flags);
-	mutex_unlock(&dp->session_lock);
-
-	return 0;
-}
-
-static enum drm_mode_status dp_display_validate_mode(
-		struct dp_display *dp_display,
-		void *panel, struct drm_display_mode *mode)
-{
-	struct dp_display_private *dp;
-	struct drm_dp_link *link_info;
-	u32 mode_rate_khz = 0, supported_rate_khz = 0, mode_bpp = 0;
-	struct dp_panel *dp_panel;
-	struct dp_debug *debug;
-	enum drm_mode_status mode_status = MODE_BAD;
-	bool in_list = false;
-	struct dp_mst_connector *mst_connector;
-	int hdis, vdis, vref, ar, _hdis, _vdis, _vref, _ar, rate;
-	struct dp_display_mode dp_mode;
-	bool dsc_en;
-	u32 pclk_khz;
-	struct msm_drm_private *priv;
-	struct sde_kms *sde_kms;
-	u32 num_lm = 0;
-	int rc = 0;
-
-	if (!dp_display || !mode || !panel) {
-		pr_err("invalid params\n");
-		return mode_status;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-
-	dp_panel = panel;
-	if (!dp_panel->connector) {
-		pr_err("invalid connector\n");
-		goto end;
-	}
-
-	link_info = &dp->panel->link_info;
-
-	debug = dp->debug;
-	if (!debug)
-		goto end;
-
-	dp_display->convert_to_dp_mode(dp_display, panel, mode, &dp_mode);
-
-	dsc_en = dp_mode.timing.comp_info.comp_ratio ? true : false;
-	mode_bpp = dsc_en ? dp_mode.timing.comp_info.dsc_info.bpp :
-			dp_mode.timing.bpp;
-
-	mode_rate_khz = mode->clock * mode_bpp;
-	rate = drm_dp_bw_code_to_link_rate(dp->link->link_params.bw_code);
-	supported_rate_khz = link_info->num_lanes * rate * 8;
-
-	if (mode_rate_khz > supported_rate_khz) {
-		DP_MST_DEBUG("pclk:%d, supported_rate:%d\n",
-				mode->clock, supported_rate_khz);
-		goto end;
-	}
-
-	pclk_khz = dp_mode.timing.widebus_en ?
-		(dp_mode.timing.pixel_clk_khz >> 1) :
-		(dp_mode.timing.pixel_clk_khz);
-
-	if (pclk_khz > dp_display->max_pclk_khz) {
-		DP_MST_DEBUG("clk:%d, max:%d\n", pclk_khz,
-				dp_display->max_pclk_khz);
-		goto end;
-	}
-
-	priv = dp_display->drm_dev->dev_private;
-	sde_kms = to_sde_kms(priv->kms);
-	rc = msm_get_mixer_count(dp->priv, mode,
-			sde_kms->catalog->max_mixer_width, &num_lm);
-	if (rc) {
-		DP_MST_DEBUG("error getting mixer count. rc:%d\n", rc);
-		goto end;
-	}
-
-	if (dp_display->max_hdisplay > 0 && dp_display->max_vdisplay > 0 &&
-			((mode->hdisplay > dp_display->max_hdisplay) ||
-			(mode->vdisplay > dp_display->max_vdisplay))) {
-		DP_MST_DEBUG("hdisplay:%d, max-hdisplay:%d",
-			mode->hdisplay, dp_display->max_hdisplay);
-		DP_MST_DEBUG(" vdisplay:%d, max-vdisplay:%d\n",
-			mode->vdisplay, dp_display->max_vdisplay);
-		goto end;
-	}
-
-	/*
-	 * If the connector exists in the mst connector list and if debug is
-	 * enabled for that connector, use the mst connector settings from the
-	 * list for validation. Otherwise, use non-mst default settings.
-	 */
-	mutex_lock(&debug->dp_mst_connector_list.lock);
-
-	if (list_empty(&debug->dp_mst_connector_list.list)) {
-		mutex_unlock(&debug->dp_mst_connector_list.lock);
-		goto verify_default;
-	}
-
-	list_for_each_entry(mst_connector, &debug->dp_mst_connector_list.list,
-			list) {
-		if (mst_connector->con_id == dp_panel->connector->base.id) {
-			in_list = true;
-
-			if (!mst_connector->debug_en) {
-				mode_status = MODE_OK;
-				mutex_unlock(
-				&debug->dp_mst_connector_list.lock);
-				goto end;
-			}
-
-			hdis = mst_connector->hdisplay;
-			vdis = mst_connector->vdisplay;
-			vref = mst_connector->vrefresh;
-			ar = mst_connector->aspect_ratio;
-
-			_hdis = mode->hdisplay;
-			_vdis = mode->vdisplay;
-			_vref = mode->vrefresh;
-			_ar = mode->picture_aspect_ratio;
-
-			if (hdis == _hdis && vdis == _vdis && vref == _vref &&
-					ar == _ar) {
-				mode_status = MODE_OK;
-				mutex_unlock(
-				&debug->dp_mst_connector_list.lock);
-				goto end;
-			}
-
-			break;
-		}
-	}
-
-	mutex_unlock(&debug->dp_mst_connector_list.lock);
-
-	if (in_list)
-		goto end;
-
-verify_default:
-	if (debug->debug_en && (mode->hdisplay != debug->hdisplay ||
-			mode->vdisplay != debug->vdisplay ||
-			mode->vrefresh != debug->vrefresh ||
-			mode->picture_aspect_ratio != debug->aspect_ratio))
-		goto end;
-
-	mode_status = MODE_OK;
-end:
-	mutex_unlock(&dp->session_lock);
-	return mode_status;
-}
-
-static int dp_display_get_modes(struct dp_display *dp, void *panel,
-	struct dp_display_mode *dp_mode)
-{
-	struct dp_display_private *dp_display;
-	struct dp_panel *dp_panel;
-	int ret = 0;
-
-	if (!dp || !panel) {
-		pr_err("invalid params\n");
-		return 0;
-	}
-
-	dp_panel = panel;
-	if (!dp_panel->connector) {
-		pr_err("invalid connector\n");
-		return 0;
-	}
-
-	dp_display = container_of(dp, struct dp_display_private, dp_display);
-
-	ret = dp_panel->get_modes(dp_panel, dp_panel->connector, dp_mode);
-	if (dp_mode->timing.pixel_clk_khz)
-		dp->max_pclk_khz = dp_mode->timing.pixel_clk_khz;
 	return ret;
 }
 
-static void dp_display_convert_to_dp_mode(struct dp_display *dp_display,
-		void *panel,
-		const struct drm_display_mode *drm_mode,
-		struct dp_display_mode *dp_mode)
+static int msm_dp_auxbus_done_probe(struct drm_dp_aux *aux)
 {
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel;
-	u32 free_dsc_blks = 0, required_dsc_blks = 0;
-
-	if (!dp_display || !drm_mode || !dp_mode || !panel) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-	dp_panel = panel;
-
-	memset(dp_mode, 0, sizeof(*dp_mode));
-
-	free_dsc_blks = dp->parser->max_dp_dsc_blks -
-				dp->tot_dsc_blks_in_use +
-				dp_panel->tot_dsc_blks_in_use;
-	required_dsc_blks = drm_mode->hdisplay /
-				dp->parser->max_dp_dsc_input_width_pixs;
-	if (drm_mode->hdisplay % dp->parser->max_dp_dsc_input_width_pixs)
-		required_dsc_blks++;
-
-	if (free_dsc_blks >= required_dsc_blks)
-		dp_mode->capabilities |= DP_PANEL_CAPS_DSC;
-
-	pr_debug("in_use:%d, max:%d, free:%d, req:%d, caps:0x%x, width:%d",
-			dp->tot_dsc_blks_in_use, dp->parser->max_dp_dsc_blks,
-			free_dsc_blks, required_dsc_blks, dp_mode->capabilities,
-			dp->parser->max_dp_dsc_input_width_pixs);
-
-	dp_panel->convert_to_dp_mode(dp_panel, drm_mode, dp_mode);
+	return msm_dp_display_probe_tail(aux->dev);
 }
 
-static int dp_display_config_hdr(struct dp_display *dp_display, void *panel,
-			struct drm_msm_ext_hdr_metadata *hdr)
+static int msm_dp_display_get_connector_type(struct platform_device *pdev,
+					 const struct msm_dp_desc *desc)
 {
-	int rc = 0;
-	struct dp_display_private *dp;
-	struct dp_panel *dp_panel;
+	struct device_node *node = pdev->dev.of_node;
+	struct device_node *aux_bus = of_get_child_by_name(node, "aux-bus");
+	struct device_node *panel = of_get_child_by_name(aux_bus, "panel");
+	int connector_type;
 
-	if (!dp_display || !panel) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
+	if (panel)
+		connector_type = DRM_MODE_CONNECTOR_eDP;
+	else
+		connector_type = DRM_MODE_SUBCONNECTOR_DisplayPort;
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-	dp_panel = panel;
+	of_node_put(panel);
+	of_node_put(aux_bus);
 
-	rc = dp_panel->setup_hdr(dp_panel, hdr);
-
-	return rc;
+	return connector_type;
 }
 
-static int dp_display_create_workqueue(struct dp_display_private *dp)
+static void __iomem *msm_dp_ioremap(struct platform_device *pdev, int idx, size_t *len)
 {
-	dp->wq = create_singlethread_workqueue("drm_dp");
-	if (IS_ERR_OR_NULL(dp->wq)) {
-		pr_err("Error creating wq\n");
-		return -EPERM;
-	}
+	struct resource *res;
+	void __iomem *base;
 
-	INIT_DELAYED_WORK(&dp->hdcp_cb_work, dp_display_hdcp_cb_work);
-	INIT_WORK(&dp->connect_work, dp_display_connect_work);
-	INIT_WORK(&dp->attention_work, dp_display_attention_work);
+	base = devm_platform_get_and_ioremap_resource(pdev, idx, &res);
+	if (!IS_ERR(base))
+		*len = resource_size(res);
 
-	return 0;
+	return base;
 }
 
-static int dp_display_usbpd_get(struct dp_display_private *dp)
-{
-	int rc = 0;
-	char const *phandle = "qcom,dp-usbpd-detection";
+#define DP_DEFAULT_AHB_OFFSET	0x0000
+#define DP_DEFAULT_AHB_SIZE	0x0200
+#define DP_DEFAULT_AUX_OFFSET	0x0200
+#define DP_DEFAULT_AUX_SIZE	0x0200
+#define DP_DEFAULT_LINK_OFFSET	0x0400
+#define DP_DEFAULT_LINK_SIZE	0x0C00
+#define DP_DEFAULT_P0_OFFSET	0x1000
+#define DP_DEFAULT_P0_SIZE	0x0400
 
-	dp->pd = devm_usbpd_get_by_phandle(&dp->pdev->dev, phandle);
-	if (IS_ERR(dp->pd)) {
-		rc = PTR_ERR(dp->pd);
+static int msm_dp_display_get_io(struct msm_dp_display_private *display)
+{
+	struct platform_device *pdev = display->msm_dp_display.pdev;
+
+	display->ahb_base = msm_dp_ioremap(pdev, 0, &display->ahb_len);
+	if (IS_ERR(display->ahb_base))
+		return PTR_ERR(display->ahb_base);
+
+	display->aux_base = msm_dp_ioremap(pdev, 1, &display->aux_len);
+	if (IS_ERR(display->aux_base)) {
+		if (display->aux_base != ERR_PTR(-EINVAL)) {
+			DRM_ERROR("unable to remap aux region: %pe\n", display->aux_base);
+			return PTR_ERR(display->aux_base);
+		}
 
 		/*
-		 * If the pd handle is not present(if return is -ENXIO) then the
-		 * platform might be using a direct hpd connection from sink.
-		 * So, return success in this case.
+		 * The initial binding had a single reg, but in order to
+		 * support variation in the sub-region sizes this was split.
+		 * msm_dp_ioremap() will fail with -EINVAL here if only a single
+		 * reg is specified, so fill in the sub-region offsets and
+		 * lengths based on this single region.
 		 */
-		if (rc == -ENXIO)
-			return 0;
-
-		pr_err("usbpd phandle failed (%ld)\n", PTR_ERR(dp->pd));
-	}
-	return rc;
-}
-#if 0
-static int dp_display_fsa4480_callback(struct notifier_block *self,
-		unsigned long event, void *data)
-{
-	return 0;
-}
-#endif
-static int dp_display_init_aux_switch(struct dp_display_private *dp)
-{
-	int rc = 0;
-	const char *phandle = "qcom,dp-aux-switch";
-//	struct notifier_block nb;
-
-	if (!dp->pdev->dev.of_node) {
-		pr_err("cannot find dev.of_node\n");
-		rc = -ENODEV;
-		goto end;
-	}
-
-	dp->aux_switch_node = of_parse_phandle(dp->pdev->dev.of_node,
-			phandle, 0);
-	if (!dp->aux_switch_node) {
-		pr_warn("cannot parse %s handle\n", phandle);
-		goto end;
-	}
-/*
-	nb.notifier_call = dp_display_fsa4480_callback;
-	nb.priority = 0;
-
-	rc = fsa4480_reg_notifier(&nb, dp->aux_switch_node);
-	if (rc) {
-		pr_err("failed to register notifier (%d)\n", rc);
-		goto end;
-	}
-
-	fsa4480_unreg_notifier(&nb, dp->aux_switch_node);
-	*/
-end:
-	return rc;
-}
-
-static int dp_display_bridge_mst_attention(void *dev, bool hpd, bool hpd_irq)
-{
-	struct dp_display_private *dp = dev;
-
-	if (!hpd_irq)
-		return -EINVAL;
-
-	dp_display_mst_attention(dp);
-
-	return 0;
-}
-
-static int dp_display_init_aux_bridge(struct dp_display_private *dp)
-{
-	int rc = 0;
-	const char *phandle = "qcom,dp-aux-bridge";
-	struct device_node *bridge_node;
-
-	if (!dp->pdev->dev.of_node) {
-		pr_err("cannot find dev.of_node\n");
-		rc = -ENODEV;
-		goto end;
-	}
-
-	bridge_node = of_parse_phandle(dp->pdev->dev.of_node,
-			phandle, 0);
-	if (!bridge_node)
-		goto end;
-
-	dp->aux_bridge = of_msm_dp_aux_find_bridge(bridge_node);
-	if (!dp->aux_bridge) {
-		pr_err("failed to find dp aux bridge\n");
-		rc = -EPROBE_DEFER;
-		goto end;
-	}
-
-	if (dp->aux_bridge->register_hpd &&
-			(dp->aux_bridge->flag & MSM_DP_AUX_BRIDGE_MST) &&
-			!(dp->aux_bridge->flag & MSM_DP_AUX_BRIDGE_HPD))
-		dp->aux_bridge->register_hpd(dp->aux_bridge,
-				dp_display_bridge_mst_attention, dp);
-
-end:
-	return rc;
-}
-
-static int dp_display_mst_install(struct dp_display *dp_display,
-			struct dp_mst_drm_install_info *mst_install_info)
-{
-	struct dp_display_private *dp;
-
-	if (!dp_display || !mst_install_info) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	if (!mst_install_info->cbs->hpd || !mst_install_info->cbs->hpd_irq) {
-		pr_err("invalid mst cbs\n");
-		return -EINVAL;
-	}
-
-	dp_display->dp_mst_prv_info = mst_install_info->dp_mst_prv_info;
-
-	if (!dp->parser->has_mst) {
-		pr_debug("mst not enabled\n");
-		return -EPERM;
-	}
-
-	memcpy(&dp->mst.cbs, mst_install_info->cbs, sizeof(dp->mst.cbs));
-	dp->mst.drm_registered = true;
-
-	DP_MST_DEBUG("dp mst drm installed\n");
-
-	return 0;
-}
-
-static int dp_display_mst_uninstall(struct dp_display *dp_display)
-{
-	struct dp_display_private *dp;
-
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		return -EPERM;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private,
-				dp_display);
-	memset(&dp->mst.cbs, 0, sizeof(dp->mst.cbs));
-	dp->mst.drm_registered = false;
-
-	DP_MST_DEBUG("dp mst drm uninstalled\n");
-
-	return 0;
-}
-
-static int dp_display_mst_connector_install(struct dp_display *dp_display,
-		struct drm_connector *connector)
-{
-	int rc = 0;
-	struct dp_panel_in panel_in;
-	struct dp_panel *dp_panel;
-	struct dp_display_private *dp;
-	struct dp_mst_connector *mst_connector;
-
-	if (!dp_display || !connector) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		mutex_unlock(&dp->session_lock);
-		return -EPERM;
-	}
-
-	panel_in.dev = &dp->pdev->dev;
-	panel_in.aux = dp->aux;
-	panel_in.catalog = &dp->catalog->panel;
-	panel_in.link = dp->link;
-	panel_in.connector = connector;
-	panel_in.base_panel = dp->panel;
-	panel_in.parser = dp->parser;
-
-	dp_panel = dp_panel_get(&panel_in);
-	if (IS_ERR(dp_panel)) {
-		rc = PTR_ERR(dp_panel);
-		pr_err("failed to initialize panel, rc = %d\n", rc);
-		mutex_unlock(&dp->session_lock);
-		return rc;
-	}
-
-	dp_panel->audio = dp_audio_get(dp->pdev, dp_panel, &dp->catalog->audio);
-	if (IS_ERR(dp_panel->audio)) {
-		rc = PTR_ERR(dp_panel->audio);
-		pr_err("[mst] failed to initialize audio, rc = %d\n", rc);
-		dp_panel->audio = NULL;
-		mutex_unlock(&dp->session_lock);
-		return rc;
-	}
-
-	DP_MST_DEBUG("dp mst connector installed. conn:%d\n",
-			connector->base.id);
-
-	mutex_lock(&dp->debug->dp_mst_connector_list.lock);
-
-	mst_connector = kmalloc(sizeof(struct dp_mst_connector),
-			GFP_KERNEL);
-	if (!mst_connector) {
-		mutex_unlock(&dp->debug->dp_mst_connector_list.lock);
-		mutex_unlock(&dp->session_lock);
-		return -ENOMEM;
-	}
-
-	mst_connector->debug_en = false;
-	mst_connector->conn = connector;
-	mst_connector->con_id = connector->base.id;
-	mst_connector->state = connector_status_unknown;
-	INIT_LIST_HEAD(&mst_connector->list);
-
-	list_add(&mst_connector->list,
-			&dp->debug->dp_mst_connector_list.list);
-
-	mutex_unlock(&dp->debug->dp_mst_connector_list.lock);
-	mutex_unlock(&dp->session_lock);
-
-	return 0;
-}
-
-static int dp_display_mst_connector_uninstall(struct dp_display *dp_display,
-			struct drm_connector *connector)
-{
-	int rc = 0;
-	struct sde_connector *sde_conn;
-	struct dp_panel *dp_panel;
-	struct dp_display_private *dp;
-	struct dp_mst_connector *con_to_remove, *temp_con;
-
-	if (!dp_display || !connector) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		mutex_unlock(&dp->session_lock);
-		return -EPERM;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid panel for connector:%d\n", connector->base.id);
-		mutex_unlock(&dp->session_lock);
-		return -EINVAL;
-	}
-
-	dp_panel = sde_conn->drv_panel;
-	dp_audio_put(dp_panel->audio);
-	dp_panel_put(dp_panel);
-
-	DP_MST_DEBUG("dp mst connector uninstalled. conn:%d\n",
-			connector->base.id);
-
-	mutex_lock(&dp->debug->dp_mst_connector_list.lock);
-
-	list_for_each_entry_safe(con_to_remove, temp_con,
-			&dp->debug->dp_mst_connector_list.list, list) {
-		if (con_to_remove->conn == connector) {
-			list_del(&con_to_remove->list);
-			kfree(con_to_remove);
+		if (display->ahb_len < DP_DEFAULT_P0_OFFSET + DP_DEFAULT_P0_SIZE) {
+			DRM_ERROR("legacy memory region not large enough\n");
+			return -EINVAL;
 		}
+
+		display->ahb_len = DP_DEFAULT_AHB_SIZE;
+		display->aux_base = display->ahb_base + DP_DEFAULT_AUX_OFFSET;
+		display->aux_len = DP_DEFAULT_AUX_SIZE;
+		display->link_base = display->ahb_base + DP_DEFAULT_LINK_OFFSET;
+		display->link_len = DP_DEFAULT_LINK_SIZE;
+		display->p0_base = display->ahb_base + DP_DEFAULT_P0_OFFSET;
+		display->p0_len = DP_DEFAULT_P0_SIZE;
+
+		return 0;
 	}
 
-	mutex_unlock(&dp->debug->dp_mst_connector_list.lock);
-	mutex_unlock(&dp->session_lock);
-
-	return rc;
-}
-
-static int dp_display_mst_get_connector_info(struct dp_display *dp_display,
-			struct drm_connector *connector,
-			struct dp_mst_connector *mst_conn)
-{
-	struct dp_display_private *dp;
-	struct dp_mst_connector *conn, *temp_conn;
-
-	if (!connector || !mst_conn) {
-		pr_err("invalid input\n");
-		return -EINVAL;
+	display->link_base = msm_dp_ioremap(pdev, 2, &display->link_len);
+	if (IS_ERR(display->link_base)) {
+		DRM_ERROR("unable to remap link region: %pe\n", display->link_base);
+		return PTR_ERR(display->link_base);
 	}
 
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mutex_lock(&dp->session_lock);
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		mutex_unlock(&dp->session_lock);
-		return -EPERM;
+	display->p0_base = msm_dp_ioremap(pdev, 3, &display->p0_len);
+	if (IS_ERR(display->p0_base)) {
+		DRM_ERROR("unable to remap p0 region: %pe\n", display->p0_base);
+		return PTR_ERR(display->p0_base);
 	}
 
-	mutex_lock(&dp->debug->dp_mst_connector_list.lock);
-	list_for_each_entry_safe(conn, temp_conn,
-			&dp->debug->dp_mst_connector_list.list, list) {
-		if (conn->con_id == connector->base.id)
-			memcpy(mst_conn, conn, sizeof(*mst_conn));
-	}
-	mutex_unlock(&dp->debug->dp_mst_connector_list.lock);
-	mutex_unlock(&dp->session_lock);
 	return 0;
 }
 
-static int dp_display_mst_connector_update_edid(struct dp_display *dp_display,
-			struct drm_connector *connector,
-			struct edid *edid)
+static int msm_dp_display_probe(struct platform_device *pdev)
 {
 	int rc = 0;
-	struct sde_connector *sde_conn;
-	struct dp_panel *dp_panel;
-	struct dp_display_private *dp;
-
-	if (!dp_display || !connector || !edid) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		return -EPERM;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid panel for connector:%d\n", connector->base.id);
-		return -EINVAL;
-	}
-
-	dp_panel = sde_conn->drv_panel;
-	rc = dp_panel->update_edid(dp_panel, edid);
-
-	DP_MST_DEBUG("dp mst connector:%d edid updated. mode_cnt:%d\n",
-			connector->base.id, rc);
-
-	return rc;
-}
-
-static int dp_display_update_pps(struct dp_display *dp_display,
-		struct drm_connector *connector, char *pps_cmd)
-{
-	struct sde_connector *sde_conn;
-	struct dp_panel *dp_panel;
-	struct dp_display_private *dp;
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid panel for connector:%d\n", connector->base.id);
-		return -EINVAL;
-	}
-
-	dp_panel = sde_conn->drv_panel;
-	dp_panel->update_pps(dp_panel, pps_cmd);
-	return 0;
-}
-
-static int dp_display_mst_connector_update_link_info(
-			struct dp_display *dp_display,
-			struct drm_connector *connector)
-{
-	int rc = 0;
-	struct sde_connector *sde_conn;
-	struct dp_panel *dp_panel;
-	struct dp_display_private *dp;
-
-	if (!dp_display || !connector) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		return -EPERM;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		pr_err("invalid panel for connector:%d\n", connector->base.id);
-		return -EINVAL;
-	}
-
-	dp_panel = sde_conn->drv_panel;
-
-	memcpy(dp_panel->dpcd, dp->panel->dpcd,
-			DP_RECEIVER_CAP_SIZE + 1);
-	memcpy(dp_panel->dsc_dpcd, dp->panel->dsc_dpcd,
-			DP_RECEIVER_DSC_CAP_SIZE + 1);
-	memcpy(&dp_panel->link_info, &dp->panel->link_info,
-			sizeof(dp_panel->link_info));
-
-	DP_MST_DEBUG("dp mst connector: %d link info updated\n",
-			sde_conn->base.base.id);
-
-	return rc;
-}
-
-static int dp_display_mst_get_fixed_topology_port(
-			struct dp_display *dp_display,
-			u32 strm_id, u32 *port_num)
-{
-	struct dp_display_private *dp;
-	u32 port;
-
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	if (strm_id >= DP_STREAM_MAX) {
-		pr_err("invalid stream id:%d\n", strm_id);
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	port = dp->parser->mst_fixed_port[strm_id];
-
-	if (!port || port > 255)
-		return -ENOENT;
-
-	if (port_num)
-		*port_num = port;
-
-	return 0;
-}
-
-static int dp_display_get_mst_caps(struct dp_display *dp_display,
-			struct dp_mst_caps *mst_caps)
-{
-	int rc = 0;
-	struct dp_display_private *dp;
-
-	if (!dp_display || !mst_caps) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	mst_caps->has_mst = dp->parser->has_mst;
-	mst_caps->max_streams_supported = (mst_caps->has_mst) ? 2 : 0;
-	mst_caps->max_dpcd_transaction_bytes = (mst_caps->has_mst) ? 16 : 0;
-	mst_caps->drm_aux = dp->aux->drm_aux;
-
-	return rc;
-}
-
-static void dp_display_wakeup_phy_layer(struct dp_display *dp_display,
-		bool wakeup)
-{
-	struct dp_display_private *dp;
-	struct dp_hpd *hpd;
-
-	if (!dp_display) {
-		pr_err("invalid input\n");
-		return;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-	if (!dp->mst.drm_registered) {
-		pr_debug("drm mst not registered\n");
-		return;
-	}
-
-	hpd = dp->hpd;
-	if (hpd && hpd->wakeup_phy)
-		hpd->wakeup_phy(hpd, wakeup);
-}
-
-static int dp_display_get_display_type(struct dp_display *dp_display,
-		const char **display_type)
-{
-	struct dp_display_private *dp;
-
-	if (!dp_display || !display_type) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	*display_type = dp->parser->display_type;
-
-	return 0;
-}
-
-static int dp_display_mst_get_fixed_topology_display_type(
-		struct dp_display *dp_display, u32 strm_id,
-		const char **display_type)
-{
-	struct dp_display_private *dp;
-
-	if (!dp_display || !display_type) {
-		pr_err("invalid input\n");
-		return -EINVAL;
-	}
-
-	if (strm_id >= DP_STREAM_MAX) {
-		pr_err("invalid stream id:%d\n", strm_id);
-		return -EINVAL;
-	}
-
-	dp = container_of(dp_display, struct dp_display_private, dp_display);
-
-	*display_type = dp->parser->mst_fixed_display_type[strm_id];
-
-	return 0;
-}
-
-static int dp_display_probe(struct platform_device *pdev)
-{
-	int rc = 0;
-	struct dp_display_private *dp;
+	struct msm_dp_display_private *dp;
+	const struct msm_dp_desc *desc;
 
 	if (!pdev || !pdev->dev.of_node) {
-		pr_err("pdev not found\n");
-		rc = -ENODEV;
-		goto bail;
+		DRM_ERROR("pdev not found\n");
+		return -ENODEV;
 	}
 
 	dp = devm_kzalloc(&pdev->dev, sizeof(*dp), GFP_KERNEL);
-	if (!dp) {
-		rc = -ENOMEM;
-		goto bail;
-	}
+	if (!dp)
+		return -ENOMEM;
 
-	init_completion(&dp->notification_comp);
+	desc = msm_dp_display_get_desc(pdev);
+	if (!desc)
+		return -EINVAL;
 
-	dp->pdev = pdev;
-	dp->name = "drm_dp";
+	dp->msm_dp_display.pdev = pdev;
+	dp->id = desc->id;
+	dp->msm_dp_display.connector_type = msm_dp_display_get_connector_type(pdev, desc);
+	dp->wide_bus_supported = desc->wide_bus_supported;
+	dp->msm_dp_display.is_edp =
+		(dp->msm_dp_display.connector_type == DRM_MODE_CONNECTOR_eDP);
 
-	memset(&dp->mst, 0, sizeof(dp->mst));
-	atomic_set(&dp->aborted, 0);
-
-	rc = dp_display_usbpd_get(dp);
+	rc = msm_dp_display_get_io(dp);
 	if (rc)
-		goto error;
+		return rc;
 
-	rc = dp_display_init_aux_switch(dp);
+	rc = msm_dp_init_sub_modules(dp);
 	if (rc) {
-		rc = -EPROBE_DEFER;
-		goto error;
+		DRM_ERROR("init sub module failed\n");
+		return -EPROBE_DEFER;
 	}
 
-	rc = dp_display_init_aux_bridge(dp);
+	/* setup event q */
+	mutex_init(&dp->event_mutex);
+	init_waitqueue_head(&dp->event_q);
+	spin_lock_init(&dp->event_lock);
+
+	/* Store DP audio handle inside DP display */
+	dp->msm_dp_display.msm_dp_audio = dp->audio;
+
+	init_completion(&dp->audio_comp);
+
+	platform_set_drvdata(pdev, &dp->msm_dp_display);
+
+	rc = devm_pm_runtime_enable(&pdev->dev);
 	if (rc)
-		goto error;
+		goto err;
 
-	rc = dp_display_create_workqueue(dp);
-	if (rc) {
-		pr_err("Failed to create workqueue\n");
-		goto error;
+	rc = msm_dp_display_request_irq(dp);
+	if (rc)
+		goto err;
+
+	if (dp->msm_dp_display.is_edp) {
+		rc = devm_of_dp_aux_populate_bus(dp->aux, msm_dp_auxbus_done_probe);
+		if (rc) {
+			DRM_ERROR("eDP auxbus population failed, rc=%d\n", rc);
+			goto err;
+		}
+	} else {
+		rc = msm_dp_display_probe_tail(&pdev->dev);
+		if (rc)
+			goto err;
 	}
 
-	platform_set_drvdata(pdev, dp);
+	return rc;
 
-	g_dp_display = &dp->dp_display;
-
-	g_dp_display->enable        = dp_display_enable;
-	g_dp_display->post_enable   = dp_display_post_enable;
-	g_dp_display->pre_disable   = dp_display_pre_disable;
-	g_dp_display->disable       = dp_display_disable;
-	g_dp_display->set_mode      = dp_display_set_mode;
-	g_dp_display->validate_mode = dp_display_validate_mode;
-	g_dp_display->get_modes     = dp_display_get_modes;
-	g_dp_display->prepare       = dp_display_prepare;
-	g_dp_display->unprepare     = dp_display_unprepare;
-	g_dp_display->request_irq   = dp_request_irq;
-	g_dp_display->get_debug     = dp_get_debug;
-	g_dp_display->post_open     = NULL;
-	g_dp_display->post_init     = dp_display_post_init;
-	g_dp_display->config_hdr    = dp_display_config_hdr;
-	g_dp_display->mst_install   = dp_display_mst_install;
-	g_dp_display->mst_uninstall = dp_display_mst_uninstall;
-	g_dp_display->mst_connector_install = dp_display_mst_connector_install;
-	g_dp_display->mst_connector_uninstall =
-					dp_display_mst_connector_uninstall;
-	g_dp_display->mst_connector_update_edid =
-					dp_display_mst_connector_update_edid;
-	g_dp_display->mst_connector_update_link_info =
-				dp_display_mst_connector_update_link_info;
-	g_dp_display->get_mst_caps = dp_display_get_mst_caps;
-	g_dp_display->set_stream_info = dp_display_set_stream_info;
-	g_dp_display->update_pps = dp_display_update_pps;
-	g_dp_display->convert_to_dp_mode = dp_display_convert_to_dp_mode;
-	g_dp_display->mst_get_connector_info =
-					dp_display_mst_get_connector_info;
-	g_dp_display->mst_get_fixed_topology_port =
-					dp_display_mst_get_fixed_topology_port;
-	g_dp_display->wakeup_phy_layer =
-					dp_display_wakeup_phy_layer;
-	g_dp_display->get_display_type = dp_display_get_display_type;
-	g_dp_display->mst_get_fixed_topology_display_type =
-				dp_display_mst_get_fixed_topology_display_type;
-
-	rc = component_add(&pdev->dev, &dp_display_comp_ops);
-	if (rc) {
-		pr_err("component add failed, rc=%d\n", rc);
-		goto error;
-	}
-
-	return 0;
-error:
-	devm_kfree(&pdev->dev, dp);
-bail:
+err:
+	msm_dp_display_deinit_sub_modules(dp);
 	return rc;
 }
 
-int dp_display_get_displays(void **displays, int count)
+static void msm_dp_display_remove(struct platform_device *pdev)
 {
-	if (!displays) {
-		pr_err("invalid data\n");
-		return -EINVAL;
-	}
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(&pdev->dev);
 
-	if (count != 1) {
-		pr_err("invalid number of displays\n");
-		return -EINVAL;
-	}
-
-	displays[0] = g_dp_display;
-	return count;
-}
-
-int dp_display_get_num_of_displays(void)
-{
-	if (!g_dp_display)
-		return 0;
-
-	return 1;
-}
-
-int dp_display_get_num_of_streams(void)
-{
-	if (g_dp_display->no_mst_encoder)
-		return 0;
-
-	return DP_STREAM_MAX;
-}
-
-static void dp_display_set_mst_state(void *dp_display,
-		enum dp_drv_state mst_state)
-{
-	struct dp_display_private *dp;
-
-	if (!g_dp_display) {
-		pr_debug("dp display not initialized\n");
-		return;
-	}
-
-	dp = container_of(g_dp_display, struct dp_display_private, dp_display);
-	if (dp->mst.mst_active && dp->mst.cbs.set_drv_state)
-		dp->mst.cbs.set_drv_state(g_dp_display, mst_state);
-}
-
-static int dp_display_remove(struct platform_device *pdev)
-{
-	struct dp_display_private *dp;
-
-	if (!pdev)
-		return -EINVAL;
-
-	dp = platform_get_drvdata(pdev);
-
-	dp_display_deinit_sub_modules(dp);
-
-	if (dp->wq)
-		destroy_workqueue(dp->wq);
-
+	component_del(&pdev->dev, &msm_dp_display_comp_ops);
+	msm_dp_display_deinit_sub_modules(dp);
 	platform_set_drvdata(pdev, NULL);
-	devm_kfree(&pdev->dev, dp);
+}
+
+static int msm_dp_pm_runtime_suspend(struct device *dev)
+{
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+
+	disable_irq(dp->irq);
+
+	if (dp->msm_dp_display.is_edp) {
+		msm_dp_display_host_phy_exit(dp);
+		msm_dp_aux_hpd_disable(dp->aux);
+	}
+	msm_dp_display_host_deinit(dp);
 
 	return 0;
 }
 
-static int dp_pm_prepare(struct device *dev)
+static int msm_dp_pm_runtime_resume(struct device *dev)
 {
-	struct dp_display_private *dp = container_of(g_dp_display,
-			struct dp_display_private, dp_display);
-
-	dp->suspended = true;
-
-	dp_display_set_mst_state(g_dp_display, PM_SUSPEND);
+	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
 
 	/*
-	 * There are a few instances where the DP is hotplugged when the device
-	 * is in PM suspend state. After hotplug, it is observed the device
-	 * enters and exits the PM suspend multiple times while aux transactions
-	 * are taking place. This may sometimes cause an unclocked register
-	 * access error. So, abort aux transactions when such a situation
-	 * arises i.e. when DP is connected but not powered on yet.
+	 * for eDP, host cotroller, HPD block and PHY are enabled here
+	 * but with HPD irq disabled
+	 *
+	 * for DP, only host controller is enabled here.
+	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
+	 * PHY will be enabled at plugin handler later
 	 */
-	if (dp->is_connected && !dp->power_on) {
-		dp->aux->abort(dp->aux, false);
-		dp->ctrl->abort(dp->ctrl, false);
+	msm_dp_display_host_init(dp);
+	if (dp->msm_dp_display.is_edp) {
+		msm_dp_aux_hpd_enable(dp->aux);
+		msm_dp_display_host_phy_init(dp);
 	}
 
+	enable_irq(dp->irq);
 	return 0;
 }
 
-static void dp_pm_complete(struct device *dev)
-{
-	struct dp_display_private *dp = container_of(g_dp_display,
-			struct dp_display_private, dp_display);
-
-	dp_display_set_mst_state(g_dp_display, PM_DEFAULT);
-
-	dp->suspended = false;
-
-	/*
-	 * There are multiple PM suspend entry and exits observed before
-	 * the connect uevent is issued to userspace. The aux transactions are
-	 * aborted during PM suspend entry in dp_pm_prepare to prevent unclocked
-	 * register access. On PM suspend exit, there will be no host_init call
-	 * to reset the abort flags for ctrl and aux incase the DP is connected
-	 * but not powered on. So, resetting the abort flags for aux and ctrl.
-	 */
-	if (dp->is_connected && !dp->power_on) {
-		dp->aux->abort(dp->aux, true);
-		dp->ctrl->abort(dp->ctrl, true);
-	}
-}
-
-static const struct dev_pm_ops dp_pm_ops = {
-	.prepare = dp_pm_prepare,
-	.complete = dp_pm_complete,
+static const struct dev_pm_ops msm_dp_pm_ops = {
+	SET_RUNTIME_PM_OPS(msm_dp_pm_runtime_suspend, msm_dp_pm_runtime_resume, NULL)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 };
 
-static struct platform_driver dp_display_driver = {
-	.probe  = dp_display_probe,
-	.remove = dp_display_remove,
+static struct platform_driver msm_dp_display_driver = {
+	.probe  = msm_dp_display_probe,
+	.remove = msm_dp_display_remove,
 	.driver = {
 		.name = "msm-dp-display",
-		.of_match_table = dp_dt_match,
+		.of_match_table = msm_dp_dt_match,
 		.suppress_bind_attrs = true,
-		.pm = &dp_pm_ops,
+		.pm = &msm_dp_pm_ops,
 	},
 };
 
-static int __init dp_display_init(void)
+int __init msm_dp_register(void)
 {
 	int ret;
 
-	ret = platform_driver_register(&dp_display_driver);
-	if (ret) {
-		pr_err("driver register failed");
-		return ret;
-	}
+	ret = platform_driver_register(&msm_dp_display_driver);
+	if (ret)
+		DRM_ERROR("Dp display driver register failed");
 
 	return ret;
 }
-late_initcall(dp_display_init);
 
-static void __exit dp_display_cleanup(void)
+void __exit msm_dp_unregister(void)
 {
-	platform_driver_unregister(&dp_display_driver);
+	platform_driver_unregister(&msm_dp_display_driver);
 }
-module_exit(dp_display_cleanup);
 
+bool msm_dp_is_yuv_420_enabled(const struct msm_dp *msm_dp_display,
+			       const struct drm_display_mode *mode)
+{
+	struct msm_dp_display_private *dp;
+	const struct drm_display_info *info;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	info = &msm_dp_display->connector->display_info;
+
+	return dp->panel->vsc_sdp_supported && drm_mode_is_420_only(info, mode);
+}
+
+bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
+			       const struct drm_display_mode *mode)
+{
+	return msm_dp_is_yuv_420_enabled(msm_dp_display, mode);
+}
+
+bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_display_private *dp;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	if (dp->msm_dp_mode.out_fmt_is_yuv_420)
+		return false;
+
+	return dp->wide_bus_supported;
+}
+
+void msm_dp_display_debugfs_init(struct msm_dp *msm_dp_display, struct dentry *root, bool is_edp)
+{
+	struct msm_dp_display_private *dp;
+	struct device *dev;
+	int rc;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	dev = &dp->msm_dp_display.pdev->dev;
+
+	rc = msm_dp_debug_init(dev, dp->panel, dp->link, dp->msm_dp_display.connector, root, is_edp);
+	if (rc)
+		DRM_ERROR("failed to initialize debug, rc = %d\n", rc);
+}
+
+int msm_dp_modeset_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
+			struct drm_encoder *encoder, bool yuv_supported)
+{
+	struct msm_dp_display_private *msm_dp_priv;
+	int ret;
+
+	msm_dp_display->drm_dev = dev;
+
+	msm_dp_priv = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	ret = msm_dp_bridge_init(msm_dp_display, dev, encoder, yuv_supported);
+	if (ret) {
+		DRM_DEV_ERROR(dev->dev,
+			"failed to create dp bridge: %d\n", ret);
+		return ret;
+	}
+
+	msm_dp_display->connector = msm_dp_drm_connector_init(msm_dp_display, encoder);
+	if (IS_ERR(msm_dp_display->connector)) {
+		ret = PTR_ERR(msm_dp_display->connector);
+		DRM_DEV_ERROR(dev->dev,
+			"failed to create dp connector: %d\n", ret);
+		msm_dp_display->connector = NULL;
+		return ret;
+	}
+
+	msm_dp_priv->panel->connector = msm_dp_display->connector;
+
+	return 0;
+}
+
+void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
+				 struct drm_atomic_state *state)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(drm_bridge);
+	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+	int rc = 0;
+	struct msm_dp_display_private *msm_dp_display;
+	u32 hpd_state;
+	bool force_link_train = false;
+
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+	if (!msm_dp_display->msm_dp_mode.drm_mode.clock) {
+		DRM_ERROR("invalid params\n");
+		return;
+	}
+
+	if (dp->is_edp)
+		msm_dp_hpd_plug_handle(msm_dp_display, 0);
+
+	mutex_lock(&msm_dp_display->event_mutex);
+	if (pm_runtime_resume_and_get(&dp->pdev->dev)) {
+		DRM_ERROR("failed to pm_runtime_resume\n");
+		mutex_unlock(&msm_dp_display->event_mutex);
+		return;
+	}
+
+	hpd_state = msm_dp_display->hpd_state;
+	if (hpd_state != ST_DISPLAY_OFF && hpd_state != ST_MAINLINK_READY) {
+		mutex_unlock(&msm_dp_display->event_mutex);
+		return;
+	}
+
+	rc = msm_dp_display_set_mode(dp, &msm_dp_display->msm_dp_mode);
+	if (rc) {
+		DRM_ERROR("Failed to perform a mode set, rc=%d\n", rc);
+		mutex_unlock(&msm_dp_display->event_mutex);
+		return;
+	}
+
+	hpd_state =  msm_dp_display->hpd_state;
+
+	if (hpd_state == ST_DISPLAY_OFF) {
+		msm_dp_display_host_phy_init(msm_dp_display);
+		force_link_train = true;
+	}
+
+	msm_dp_display_enable(msm_dp_display, force_link_train);
+
+	rc = msm_dp_display_post_enable(dp);
+	if (rc) {
+		DRM_ERROR("DP display post enable failed, rc=%d\n", rc);
+		msm_dp_display_disable(msm_dp_display);
+	}
+
+	/* completed connection */
+	msm_dp_display->hpd_state = ST_CONNECTED;
+
+	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", dp->connector_type);
+	mutex_unlock(&msm_dp_display->event_mutex);
+}
+
+void msm_dp_bridge_atomic_disable(struct drm_bridge *drm_bridge,
+				  struct drm_atomic_state *state)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(drm_bridge);
+	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+	struct msm_dp_display_private *msm_dp_display;
+
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+
+	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
+}
+
+void msm_dp_bridge_atomic_post_disable(struct drm_bridge *drm_bridge,
+				       struct drm_atomic_state *state)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(drm_bridge);
+	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+	u32 hpd_state;
+	struct msm_dp_display_private *msm_dp_display;
+
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+
+	if (dp->is_edp)
+		msm_dp_hpd_unplug_handle(msm_dp_display, 0);
+
+	mutex_lock(&msm_dp_display->event_mutex);
+
+	hpd_state = msm_dp_display->hpd_state;
+	if (hpd_state != ST_DISCONNECT_PENDING && hpd_state != ST_CONNECTED)
+		drm_dbg_dp(dp->drm_dev, "type=%d wrong hpd_state=%d\n",
+			   dp->connector_type, hpd_state);
+
+	msm_dp_display_disable(msm_dp_display);
+
+	hpd_state =  msm_dp_display->hpd_state;
+	if (hpd_state == ST_DISCONNECT_PENDING) {
+		/* completed disconnection */
+		msm_dp_display->hpd_state = ST_DISCONNECTED;
+	} else {
+		msm_dp_display->hpd_state = ST_DISPLAY_OFF;
+	}
+
+	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", dp->connector_type);
+
+	pm_runtime_put_sync(&dp->pdev->dev);
+	mutex_unlock(&msm_dp_display->event_mutex);
+}
+
+void msm_dp_bridge_mode_set(struct drm_bridge *drm_bridge,
+			const struct drm_display_mode *mode,
+			const struct drm_display_mode *adjusted_mode)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(drm_bridge);
+	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+	struct msm_dp_display_private *msm_dp_display;
+	struct msm_dp_panel *msm_dp_panel;
+
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+	msm_dp_panel = msm_dp_display->panel;
+
+	memset(&msm_dp_display->msm_dp_mode, 0x0, sizeof(struct msm_dp_display_mode));
+
+	if (msm_dp_display_check_video_test(dp))
+		msm_dp_display->msm_dp_mode.bpp = msm_dp_display_get_test_bpp(dp);
+	else /* Default num_components per pixel = 3 */
+		msm_dp_display->msm_dp_mode.bpp = dp->connector->display_info.bpc * 3;
+
+	if (!msm_dp_display->msm_dp_mode.bpp)
+		msm_dp_display->msm_dp_mode.bpp = 24; /* Default bpp */
+
+	drm_mode_copy(&msm_dp_display->msm_dp_mode.drm_mode, adjusted_mode);
+
+	msm_dp_display->msm_dp_mode.v_active_low =
+		!!(msm_dp_display->msm_dp_mode.drm_mode.flags & DRM_MODE_FLAG_NVSYNC);
+
+	msm_dp_display->msm_dp_mode.h_active_low =
+		!!(msm_dp_display->msm_dp_mode.drm_mode.flags & DRM_MODE_FLAG_NHSYNC);
+
+	msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420 =
+		drm_mode_is_420_only(&dp->connector->display_info, adjusted_mode) &&
+		msm_dp_panel->vsc_sdp_supported;
+
+	/* populate wide_bus_support to different layers */
+	msm_dp_display->ctrl->wide_bus_en =
+		msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420 ? false : msm_dp_display->wide_bus_supported;
+}
+
+void msm_dp_bridge_hpd_enable(struct drm_bridge *bridge)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
+	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
+	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	/*
+	 * this is for external DP with hpd irq enabled case,
+	 * step-1: msm_dp_pm_runtime_resume() enable dp host only
+	 * step-2: enable hdp block and have hpd irq enabled here
+	 * step-3: waiting for plugin irq while phy is not initialized
+	 * step-4: DP PHY is initialized at plugin handler before link training
+	 *
+	 */
+	mutex_lock(&dp->event_mutex);
+	if (pm_runtime_resume_and_get(&msm_dp_display->pdev->dev)) {
+		DRM_ERROR("failed to resume power\n");
+		mutex_unlock(&dp->event_mutex);
+		return;
+	}
+
+	msm_dp_aux_hpd_enable(dp->aux);
+	msm_dp_aux_hpd_intr_enable(dp->aux);
+
+	msm_dp_display->internal_hpd = true;
+	mutex_unlock(&dp->event_mutex);
+}
+
+void msm_dp_bridge_hpd_disable(struct drm_bridge *bridge)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
+	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
+	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	mutex_lock(&dp->event_mutex);
+
+	msm_dp_aux_hpd_intr_disable(dp->aux);
+	msm_dp_aux_hpd_disable(dp->aux);
+
+	msm_dp_display->internal_hpd = false;
+
+	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+	mutex_unlock(&dp->event_mutex);
+}
+
+void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+			  enum drm_connector_status status)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
+	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
+	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	/* Without next_bridge interrupts are handled by the DP core directly */
+	if (msm_dp_display->internal_hpd)
+		return;
+
+	if (!msm_dp_display->link_ready && status == connector_status_connected)
+		msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 0);
+	else if (msm_dp_display->link_ready && status == connector_status_disconnected)
+		msm_dp_add_event(dp, EV_HPD_UNPLUG_INT, 0, 0);
+}

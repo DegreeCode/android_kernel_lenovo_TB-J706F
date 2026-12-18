@@ -1,419 +1,394 @@
-/* Copyright (c) 2016-2018, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Copyright (c) 2016-2018, 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/bitfield.h>
+#include <linux/debugfs.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/types.h>
-#include <linux/platform_device.h>
-#include <linux/slab.h>
-#include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/of_platform.h>
-#include <linux/kernel.h>
-#include <linux/debugfs.h>
-#include <linux/fs.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
 #include <linux/seq_file.h>
+#include <linux/types.h>
+
 #include <soc/qcom/cmd-db.h>
 
-#define RESOURCE_ID_LEN 8
-#define NUM_PRIORITY  2
-#define MAX_SLV_ID 8
-#define CMD_DB_MAGIC 0x0C0330DBUL
-#define SLAVE_ID_MASK 0x7
-#define SLAVE_ID_SHIFT 16
-#define CMD_DB_STANDALONE_MASK BIT(0)
+#define NUM_PRIORITY		2
+#define MAX_SLV_ID		8
+#define SLAVE_ID_MASK		0x7
+#define SLAVE_ID_SHIFT		16
+#define SLAVE_ID(addr)		FIELD_GET(GENMASK(19, 16), addr)
+#define VRM_ADDR(addr)		FIELD_GET(GENMASK(19, 4), addr)
 
+/**
+ * struct entry_header: header for each entry in cmddb
+ *
+ * @id: resource's identifier
+ * @priority: unused
+ * @addr: the address of the resource
+ * @len: length of the data
+ * @offset: offset from :@data_offset, start of the data
+ */
 struct entry_header {
-	uint64_t res_id;
-	u32 priority[NUM_PRIORITY];
-	u32 addr;
-	u16 len;
-	u16 offset;
+	u8 id[8];
+	__le32 priority[NUM_PRIORITY];
+	__le32 addr;
+	__le16 len;
+	__le16 offset;
 };
 
+/**
+ * struct rsc_hdr: resource header information
+ *
+ * @slv_id: id for the resource
+ * @header_offset: entry's header at offset from the end of the cmd_db_header
+ * @data_offset: entry's data at offset from the end of the cmd_db_header
+ * @cnt: number of entries for HW type
+ * @version: MSB is major, LSB is minor
+ * @reserved: reserved for future use.
+ */
 struct rsc_hdr {
-	u16  slv_id;
-	u16  header_offset;	/* Entry header offset from data  */
-	u16  data_offset;	/* Entry offset for data location */
-	u16  cnt;	/* Number of entries for HW type */
-	u16  version;	/* MSB is Major and LSB is Minor version
-			 * identifies the HW type of Aux Data
-			 */
-	u16 reserved[3];
+	__le16 slv_id;
+	__le16 header_offset;
+	__le16 data_offset;
+	__le16 cnt;
+	__le16 version;
+	__le16 reserved[3];
 };
 
+/**
+ * struct cmd_db_header: The DB header information
+ *
+ * @version: The cmd db version
+ * @magic: constant expected in the database
+ * @header: array of resources
+ * @checksum: checksum for the header. Unused.
+ * @reserved: reserved memory
+ * @data: driver specific data
+ */
 struct cmd_db_header {
-	u32 version;
-	u32 magic_num;
+	__le32 version;
+	u8 magic[4];
 	struct rsc_hdr header[MAX_SLV_ID];
-	u32 check_sum;
-	u32 reserved;
+	__le32 checksum;
+	__le32 reserved;
 	u8 data[];
 };
 
-struct cmd_db_entry {
-	const char resource_id[RESOURCE_ID_LEN + 1]; /* Unique id per entry */
-	const u32 addr; /* TCS Addr Slave ID + Offset address */
-	const u32 priority[NUM_PRIORITY]; /* Bitmask for DRV IDs */
-	u32       len;                                 /* Aux data len */
-	u16       version;
-	u8        data[];
-};
+/**
+ * DOC: Description of the Command DB database.
+ *
+ * At the start of the command DB memory is the cmd_db_header structure.
+ * The cmd_db_header holds the version, checksum, magic key as well as an
+ * array for header for each slave (depicted by the rsc_header). Each h/w
+ * based accelerator is a 'slave' (shared resource) and has slave id indicating
+ * the type of accelerator. The rsc_header is the header for such individual
+ * slaves of a given type. The entries for each of these slaves begin at the
+ * rsc_hdr.header_offset. In addition each slave could have auxiliary data
+ * that may be needed by the driver. The data for the slave starts at the
+ * entry_header.offset to the location pointed to by the rsc_hdr.data_offset.
+ *
+ * Drivers have a stringified key to a slave/resource. They can query the slave
+ * information and get the slave id and the auxiliary data and the length of the
+ * data. Using this information, they can format the request to be sent to the
+ * h/w accelerator and request a resource state.
+ */
 
-/* CMD DB QUERY TYPES */
-enum cmd_db_query_type {
-	CMD_DB_QUERY_RES_ID = 0,
-	CMD_DB_QUERY_ADDRESS,
-	CMD_DB_QUERY_INVALID,
-	CMD_DB_QUERY_MAX = 0x7ffffff,
-};
+static const u8 CMD_DB_MAGIC[] = { 0xdb, 0x30, 0x03, 0x0c };
 
-static void __iomem *start_addr;
+static bool cmd_db_magic_matches(const struct cmd_db_header *header)
+{
+	const u8 *magic = header->magic;
+
+	return memcmp(magic, CMD_DB_MAGIC, ARRAY_SIZE(CMD_DB_MAGIC)) == 0;
+}
+
 static struct cmd_db_header *cmd_db_header;
-static int cmd_db_status = -EPROBE_DEFER;
 
-static u64 cmd_db_get_u64_id(const char *id)
+static inline const void *rsc_to_entry_header(const struct rsc_hdr *hdr)
 {
-	uint64_t rsc_id = 0;
-	uint8_t *ch  = (uint8_t *)&rsc_id;
-	int i;
+	u16 offset = le16_to_cpu(hdr->header_offset);
 
-	for (i = 0; ((i < sizeof(rsc_id)) && id[i]); i++)
-		ch[i] = id[i];
-
-	return rsc_id;
+	return cmd_db_header->data + offset;
 }
 
-static int cmd_db_get_header(u64 query, struct entry_header *eh,
-		struct rsc_hdr *rh, bool use_addr)
+static inline void *
+rsc_offset(const struct rsc_hdr *hdr, const struct entry_header *ent)
 {
-	struct rsc_hdr *rsc_hdr;
-	int i, j;
+	u16 offset = le16_to_cpu(hdr->data_offset);
+	u16 loffset = le16_to_cpu(ent->offset);
 
-	if (!cmd_db_header)
+	return cmd_db_header->data + offset + loffset;
+}
+
+/**
+ * cmd_db_ready - Indicates if command DB is available
+ *
+ * Return: 0 on success, errno otherwise
+ */
+int cmd_db_ready(void)
+{
+	if (cmd_db_header == NULL)
 		return -EPROBE_DEFER;
-
-	if (!eh || !rh)
+	else if (!cmd_db_magic_matches(cmd_db_header))
 		return -EINVAL;
 
-	rsc_hdr = &cmd_db_header->header[0];
-
-	for (i = 0; i < MAX_SLV_ID ; i++, rsc_hdr++) {
-		struct entry_header *ent;
-
-		if (!rsc_hdr->slv_id)
-			break;
-
-		ent = (struct entry_header *)(start_addr
-				+ sizeof(*cmd_db_header)
-				+ rsc_hdr->header_offset);
-
-		for (j = 0; j < rsc_hdr->cnt; j++, ent++) {
-			if (use_addr) {
-				if (ent->addr == (u32)(query))
-					break;
-			} else if (ent->res_id == query)
-				break;
-		}
-
-		if (j < rsc_hdr->cnt) {
-			memcpy(eh, ent, sizeof(*ent));
-			memcpy(rh, &cmd_db_header->header[i], sizeof(*rh));
-			return 0;
-		}
-	}
-	return -ENODEV;
+	return 0;
 }
+EXPORT_SYMBOL_GPL(cmd_db_ready);
 
-static int cmd_db_get_header_by_addr(u32 addr,
-		struct entry_header *ent_hdr,
-		struct rsc_hdr *rsc_hdr)
+static int cmd_db_get_header(const char *id, const struct entry_header **eh,
+			     const struct rsc_hdr **rh)
 {
-	return cmd_db_get_header((u64)addr, ent_hdr, rsc_hdr, true);
-}
+	const struct rsc_hdr *rsc_hdr;
+	const struct entry_header *ent;
+	int ret, i, j;
+	u8 query[sizeof(ent->id)] __nonstring;
 
-static int cmd_db_get_header_by_rsc_id(const char *resource_id,
-		struct entry_header *ent_hdr,
-		struct rsc_hdr *rsc_hdr)
-{
-	u64 rsc_id = cmd_db_get_u64_id(resource_id);
-
-	return cmd_db_get_header(rsc_id, ent_hdr, rsc_hdr, false);
-}
-
-u32 cmd_db_get_addr(const char *resource_id)
-{
-	int ret;
-	struct entry_header ent;
-	struct rsc_hdr rsc_hdr;
-
-	ret = cmd_db_get_header_by_rsc_id(resource_id, &ent, &rsc_hdr);
-
-	return ret < 0 ? 0 : ent.addr;
-}
-
-bool cmd_db_get_priority(u32 addr, u8 drv_id)
-{
-	int ret;
-	struct entry_header ent;
-	struct rsc_hdr rsc_hdr;
-
-	ret = cmd_db_get_header_by_addr(addr, &ent, &rsc_hdr);
-
-	return ret < 0 ? false : (bool)(ent.priority[0] & (1 << drv_id));
-
-}
-int cmd_db_get_aux_data(const char *resource_id, u8 *data, int len)
-{
-	int ret;
-	struct entry_header ent;
-	struct rsc_hdr rsc_hdr;
-
-	if (!data)
-		return -EINVAL;
-
-	ret = cmd_db_get_header_by_rsc_id(resource_id, &ent, &rsc_hdr);
-
+	ret = cmd_db_ready();
 	if (ret)
 		return ret;
 
-	if (ent.len < len)
-		return -EINVAL;
+	strtomem_pad(query, id, 0);
 
-	len = (ent.len < len) ? ent.len : len;
-
-	memcpy_fromio(data,
-			start_addr + sizeof(*cmd_db_header)
-			+ rsc_hdr.data_offset + ent.offset,
-			len);
-	return len;
-}
-
-int cmd_db_get_aux_data_len(const char *resource_id)
-{
-	int ret;
-	struct entry_header ent;
-	struct rsc_hdr rsc_hdr;
-
-	ret = cmd_db_get_header_by_rsc_id(resource_id, &ent, &rsc_hdr);
-
-	return ret < 0 ? 0 : ent.len;
-}
-
-u16 cmd_db_get_version(const char *resource_id)
-{
-	int ret;
-	struct entry_header ent;
-	struct rsc_hdr rsc_hdr;
-
-	ret = cmd_db_get_header_by_rsc_id(resource_id, &ent, &rsc_hdr);
-	return ret < 0 ? 0 : rsc_hdr.version;
-}
-
-int cmd_db_ready(void)
-{
-	return cmd_db_status;
-}
-
-int cmd_db_is_standalone(void)
-{
-	if (cmd_db_status < 0)
-		return cmd_db_status;
-
-	return !!(cmd_db_header->reserved & CMD_DB_STANDALONE_MASK);
-}
-
-int cmd_db_get_slave_id(const char *resource_id)
-{
-	int ret;
-	struct entry_header ent;
-	struct rsc_hdr rsc_hdr;
-
-	ret = cmd_db_get_header_by_rsc_id(resource_id, &ent, &rsc_hdr);
-	return ret < 0 ? 0 : (ent.addr >> SLAVE_ID_SHIFT) & SLAVE_ID_MASK;
-}
-
-static void *cmd_db_start(struct seq_file *m, loff_t *pos)
-{
-	struct cmd_db_header *hdr = m->private;
-	int slv_idx, ent_idx;
-	struct entry_header *ent;
-	int total = 0;
-
-	for (slv_idx = 0; slv_idx < MAX_SLV_ID; slv_idx++) {
-
-		if (!hdr->header[slv_idx].cnt)
-			continue;
-		ent_idx = *pos - total;
-		if (ent_idx < hdr->header[slv_idx].cnt)
+	for (i = 0; i < MAX_SLV_ID; i++) {
+		rsc_hdr = &cmd_db_header->header[i];
+		if (!rsc_hdr->slv_id)
 			break;
 
-		total += hdr->header[slv_idx].cnt;
+		ent = rsc_to_entry_header(rsc_hdr);
+		for (j = 0; j < le16_to_cpu(rsc_hdr->cnt); j++, ent++) {
+			if (memcmp(ent->id, query, sizeof(ent->id)) == 0) {
+				if (eh)
+					*eh = ent;
+				if (rh)
+					*rh = rsc_hdr;
+				return 0;
+			}
+		}
 	}
 
-	if (slv_idx == MAX_SLV_ID)
-		return NULL;
-
-	ent = start_addr + hdr->header[slv_idx].header_offset + sizeof(*hdr);
-	return &ent[ent_idx];
-
+	return -ENODEV;
 }
 
-static void cmd_db_stop(struct seq_file *m, void *v)
+/**
+ * cmd_db_read_addr() - Query command db for resource id address.
+ *
+ * @id: resource id to query for address
+ *
+ * Return: resource address on success, 0 on error
+ *
+ * This is used to retrieve resource address based on resource
+ * id.
+ */
+u32 cmd_db_read_addr(const char *id)
 {
+	int ret;
+	const struct entry_header *ent;
+
+	ret = cmd_db_get_header(id, &ent, NULL);
+
+	return ret < 0 ? 0 : le32_to_cpu(ent->addr);
 }
+EXPORT_SYMBOL_GPL(cmd_db_read_addr);
 
-static void *cmd_db_next(struct seq_file *m, void *v, loff_t *pos)
+/**
+ * cmd_db_read_aux_data() - Query command db for aux data.
+ *
+ *  @id: Resource to retrieve AUX Data on
+ *  @len: size of data buffer returned
+ *
+ *  Return: pointer to data on success, error pointer otherwise
+ */
+const void *cmd_db_read_aux_data(const char *id, size_t *len)
 {
-	(*pos)++;
-	return cmd_db_start(m, pos);
+	int ret;
+	const struct entry_header *ent;
+	const struct rsc_hdr *rsc_hdr;
+
+	ret = cmd_db_get_header(id, &ent, &rsc_hdr);
+	if (ret)
+		return ERR_PTR(ret);
+
+	if (len)
+		*len = le16_to_cpu(ent->len);
+
+	return rsc_offset(rsc_hdr, ent);
 }
+EXPORT_SYMBOL_GPL(cmd_db_read_aux_data);
 
-static int cmd_db_seq_show(struct seq_file *m, void *v)
+/**
+ * cmd_db_match_resource_addr() - Compare if both Resource addresses are same
+ *
+ * @addr1: Resource address to compare
+ * @addr2: Resource address to compare
+ *
+ * Return: true if two addresses refer to the same resource, false otherwise
+ */
+bool cmd_db_match_resource_addr(u32 addr1, u32 addr2)
 {
-	struct entry_header *eh = v;
-	struct cmd_db_header *hdr = m->private;
-	char buf[9]  = {0};
+	/*
+	 * Each RPMh VRM accelerator resource has 3 or 4 contiguous 4-byte
+	 * aligned addresses associated with it. Ignore the offset to check
+	 * for VRM requests.
+	 */
+	if (addr1 == addr2)
+		return true;
+	else if (SLAVE_ID(addr1) == CMD_DB_HW_VRM && VRM_ADDR(addr1) == VRM_ADDR(addr2))
+		return true;
 
-	if (!eh)
-		return 0;
+	return false;
+}
+EXPORT_SYMBOL_GPL(cmd_db_match_resource_addr);
 
-	memcpy(buf, &eh->res_id, min(sizeof(eh->res_id), sizeof(buf)));
+/**
+ * cmd_db_read_slave_id - Get the slave ID for a given resource address
+ *
+ * @id: Resource id to query the DB for version
+ *
+ * Return: cmd_db_hw_type enum on success, CMD_DB_HW_INVALID on error
+ */
+enum cmd_db_hw_type cmd_db_read_slave_id(const char *id)
+{
+	int ret;
+	const struct entry_header *ent;
+	u32 addr;
 
-	seq_printf(m, "Address: 0x%05x, id: %s", eh->addr, buf);
+	ret = cmd_db_get_header(id, &ent, NULL);
+	if (ret < 0)
+		return CMD_DB_HW_INVALID;
 
-	if (eh->len) {
-		int slv_id = (eh->addr >> SLAVE_ID_SHIFT) & SLAVE_ID_MASK;
-		u8 aux[32] = {0};
-		int len;
-		int k;
+	addr = le32_to_cpu(ent->addr);
+	return (addr >> SLAVE_ID_SHIFT) & SLAVE_ID_MASK;
+}
+EXPORT_SYMBOL_GPL(cmd_db_read_slave_id);
 
-		len = min_t(u32, eh->len, sizeof(aux));
+#ifdef CONFIG_DEBUG_FS
+static int cmd_db_debugfs_dump(struct seq_file *seq, void *p)
+{
+	int i, j;
+	const struct rsc_hdr *rsc;
+	const struct entry_header *ent;
+	const char *name;
+	u16 len, version;
+	u8 major, minor;
 
-		for (k = 0; k < MAX_SLV_ID; k++) {
-			if (hdr->header[k].slv_id == slv_id)
-				break;
+	seq_puts(seq, "Command DB DUMP\n");
+
+	for (i = 0; i < MAX_SLV_ID; i++) {
+		rsc = &cmd_db_header->header[i];
+		if (!rsc->slv_id)
+			break;
+
+		switch (le16_to_cpu(rsc->slv_id)) {
+		case CMD_DB_HW_ARC:
+			name = "ARC";
+			break;
+		case CMD_DB_HW_VRM:
+			name = "VRM";
+			break;
+		case CMD_DB_HW_BCM:
+			name = "BCM";
+			break;
+		default:
+			name = "Unknown";
+			break;
 		}
 
-		if (k == MAX_SLV_ID)
-			return -EINVAL;
+		version = le16_to_cpu(rsc->version);
+		major = version >> 8;
+		minor = version;
 
-		memcpy_fromio(aux, start_addr + hdr->header[k].data_offset
-			+ eh->offset + sizeof(*cmd_db_header), len);
+		seq_printf(seq, "Slave %s (v%u.%u)\n", name, major, minor);
+		seq_puts(seq, "-------------------------\n");
 
-		seq_puts(m, ", aux data: ");
+		ent = rsc_to_entry_header(rsc);
+		for (j = 0; j < le16_to_cpu(rsc->cnt); j++, ent++) {
+			seq_printf(seq, "0x%05x: %*pEp", le32_to_cpu(ent->addr),
+				   (int)strnlen(ent->id, sizeof(ent->id)), ent->id);
 
-		for (k = 0; k < len; k++)
-			seq_printf(m, "%02x ", aux[k]);
-
+			len = le16_to_cpu(ent->len);
+			if (len) {
+				seq_printf(seq, " [%*ph]",
+					   len, rsc_offset(rsc, ent));
+			}
+			seq_putc(seq, '\n');
+		}
 	}
-	seq_puts(m, "\n");
+
 	return 0;
 }
 
-static const struct seq_operations cmd_db_seq_ops = {
-	.start = cmd_db_start,
-	.stop = cmd_db_stop,
-	.next = cmd_db_next,
-	.show = cmd_db_seq_show,
-};
-
-static int cmd_db_file_open(struct inode *inode, struct file *file)
+static int open_cmd_db_debugfs(struct inode *inode, struct file *file)
 {
-	int ret = seq_open(file, &cmd_db_seq_ops);
-	struct seq_file *s = (struct seq_file *)(file->private_data);
-
-	s->private = inode->i_private;
-	return ret;
+	return single_open(file, cmd_db_debugfs_dump, inode->i_private);
 }
+#endif
 
-static const struct file_operations cmd_db_fops = {
-	.owner = THIS_MODULE,
-	.open = cmd_db_file_open,
+static const struct file_operations cmd_db_debugfs_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.open = open_cmd_db_debugfs,
+#endif
 	.read = seq_read,
-	.release = seq_release,
-	.llseek = no_llseek,
+	.llseek = seq_lseek,
+	.release = single_release,
 };
 
 static int cmd_db_dev_probe(struct platform_device *pdev)
 {
-	struct resource res;
-	void __iomem *dict;
+	struct reserved_mem *rmem;
+	int ret = 0;
 
-	dict = of_iomap(pdev->dev.of_node, 0);
-	if (!dict) {
-		cmd_db_status = -ENOMEM;
-		pr_err("Command DB dictionary addr not found.\n");
-		goto failed;
+	rmem = of_reserved_mem_lookup(pdev->dev.of_node);
+	if (!rmem) {
+		dev_err(&pdev->dev, "failed to acquire memory region\n");
+		return -EINVAL;
 	}
 
-	/*
-	 * Read start address and size of the command DB address from
-	 * shared dictionary location
-	 */
-	res.start = readl_relaxed(dict);
-	res.end = res.start + readl_relaxed(dict + 0x4);
-	res.flags = IORESOURCE_MEM;
-	res.name = NULL;
-	iounmap(dict);
-
-	start_addr = devm_ioremap_resource(&pdev->dev, &res);
-
-	cmd_db_header = devm_kzalloc(&pdev->dev,
-			sizeof(*cmd_db_header), GFP_KERNEL);
-
-	if (!cmd_db_header) {
-		cmd_db_status = -ENOMEM;
-		pr_err("Command DB header not found.\n");
-		goto failed;
+	cmd_db_header = devm_memremap(&pdev->dev, rmem->base, rmem->size, MEMREMAP_WC);
+	if (IS_ERR(cmd_db_header)) {
+		ret = PTR_ERR(cmd_db_header);
+		cmd_db_header = NULL;
+		return ret;
 	}
 
-	memcpy(cmd_db_header, start_addr, sizeof(*cmd_db_header));
-
-	if (cmd_db_header->magic_num != CMD_DB_MAGIC) {
-		pr_err("%s(): Invalid Magic\n", __func__);
-		cmd_db_status = -EINVAL;
-		goto failed;
+	if (!cmd_db_magic_matches(cmd_db_header)) {
+		dev_err(&pdev->dev, "Invalid Command DB Magic\n");
+		cmd_db_header = NULL;
+		return -EINVAL;
 	}
-	cmd_db_status = 0;
-	of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
 
-	if (!debugfs_create_file("cmd_db", 0444, NULL,
-				cmd_db_header, &cmd_db_fops))
-		pr_err("Couldn't create debugfs\n");
+	debugfs_create_file("cmd-db", 0400, NULL, NULL, &cmd_db_debugfs_ops);
 
-	if (cmd_db_is_standalone() == 1)
-		pr_info("Command DB is initialized in standalone mode.\n");
+	device_set_pm_not_required(&pdev->dev);
 
-failed:
-	return cmd_db_status;
+	return 0;
 }
 
 static const struct of_device_id cmd_db_match_table[] = {
-	{.compatible = "qcom,cmd-db"},
-	{},
+	{ .compatible = "qcom,cmd-db" },
+	{ }
 };
+MODULE_DEVICE_TABLE(of, cmd_db_match_table);
 
 static struct platform_driver cmd_db_dev_driver = {
-	.probe = cmd_db_dev_probe,
+	.probe  = cmd_db_dev_probe,
 	.driver = {
-		.name = "cmd-db",
-		.owner = THIS_MODULE,
-		.of_match_table = cmd_db_match_table,
+		   .name = "cmd-db",
+		   .of_match_table = cmd_db_match_table,
+		   .suppress_bind_attrs = true,
 	},
 };
 
-int __init cmd_db_device_init(void)
+static int __init cmd_db_device_init(void)
 {
 	return platform_driver_register(&cmd_db_dev_driver);
 }
-arch_initcall(cmd_db_device_init);
+core_initcall(cmd_db_device_init);
+
+MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Command DB Driver");
+MODULE_LICENSE("GPL v2");

@@ -1,21 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * VFIO platform driver specialized for AMD xgbe reset
  * reset code is inherited from AMD xgbe native driver
  *
  * Copyright (c) 2015 Linaro Ltd.
  *              www.linaro.org
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License along with
- * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
 #include <linux/module.h>
@@ -24,8 +13,9 @@
 #include <linux/io.h>
 #include <uapi/linux/mdio.h>
 #include <linux/delay.h>
-
-#include "vfio_platform_private.h"
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/vfio_platform.h>
 
 #define DMA_MR			0x3000
 #define MAC_VR			0x0110
@@ -35,7 +25,7 @@
 #define MDIO_AN_INT		0x8002
 #define MDIO_AN_INTMASK		0x8001
 
-static unsigned int xmdio_read(void *ioaddr, unsigned int mmd,
+static unsigned int xmdio_read(void __iomem *ioaddr, unsigned int mmd,
 			       unsigned int reg)
 {
 	unsigned int mmd_address, value;
@@ -46,7 +36,7 @@ static unsigned int xmdio_read(void *ioaddr, unsigned int mmd,
 	return value;
 }
 
-static void xmdio_write(void *ioaddr, unsigned int mmd,
+static void xmdio_write(void __iomem *ioaddr, unsigned int mmd,
 			unsigned int reg, unsigned int value)
 {
 	unsigned int mmd_address;
@@ -56,65 +46,60 @@ static void xmdio_write(void *ioaddr, unsigned int mmd,
 	iowrite32(value, ioaddr + ((mmd_address & 0xff) << 2));
 }
 
-static int vfio_platform_amdxgbe_reset(struct vfio_platform_device *vdev)
+static int vfio_platform_amdxgbe_reset(struct device *dev)
 {
-	struct vfio_platform_region *xgmac_regs = &vdev->regions[0];
-	struct vfio_platform_region *xpcs_regs = &vdev->regions[1];
+	void __iomem *xgmac_ioaddr, *xpcs_ioaddr;
 	u32 dma_mr_value, pcs_value, value;
 	unsigned int count;
 
-	if (!xgmac_regs->ioaddr) {
-		xgmac_regs->ioaddr =
-			ioremap_nocache(xgmac_regs->addr, xgmac_regs->size);
-		if (!xgmac_regs->ioaddr)
-			return -ENOMEM;
-	}
-	if (!xpcs_regs->ioaddr) {
-		xpcs_regs->ioaddr =
-			ioremap_nocache(xpcs_regs->addr, xpcs_regs->size);
-		if (!xpcs_regs->ioaddr)
-			return -ENOMEM;
-	}
+	dev_err_once(dev, "DEPRECATION: VFIO AMD XGBE platform reset is deprecated and will be removed in a future kernel release\n");
+
+	xgmac_ioaddr = vfio_platform_region_ioaddr(dev, 0, NULL);
+	if (IS_ERR(xgmac_ioaddr))
+		return PTR_ERR(xgmac_ioaddr);
+
+	xpcs_ioaddr = vfio_platform_region_ioaddr(dev, 1, NULL);
+	if (IS_ERR(xpcs_ioaddr))
+		return PTR_ERR(xpcs_ioaddr);
 
 	/* reset the PHY through MDIO*/
-	pcs_value = xmdio_read(xpcs_regs->ioaddr, MDIO_MMD_PCS, MDIO_CTRL1);
+	pcs_value = xmdio_read(xpcs_ioaddr, MDIO_MMD_PCS, MDIO_CTRL1);
 	pcs_value |= MDIO_CTRL1_RESET;
-	xmdio_write(xpcs_regs->ioaddr, MDIO_MMD_PCS, MDIO_CTRL1, pcs_value);
+	xmdio_write(xpcs_ioaddr, MDIO_MMD_PCS, MDIO_CTRL1, pcs_value);
 
 	count = 50;
 	do {
 		msleep(20);
-		pcs_value = xmdio_read(xpcs_regs->ioaddr, MDIO_MMD_PCS,
-					MDIO_CTRL1);
+		pcs_value = xmdio_read(xpcs_ioaddr, MDIO_MMD_PCS, MDIO_CTRL1);
 	} while ((pcs_value & MDIO_CTRL1_RESET) && --count);
 
 	if (pcs_value & MDIO_CTRL1_RESET)
-		pr_warn("%s XGBE PHY reset timeout\n", __func__);
+		dev_warn(dev, "%s: XGBE PHY reset timeout\n", __func__);
 
 	/* disable auto-negotiation */
-	value = xmdio_read(xpcs_regs->ioaddr, MDIO_MMD_AN, MDIO_CTRL1);
+	value = xmdio_read(xpcs_ioaddr, MDIO_MMD_AN, MDIO_CTRL1);
 	value &= ~MDIO_AN_CTRL1_ENABLE;
-	xmdio_write(xpcs_regs->ioaddr, MDIO_MMD_AN, MDIO_CTRL1, value);
+	xmdio_write(xpcs_ioaddr, MDIO_MMD_AN, MDIO_CTRL1, value);
 
 	/* disable AN IRQ */
-	xmdio_write(xpcs_regs->ioaddr, MDIO_MMD_AN, MDIO_AN_INTMASK, 0);
+	xmdio_write(xpcs_ioaddr, MDIO_MMD_AN, MDIO_AN_INTMASK, 0);
 
 	/* clear AN IRQ */
-	xmdio_write(xpcs_regs->ioaddr, MDIO_MMD_AN, MDIO_AN_INT, 0);
+	xmdio_write(xpcs_ioaddr, MDIO_MMD_AN, MDIO_AN_INT, 0);
 
 	/* MAC software reset */
-	dma_mr_value = ioread32(xgmac_regs->ioaddr + DMA_MR);
+	dma_mr_value = ioread32(xgmac_ioaddr + DMA_MR);
 	dma_mr_value |= 0x1;
-	iowrite32(dma_mr_value, xgmac_regs->ioaddr + DMA_MR);
+	iowrite32(dma_mr_value, xgmac_ioaddr + DMA_MR);
 
 	usleep_range(10, 15);
 
 	count = 2000;
-	while (--count && (ioread32(xgmac_regs->ioaddr + DMA_MR) & 1))
+	while (--count && (ioread32(xgmac_ioaddr + DMA_MR) & 1))
 		usleep_range(500, 600);
 
 	if (!count)
-		pr_warn("%s MAC SW reset failed\n", __func__);
+		dev_warn(dev, "%s: MAC SW reset failed\n", __func__);
 
 	return 0;
 }
