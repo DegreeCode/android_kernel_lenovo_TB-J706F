@@ -24,8 +24,9 @@ if [[ "$mode" == verify || "$mode" == vm ]]; then
     if [[ "$mode" == vm ]]; then
         bash "$here/tests/vm.sh" "$out"
     else
-        python3 -B "$here/tests/board-negative.py" \
-            "$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb" "$out/tests"
+        board="$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb"
+        python3 -B "$here/tests/board-negative.py" "$board" "$out/tests"
+        python3 -B "$here/tests/qusb2.py" "$board" "$out/tests"
     fi
     exit 0
 fi

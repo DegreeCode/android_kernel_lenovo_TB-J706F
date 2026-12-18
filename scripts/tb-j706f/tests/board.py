@@ -95,6 +95,30 @@ def fuel_gauge(soc):
     print('PASS BQ27541 on SE9 with both pin states and no pack overrides')
 
 
+def usb_device(soc):
+    parent = soc + 'usb@a6f8800'
+    controller = parent + '/usb@a600000'
+    phy = soc + 'phy@88e2000'
+    supplies = soc + 'rsc@18200000/regulators-0/ldo'
+    for path in (parent, controller, phy):
+        enabled(path)
+    equal(controller, 'dr_mode', 'peripheral')
+    equal(controller, 'maximum-speed', 'high-speed')
+    equal(parent, 'qcom,select-utmi-as-pipe-clk', [])
+    linked(controller, 'phys', phy)
+    equal(controller, 'phy-names', 'usb2-phy')
+    equal(controller, 'iommus', get(soc + 'iommu@15000000', 'phandle') + [0x540, 0])
+    equal(phy, 'compatible', 'qcom,sm7150-qusb2-phy qcom,qusb2-v2-phy')
+    linked(phy, 'vdd-supply', supplies + '4')
+    linked(phy, 'vdda-pll-supply', supplies + '11')
+    linked(phy, 'vdda-phy-dpdm-supply', supplies + '17')
+    for name, value in [('bias-ctrl-value', 0x22), ('imp-res-offset-value', 8),
+                        ('charge-ctrl-value', 3), ('hstx-trim-value', 7),
+                        ('preemphasis-level', 3), ('preemphasis-width', 1)]:
+        equal(phy, 'qcom,' + name, [value])
+    print('PASS peripheral USB, UTMI clock, QUSB2 v2 supplies and six tuning fields')
+
+
 def geni_dma(soc):
     smmu = soc + 'iommu@15000000'
     enabled(smmu)
@@ -229,11 +253,11 @@ def board():
     rpmh = soc + 'rsc@18200000/regulators-'
     ufs = soc + 'ufshc@1d84000'
     phy = soc + 'phy@1d87000'
-    usb = soc + 'usb@a6f8800/usb@a600000'
+    usb_device(soc)
     touch = soc + 'geniqup@ac0000/i2c@a84000/touchscreen@5d'
     display = soc + 'display-subsystem@ae00000/'
     panel = display + 'dsi@ae94000/panel@0'
-    for p in (ufs, phy, usb, soc + 'phy@88e2000', touch, panel):
+    for p in (ufs, phy, touch, panel):
         path = ''
         for part in p.strip('/').split('/'):
             path += '/' + part
@@ -247,8 +271,6 @@ def board():
     opps = ufs + '/opp-table'
     freqs = sorted(get(opps + '/' + n, 'opp-hz')[1] for n in children(opps))
     require(freqs == [50000000, 100000000, 200000000], 'unexpected UFS frequencies')
-    equal(usb, 'dr_mode', 'peripheral')
-    equal(usb, 'maximum-speed', 'high-speed')
     equal(touch, 'compatible', 'goodix,gt7386')
     equal(touch, 'interrupts-extended', [tlmm, 9, 2])
     linked(touch, 'panel', panel)

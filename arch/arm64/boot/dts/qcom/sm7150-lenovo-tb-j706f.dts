@@ -2,6 +2,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/phy/phy-qcom-qusb2.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm7150.dtsi"
 #include "pm6150.dtsi"
@@ -430,5 +431,13 @@
 	vdd-supply = <&vreg_l4a>;
 	vdda-pll-supply = <&vreg_l11a>;
 	vdda-phy-dpdm-supply = <&vreg_l17a>;
+
+	/* Match the Lenovo device-mode QUSB2 v2 tuning in ROW and ZUI. */
+	qcom,bias-ctrl-value = <0x22>;
+	qcom,imp-res-offset-value = <0x08>;
+	qcom,charge-ctrl-value = <3>;
+	qcom,hstx-trim-value = <QUSB2_V2_HSTX_TRIM_19_8_MA>;
+	qcom,preemphasis-level = <QUSB2_V2_PREEMPHASIS_15_PERCENT>;
+	qcom,preemphasis-width = <QUSB2_V2_PREEMPHASIS_WIDTH_HALF_BIT>;
 	status = "okay";
 };
