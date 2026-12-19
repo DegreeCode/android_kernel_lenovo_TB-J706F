@@ -2,7 +2,7 @@
 
 This is a one-shot bring-up test for the 6 GiB ROW SDMMAGPIEP board with
 MSM ID 366 and board ID 34. It is separate from the Android 17 system
-kernel. It has no Android, shell, ADB, display, storage, network or audio
+kernel. The default profile has no Android, shell, ADB, display, storage, network or audio
 drivers. It intentionally has no kernel charger or thermal management.
 Use only in a controlled, attended setup with a recovery plan. Do not
 flash the result. A successful run on one firmware does not guarantee automatic reset on other builds.
@@ -366,52 +366,7 @@ instantaneous state. AHB ACTIVITY indicates a change in the idle bit
 while both enable and hardware gating stayed set. Any other gate,
 mode or power change still fails the comparison.
 
-## RAM diagnostic v14 for read-only KMS observations
-
-Build the `kms` profile separately. The physical tree, hardware
-addresses and driver selection match the previous KMS profile.
-Use temporary boot only. Never flash this diagnostic.
-
-PID 1 opens card0 and prepares one fixed 2560 by 1600 XRGB8888 pattern
-in a GEM buffer in RAM. The driver verifies every pixel during the DRM
-atomic request. It observes the inherited command-mode hardware without
-programming any display register. The primary plane has no DMA scanout
-and does not acquire a physical framebuffer address. The DRM disable
-operation releases software state. The boot logo can remain visible
-until automatic restart. No touch, storage or audio hardware is needed.
-
-Use read-only device mappings for the controller, mixer, clock status
-and DSI windows. Validate power, clocks and routing on each sample.
-Compare the saved mixer state, including the 24 words in the four upper
-stages of each active mixer. A MISMATCH identifies the sample, mixer
-and byte offset of the first changed word. ROUTE-FAIL, GUARD, INVALID
-and UNDERFLOW identify separate rejection paths. End the observation
-on a failed check. No acknowledgment or recovery write is allowed.
-
-The first sample follows the snapshot immediately. Nine more samples
-follow at intervals of about 5 ms. LINK reports the first and last
-per-host status. The done field records latched frame and stream-zero
-flags. Flags retained from firmware cannot establish a new transfer.
-OBSERVE summarizes command-mode MDP busy status using bit 0 for DSI0
-and bit 1 for DSI1.
-
-| Field | Meaning |
-| --- | --- |
-| first | Busy in sample 0, at the previous pre-write check |
-| seen | Busy in at least one sample |
-| last | Busy in sample 9 |
-| cleared | At least one observed transition from busy to idle |
-| persistent | Busy in all ten samples |
-
-A busy link is a valid observation. USER-PASS means the observation
-and release completed. It does not certify display output or imply
-the links were idle between samples. Check the subsequent release of
-display resources, restoration of the firmware reference, SMMU state
-and return to the installed kernel separately.
-
-The VM uses static RAM fixtures with an initial busy indication on
-both hosts that clears. It exercises the same DRM ioctls and verifies
-the ordered markers in the serial and persistent RAM consoles.
+## Earlier display diagnostics
 
 ### Previous v13 trials
 
@@ -420,7 +375,7 @@ display. The panel showed only fragments of the pattern. The final
 v13 trial returned -EBUSY after SNAPSHOT-OK, before CTL PREPARE. That
 code combined a changed mixer, a failed DSI status check and a busy
 link. Its log cannot distinguish these cases. The current image
-checker rejects the historical v13 profile.
+checker rejects historical v13 and v14 images.
 
 ### v14 hardware observation
 
@@ -430,3 +385,56 @@ comparisons matched. The previous pre-write check would have rejected
 the first sample and accepted the last with the same stable mixers.
 This explains a reproducible way to get -EBUSY. The exact release
 time and the v13 display artifacts remain unresolved.
+
+## RAM diagnostic v15 for a guarded KMS test
+
+The current `kms` profile retains the v14 physical tree, clock references,
+SMMU handoff and fixed XRGB8888 buffer. It can now update and restore
+the visible boot display. Use temporary boot only, with someone present
+to observe the panel and recover the device if startup stalls.
+
+Check both links together every 2 to 2.2 ms while busy. An idle pair
+must pass a second immediate check. Keep the same 200 ms deadline
+throughout, including any return to busy. Limit each wait to 101
+samples. Recheck the power, routing, streams and active mixer contents
+before each update. For restoration compare with the programmed
+pattern. A changed route or mixer stops the operation.
+
+Use the four available upper fill stages per mixer. Request four
+horizontal bands, red, green, blue and grey from top to bottom. Submit
+the stages through PREPARE, FLUSH and START. The only writable display
+resources are the selected CTL and the primary mixers. Leave the
+command hosts, panel, clocks, interrupt state, source addresses and
+firmware mappings unchanged.
+
+WAIT reports the pre-update sample count, first and combined busy
+masks, final idle mask and elapsed microseconds. The final checks and
+writes precede printing the WAIT and PREPARE lines. TX monitors the
+controller and command links for up to 200 ms and 2000 samples. Check
+the return to idle, no underflow and activity on both links. A DONE
+bit set before the request cannot prove fresh activity. Recheck the
+mixer contents independently. Firmware refresh can also cause link
+activity. The observer must report the actual displayed pattern.
+
+After a successful update request PID 1 holds the test for eight
+seconds, disables the DRM state and checks for a successful restore.
+Disable, failed enable and shutdown share at most one restoration
+attempt. A failed guard, timeout, missing activity or readback error
+must not be counted as a successful transaction. Check the retained
+console for resource release and separately verify the return to the
+installed kernel. No storage, touch or audio hardware is needed.
+
+### v15 hardware result
+
+The ROW tablet reached dual idle in 14,977 microseconds after eight
+samples. After the update the DSI0 command FIFO reported underflow.
+Mixer readback matched the test pattern, but the eight-second hold
+never began. The panel showed a dotted line near the top of the logo.
+The first restore sample still reported the fault, so no second
+kickoff was issued. The test returned -EIO and automatically restarted
+the installed system. Restoring MDSS references and checking the SMMU
+did not restore the test mixer settings before reset.
+
+This is a failed diagnostic retained for comparison. Do not repeat
+this image on hardware. Investigate the inherited transfer and FIFO
+status without further display writes before another visible test.
