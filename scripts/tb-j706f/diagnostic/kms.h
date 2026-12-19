@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single card, fixed output and a RAM-only XRGB8888 test buffer. */
-#include <linux/mman.h>
+/* Fixed-mode DRM state only. Never map or fill the RAM framebuffer. */
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
 
@@ -29,25 +28,8 @@ void *memcpy(void *dst, const void *src, unsigned long size)
 	return dst;
 }
 
-static long map_test(long fd, unsigned long offset, unsigned long len)
+static int check_autorefresh(void)
 {
-	register unsigned long x0 __asm__("x0") = 0;
-	register unsigned long x1 __asm__("x1") = len;
-	register unsigned long x2 __asm__("x2") = PROT_READ | PROT_WRITE;
-	register unsigned long x3 __asm__("x3") = MAP_SHARED;
-	register unsigned long x4 __asm__("x4") = fd;
-	register unsigned long x5 __asm__("x5") = offset;
-	register long x8 __asm__("x8") = __NR_mmap;
-
-	__asm__ volatile("svc #0" : "+r"(x0)
-			 : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
-			 : "memory", "cc");
-	return x0;
-}
-
-static int test_frame(void)
-{
-	static const __u32 bars[] = { 0x982020, 0x209840, 0x2048b0, 0x909090 };
 	struct drm_mode_modeinfo mode = {};
 	__u32 crtc = 0, connector = 0, result = 0;
 	struct drm_mode_card_res res = {
@@ -59,16 +41,14 @@ static int test_frame(void)
 	struct drm_mode_fb_cmd2 fb = {
 		.width = WIDTH, .height = HEIGHT, .pixel_format = DRM_FORMAT_XRGB8888,
 	};
-	struct drm_mode_map_dumb map = {};
 	struct drm_mode_crtc set = {}, off = {};
-	long addr, fd;
-	unsigned int x, y;
+	long fd;
 	int ok = 0;
 
 	note(TAG "KMS OPEN\n");
 	fd = sys(__NR_openat, AT_FDCWD, PTR("/dev/dri/card0"), O_RDWR, 0);
 	if (fd < 0)
-		return 0;
+		goto done;
 	if (MODE(GETRESOURCES, &res) || res.count_crtcs != 1 || res.count_connectors != 1 ||
 	    !crtc || !connector)
 		goto out;
@@ -87,18 +67,9 @@ static int test_frame(void)
 	if (MODE(CREATE_DUMB, &dumb) || dumb.pitch != WIDTH * 4 ||
 	    dumb.size != WIDTH * HEIGHT * 4)
 		goto out;
-	map.handle = fb.handles[0] = dumb.handle;
+	fb.handles[0] = dumb.handle;
 	fb.pitches[0] = dumb.pitch;
-	if (MODE(ADDFB2, &fb) || MODE(MAP_DUMB, &map))
-		goto out;
-	addr = map_test(fd, map.offset, dumb.size);
-	if (addr <= 0)
-		goto out;
-	for (y = 0; y < HEIGHT; y++)
-		for (x = 0; x < WIDTH; x++)
-			((__u32 *)addr)[y * WIDTH + x] = bars[y / (HEIGHT / 4)];
-	__asm__ volatile("dsb st" ::: "memory");
-	if (sys(__NR_munmap, addr, dumb.size, 0, 0))
+	if (MODE(ADDFB2, &fb))
 		goto out;
 	note(TAG "KMS BUFFER-OK\n");
 	set.crtc_id = off.crtc_id = crtc;
@@ -109,16 +80,17 @@ static int test_frame(void)
 	set.mode = mode;
 	if (MODE(SETCRTC, &set))
 		goto out;
-	/* The driver sampled the inherited links without changing scanout. */
+	/* Status 1 requires both links to halt and firmware settings to be restored. */
 	ok = !sys(__NR_ioctl, fd, STATUS, PTR(&result), 0) && result == 1;
 	if (ok)
-		note(TAG "KMS OBSERVED\n");
-	/* Always release the DRM state, even if observation was rejected. */
+		note(TAG "KMS RESTORE-OK\n");
+	/* Always release the DRM state, even after a rejected transition. */
 	if (MODE(SETCRTC, &off) || sys(__NR_ioctl, fd, STATUS, PTR(&result), 0) ||
 	    result != 2)
 		ok = 0;
 out:
 	sys(__NR_close, fd, 0, 0, 0);
+done:
 	note(ok ? TAG "KMS USER-PASS\n" : TAG "KMS USER-FAIL\n");
 	return ok;
 }

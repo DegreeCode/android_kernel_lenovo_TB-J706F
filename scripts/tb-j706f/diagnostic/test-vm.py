@@ -61,78 +61,61 @@ def check(ok, message):
 
 
 def check_kms(buf):
-    # Only the sampling times and hence number of simulated transitions vary.
     check(set(re.findall(rb'J706F-DIAG-v\d+ ', buf)) == {tag}, 'mixed KMS versions')
-    window = re.search(tag + rb'KMS WINDOW samples=(\d+) us=(\d+) max_gap_us=(\d+)', buf)
-    period = re.search(tag + rb'KMS PERIOD link=0 .*? min_us=(\d+) max_us=(\d+)', buf)
-    check(window and period, 'missing dual DSI timing')
-    samples, elapsed, gap = map(int, window.groups())
-    shortest, longest = map(int, period.groups())
-    # The first sample at or beyond 200 ms ends the observation. Require
-    # at least two rising edges in the fixture to exercise period reporting.
-    check(9 <= samples <= 1024 and 200_000 <= elapsed <= 250_000 and
-          200 * (samples - 2) + gap <= elapsed <= gap * (samples - 1) and
-          elapsed - gap < 200_000, 'invalid dual DSI sampling window')
-    busy = [int(i % 6 >= 2) for i in range(samples)]
-    rises = sum(a < b for a, b in zip(busy, busy[1:]))
-    falls = sum(a > b for a, b in zip(busy, busy[1:]))
-    # Each rise-to-rise interval spans six sample gaps. Both extrema must
-    # fit, including time outside the first and last observed rising edges.
-    periods = rises - 1
-    outside = samples - 1 - 6 * periods
-    check(6 * 200 <= shortest <= longest <= 6 * gap and
-          (periods > 1 or shortest == longest) and
-          outside * 200 + (periods - 1) * shortest + longest <= elapsed <=
-          outside * gap + (periods - 1) * longest + shortest, 'invalid DSI busy recurrence')
+    tracks = []
+    duration = 0
+    for phase in range(3):
+        prefix = f'KMS TRACK phase={phase} '.encode()
+        record = re.search(tag + prefix + rb'samples=(\d+) us=(\d+) gap=(\d+)', buf)
+        check(record, f'missing DSI tracking phase {phase}')
+        samples, elapsed, gap = map(int, record.groups())
+        # Stop at the first sample at or beyond 100 ms. The largest gap
+        # must fit alongside all other gaps, each at least 200 us.
+        check(2 <= samples <= 512 and 100_000 <= elapsed <= 125_000 and
+              200 <= gap <= 5_000 and elapsed - gap < 100_000 and
+              200 * (samples - 2) + gap <= elapsed <= gap * (samples - 1),
+              f'invalid DSI timing in phase {phase}')
+        # In the fixture both hosts become busy on sample 2 of each
+        # six-sample cycle, except while automatic refresh is stopped.
+        seen = 0 if phase == 1 else 3
+        rises = 0 if phase == 1 else (samples + 3) // 6
+        tracks.append(prefix + (f'samples={samples} us={elapsed} gap={gap} seen={seen} '
+                                f'idle=3 rises0={rises} rises1={rises} fifo=0').encode())
+        duration += elapsed
 
-    # Compare complete lines so extra writes, errors or duplicate samples fail.
+    # The simulated in-flight request clears by the first poll.
+    drain = re.search(tag + rb'KMS DRAIN samples=1 us=(\d+)', buf)
+    check(drain and 2_000 <= int(drain[1]) < 84_000, 'unexpected DSI drain')
+    drain_us = int(drain[1])
+    duration += drain_us
+
+    # Compare full lines so unplanned operations, errors or duplicates fail.
     phases = [
-        b'SPLASH ADOPTED', b'MDP LINKED', b'KMS ROUTE ctl=0 mixers=1', b'KMS REGISTERED',
+        b'SPLASH ADOPTED', b'MDP LINKED', b'KMS ROUTE ctl=0 mixers=3', b'KMS REGISTERED',
         b'START', b'CONSOLE-PASS', b'PID1-ARM64-RAM', b'CPU-TIMERS-8-PASS',
-        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK', b'KMS PATTERN-OK',
+        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK',
         b'KMS DSI link=0 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS DSI link=1 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
-        b'KMS READONLY', b'KMS MIXER index=0 width=2560 height=1600', b'KMS SNAPSHOT-OK',
-    ]
-    for p in (0, 1):
-        phases += [
-            f'KMS CLOCKS phase={p} enabled=32767 running=32767 hwcg=0'.encode(),
-            f'KMS MDPCLK phase={p} src=1 hid=3'.encode(),
-        ]
-        for link in (0, 1):
-            phases.append((f'KMS DSICLK phase={p} link={link} bsrc={link+1} bhid=1 intf=1 '
-                           f'psrc={link+1} phid=1 mode=0 m=0 nreg=0').encode())
-        for index in (1, 2):
-            phases.append((f'KMS INTF phase={p} index={index} mux=0 timing=0 ext=1 auto=1 '
-                           f'period=1 frame={p} rd=0 wr=0').encode())
-        phases += [
-            f'KMS PP phase={p} index=0 dsc=0 swap=0'.encode(),
-            f'KMS DDR phase={p} enabled=0 ticks=0 z0=0 z1=0 z2=0 z3=0'.encode(),
-        ]
-        if p == 0:
-            phases.append(f'KMS WINDOW samples={samples} us={elapsed} max_gap_us={gap}'.encode())
-            for link in (0, 1):
-                phases += [
-                    f'KMS FIFO link={link} first=0 seen=0 last=0 under=0 done=1'.encode(),
-                    (f'KMS PERIOD link={link} first=0 last={busy[-1]} busy={sum(busy)} '
-                     f'rises={rises} falls={falls} min_us={shortest} max_us={longest}').encode(),
-                ]
-    phases += [
-        b'KMS OBSERVE', b'KMS OBSERVED', b'KMS DISABLED', b'KMS USER-PASS', b'TIMER-PASS',
+        b'KMS HANDOVER', b'KMS MIXER index=0 width=1280 height=1600',
+        b'KMS MIXER index=1 width=1280 height=1600', b'KMS SNAPSHOT-OK',
+        b'KMS MASTER intf=1 period=2 peer=0', tracks[0], b'KMS TE-OFF', b'KMS AUTO-OFF',
+        f'KMS DRAIN samples=1 us={drain_us} busy=0 pending=0'.encode(),
+        b'KMS TE-ON', tracks[1], b'KMS CONFIG-RESTORED', tracks[2], b'KMS RESUMED',
+        b'KMS RESTORE-OK', b'KMS DISABLED', b'KMS USER-PASS', b'TIMER-PASS',
         b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH UNCHANGED',
         b'SPLASH RELEASED', b'MDP FIRMWARE refs=1', b'MDP RESTORED',
     ]
     events = (line.partition(tag)[2] for line in buf.splitlines() if tag in line)
     actual = [event for event in events if event.startswith(b'KMS') or event in phases]
-    check(actual == phases, 'unexpected read-only KMS sequence ' + repr(actual))
+    check(actual == phases, 'unexpected KMS handover sequence ' + repr(actual))
 
     def timestamp(event):
         match = re.search(rb'\[\s*(\d+)\.(\d{6})\]\s*' + tag + event, buf)
         check(match, 'missing KMS timestamp')
         return int(match[1]) * 1_000_000 + int(match[2])
 
-    check(elapsed <= timestamp(b'KMS DISABLED') - timestamp(b'KMS SNAPSHOT-OK') < 8_000_000,
-          'KMS observation timing or unexpected hold')
+    check(duration <= timestamp(b'KMS DISABLED') - timestamp(b'KMS SNAPSHOT-OK') < 8_000_000,
+          'KMS handover timing or unexpected hold')
     return actual
 
 
@@ -143,6 +126,12 @@ def run(mode, extra, payload=kernel):
     ram.unlink(missing_ok=True)
     cmd = base + ['-kernel', str(payload), '-serial', 'stdio',
                   '-no-reboot', '-no-shutdown', '-qmp', 'unix:qmp,server=on,wait=off'] + extra
+    if kms and mode in ('normal', 'override'):
+        # Host preemption can create artificial gaps in the paired samples.
+        # Use virtual time for the fixture only. Keep the emergency restart
+        # and rejected-input tests on the original wall clock.
+        cmd[cmd.index('tcg')] = 'tcg,thread=single'
+        cmd.extend(['-icount', 'shift=0,align=off,sleep=off'])
     with tempfile.TemporaryDirectory(dir=work) as tmp, log.open('wb') as out:
         start_time = time.monotonic()
         proc = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, cwd=tmp)
@@ -260,8 +249,8 @@ def run(mode, extra, payload=kernel):
             print('PASS virtual splash guards, 15 clock references, adoption and release')
         if kms:
             check(check_kms(text) == check_kms(data[12:12+count]), 'serial and RAM KMS logs differ')
-            print('PASS DRM RAM pattern, read-only dual DSI, clocks, PP, INTF and DDR observation, '
-                  'disable and device removal')
+            print('PASS simulated dual DSI activity, INTF1 stop, sustained idle, '
+                  'restoration and resumed activity')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

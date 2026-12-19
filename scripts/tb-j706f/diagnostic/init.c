@@ -8,7 +8,7 @@
 #include <linux/utsname.h>
 
 #ifdef DIAG_KMS
-#define TAG "<3>J706F-DIAG-v16 "
+#define TAG "<3>J706F-DIAG-v17 "
 #elif defined(DIAG_SPLASH)
 #define TAG "<3>J706F-DIAG-v12 "
 #elif defined(DIAG_MDP)
@@ -151,7 +151,7 @@ void _start(void)
 #ifdef DIAG_SCREEN
 	ok = ok && screen_test();
 #elif defined(DIAG_KMS)
-	ok = ok && test_frame();
+	ok = ok && check_autorefresh();
 #endif
 	ok = ok && !sys(__NR_clock_gettime, 1, (unsigned long)&a, 0, 0) &&
 	     !sys(__NR_nanosleep, (unsigned long)&delay, 0, 0, 0) &&

@@ -115,7 +115,7 @@ static u32 row_fixture(struct row_splash *d, enum window w, unsigned int off)
 			d->bad_read = true;
 		if (off == CTL_INTF_ACTIVE)
 			return d->drop == NR_GATES + 2 ? 0 : DSI_PORTS;
-		return off == 0;
+		return off == 0 || (IS_ENABLED(CONFIG_TB_J706F_KMS_RAM) && off == 4);
 	}
 	d->bad_read = true;
 	return U32_MAX;
@@ -639,6 +639,8 @@ static int row_dsi_streams(struct platform_device *pdev, bool report)
 			pr_info(KMS_TAG "DSI link=%u w=%u h=%u wc=%u fmt=%u mode=%u dsc=%u dt=%u under=%u\n",
 				i, total & 0xffff, total >> 16, stream >> 16, fmt & 15,
 				ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & DSI_FIFO_MDP_UNDER));
+			if (fifo & DSI_FIFO_ERRORS)
+				return -EIO;
 		}
 		/* Only accept full-width, uncompressed RGB888, VC0 DCS long writes. */
 		if ((ctrl & 7) != 5 || (fmt & 15) != 8 || (dsc & 1) ||
@@ -654,7 +656,7 @@ int j706f_kms_streams(struct platform_device *pdev)
 	return row_dsi_streams(pdev, true);
 }
 
-/* A latched FIFO error is independent of the inherited stream configuration. */
+/* Recheck configuration separately from the paired FIFO samples. */
 int j706f_kms_streams_valid(struct platform_device *pdev)
 {
 	return row_dsi_streams(pdev, false);

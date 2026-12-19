@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Passive KMS observations on the inherited command-mode display.
+# Guarded stop and restoration of the inherited automatic refresh.
 CONFIG_LOCALVERSION="-j706f-kms"
 CONFIG_INITRAMFS_SOURCE="kms.cpio"
 CONFIG_TB_J706F_KMS_RAM=y

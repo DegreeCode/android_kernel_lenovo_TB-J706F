@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Read-only TB-J706F RAM diagnostic. Validate the submitted DRM framebuffer
- * in memory and measure activity on the two inherited command links.
- * No framebuffer address, mixer state or command reaches the display.
+ * Isolated TB-J706F command-mode handover. The DRM request carries no
+ * test pattern. Keep the firmware mixer, pixel and DMA state intact.
  */
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -37,15 +36,9 @@
 #define LM_SIZE		0x004
 #define LM_RIGHT	BIT(31)
 #define FILL_ENABLE	BIT(16)
-#define ROW_WINDOW_US	200000
-#define ROW_LIMIT_NS	(250000ULL * NSEC_PER_USEC)
-#define ROW_GAP_US	200
-#define ROW_SAMPLES	1024
-#define BAND_HEIGHT	400
 #define ROW_HEIGHT	1600
 #define DRM_IOCTL_J706F_STATUS DRM_IOR(DRM_COMMAND_BASE, __u32)
 
-static const u32 palette[] = { 0x982020, 0x209840, 0x2048b0, 0x909090 };
 static const u32 stages[] = { 0xc8, 0xe0, 0xf8, 0x110 };
 static const struct drm_display_mode row_mode = {
 	.clock = 266734, .hdisplay = 2560, .hsync_start = 2624,
@@ -82,7 +75,6 @@ static int row_map(struct platform_device *pdev, const char *name, phys_addr_t a
 }
 
 #include "j706f-dpu.h"
-#include "j706f-bw.h"
 
 struct row_lm {
 	const void __iomem *base;
@@ -99,7 +91,9 @@ struct row_kms {
 	unsigned int index, mask;
 	struct row_lm lm[2];
 	struct row_dpu dpu;
-	struct row_bw bw;
+	void __iomem *master;
+	u32 simulated[2];
+	unsigned int dirty;
 	bool fixture;
 	u32 status;
 };
@@ -229,141 +223,7 @@ static int row_guard(struct row_kms *k, unsigned int sample)
 	return row_compare(k, sample);
 }
 
-/* Recheck the inherited configuration across each set of console messages. */
-static int row_phase(struct row_kms *k, unsigned int phase, unsigned int sample)
-{
-	int ret;
-
-	ret = row_guard(k, sample);
-	if (ret)
-		return ret;
-	ret = j706f_kms_streams_valid(k->pdev);
-	if (ret)
-		return ret;
-	ret = j706f_kms_clocks(k->pdev, phase);
-	if (ret)
-		return ret;
-	ret = row_guard(k, sample);
-	if (ret)
-		return ret;
-	ret = row_dpu_sample(k->pdev, &k->dpu, phase);
-	if (ret)
-		return ret;
-	ret = row_guard(k, sample);
-	if (ret)
-		return ret;
-	ret = row_bw_sample(&k->bw, phase);
-	if (ret)
-		return ret;
-	return row_guard(k, sample);
-}
-
-struct row_link {
-	u32 fifo_first, fifo_seen, fifo_last, under, done;
-	u32 first, last, busy, rises, falls;
-	u32 rise_us, min_us, max_us;
-};
-
-static void row_record(struct row_link *l, const struct j706f_tx *tx,
-		       unsigned int link, u32 us)
-{
-	u32 busy = !!(tx->busy & BIT(link));
-	u32 fifo = tx->fifo[link];
-
-	l->fifo_last = fifo;
-	l->fifo_seen |= fifo;
-	l->under += !!(tx->under & BIT(link));
-	l->done |= ((tx->done >> link) & 1) | (((tx->done >> (link + 2)) & 1) << 1);
-	l->busy += busy;
-
-	/* A transfer already in progress at sample zero has no observed start. */
-	if (!us) {
-		l->fifo_first = fifo;
-		l->first = busy;
-	} else if (busy && !l->last) {
-		if (l->rises) {
-			u32 period = us - l->rise_us;
-
-			if (!l->min_us || period < l->min_us)
-				l->min_us = period;
-			if (period > l->max_us)
-				l->max_us = period;
-		}
-		l->rises++;
-		l->rise_us = us;
-	} else if (!busy && l->last) {
-		l->falls++;
-	}
-	l->last = busy;
-}
-
-/*
- * Timestamp each pair after both guarded reads. Intervals between BUSY
- * rises can miss short pulses and cannot establish panel refresh rate.
- * A latched FIFO error counts as one positive sample on every read.
- */
-static int row_observe(struct row_kms *k)
-{
-	struct row_link links[2] = {};
-	u32 us = 0, max_gap = 0;
-	unsigned int i, link;
-	u64 start = 0, previous = 0;
-	int ret;
-
-	ret = row_phase(k, 0, 0);
-	if (ret)
-		return ret;
-
-	for (i = 0; i < ROW_SAMPLES; i++) {
-		struct j706f_tx tx;
-		u64 now, elapsed;
-		u32 prior = us;
-
-		if (i) {
-			usleep_range(ROW_GAP_US, 300);
-			if (ktime_get_ns() - start > ROW_LIMIT_NS)
-				return -ETIMEDOUT;
-		}
-		ret = row_guard(k, i);
-		if (ret)
-			return ret;
-		ret = j706f_kms_tx(k->pdev, &tx, i);
-		if (ret)
-			return ret;
-		now = ktime_get_ns();
-		if (!i)
-			start = now;
-		elapsed = now - start;
-		if (elapsed > ROW_LIMIT_NS ||
-		    (i && elapsed < previous + ROW_GAP_US * NSEC_PER_USEC))
-			return -ETIMEDOUT;
-		previous = elapsed;
-		us = elapsed / NSEC_PER_USEC;
-		if (us - prior > max_gap)
-			max_gap = us - prior;
-		for (link = 0; link < ARRAY_SIZE(links); link++)
-			row_record(&links[link], &tx, link, us);
-		if (us >= ROW_WINDOW_US)
-			break;
-	}
-	if (i == ROW_SAMPLES)
-		return -ETIMEDOUT;
-
-	pr_info(TAG "WINDOW samples=%u us=%u max_gap_us=%u\n", i + 1, us, max_gap);
-	for (link = 0; link < ARRAY_SIZE(links); link++) {
-		const struct row_link *l = &links[link];
-
-		pr_info(TAG "FIFO link=%u first=%u seen=%u last=%u under=%u done=%u\n",
-			link, l->fifo_first, l->fifo_seen, l->fifo_last, l->under, l->done);
-		pr_info(TAG "PERIOD link=%u first=%u last=%u busy=%u rises=%u falls=%u min_us=%u max_us=%u\n",
-			link, l->first, l->last, l->busy, l->rises, l->falls, l->min_us, l->max_us);
-	}
-	ret = row_phase(k, 1, i);
-	if (ret)
-		return ret;
-	pr_info(TAG "OBSERVE\n");
-	return 0;
-}
+#include "j706f-refresh.h"
 
 static int row_modes(struct drm_connector *conn)
 {
@@ -396,23 +256,6 @@ static int row_check(struct drm_simple_display_pipe *pipe, struct drm_plane_stat
 	return 0;
 }
 
-/* Only accept the exact low-brightness bars submitted by the built-in PID 1. */
-static int row_colors(struct drm_plane_state *plane)
-{
-	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(plane);
-	const u32 *data;
-	unsigned int x, y;
-
-	if (shadow->data[0].is_iomem || iosys_map_is_null(&shadow->data[0]))
-		return -EINVAL;
-	data = shadow->data[0].vaddr;
-	for (y = 0; y < ROW_HEIGHT; y++)
-		for (x = 0; x < 2560; x++)
-			if (data[y * 2560 + x] != palette[y / BAND_HEIGHT])
-				return -EINVAL;
-	return 0;
-}
-
 static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_state *crtc,
 		       struct drm_plane_state *plane)
 {
@@ -420,19 +263,15 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 	int ret;
 
 	k->status = 3;
-	ret = row_colors(plane);
-	if (ret)
-		goto fail;
-	pr_info(TAG "PATTERN-OK\n");
 	ret = j706f_kms_streams(k->pdev);
 	if (ret)
 		goto fail;
-	pr_info(TAG "READONLY\n");
+	pr_info(TAG "HANDOVER\n");
 	ret = row_snapshot(k);
 	if (ret)
 		goto fail;
 	pr_info(TAG "SNAPSHOT-OK\n");
-	ret = row_observe(k);
+	ret = row_handover(k);
 	if (ret)
 		goto fail;
 	k->status = 1;
@@ -455,7 +294,6 @@ static const struct drm_simple_display_pipe_funcs row_pipe = {
 	.check = row_check,
 	.enable = row_enable,
 	.disable = row_disable,
-	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
 };
 
 #define to_row(dev) container_of(dev, struct row_kms, drm)
@@ -475,7 +313,7 @@ DEFINE_DRM_GEM_FOPS(row_fops);
 static const struct drm_driver row_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 	.name = "j706f-kms",
-	.desc = "J706F read-only display diagnostic",
+	.desc = "J706F autorefresh handover",
 	.major = 1,
 	.fops = &row_fops,
 	.ioctls = row_ioctls,
@@ -500,21 +338,23 @@ static void row_unregister(void *data)
 
 static int row_resources(struct row_kms *k)
 {
-	/* QEMU models one static, full-width mixer and a quiet controller. */
-	static const u32 ctl[] = { [0] = 1, [CTL_INTF / 4] = BIT(1) | BIT(2) };
-	static const u32 lm[0x320 / 4] = { [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 2560 };
+	/* QEMU models the same primary and secondary mixer arrangement. */
+	static const u32 ctl[] = { [0] = 1, [1] = 2, [CTL_INTF / 4] = BIT(1) | BIT(2) };
+	static const u32 lm[2][0x320 / 4] = {
+		{ [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
+		{ [LM_OP / 4] = LM_RIGHT, [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
+	};
 	struct platform_device *pdev = k->pdev;
 	unsigned int i;
 	int ret;
 
 	ret = j706f_kms_route(pdev, &k->index, &k->mask);
-	if (ret || k->index >= 6 || !k->mask || k->mask > 3)
+	if (ret || k->index || k->mask != 3)
 		return -ENODEV;
 	if (k->fixture) {
-		if (k->index || k->mask != 1)
-			return -EINVAL;
 		k->ctl = (__force const void __iomem *)ctl;
-		k->lm[0].base = (__force const void __iomem *)lm;
+		for (i = 0; i < ARRAY_SIZE(k->lm); i++)
+			k->lm[i].base = (__force const void __iomem *)lm[i];
 	} else {
 		ret = row_map(pdev, "ctl", 0xae02000, SZ_4K, &k->ctl);
 		if (ret)
@@ -532,7 +372,7 @@ static int row_resources(struct row_kms *k)
 	ret = row_dpu_map(pdev, &k->dpu, k->mask, k->fixture);
 	if (ret)
 		return ret;
-	ret = row_bw_map(pdev, &k->bw, k->fixture);
+	ret = row_refresh_map(k);
 	if (ret)
 		return ret;
 	pr_info(TAG "ROUTE ctl=%u mixers=%u\n", k->index, k->mask);
