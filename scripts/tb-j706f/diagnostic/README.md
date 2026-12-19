@@ -279,3 +279,33 @@ alone is insufficient. UNCHANGED covers only the sampled registers at
 the two observation points. This test does not transfer SMMU ownership,
 validate DMA or establish that the ordinary driver's reset is safe.
 Use temporary boot only. Do not flash the diagnostic.
+
+## RAM diagnostic v10 for ARM SMMU boot mapping import
+
+Build the `handoff` profile separately. This uses the 6.18 ARM SMMU
+platform driver with strict DMA defaults. Only the isolated ROW
+compatible is accepted. Run common configuration discovery on the
+same read-only GR0 page as v9. No context banks or translation tables
+are CPU-mapped. The test driver stops before writable mapping, platform
+quirks, reset, fault registration or publishing an IOMMU provider.
+Power management and shutdown paths that would rewrite device state
+are excluded. Other kernel profiles retain their own probe behavior.
+
+Following the original driver in `android12-stable`, retain a firmware
+reference to each active translated stream and reserve its context.
+Check every entry before publishing any. Keep each route's ID, mask,
+privilege configuration, context index and reference count. A shared
+bank is counted once. Reject unsupported or overlapping input. The
+original allocator is tested only on a copy of the reserved bitmap.
+
+On QEMU virt, require HANDOFF VM-PASS for a simulated MMU-500, including
+overlap, invalid index, shared bank, duplicate import and lost reference
+cases. No physical binding may occur. On hardware require HANDOFF READY,
+matching HANDOFF reports at import and restart, all 23 device bindings,
+unchanged GR0 snapshots and a return to the installed kernel. Confirm
+that the occupied and free bank counts sum to the hardware ID count.
+Do not use the virtual result to certify a hardware handoff.
+
+This profile does not attach DMA clients, release firmware references,
+switch live page tables or exercise real display output. It is for
+temporary boot only and must not be flashed.
