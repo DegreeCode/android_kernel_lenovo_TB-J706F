@@ -978,3 +978,21 @@ The regulator and power domain transports are excluded at build time.
 The defaults and the framework's 17 regulator words describe software
 requests. The temporary graph cannot establish actual voltage, mode
 switching, electrical isolation or the state of other firmware users.
+
+### v26 ROW hardware result
+
+One temporary RAM boot captured 3296 mV with mode 2 for sleep and
+mode 6 for wake and active. Both LDO orders completed. In each run
+the first release removed one child vote and left one BOB reference.
+Only the second release generated the final parent disable. No BOB
+user remained after cleanup. The active-only floor was present on
+the follow-up check about 251 ms later.
+
+The device core reported one resolved dependency cycle between the
+PMIC provider and its own BOB child. The group supply property points
+back into the same provider. The regulator core established both
+supply links and verified their identities during the trial.
+
+All eleven providers bound and the installed system booted again
+with the same recovery hashes and sampled regulator requests. No
+captured command reached the power controller.
