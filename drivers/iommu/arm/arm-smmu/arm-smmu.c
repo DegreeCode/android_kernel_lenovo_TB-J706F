@@ -39,6 +39,9 @@
 #include <linux/fsl/mc.h>
 
 #include "arm-smmu.h"
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+#include "j706f-boot.h"
+#endif
 #include "../../dma-iommu.h"
 
 /*
@@ -1885,7 +1888,8 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	 * descriptor format is in use, but since a) we don't know that yet,
 	 * and b) it can vary per context bank, this will have to do...
 	 */
-	if (dma_set_mask_and_coherent(smmu->dev, DMA_BIT_MASK(size)))
+	if (!IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM) &&
+	    dma_set_mask_and_coherent(smmu->dev, DMA_BIT_MASK(size)))
 		dev_warn(smmu->dev,
 			 "failed to set DMA mask for table walker\n");
 
@@ -1904,7 +1908,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 			smmu->features |= ARM_SMMU_FEAT_FMT_AARCH64_64K;
 	}
 
-	if (smmu->impl && smmu->impl->cfg_probe) {
+	if (!IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM) && smmu->impl && smmu->impl->cfg_probe) {
 		ret = smmu->impl->cfg_probe(smmu);
 		if (ret)
 			return ret;
@@ -1936,6 +1940,22 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	return 0;
 }
 
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+int j706f_configure(struct arm_smmu_device *smmu)
+{
+	/* Only the common driver's ID reads and software allocations are needed. */
+	if (smmu->impl || smmu->model != ARM_MMU500 || smmu->version != ARM_SMMU_V2 ||
+	    !disable_bypass || force_stage)
+		return -EINVAL;
+	return arm_smmu_device_cfg_probe(smmu);
+}
+
+int j706f_lookup(struct arm_smmu_device *smmu, u16 id, u16 mask)
+{
+	return arm_smmu_find_sme(smmu, id, mask);
+}
+#endif
+
 struct arm_smmu_match_data {
 	enum arm_smmu_arch_version version;
 	enum arm_smmu_implementation model;
@@ -1952,6 +1972,9 @@ ARM_SMMU_MATCH_DATA(cavium_smmuv2, ARM_SMMU_V2, CAVIUM_SMMUV2);
 ARM_SMMU_MATCH_DATA(qcom_smmuv2, ARM_SMMU_V2, QCOM_SMMUV2);
 
 static const struct of_device_id arm_smmu_of_match[] = {
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	{ .compatible = "lenovo,tb-j706f-smmu-handoff", .data = &arm_mmu500 },
+#endif
 	{ .compatible = "arm,smmu-v1", .data = &smmu_generic_v1 },
 	{ .compatible = "arm,smmu-v2", .data = &smmu_generic_v2 },
 	{ .compatible = "arm,mmu-400", .data = &smmu_generic_v1 },
@@ -2137,6 +2160,13 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		err = arm_smmu_device_acpi_probe(smmu, &global_irqs, &pmu_irqs);
 	if (err)
 		return err;
+
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	/* Stop before writable mappings, reset or provider registration. */
+	if (global_irqs != 1 || pmu_irqs || using_legacy_binding)
+		return -EINVAL;
+	return j706f_handoff_probe(pdev, smmu);
+#endif
 
 	smmu->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(smmu->base))
@@ -2355,12 +2385,13 @@ static struct platform_driver arm_smmu_driver = {
 	.driver	= {
 		.name			= "arm-smmu",
 		.of_match_table		= arm_smmu_of_match,
-		.pm			= &arm_smmu_pm_ops,
+		.pm			= IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM) ?
+					  NULL : &arm_smmu_pm_ops,
 		.suppress_bind_attrs    = true,
 	},
 	.probe	= arm_smmu_device_probe,
-	.remove = arm_smmu_device_remove,
-	.shutdown = arm_smmu_device_shutdown,
+	.remove = IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM) ? NULL : arm_smmu_device_remove,
+	.shutdown = IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM) ? NULL : arm_smmu_device_shutdown,
 };
 
 static int __init arm_smmu_init(void)
@@ -2371,6 +2402,8 @@ static int __init arm_smmu_init(void)
 	if (ret)
 		return ret;
 
+	if (IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM))
+		return 0;
 	ret = arm_smmu_impl_module_init();
 	if (ret)
 		platform_driver_unregister(&arm_smmu_driver);
@@ -2381,7 +2414,8 @@ module_init(arm_smmu_init);
 
 static void __exit arm_smmu_exit(void)
 {
-	arm_smmu_impl_module_exit();
+	if (!IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM))
+		arm_smmu_impl_module_exit();
 	platform_driver_unregister(&arm_smmu_driver);
 }
 module_exit(arm_smmu_exit);

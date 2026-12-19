@@ -127,7 +127,15 @@ int main(int argc, char **argv)
 #ifdef CONFIG_TB_J706F_POWER_RAM
 #ifdef CONFIG_TB_J706F_PINS_RAM
 #ifdef CONFIG_TB_J706F_ICC_RAM
-#ifdef CONFIG_TB_J706F_SMMU_RAM
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-handoff"));
+	assert(diag_cells(out, "/soc@0/smmu-handoff@15000000", "reg",
+			  (unsigned int[]){ 0, 0x15000000, 0, 0x1000 }, 4));
+	node = fdt_path_offset(out, "/soc@0/smmu-handoff@15000000");
+	assert(node > 0 && fdt_getprop(out, node, "qcom,skip-init", NULL));
+	assert(!fdt_getprop(out, node, "#iommu-cells", NULL));
+	assert(fdt_path_offset(out, "/soc@0/smmu-monitor@15000000") < 0);
+#elif defined(CONFIG_TB_J706F_SMMU_RAM)
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-smmu"));
 	assert(diag_cells(out, "/soc@0/smmu-monitor@15000000", "reg",
 			  (unsigned int[]){ 0, 0x15000000, 0, 0x1000 }, 4));
@@ -193,7 +201,7 @@ int main(int argc, char **argv)
 	assert(node > 0);
 	assert(!fdt_setprop(fixture, node, "reg", conflict, sizeof(conflict)));
 	assert(convert(0x80080000, 0x81000000) < 0);
-#ifdef CONFIG_TB_J706F_SMMU_RAM
+#if defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 	{
 		const char *smmu = "/soc/apps-smmu@0x15000000";
 		const char *mdp = "/soc/qcom,mdss_mdp@ae00000";

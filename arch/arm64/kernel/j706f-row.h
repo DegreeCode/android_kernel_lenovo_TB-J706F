@@ -3,7 +3,9 @@
 #define J706F_ROW_H
 
 #ifdef CONFIG_TB_J706F_POWER_RAM
-#ifdef CONFIG_TB_J706F_SMMU_RAM
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+#define J706F_POWER_TREE __dtb_j706f_handoff_begin
+#elif defined(CONFIG_TB_J706F_SMMU_RAM)
 #define J706F_POWER_TREE __dtb_j706f_smmu_begin
 #elif defined(CONFIG_TB_J706F_ICC_RAM)
 #define J706F_POWER_TREE __dtb_j706f_icc_begin

@@ -25,7 +25,7 @@ def validate_kernel(raw):
     _, _, offset, span, flags, r1, r2, r3, magic, pe = HEADER.unpack_from(raw)
     require(magic == MAGIC and flags == 10 and offset == pe == r1 == r2 == r3 == 0,
             'expected a non-EFI 4 KiB little-endian arm64 kernel with zero text offset')
-    tags = [tag for tag in (f'J706F-DIAG-v{n} '.encode() for n in range(2, 10)) if tag in raw]
+    tags = [tag for tag in (f'J706F-DIAG-v{n} '.encode() for n in range(2, 11)) if tag in raw]
     require(len(tags) == 1, 'ambiguous diagnostic profile')
     ack = tags[0] == b'J706F-DIAG-v4 '
     screen = tags[0] == b'J706F-DIAG-v5 '
@@ -33,7 +33,11 @@ def validate_kernel(raw):
     pins = tags[0] == b'J706F-DIAG-v7 '
     icc = tags[0] == b'J706F-DIAG-v8 '
     smmu = tags[0] == b'J706F-DIAG-v9 '
-    if smmu:
+    handoff = tags[0] == b'J706F-DIAG-v10 '
+    if handoff:
+        require(b'-j706f-handoff' in raw and b'isolated handoff test tree selected' in raw,
+                'wrong SMMU handoff kernel')
+    elif smmu:
         require(b'-j706f-smmu' in raw and b'isolated smmu test tree selected' in raw,
                 'wrong SMMU monitor kernel')
     elif icc:
@@ -53,7 +57,7 @@ def validate_kernel(raw):
                 'wrong ACK test kernel')
     else:
         require(b'-j706f-ramdiag' in raw, 'wrong diagnostic build')
-    limit = 80 if ack or screen or power or pins or icc or smmu else 16
+    limit = 80 if ack or screen or power or pins or icc or smmu or handoff else 16
     require(len(raw) <= span and ROW_OFFSET + PAD + span <= limit * 1024 * 1024,
             'image footprint too large for this diagnostic profile')
     return span

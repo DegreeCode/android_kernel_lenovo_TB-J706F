@@ -5,7 +5,7 @@
 
 #ifdef CONFIG_TB_J706F_SCREEN_RAM
 #define DIAG_TREE_SIZE (128 * 1024)
-#elif defined(CONFIG_TB_J706F_SMMU_RAM)
+#elif defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 #define DIAG_TREE_SIZE (16 * 1024)
 #else
 #define DIAG_TREE_SIZE 8192
@@ -109,7 +109,7 @@ static inline bool diag_cpu_map(const void *dt, bool row)
 	return true;
 }
 
-#ifdef CONFIG_TB_J706F_SMMU_RAM
+#if defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 static inline bool diag_smmu_handoff(const void *dt)
 {
 	const char *path = "/soc/apps-smmu@0x15000000";
@@ -191,7 +191,7 @@ static inline int DIAG_INIT diag_build_tree(const void *dt, unsigned long size,
 	    fdt_totalsize(dt) != size)
 		return -FDT_ERR_BADMAGIC;
 	if (diag_pearl(dt)) {
-#ifdef CONFIG_TB_J706F_SMMU_RAM
+#if defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 		if (!diag_smmu_handoff(dt))
 			return -FDT_ERR_BADVALUE;
 #endif

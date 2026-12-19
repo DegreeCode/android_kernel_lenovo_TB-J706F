@@ -526,6 +526,17 @@ config TB_J706F_SMMU_RAM
 	  and shutdown paths and all peripheral clients out of the image.
 	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
 
+config TB_J706F_HANDOFF_RAM
+	bool "TB-J706F isolated ARM SMMU boot mapping handoff"
+	depends on TB_J706F_ICC_RAM && ARM64_4K_PAGES && ARM_SMMU=y
+	depends on ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT && IOMMU_DEFAULT_DMA_STRICT
+	depends on !ARM_SMMU_LEGACY_DT_BINDINGS && !ARM_SMMU_V3
+	help
+	  Import firmware translation entries into the ARM SMMU driver's
+	  stream and context allocation state. Keep GR0 read-only and
+	  retain firmware ownership. Do not expose a DMA provider.
+	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

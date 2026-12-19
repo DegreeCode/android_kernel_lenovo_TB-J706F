@@ -10,20 +10,12 @@
 #include <linux/slab.h>
 #include <soc/qcom/j706f-diag.h>
 
-#include "arm-smmu.h"
-
-#define ROW_GROUPS	79
-#define ROW_CB_LIMIT	80
-#define ROW_MDP_ID	0x800
-#define ROW_MDP_MASK	0x440
-
-struct j706f_snapshot {
-	u32 id0, id1, id2, cr0;
-	u32 smr[ROW_GROUPS];
-	u32 s2cr[ROW_GROUPS];
-};
+#include "j706f-boot.h"
 
 struct j706f_monitor {
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	struct arm_smmu_device *smmu;
+#endif
 	const void __iomem *gr0;
 	struct notifier_block reboot;
 	struct j706f_snapshot first;
@@ -104,6 +96,10 @@ static int j706f_smmu_recheck(struct notifier_block *nb, unsigned long event, vo
 		pr_err(J706F_POWER_TAG "SMMU REJECT %d\n", ret);
 	else if (memcmp(&m->first, &m->last, sizeof(m->first)))
 		pr_err(J706F_POWER_TAG "SMMU CHANGED\n");
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	else if (j706f_verify(m->smmu, &m->last))
+		pr_err(J706F_POWER_TAG "HANDOFF MISMATCH\n");
+#endif
 	else
 		pr_info(J706F_POWER_TAG "SMMU UNCHANGED\n");
 
@@ -117,7 +113,11 @@ static void j706f_unmap_gr0(void *addr)
 	iounmap((void __iomem *)addr);
 }
 
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+int j706f_handoff_probe(struct platform_device *pdev, struct arm_smmu_device *smmu)
+#else
 static int j706f_smmu_probe(struct platform_device *pdev)
+#endif
 {
 	struct device *dev = &pdev->dev;
 	pgprot_t prot = pgprot_device(PAGE_KERNEL_RO);
@@ -128,11 +128,20 @@ static int j706f_smmu_probe(struct platform_device *pdev)
 
 	BUILD_BUG_ON(PAGE_SIZE != SZ_4K);
 	BUILD_BUG_ON(ARM_SMMU_GR0_S2CR(ROW_GROUPS - 1) + sizeof(u32) > SZ_4K);
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-handoff") ||
+	    !of_device_is_compatible(dev->of_node, "lenovo,tb-j706f-smmu-handoff") ||
+	    !of_property_read_bool(dev->of_node, "qcom,skip-init") ||
+	    of_property_present(dev->of_node, "#iommu-cells"))
+		return -ENODEV;
+#else
 	BUILD_BUG_ON(IS_ENABLED(CONFIG_IOMMU_SUPPORT) || IS_ENABLED(CONFIG_ARM_SMMU));
+	if (!of_machine_is_compatible("lenovo,tb-j706f-smmu"))
+		return -ENODEV;
+#endif
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || res->start != 0x15000000 || resource_size(res) != SZ_4K ||
-	    !of_machine_is_compatible("lenovo,tb-j706f-smmu"))
+	if (!res || res->start != 0x15000000 || resource_size(res) != SZ_4K)
 		return -ENODEV;
 
 	if (!devm_request_mem_region(dev, res->start, SZ_4K, dev_name(dev)))
@@ -158,10 +167,30 @@ static int j706f_smmu_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	m->smmu = smmu;
+	smmu->base = base;
+	smmu->ioaddr = res->start;
+	/* Full aperture verified at ROW handoff. Only GR0 is CPU-mapped. */
+	smmu->numpage = SZ_1M;
+	ret = j706f_configure(smmu);
+	if (!ret)
+		ret = j706f_import(smmu, &m->first);
+	if (!ret)
+		ret = j706f_verify(smmu, &m->first);
+	if (ret) {
+		pr_err(J706F_POWER_TAG "HANDOFF REJECT %d\n", ret);
+		return ret;
+	}
+	platform_set_drvdata(pdev, smmu);
+	pr_info(J706F_POWER_TAG "HANDOFF READY\n");
+#endif
+
 	m->reboot.notifier_call = j706f_smmu_recheck;
 	return devm_register_reboot_notifier(dev, &m->reboot);
 }
 
+#ifndef CONFIG_TB_J706F_HANDOFF_RAM
 static const struct of_device_id j706f_smmu_match[] = {
 	{ .compatible = "lenovo,tb-j706f-smmu-monitor" },
 	{}
@@ -176,3 +205,4 @@ static struct platform_driver j706f_smmu_driver = {
 	.probe = j706f_smmu_probe,
 };
 builtin_platform_driver(j706f_smmu_driver);
+#endif

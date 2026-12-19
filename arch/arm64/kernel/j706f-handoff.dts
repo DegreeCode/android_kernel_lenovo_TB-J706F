@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Firmware retains the mappings. No DMA clients, IRQs or context bank pages. */
+#include "j706f-icc.dts"
+
+/ {
+	model = "TB-J706F isolated ARM SMMU handoff";
+	compatible = "lenovo,tb-j706f-handoff";
+};
+
+&{/soc@0} {
+	smmu-handoff@15000000 {
+		compatible = "lenovo,tb-j706f-smmu-handoff";
+		reg = <0 0x15000000 0 0x1000>;
+		#global-interrupts = <1>;
+		dma-coherent;
+		qcom,skip-init;
+	};
+};

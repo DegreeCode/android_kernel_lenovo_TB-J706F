@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native, pins=False, icc=False, smmu=False):
+def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -93,7 +93,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False):
         pmic = spmi + '/pmic@4/gpio@c000'
         allowed.update((tlmm, pmic))
         types.remove('lenovo,tb-j706f-power')
-        profile = 'smmu' if smmu else 'icc' if icc else 'pins'
+        profile = 'handoff' if handoff else 'smmu' if smmu else 'icc' if icc else 'pins'
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
@@ -142,13 +142,19 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False):
         require(all('interconnects' not in data and 'interconnect-names' not in data
                     for data in dt.values()), 'unexpected interconnect client')
         print('PASS ten SM7150 RPMh fabrics, one shared BCM voter, no clients')
-    if smmu:
-        require(icc, 'missing ICC base')
-        node = soc + '/smmu-monitor@15000000'
-        monitor = 'lenovo,tb-j706f-smmu-monitor'
+    if smmu or handoff:
+        require(icc and smmu != handoff, 'ambiguous SMMU profile')
+        kind = 'handoff' if handoff else 'monitor'
+        node = soc + '/smmu-' + kind + '@15000000'
+        monitor = 'lenovo,tb-j706f-smmu-' + kind
         allowed.add(node)
         types.add(monitor)
-        require(set(dt[node]) == {'compatible', 'reg'} and
+        keys = {'compatible', 'reg'}
+        if handoff:
+            keys.update({'qcom,skip-init', 'dma-coherent', '#global-interrupts'})
+            require(dt[node]['qcom,skip-init'] == dt[node]['dma-coherent'] == '' and
+                    get(node, '#global-interrupts') == [1], 'handoff contract')
+        require(set(dt[node]) == keys and
                 dt[node]['compatible'] == f'"{monitor}"' and
                 get(node, 'reg') == [0, 0x15000000, 0, 0x1000], 'wrong GR0 monitor')
         iommu = soc + '/iommu@15000000'
