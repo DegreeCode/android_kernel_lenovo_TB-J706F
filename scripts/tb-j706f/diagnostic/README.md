@@ -374,7 +374,7 @@ is added to the v12 initramfs. Keep this isolated from the regular
 Android, MSM, panel and framebuffer drivers.
 
 PID 1 opens the DRM card, enumerates one 2560 by 1600 DSI connector and
-requests a linear XRGB8888 dumb buffer. It draws four vertical bands
+requests a linear XRGB8888 dumb buffer. It draws four horizontal bands
 and submits a CRTC configuration via the DRM atomic helpers. A status
 ioctl distinguishes a hardware rejection from a successful ioctl return.
 
@@ -403,3 +403,20 @@ the intended geometry and 3841-byte packet size on the ROW tablet.
 The restored registers and completed atomic commit did not guarantee
 a full visible frame. The first vertical and second horizontal patterns
 both failed the visual check. Do not use these images as display drivers.
+
+The command-mode follow-up issues CTL PREPARE for both the test and
+restore commits. TX reports contain the two-bit observed busy mask,
+new frame and stream-zero completion flags relative to the previous
+sample, final idle state, and the two-bit command FIFO underflow mask.
+No status flags are cleared. Pre-existing flags do not establish a
+new transfer. Activity can be missed between samples. Report missing
+evidence or underflow separately even on a successful DRM commit.
+
+The physical trial rejected the update with -EBUSY immediately after
+SNAPSHOT-OK. Neither CTL PREPARE nor the mixer writes ran. PID 1
+reported USER-FAIL and requested a restart. The boot logo briefly
+appeared and the installed system returned. The guard combines a
+changed mixer, an unavailable DSI status read and a busy link into
+one error code. This run cannot identify the particular condition.
+Keep the guard in place. Separate these checks in a read-only trace
+before testing another update. Full panel output remains unverified.
