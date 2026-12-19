@@ -589,6 +589,15 @@ config TB_J706F_TOUCH_BOB_RAM
 	  active while releasing the normal domain. Both providers capture
 	  commands without remote submission. RAM diagnostics only.
 
+config TB_J706F_TOUCH_RPMH_RAM
+	bool "TB-J706F existing RPMh transaction and firmware slot checks"
+	depends on TB_J706F_TOUCH_BOB_RAM && QCOM_RPMH=y && QCOM_CLK_RPMH=y
+	help
+	  Observe the existing oscillator vote during critical clock setup.
+	  Check the request cache, hardware submission and interrupt, and
+	  verify that programmed sleep and wake slots have not changed.
+	  Keep regulator and domain experiments off the firmware transport.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

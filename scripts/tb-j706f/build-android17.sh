@@ -42,16 +42,25 @@ if [[ "$mode" == verify || "$mode" == vm ]]; then
     fi
     exit 0
 fi
-if [[ -s "$out/.config" ]] && ! grep -Fxq -e 'CONFIG_LOCALVERSION="-tb-j706f"' \
-        -e 'CONFIG_LOCALVERSION="-android17-6-tb-j706f"' "$out/.config"; then
-    echo 'Use an output directory dedicated to the TB-J706F Android 17 kernel.' >&2
-    exit 1
+configs="$src/arch/arm64/configs"
+version=$(grep '^CONFIG_LOCALVERSION=' "$configs/tb-j706f.fragment")
+if [[ -s "$out/.config" ]] && ! grep -Fxq "$version" "$out/.config"; then
+    if ! grep -Exq -e 'CONFIG_LOCALVERSION="(-android17-6)?-tb-j706f"' \
+            -e 'CONFIG_LOCALVERSION="-android17-6-revanta-[0-9]{2}\.(0[1-9]|1[0-2])\.[1-9][0-9]*"' \
+            "$out/.config"; then
+        echo 'Use an output directory dedicated to the TB-J706F Android 17 kernel.' >&2
+        exit 1
+    fi
+    if [[ $mode != full && ( -e "$out/modules.order" || -e "$out/arch/arm64/boot/Image" ) ]]; then
+        echo 'Use a fresh directory or rebuild the kernel and modules with full.' >&2
+        exit 1
+    fi
 fi
-configs=arch/arm64/configs
 make_cmd=(make -j"${JOBS:-4}" O="$out")
-scripts/kconfig/merge_config.sh -m -O "$out" "$configs/gki_defconfig" \
-    "$configs/tb-j706f.fragment" >"$out/merge-config.log"
+(cd "$out"; "$src/scripts/kconfig/merge_config.sh" -m "$configs/gki_defconfig" \
+    "$configs/tb-j706f.fragment" >merge-config.log)
 "${make_cmd[@]}" olddefconfig
+"${make_cmd[@]}" include/generated/utsrelease.h
 "${check[@]}" --config-only
 if [[ "$mode" == config ]]; then exit 0; fi
 dtb=qcom/sm7150-lenovo-tb-j706f.dtb

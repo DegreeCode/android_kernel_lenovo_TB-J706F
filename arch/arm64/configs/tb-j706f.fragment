@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # TB-J706F Wi-Fi, Android 17 ACK, 4 KiB pages.
-CONFIG_LOCALVERSION="-android17-6-tb-j706f"
+CONFIG_LOCALVERSION="-android17-6-revanta-26.12.1"
 # CONFIG_LOCALVERSION_AUTO is not set
 # CONFIG_ARCH_HISI is not set
 # CONFIG_ARCH_SUNXI is not set

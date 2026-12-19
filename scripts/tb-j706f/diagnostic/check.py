@@ -522,6 +522,79 @@ def check_touch_owner(out, sync=False, ao=False, bob=False):
     print('PASS L7C and CX ownership, command capture in both providers, no RPMh submission')
 
 
+def check_rpmh_observer(out):
+    # The clock's original XO request runs before this test. Only the
+    # provider observation functions can inspect the client and controller.
+    root = Path(__file__).resolve().parents[3]
+    arch = root/'arch/arm64/kernel'
+    soc = root/'drivers/soc/qcom'
+
+    def refs(source):
+        obj = out/source.relative_to(root).with_suffix('.o')
+        deps = subprocess.check_output(['llvm-nm', '-u', obj], text=True)
+        return {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
+
+    source = arch/'j706f-rpmh.c'
+    check_mmio(source)
+    code = c_source(source)
+    reads = {'j706f_touch_bob_observe', 'j706f_rpmh_observe', 'j706f_rsc_observe'}
+    support = {'_printk', 'of_machine_compatible_match', '__stack_chk_fail', '__stack_chk_guard',
+               'bcmp', 'memcmp', 'memcpy', 'memset'}
+    calls = refs(source)
+    require(reads <= calls <= reads | support,
+            'unexpected RPMh observer references ' + repr((reads - calls) | (calls - reads - support)))
+    dispatch = refs(arch/'j706f-power-trace.c')
+    require({fn for fn in dispatch if fn.startswith('j706f_')} == {'j706f_rpmh_test'},
+            'wrong RPMh dispatch')
+    require(re.findall(r'\b(?:j706f_touch_bob_observe|observe)\((true, true|false, true|&before|&after)\)',
+                       code) == ['true, true', '&before', 'false, true', '&after'] and
+            re.search(r'if \(fixture\)\s*\{\s*if \(!of_machine_is_compatible\("linux,dummy-virt"\)\)'
+                      r'[^{}]*j706f_touch_bob_observe\(true, true\);\s*ret = 0;\s*goto out;\s*\}', code)
+            and '!of_machine_is_compatible("lenovo,tb-j706f-touch-rpmh")' in code
+            and '!of_machine_is_compatible("lenovo,tb-j706f-touch-bob")' in code
+            and 'memcmp(&before, &after, sizeof(before))' in code,
+            'missing RPMh machine guard or observation pair')
+
+    # Keep the v26 capture checks separate from the single active request
+    # in the existing clock path. No batch, invalidation or control writes.
+    check_mmio(soc/'rpmh.c')
+    check_mmio(soc/'j706f-rsc.h')
+    client = refs(soc/'rpmh.c')
+    rsc = refs(soc/'rpmh-rsc.c')
+    require('j706f_rsc_verified' in client and 'j706f_rpmh_expected' in rsc and
+            {fn for fn in client if fn.startswith('rpmh_rsc_')} == {'rpmh_rsc_send_data'},
+            'unexpected RPMh client or RSC dependency')
+    client_code = c_source(soc/'rpmh.c')
+    rsc_code = c_source(soc/'rpmh-rsc.c')
+    guards = c_source(soc/'j706f-rsc.h')
+    require('if (!xo_allow(dev, state, rpm_msg))' in client_code and
+            'if (!xo_allow(dev, state, &rpm_msg))' in client_code and
+            'msg == &xo.active.msg' in client_code and 'msg->num_cmds == 1' in client_code and
+            'msg->cmds[0].data == 3' in client_code and 'cmd_db_read_addr("xo.lvl")' in client_code,
+            'missing XO request checks')
+    # Only 1.1 and major 2 use the legacy table here. Major 3 has its own
+    # layout. Recheck the controller identity and command capacity.
+    require('(r->major != 2 && r->major != 3 && !(r->major == 1 && r->minor == 1))' in code and
+            'r->minor > 255' in code and '!drv->ver.major || drv->ver.major > 3' in guards and
+            '(drv->ver.major == 1 && drv->ver.minor != 1)' in guards and
+            re.search(r'drv->regs != \(drv->ver.major == 3 \? rpmh_rsc_reg_offset_ver_3_0 :'
+                      r'\s*rpmh_rsc_reg_offset_ver_2_7\)', guards) and
+            'drv->tcs_base != drv->base + 0xd00' in guards and
+            'row_rsc.id == U32_MAX' in guards and 'row_rsc.cfg == U32_MAX' in guards and
+            'readl_relaxed(drv->base + RSC_DRV_ID) != row_rsc.id' in guards and
+            'readl_relaxed(drv->base + drv->regs[DRV_PRNT_CHLD_CONFIG]) != row_rsc.cfg' in guards and
+            '!ncpt || ncpt > MAX_CMDS_PER_TCS' in guards,
+            'missing DRV2 revision or layout guard')
+    require('!j706f_rsc_allow(drv, msg)' in rsc_code and 'if (!j706f_rsc_arm(drv, tcs_id))' in rsc_code and
+            'irq_status = j706f_rsc_irq(drv, irq_status, &foreign)' in rsc_code and
+            'res->start == 0x18220000 && resource_size(res) == SZ_64K' in guards and
+            'drv->id != 2' in guards and
+            '!j706f_rpmh_expected(drv, row_rsc.pending)' in guards and
+            '!s->issued || !s->complete' in guards,
+            'missing APPS DRV2 slot or completion guard')
+    print('PASS RPMh observer, guarded XO request and RSC completion checks')
+
+
 def check_touch_observer(out, touch_power=False, touch_bias=False):
     # The observer borrows provider read methods. It owns no mappings,
     # and only its VM fixture can supply a version packet.
@@ -749,7 +822,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_bob = profile == 'touch-bob'
+    touch_rpmh = profile == 'touch-rpmh'
+    touch_bob = touch_rpmh or profile == 'touch-bob'
     touch_ao = touch_bob or profile == 'touch-ao'
     touch_sync = touch_ao or profile == 'touch-sync'
     touch_owner = touch_sync or profile == 'touch-owner'
@@ -760,12 +834,17 @@ def configuration(out, profile):
     power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
-    release = (out/'include/config/kernel.release').read_text().strip()
+    release = (out/'include/config/kernel.release').read_text().removesuffix('\n')
     suffix = profile if power or screen else 'ackram' if ack else 'ramdiag'
-    makefile = (Path(__file__).resolve().parents[3] / 'Makefile').read_text()
-    sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
-    require(sublevel and release == f'6.18.{sublevel[1]}-j706f-{suffix}',
-            f'Diagnostic release mismatch: {release}')
+    if touch_rpmh:
+        from row_image import rpmh_release
+        expected = rpmh_release()
+    else:
+        makefile = (Path(__file__).resolve().parents[3] / 'Makefile').read_text()
+        sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
+        require(sublevel, 'missing Linux sublevel')
+        expected = f'6.18.{sublevel[1]}-j706f-{suffix}'
+    require(release == expected, f'Diagnostic release mismatch: {release}')
     config = (out/'.config').read_bytes()
     lines = config.decode().splitlines()
     wanted = Path(__file__).resolve().parents[3]/'arch/arm64/configs/tb-j706f-diagnostic.config'
@@ -789,6 +868,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-touch-ao.fragment'))
     if touch_bob:
         configs.append(wanted.with_name('tb-j706f-touch-bob.fragment'))
+    if touch_rpmh:
+        configs.append(wanted.with_name('tb-j706f-touch-rpmh.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -807,6 +888,9 @@ def configuration(out, profile):
                  for line in config_file.read_text().splitlines() if line.startswith('CONFIG_')}
     for line in requested.values():
         require(lines.count(line) == 1, 'missing configuration ' + line)
+    if touch_rpmh:
+        require([s for s in lines if s.startswith('CONFIG_LOCALVERSION=')] ==
+                [requested['CONFIG_LOCALVERSION']], 'ambiguous RPMh local version')
     require(('CONFIG_TB_J706F_RAM_SMP=y' in lines) == smp, 'wrong CPU profile')
     require(('CONFIG_TB_J706F_ACK_RAM=y' in lines) == ack and
             ('CONFIG_TB_J706F_RAM_DIAG=y' in lines) == (not ack and not screen and not power), 'unexpected test variant')
@@ -826,6 +910,8 @@ def configuration(out, profile):
             'unexpected active-only touch profile')
     require(('CONFIG_TB_J706F_TOUCH_BOB_RAM=y' in lines) == touch_bob,
             'unexpected shared BOB profile')
+    require(('CONFIG_TB_J706F_TOUCH_RPMH_RAM=y' in lines) == touch_rpmh,
+            'unexpected RPMh profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -957,7 +1043,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_bob = profile == 'touch-bob'
+    touch_rpmh = profile == 'touch-rpmh'
+    touch_bob = touch_rpmh or profile == 'touch-bob'
     touch_ao = touch_bob or profile == 'touch-ao'
     touch_sync = touch_ao or profile == 'touch-sync'
     touch_owner = touch_sync or profile == 'touch-owner'
@@ -992,6 +1079,10 @@ def check(out, profile):
     validate_kernel(raw, profile)
     tag = TAGS[profile]
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
+    if touch_rpmh:
+        require((out/'include/generated/utsrelease.h').read_text().splitlines() ==
+                [f'#define UTS_RELEASE "{release}"'] and release.encode() + b'\0' in init,
+                'inconsistent RPMh UTS or PID 1 release')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
     suffix = '-smp' if smp else ''
     names = ['stage', 'stage-virt', 'native'] if ack else ['diag' + suffix, 'virt' + suffix]
@@ -1020,7 +1111,7 @@ def check(out, profile):
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
                              handoff, mdp, splash, kms, touch, touch_power, touch_bias,
-                             touch_owner, touch_sync, touch_ao, touch_bob)
+                             touch_owner, touch_sync, touch_ao, touch_bob, touch_rpmh)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -1044,6 +1135,15 @@ def check(out, profile):
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
     if power:
+        for helper in ('j706f_rpmh_test', 'j706f_rsc_verified', 'j706f_rpmh_expected',
+                       'j706f_rpmh_observe', 'j706f_rsc_observe'):
+            require((helper in symbols) == touch_rpmh, 'unexpected RPMh helper ' + helper)
+        if touch_rpmh:
+            require('__dtb_j706f_touch_rpmh_begin' in symbols and
+                    '__dtb_j706f_touch_bob_begin' not in symbols and
+                    tag + b'RSC DENIED stage=%u\n' in raw,
+                    'incorrect RPMh tree or missing RSC denial marker')
+            check_rpmh_observer(out)
         require(('j706f_touch_observe' in symbols) == (touch and not touch_power) and
                 ('j706f_touch_power_observe' in symbols) == (profile == 'touch-power') and
                 ('j706f_touch_bias_observe' in symbols) == touch_bias and
@@ -1268,7 +1368,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
                                             'touch-id', 'touch-power', 'touch-bias', 'touch-owner',
-                                            'touch-sync', 'touch-ao', 'touch-bob'),
+                                            'touch-sync', 'touch-ao', 'touch-bob', 'touch-rpmh'),
                         default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

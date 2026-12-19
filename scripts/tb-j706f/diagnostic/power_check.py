@@ -9,7 +9,7 @@ from screen_check import parse, require
 def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False,
                      mdp=False, splash=False, kms=False, touch=False, touch_power=False,
                      touch_bias=False, touch_owner=False, touch_sync=False, touch_ao=False,
-                     touch_bob=False):
+                     touch_bob=False, touch_rpmh=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -93,6 +93,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             props.update(('#address-cells', '#size-cells'))
         require(set(dt[dev]) == props, 'unexpected PMIC config')
     require(not touch_bias or touch_power, 'missing touch power profile')
+    require(not touch_rpmh or touch_bob, 'missing shared BOB profile')
     require(not touch_bob or touch_ao, 'missing touch active-only profile')
     require(not touch_ao or touch_sync, 'missing touch sync profile')
     require(not touch_sync or touch_owner, 'missing touch owner profile')
@@ -108,6 +109,8 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             test = 'sync' if touch_sync else 'owner'
         if touch_ao:
             test = 'bob' if touch_bob else 'ao'
+        if touch_rpmh:
+            test = 'rpmh'
         require(dt['']['model'] == f'"TB-J706F isolated touch {test} test"',
                 'wrong touch test model')
         for name, data in dt.items():
@@ -129,7 +132,11 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
-        require(dt['']['compatible'] == f'"{model}"', 'wrong pin profile')
+        compatible = f'"{model}"'
+        if touch_rpmh:
+            types.add('lenovo,tb-j706f-touch-bob')
+            compatible += ', "lenovo,tb-j706f-touch-bob"'
+        require(dt['']['compatible'] == compatible, 'wrong pin profile')
         for node, count in ((pmic, 12), (tlmm, 120)):
             same(node, 'compatible', 'reg', 'gpio-controller', 'interrupt-controller',
                  '#gpio-cells', '#interrupt-cells')

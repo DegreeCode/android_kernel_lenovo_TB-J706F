@@ -227,6 +227,10 @@ static void write_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id,
 	writel_relaxed(data, tcs_reg_addr(drv, reg, tcs_id));
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+#include "j706f-rsc.h"
+#endif
+
 static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
 			       u32 data)
 {
@@ -243,8 +247,12 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
 			return;
 		udelay(1);
 	}
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	j706f_rsc_deny(6);
+#else
 	pr_err("%s: error writing %#x to %d:%#x\n", drv->name,
 	       data, tcs_id, reg);
+#endif
 }
 
 /**
@@ -284,6 +292,10 @@ static void tcs_invalidate(struct rsc_drv *drv, int type)
  */
 void rpmh_rsc_invalidate(struct rsc_drv *drv)
 {
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	j706f_rsc_deny(4);
+	return;
+#endif
 	tcs_invalidate(drv, SLEEP_TCS);
 	tcs_invalidate(drv, WAKE_TCS);
 }
@@ -401,7 +413,19 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
 		enable = TCS_AMC_MODE_ENABLE;
 		write_tcs_reg_sync(drv, reg, tcs_id, enable);
 		enable |= TCS_AMC_MODE_TRIGGER;
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+		/* Publish the authorized identity atomically with the trigger. */
+		spin_lock_irq(&drv->lock);
+		if (!j706f_rsc_arm(drv, tcs_id)) {
+			spin_unlock_irq(&drv->lock);
+			j706f_rsc_deny(6);
+			return;
+		}
+#endif
 		write_tcs_reg(drv, reg, tcs_id, enable);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+		spin_unlock_irq(&drv->lock);
+#endif
 	}
 }
 
@@ -443,8 +467,14 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 	int i;
 	unsigned long irq_status;
 	const struct tcs_request *req;
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	bool foreign;
+#endif
 
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	irq_status = j706f_rsc_irq(drv, irq_status, &foreign);
+#endif
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
 		req = get_req_from_tcs(drv, i);
@@ -463,6 +493,9 @@ skip:
 		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
 		spin_lock(&drv->lock);
 		clear_bit(i, drv->tcs_in_use);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+		drv->tcs[ACTIVE_TCS].req[0] = NULL;
+#endif
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
 		 * spammed with interrupts coming when the solver
@@ -476,6 +509,14 @@ skip:
 			rpmh_tx_done(req);
 	}
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	/* Do not acknowledge another TCS. Quiesce only our non-shared IRQ
+	 * if a foreign active bit is still asserting this level interrupt.
+	 */
+	if (foreign && (read_tcs_reg(drv, drv->regs[RSC_DRV_IRQ_STATUS], 0) &
+			read_tcs_reg(drv, drv->regs[RSC_DRV_IRQ_ENABLE], 0)))
+		disable_irq_nosync(irq);
+#endif
 	return IRQ_HANDLED;
 }
 
@@ -646,16 +687,34 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	might_sleep();
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (!drv || drv != row_rsc.drv || !msg || msg->state != RPMH_ACTIVE_ONLY_STATE)
+		return j706f_rsc_deny(4);
+#endif
 	tcs = get_tcs_for_msg(drv, msg);
 	if (IS_ERR(tcs))
 		return PTR_ERR(tcs);
 
 	spin_lock_irq(&drv->lock);
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (tcs != &drv->tcs[ACTIVE_TCS] || !j706f_rsc_allow(drv, msg)) {
+		spin_unlock_irq(&drv->lock);
+		return j706f_rsc_deny(5);
+	}
+	tcs_id = claim_tcs_for_req(drv, tcs, msg);
+	if (tcs_id != 0) {
+		spin_unlock_irq(&drv->lock);
+		j706f_rsc_reject(13);
+		return j706f_rsc_deny(5);
+	}
+	row_rsc.pending = msg;
+#else
 	/* Wait forever for a free tcs. It better be there eventually! */
 	wait_event_lock_irq(drv->tcs_wait,
 			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
 			    drv->lock);
+#endif
 
 	tcs->req[tcs_id - tcs->offset] = msg;
 	set_bit(tcs_id, drv->tcs_in_use);
@@ -681,6 +740,19 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 	__tcs_buffer_write(drv, tcs_id, 0, msg);
 	__tcs_set_trigger(drv, tcs_id, true);
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (!READ_ONCE(row_rsc.status.triggered)) {
+		/* A failed readback is terminal. Do not replay or force-clear
+		 * a slot whose hardware state can no longer be attributed.
+		 */
+		spin_lock_irq(&drv->lock);
+		tcs->req[0] = NULL;
+		row_rsc.pending = NULL;
+		clear_bit(0, drv->tcs_in_use);
+		spin_unlock_irq(&drv->lock);
+		return j706f_rsc_deny(6);
+	}
+#endif
 	return 0;
 }
 
@@ -742,6 +814,9 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv, const struct tcs_request *msg)
 	int tcs_id = 0, cmd_id = 0;
 	int ret;
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	return j706f_rsc_deny(4);
+#endif
 	tcs = get_tcs_for_msg(drv, msg);
 	if (IS_ERR(tcs))
 		return PTR_ERR(tcs);
@@ -803,6 +878,10 @@ void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 	u64 wakeup_us, wakeup_cycles = ~0;
 	u32 lo, hi;
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	j706f_rsc_deny(4);
+	return;
+#endif
 	if (!drv->tcs[CONTROL_TCS].num_tcs || !drv->genpd_nb.notifier_call)
 		return;
 
@@ -987,6 +1066,9 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev, struct rsc_drv *d
 	drv->tcs_base = drv->base + offset;
 
 	config = readl_relaxed(drv->base + drv->regs[DRV_PRNT_CHLD_CONFIG]);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	row_rsc.cfg = config;
+#endif
 
 	max_tcs = config;
 	max_tcs &= DRV_NUM_TCS_MASK << (DRV_NUM_TCS_SHIFT * drv->id);
@@ -1067,6 +1149,12 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (row_rsc.drv)
+		return j706f_rsc_check(RSC_DUPLICATE);
+	if (!j706f_rsc_resource(pdev, drv))
+		return j706f_rsc_check(RSC_RESOURCE);
+#endif
 	drv->name = of_get_property(dn, "label", NULL);
 	if (!drv->name)
 		drv->name = dev_name(&pdev->dev);
@@ -1077,6 +1165,9 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		return PTR_ERR(drv->base);
 
 	rsc_id = readl_relaxed(drv->base + RSC_DRV_ID);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	row_rsc.id = rsc_id;
+#endif
 	drv->ver.major = rsc_id & (MAJOR_VER_MASK << MAJOR_VER_SHIFT);
 	drv->ver.major >>= MAJOR_VER_SHIFT;
 	drv->ver.minor = rsc_id & (MINOR_VER_MASK << MINOR_VER_SHIFT);
@@ -1088,6 +1179,10 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		drv->regs = rpmh_rsc_reg_offset_ver_2_7;
 
 	ret = rpmh_probe_tcs_config(pdev, drv);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (ret)
+		return j706f_rsc_check(RSC_PARSE);
+#endif
 	if (ret)
 		return ret;
 
@@ -1096,9 +1191,18 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
 
 	irq = platform_get_irq(pdev, drv->id);
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (irq < 0)
+		return j706f_rsc_check(RSC_IRQ);
+#endif
 	if (irq < 0)
 		return irq;
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	ret = j706f_rsc_prepare(pdev, drv);
+	if (ret)
+		return ret;
+#endif
 	ret = devm_request_irq(&pdev->dev, irq, tcs_tx_done,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
 			       drv->name, drv);
@@ -1143,6 +1247,12 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	dev_set_drvdata(&pdev->dev, drv);
 	drv->dev = &pdev->dev;
 
+#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+	if (row_rsc.denied || !j706f_rsc_quiet(drv, true))
+		return j706f_rsc_deny(3);
+	/* Publish the initialized driver before child clock registration. */
+	smp_store_release(&row_rsc.ready, drv->dev);
+#endif
 	return devm_of_platform_populate(&pdev->dev);
 }
 

@@ -996,3 +996,43 @@ supply links and verified their identities during the trial.
 All eleven providers bound and the installed system booted again
 with the same recovery hashes and sampled regulator requests. No
 captured command reached the power controller.
+
+## RAM diagnostic v27 for the existing RPMh transaction
+
+Build `touch-rpmh` in its own output directory. Use an attended RAM
+boot only. The diagnostic release omits the Android KMI prefix. The
+short Revanta release, v27 trace tag and two compatible strings must
+match. Never flash this diagnostic or use a regular kernel in its place.
+
+The original ROW and 6.18 clock drivers prepare the active-only TCXO for
+the critical CPU bus clock. The existing WAKE request is cached. It is
+the corresponding synchronous ACTIVE request that triggers the hardware.
+The observer does not send a second message or flush sleep and wake
+sets. The regulator and power-domain tests from v26 remain isolated.
+
+1. Check the DRV2 resource, revision, command capacity and group layout.
+   Before enabling the interrupt, check both active slots and snapshot
+   the enabled sleep and wake entries and their control masks. Leave
+   other slots untouched. Do not use stale command words as live votes.
+2. Admit the existing clock driver's single wake and active requests for
+   `xo.lvl` at value 3 only. Check the original cache before adding the
+   wake entry. Reject batches, invalidation, additional requests and
+   sleep or wake programming. A missing or ambiguous owner stops the
+   test without clearing a foreign slot.
+3. Check command identity and payload before the trigger. Correlate the
+   in-flight request with the interrupt and both issued and completed
+   status bits before ordinary reclamation. A late response must not
+   access an expired stack request or cause a retry.
+4. Compare the client cache, controller and saved sleep and wake entries
+   before and after the v26 workload. The final masks describe which of
+   three slots in each group contain enabled commands. An empty pair
+   of masks can demonstrate that no slots were populated during the
+   observation interval. It cannot prove retention of a populated set.
+
+On QEMU the controller is absent. The virtual branch exercises the BOB
+and domain checks without attributing any submission to the board.
+On ROW an RPMH result of zero requires the single XO transfer and two
+matching checks. The TOUCH result must pass independently. The added
+request count must be zero. No reading in this test
+identifies earlier applied firmware votes, measures voltage or exercises
+physical system suspend.

@@ -4,7 +4,7 @@
 import argparse
 import gzip
 from pathlib import Path
-import re
+import runpy
 import struct
 import subprocess
 import sys
@@ -21,9 +21,28 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def release_info(out, *, allow_legacy=True):
+    """Check the board release independently of any KMI inferred by Android."""
+    linux, ack, short = runpy.run_path(str(HERE / 'revanta-version.py'))['versions']()
+    suffix = ack + short
+    release = (out / 'include/config/kernel.release').read_text().removesuffix('\n')
+    # Old builds remain verifiable, but cannot substitute for new outputs.
+    if allow_legacy and release == '6.18.68-android17-6-tb-j706f':
+        suffix = ack + '-tb-j706f'
+    require(release == linux + suffix, f'Unexpected kernel release: {release}')
+    config = (out / '.config').read_text().splitlines()
+    require([s for s in config if s.startswith('CONFIG_LOCALVERSION=')] ==
+            [f'CONFIG_LOCALVERSION="{suffix}"'], 'Kernel release and configuration differ')
+    require((out / 'include/generated/utsrelease.h').read_text().splitlines() ==
+            [f'#define UTS_RELEASE "{release}"'], 'Generated UTS release mismatch')
+    return release, linux, linux.rsplit('.', 1)[0] + ack
+
+
 def configuration(data):
     lines = data.decode().splitlines()
     for line in FRAGMENT.read_text().splitlines():
+        if line.startswith('CONFIG_LOCALVERSION='):
+            continue  # release_info verifies this against both generated files.
         if line.startswith('CONFIG_'):
             require(lines.count(line) == 1, f'Configuration mismatch: {line}')
         elif line.startswith('# CONFIG_') and line.endswith(' is not set'):
@@ -113,22 +132,12 @@ def certificates(out, raw):
     print(f'PASS {count} embedded X.509 certificate(s), {size} bytes with no internal padding')
 
 
-def image(out, config):
+def image(out, config, release):
     boot = out / 'arch/arm64/boot'
     payload = (boot / 'Image.gz').read_bytes()
     raw = gzip.decompress(payload)
     require(raw == (boot / 'Image').read_bytes(), 'Image.gz mismatch')
     require(raw[56:60] == b'ARM\x64' and len(raw) > 4096, 'ARM64 Image header')
-    release = (out / 'include/config/kernel.release').read_text().strip()
-    constants = (ROOT / 'build.config.constants').read_text()
-    branch = re.search(r'^BRANCH="(android\d+)-(\d+\.\d+)"$', constants, re.M)
-    generation = re.search(r'^KMI_GENERATION=(\d+)$', constants, re.M)
-    require(branch and generation, 'Missing ACK branch or KMI generation')
-    suffix = f'-{branch[1]}-{generation[1]}-tb-j706f'
-    makefile = (ROOT / 'Makefile').read_text()
-    sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
-    require(sublevel and release == f'{branch[2]}.{sublevel[1]}{suffix}',
-            f'Build does not match the checked out kernel release: {release}')
     require(b'Linux version ' + release.encode() + b' ' in raw, 'Kernel version mismatch')
     needle = b'IKCFG_ST\x1f\x8b'
     require(raw.count(needle) == 1, 'Missing or duplicate IKCONFIG')
@@ -203,9 +212,10 @@ if __name__ == '__main__':
     parser.add_argument('--dtbs-only', action='store_true')
     args = parser.parse_args()
     output = args.out.resolve()
+    release, _, _ = release_info(output, allow_legacy=not (args.config_only or args.dtbs_only))
     config = (output / '.config').read_bytes()
     configuration(config)
     if not args.config_only:
         subprocess.run([sys.executable, '-B', HERE/'tests/board.py', output/BOARD], check=True)
         if not args.dtbs_only:
-            image(output, config)
+            image(output, config, release)

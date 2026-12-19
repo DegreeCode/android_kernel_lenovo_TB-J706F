@@ -47,6 +47,18 @@ The verification step checks the configuration, module compatibility and
 board data. Keep the output directory private because it contains a
 generated module signing key.
 
+The regular kernel release is `6.18.68-android17-6-revanta-26.12.1`.
+Android reads the KMI version `6.18-android17-6` from this name. The
+Revanta suffix records the year, month and build number. The v27 RAM
+diagnostic uses the short name `6.18.68-revanta-26.12.1` and has no
+loadable modules.
+
+Development stays on `next`. Signed annotated tags identify selected
+tested builds using the short release, for example
+`6.18.68-revanta-26.12.1`. The annotation records the regular release
+and the tests that ran. A diagnostic milestone does not certify a
+complete Android boot. Existing tags stay on the tested commit.
+
 ## Repository guide
 
 | Path | Purpose |

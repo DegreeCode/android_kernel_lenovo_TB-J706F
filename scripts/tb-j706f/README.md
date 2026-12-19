@@ -59,7 +59,13 @@ Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules fr
 
 ## Kernel and module versions
 
-The release retains the device suffix after the ACK Android branch and generation in `build.config.constants`. The build uses the kernel's stable DWARF symbol versioning mode. KUnit stays modular to preserve type layout, with no test suites, automatic execution or debug controls enabled. Only matching modules from this build are supported. The project does not assert GKI compatibility.
+The regular release is `6.18.68-android17-6-revanta-26.12.1`. The ACK branch and KMI generation come from `build.config.constants`. Only the regular kernel includes the Android release and generation before the `-revanta-YY.MM.N` suffix. Use two digits each for the year and month and a positive build number without leading zeroes.
+
+Run `scripts/tb-j706f/revanta-version.py` to display both releases. Rebuilding leaves the version unchanged. To prepare a new build, run the script with `--next` to increment the tracked number or `--next --month YY.MM` to start a later month at 1. Selecting the current month also increments the number. Commit both updated fragments, `tb-j706f.fragment` and `tb-j706f-touch-rpmh.fragment`, together.
+
+The verifier also accepts a complete historical `6.18.68-android17-6-tb-j706f` build. Use a fresh output directory to keep that build intact. A `full` rebuild in the same directory updates the kernel and modules together. Their release strings must match even when the KMI generation stays the same.
+
+The build uses the kernel's stable DWARF symbol versioning mode. KUnit stays modular to preserve type layout, with no test suites, automatic execution or debug controls enabled. Only matching modules from this build are supported. The project does not assert GKI compatibility.
 
 `verify` checks the version, symbol owner, symbol CRC and load dependencies of each module. To check signed output after Kbuild module installation, run `python3 -B scripts/tb-j706f/tests/module-abi.py "$out" --installed "$modules"` on the local release directory after removing build and source symlinks. This verifies the stripped body and detached CMS for every module against the build certificate. The kernel enforces verification even without a boot argument.
 
