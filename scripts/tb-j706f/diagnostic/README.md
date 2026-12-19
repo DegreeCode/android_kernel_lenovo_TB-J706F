@@ -375,7 +375,7 @@ display. The panel showed only fragments of the pattern. The final
 v13 trial returned -EBUSY after SNAPSHOT-OK, before CTL PREPARE. That
 code combined a changed mixer, a failed DSI status check and a busy
 link. Its log cannot distinguish these cases. The current image
-checker rejects historical v13 through v16 images.
+checker rejects historical v13 through v17 images.
 
 ### v14 hardware observation
 
@@ -418,7 +418,7 @@ kickoff. The observation alone cannot attribute the v15 fault.
 
 ## RAM diagnostic v17 for a command-mode autorefresh handover
 
-The current `kms` profile tests the firmware handoff in isolation.
+The v17 `kms` profile tested the firmware handoff in isolation.
 Use attended temporary boot only. Do not flash this diagnostic.
 PID 1 requests fixed DRM state on card0 without mapping or filling
 the buffer. The driver leaves pixels and fetch addresses alone.
@@ -469,3 +469,63 @@ and both links showed three rises each in the next 100.485 ms.
 No monitored FIFO errors appeared. This establishes a reversible
 pause on this firmware in one run. It does not test a manual frame,
 a mixer update or a fix for the v15 underflow.
+
+## RAM diagnostic v18 for a single frame during the pause
+
+The `kms` profile now combines the v17 command-mode handover with
+the v15 fixed pattern. Use attended temporary boot only. Never flash
+this image. A loss of the display route or a FIFO fault can prevent
+restoration before reset. An early stall may require manual recovery.
+
+PID 1 prepares one 2560 by 1600 XRGB8888 buffer. The driver verifies
+all pixels against the four horizontal bands. It keeps the firmware
+scanout addresses and uses the upper four solid-color mixer stages.
+No new display DMA mapping, panel command, brightness change, touch,
+storage or audio device is required.
+
+Measure recurring activity before stopping automatic refresh. Keep
+the saved control words and mixer snapshot across enable and disable.
+Require both links and both interface write pointers to remain idle
+for at least 100 ms with external TE reconnected. Check both hosts
+twice more and verify the stream, power, route and mixer values before
+each update. Limit writes to the master TE and automatic refresh
+settings, CTL0 PREPARE, FLUSH and START, and the selected LM0 and LM1
+stages and operation words.
+
+For each manual transfer, verify that both links showed activity or
+new completion evidence and returned to idle with the controller
+and write pointers clear. Report PREPARE and TX after polling to
+avoid console delays during the transfer. A previous DONE bit cannot
+prove progress. Check READBACK separately. No FIFO errors are allowed.
+
+A successful first update starts an eight-second hold. Confirm the
+actual red, green, blue and grey bands from top to bottom on both
+halves of the physical display. The hold and transfer logs alone
+cannot certify the visible panel output.
+
+Keep automatic refresh off during the single guarded restoration of
+both mixers. Require the original words and transfer checks to pass
+before restoring the saved automatic refresh setting. Check the
+returned control values and renewed activity on both hosts. Report
+mixer recovery, control recovery and visible output separately.
+Never retry a manual transfer after a FIFO fault or partial staging.
+A failed test remains a failure even if cleanup succeeds.
+
+### v18 ROW hardware result
+
+The observer reported four horizontal bands in the intended order,
+filling the panel. The exact center seam and the appearance of the
+returned logo were not separately rated. The interval from SHOW to
+RESTORE-BEGIN was 8.000132 seconds.
+
+Both links showed three BUSY rises each before the pause and zero
+in 131 paired samples over 100.070 ms after reconnecting external
+TE. The two guarded transfer polls finished in 27.633 ms and
+24.107 ms respectively. Both links showed BUSY and then idle on
+each request. Neither request showed FIFO errors. Readback matched
+the test and saved mixer images. After control restoration each
+link showed three BUSY rises in 100.173 ms.
+
+This single attended test covers the retained command-mode path and
+a fixed solid-fill pattern. It does not establish that arbitrary GEM
+buffers, continuous scanout or Android graphics can use the panel.
