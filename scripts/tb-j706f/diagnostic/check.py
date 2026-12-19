@@ -24,28 +24,95 @@ def c_source(source):
 MMIO_WRITE = re.compile(r'writes?[bwlq]|iowrite|memcpy_toio|memset_io|regmap_(write|update)')
 
 
-def check_readonly_mmio(source, maps=True):
+def check_mmio(source, readonly_map=False, allowed=(), offsets=None):
     code = c_source(source)
-    calls = set(re.findall(r'\b(\w+)\s*\(', code))
-    require({fn for fn in calls if 'ioremap' in fn} == ({'__ioremap_prot'} if maps else set()),
+    for name, value in (offsets or {}).items():
+        require(re.findall(r'^#define\s+' + name + r'\s+(.+)$', code, re.M) == [value],
+                'unexpected register offset for ' + name)
+    # Remove each approved writable mapping or store exactly once. Fail if
+    # the remaining code can map a writable page or issue an MMIO store.
+    compact = re.sub(r'\s+', '', code)
+    for access in allowed:
+        snippet = re.sub(r'\s+', '', access)
+        require(compact.count(snippet) == 1, 'unexpected access in ' + source.name +
+                ', expected ' + access)
+        compact = compact.replace(snippet, ' ')
+    calls = re.findall(r'\b(\w+)\(', compact)
+    require([fn for fn in calls if 'ioremap' in fn] == (['__ioremap_prot'] if readonly_map else []),
             'unexpected MMIO mapping in ' + source.name)
-    if maps:
+    if readonly_map:
         require(re.search(r'\bpgprot_t\s+prot\s*=\s*pgprot_device\s*\(\s*PAGE_KERNEL_RO\s*\)', code)
                 and all(bit in code for bit in ('PTE_RDONLY', 'PTE_WRITE', 'PTE_USER'))
-                and len(re.findall(r'\b__ioremap_prot\s*\(', code)) == 1
                 and re.search(r'\b__ioremap_prot\s*\([^;]*,\s*prot\s*\)', code),
                 'missing read-only device protection in ' + source.name)
     require(not any(MMIO_WRITE.search(fn) for fn in calls), 'MMIO write in ' + source.name)
-    require(not re.search(r'(?:->|\.)\s*master\b', code),
-            'writable INTF access outside the handover helper')
+    require(not re.search(r'(?:->|\.)master\b', compact), 'extra writable INTF access')
+    if allowed:
+        # Permit readback through the writable CTL and mixer pointers.
+        compact = re.sub(r'readl\((?:k->ctl|lm->base)(?:\+[\w*+\[\]]+)?\)', '', compact)
+        require(not re.search(r'(?:->|\.)(?:ctl|base)\b', compact),
+                'extra writable CTL or mixer access in ' + source.name)
+
+
+def check_kms_mmio(source):
+    # Only CTL0 and mixers 0/1 are writable here. The PP and INTF status
+    # pages still use row_map() with read-only device protection.
+    mapping = '''
+        if (k->fixture) {
+            k->ctl = (__force void __iomem *)ctl;
+            for (i = 0; i < ARRAY_SIZE(k->lm); i++)
+                k->lm[i].base = (__force void __iomem *)lm[i];
+        } else {
+            res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ctl");
+            if (!res || res->start != 0xae02000 || resource_size(res) != SZ_4K)
+                return -EINVAL;
+            k->ctl = devm_ioremap(dev, res->start, 0x1e0);
+            if (!k->ctl)
+                return -ENOMEM;
+            for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
+                res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "lm1" : "lm0");
+                if (!res || res->start != 0xae45000 + i * 0x1000 || resource_size(res) != 0x320)
+                    return -EINVAL;
+                k->lm[i].base = devm_ioremap_resource(dev, res);
+                if (IS_ERR(k->lm[i].base))
+                    return PTR_ERR(k->lm[i].base);
+            }
+        }
+    '''
+    check_mmio(source, readonly_map=True,
+               allowed=(mapping, 'struct row_lm lm[2];', 'u32 saved[ARRAY_SIZE(stages)][6];',
+                        'static const u32 stages[] = { 0xc8, 0xe0, 0xf8, 0x110 };'),
+               offsets={'CTL_FLUSH': '0x018', 'CTL_START': '0x01c', 'LM_OP': '0x000'})
+
+
+def check_frame_mmio(source):
+    # Pin the stage offsets and loop bounds as well as the actual stores.
+    # Clearing START and FLUSH is an acknowledgment in fixture RAM only.
+    stages = '''
+        for (j = 0; j < ARRAY_SIZE(stages); j++) {
+            void __iomem *stage = lm->base + stages[j];
+            const u32 *p = restore ? lm->saved[j] : lm->programmed[j];
+            for (n = 1; n < ARRAY_SIZE(lm->saved[j]); n++)
+                writel(p[n], stage + 4 * n);
+            writel(p[0], stage);
+        }
+        writel(lm->op | (restore ? 0 : GENMASK(11, 8)), lm->base + LM_OP);
+    '''
+    kick = '''
+        wmb();
+        writel(bits, k->ctl + CTL_FLUSH);
+        writel(1, k->ctl + CTL_START);
+        if (k->fixture) {
+            writel(0, k->ctl + CTL_START);
+            writel(0, k->ctl + CTL_FLUSH);
+        }
+    '''
+    check_mmio(source, allowed=('u32 bits = BIT(17) | (k->mask << 6);',
+                                'writel(1, k->ctl + CTL_PREPARE);', stages, kick),
+               offsets={'CTL_PREPARE': '0x0d0'})
 
 
 def check_refresh_mmio(source):
-    code = c_source(source)
-    calls = re.findall(r'\b(\w+)\s*\(', code)
-    require([fn for fn in calls if 'ioremap' in fn] == ['devm_ioremap'] and
-            [fn for fn in calls if MMIO_WRITE.search(fn)] == ['writel', 'writel'],
-            'unexpected KMS handover mapping or store')
     # devm_ioremap works at page granularity. Pin the actual store sites to
     # INTF1 SYNC_CONFIG_VSYNC (+0x288) and AUTOREFRESH_CONFIG (+0x2b4).
     mapping = '''
@@ -61,12 +128,7 @@ def check_refresh_mmio(source):
         else
             writel(value, k->master);
     '''
-    compact = re.sub(r'\s+', '', code)
-    for access in (mapping, stores, '(!k->fixture && !k->master)'):
-        snippet = re.sub(r'\s+', '', access)
-        require(compact.count(snippet) == 1, 'unexpected INTF1 access, expected ' + access)
-        compact = compact.replace(snippet, '')
-    require(not re.search(r'(?:->|\.)master\b', compact), 'extra writable INTF access')
+    check_mmio(source, allowed=(mapping, stores, '(!k->fixture && !k->master)'))
 
 
 def check_cpio(blob, init, ack=False, screen=False, kms=False):
@@ -514,38 +576,45 @@ def check(out, profile):
         if kms:
             drivers = Path(__file__).resolve().parents[3]/'drivers'
             tiny = drivers/'gpu/drm/tiny'
-            check_readonly_mmio(tiny/'j706f-kms.c')
-            check_readonly_mmio(tiny/'j706f-dpu.h', maps=False)
+            check_kms_mmio(tiny/'j706f-kms.c')
+            check_mmio(tiny/'j706f-dpu.h')
+            check_frame_mmio(tiny/'j706f-frame.h')
             check_refresh_mmio(tiny/'j706f-refresh.h')
-            check_readonly_mmio(drivers/'clk/qcom/j706f-splash.c')
+            check_mmio(drivers/'clk/qcom/j706f-splash.c', readonly_map=True)
             require({'drm_dev_register', 'drm_simple_display_pipe_init', 'j706f_kms_register',
                      'row_enable', 'row_disable', 'row_status', 'row_handover', 'j706f_kms_route',
-                     'drm_atomic_helper_commit'} <= symbols, 'missing atomic KMS pipeline')
-            require(not symbols.intersection({'row_program', 'row_latch', 'row_wait_frame',
-                                              'row_colors', 'row_observe'}), 'stale KMS path present')
-            require(not re.search(r'\b(?:MAP_DUMB|__NR_mmap|__NR_munmap)\b',
-                                  c_source(Path(__file__).with_name('kms.h'))),
-                    'unexpected framebuffer mapping in KMS PID 1')
+                     'row_finish', 'row_program', 'drm_atomic_helper_commit'} <= symbols,
+                    'missing atomic KMS pipeline')
+            require(not symbols.intersection({'row_latch', 'row_observe', 'row_wait_idle'}),
+                    'stale KMS path present')
+            pid1 = c_source(Path(__file__).with_name('kms.h'))
+            require(re.findall(r'\b(?:MAP_DUMB|__NR_mmap|__NR_munmap)\b', pid1) ==
+                    ['__NR_mmap', 'MAP_DUMB', '__NR_munmap'] and
+                    re.findall(r'MODE\(SETCRTC,\s*&(\w+)\)', pid1) == ['set', 'off'] and
+                    'DRM_FORMAT_XRGB8888' in pid1 and 'show = { .tv_sec = 8 }' in pid1,
+                    'unexpected KMS framebuffer or hold')
             require(set(re.findall(rb'/dev/[^\0]+', init)) == {b'/dev/kmsg', b'/dev/dri/card0'} and
                     set(re.findall(tag + rb'KMS ([^\0\n]+)', init)) ==
-                    {b'OPEN', b'MODE-OK', b'BUFFER-OK', b'RESTORE-OK', b'USER-PASS', b'USER-FAIL'},
+                    {b'OPEN', b'MODE-OK', b'BUFFER-OK', b'SHOW', b'RESTORE-OK',
+                     b'USER-PASS', b'USER-FAIL'},
                     'unexpected KMS userspace')
             for marker in (b'DSI link=', b'MIXER index=', b'SNAPSHOT-OK', b'GUARD sample=',
                            b'INVALID sample=', b'MISMATCH sample=', b'ROUTE-FAIL sample=',
-                           b'REJECT code=', b'UNREGISTERED'):
+                           b'MIXER-FAIL code=', b'RESTORE-FAIL code=', b'REJECT code=', b'UNREGISTERED'):
                 require(tag + b'KMS ' + marker in raw, 'missing KMS trace ' + repr(marker))
             obj = out/'drivers/gpu/drm/tiny/j706f-kms.o'
             calls = subprocess.check_output(['llvm-nm', '-u', obj], text=True)
             refs = {line.split()[-1] for line in calls.splitlines() if ' U ' in line}
-            require({'__ioremap_prot', 'devm_ioremap', 'iounmap', 'j706f_kms_route',
-                     'j706f_kms_streams', 'j706f_kms_streams_valid', 'j706f_kms_tx',
-                     'j706f_kms_mdp_ready'} <= refs, 'missing KMS MMIO or link checks')
+            maps = {'__ioremap_prot', 'devm_ioremap', 'devm_ioremap_resource'}
+            require(maps | {'iounmap', 'j706f_kms_route', 'j706f_kms_streams',
+                            'j706f_kms_streams_valid', 'j706f_kms_tx', 'j706f_kms_mdp_ready'} <= refs,
+                    'missing KMS MMIO or link checks')
             require(not any(re.search(r'ioremap|iommu_|dma_|i2c_|clk_|regulator_|mipi_dsi|'
                                       r'memremap|request_irq|reset_control|regmap|write|'
                                       r'memcpy_toio|memset_io', ref)
-                            for ref in refs - {'__ioremap_prot', 'devm_ioremap'}),
+                            for ref in refs - maps),
                     'unexpected KMS mapping, write or power operation')
-            print('PASS fixed-mode KMS, INTF1 TE and autorefresh writes only, '
+            print('PASS fixed-mode KMS, INTF1 TE and autorefresh, CTL0 and LM0/LM1 writes only, '
                   'no panel commands or DMA mapping')
         else:
             require(not symbols.intersection({'drm_dev_register', 'drm_atomic_commit'}),

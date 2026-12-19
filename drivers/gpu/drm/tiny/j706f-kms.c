@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Isolated TB-J706F command-mode handover. The DRM request carries no
- * test pattern. Keep the firmware mixer, pixel and DMA state intact.
+ * Isolated TB-J706F command-mode frame test. Pause automatic refresh
+ * before the first mixer change. Keep the original scanout addresses.
+ * Restore the firmware mixer image before rearming the primary interface.
  */
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -65,8 +66,7 @@ static int row_map(struct platform_device *pdev, const char *name, phys_addr_t a
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
 	if (!res || res->start != addr || resource_size(res) != size)
 		return -EINVAL;
-	/* The inherited splash status view already owns the CTL resource. */
-	if (addr != 0xae02000 && !devm_request_mem_region(dev, addr, size, dev_name(dev)))
+	if (!devm_request_mem_region(dev, addr, size, dev_name(dev)))
 		return -EBUSY;
 	*base = __ioremap_prot(addr, size, prot);
 	if (!*base)
@@ -76,10 +76,16 @@ static int row_map(struct platform_device *pdev, const char *name, phys_addr_t a
 
 #include "j706f-dpu.h"
 
+struct row_controls {
+	u32 te[2];
+	u32 ar[2];
+};
+
 struct row_lm {
-	const void __iomem *base;
+	void __iomem *base;
 	u32 op, size, layer;
 	u32 saved[ARRAY_SIZE(stages)][6];
+	u32 programmed[ARRAY_SIZE(stages)][6];
 };
 
 struct row_kms {
@@ -87,10 +93,12 @@ struct row_kms {
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
 	struct platform_device *pdev;
-	const void __iomem *ctl;
+	void __iomem *ctl;
 	unsigned int index, mask;
 	struct row_lm lm[2];
 	struct row_dpu dpu;
+	struct row_controls orig, state;
+	bool pattern, frame_dirty, frame_fault, restore_attempted;
 	void __iomem *master;
 	u32 simulated[2];
 	unsigned int dirty;
@@ -99,9 +107,10 @@ struct row_kms {
 };
 
 /* Revalidate all upstream guards after each sleep and before CTL/LM access. */
-static int row_route_valid(struct row_kms *k, unsigned int sample)
+static int row_route_check(struct row_kms *k, unsigned int sample, u32 *pending)
 {
 	unsigned int ctl, mask, i;
+	u32 start, flush;
 	int ret;
 
 	ret = j706f_kms_route(k->pdev, &ctl, &mask);
@@ -117,8 +126,20 @@ static int row_route_valid(struct row_kms *k, unsigned int sample)
 	if (readl(k->ctl + CTL_INTF) != (BIT(1) | BIT(2)) ||
 	    readl(k->ctl + CTL_WB) || readl(k->ctl + CTL_CWB))
 		goto fail;
-	/* Require idle immediately. Do not poll across an unguarded sleep. */
-	if (readl(k->ctl + CTL_START) || readl(k->ctl + CTL_FLUSH)) {
+	/* Only the bounded poll for our own request may see pending bits. */
+	start = readl(k->ctl + CTL_START);
+	flush = readl(k->ctl + CTL_FLUSH);
+	if (start == U32_MAX || flush == U32_MAX) {
+		ret = -EIO;
+		goto fail;
+	}
+	if (pending) {
+		if ((start & ~1U) || (flush & ~(BIT(17) | (k->mask << 6)))) {
+			ret = -EIO;
+			goto fail;
+		}
+		*pending = (start ? BIT(0) : 0) | (flush ? BIT(1) : 0);
+	} else if (start || flush) {
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
@@ -148,7 +169,7 @@ static int row_snapshot(struct row_kms *k)
 	unsigned int width = k->mask == 3 ? 1280 : 2560;
 	int ret;
 
-	ret = row_route_valid(k, 0);
+	ret = row_route_check(k, 0, NULL);
 	if (ret)
 		return ret;
 	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
@@ -188,13 +209,15 @@ static int row_compare(const struct row_kms *k, unsigned int sample)
 
 	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
 		const struct row_lm *lm = &k->lm[i];
+		const u32 (*words)[6] = k->pattern ? lm->programmed : lm->saved;
+		u32 op = lm->op | (k->pattern ? GENMASK(11, 8) : 0);
 
 		if (!(k->mask & BIT(i)))
 			continue;
 		if (!j706f_kms_mdp_ready(k->pdev))
 			return -EAGAIN;
 		offset = LM_OP;
-		if (readl(lm->base + offset) != lm->op)
+		if (readl(lm->base + offset) != op)
 			goto changed;
 		offset = LM_SIZE;
 		if (readl(lm->base + offset) != lm->size)
@@ -202,7 +225,7 @@ static int row_compare(const struct row_kms *k, unsigned int sample)
 		for (j = 0; j < ARRAY_SIZE(stages); j++) {
 			for (n = 0; n < ARRAY_SIZE(lm->saved[j]); n++) {
 				offset = stages[j] + 4 * n;
-				if (readl(lm->base + offset) != lm->saved[j][n])
+				if (readl(lm->base + offset) != words[j][n])
 					goto changed;
 			}
 		}
@@ -217,7 +240,7 @@ static int row_guard(struct row_kms *k, unsigned int sample)
 {
 	int ret;
 
-	ret = row_route_valid(k, sample);
+	ret = row_route_check(k, sample, NULL);
 	if (ret)
 		return ret;
 	return row_compare(k, sample);
@@ -256,6 +279,23 @@ static int row_check(struct drm_simple_display_pipe *pipe, struct drm_plane_stat
 	return 0;
 }
 
+/* Only accept the exact low-brightness bars submitted by the built-in PID 1. */
+static int row_colors(struct drm_plane_state *plane)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(plane);
+	const u32 *data;
+	unsigned int x, y;
+
+	if (shadow->data[0].is_iomem || iosys_map_is_null(&shadow->data[0]))
+		return -EINVAL;
+	data = shadow->data[0].vaddr;
+	for (y = 0; y < ROW_HEIGHT; y++)
+		for (x = 0; x < 2560; x++)
+			if (data[y * 2560 + x] != palette[y / BAND_HEIGHT])
+				return -EINVAL;
+	return 0;
+}
+
 static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_state *crtc,
 		       struct drm_plane_state *plane)
 {
@@ -263,6 +303,10 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 	int ret;
 
 	k->status = 3;
+	ret = row_colors(plane);
+	if (ret)
+		goto fail;
+	pr_info(TAG "PATTERN-OK\n");
 	ret = j706f_kms_streams(k->pdev);
 	if (ret)
 		goto fail;
@@ -275,6 +319,7 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 	if (ret)
 		goto fail;
 	k->status = 1;
+	pr_info(TAG "COMMIT-OK\n");
 	return;
 fail:
 	pr_err(TAG "REJECT code=%d\n", ret);
@@ -285,6 +330,9 @@ static void row_disable(struct drm_simple_display_pipe *pipe)
 	struct row_kms *k = container_of(pipe, struct row_kms, pipe);
 
 	if (k->status == 1) {
+		k->status = 3;
+		if (row_finish(k))
+			return;
 		k->status = 2;
 		pr_info(TAG "DISABLED\n");
 	}
@@ -294,6 +342,7 @@ static const struct drm_simple_display_pipe_funcs row_pipe = {
 	.check = row_check,
 	.enable = row_enable,
 	.disable = row_disable,
+	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
 };
 
 #define to_row(dev) container_of(dev, struct row_kms, drm)
@@ -313,7 +362,7 @@ DEFINE_DRM_GEM_FOPS(row_fops);
 static const struct drm_driver row_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 	.name = "j706f-kms",
-	.desc = "J706F autorefresh handover",
+	.desc = "J706F guarded command frame",
 	.major = 1,
 	.fops = &row_fops,
 	.ioctls = row_ioctls,
@@ -333,18 +382,22 @@ static void row_unregister(void *data)
 
 	drm_dev_unregister(&k->drm);
 	drm_atomic_helper_shutdown(&k->drm);
+	if (k->frame_dirty && !k->restore_attempted)
+		row_finish(k);
 	pr_info(TAG "UNREGISTERED\n");
 }
 
 static int row_resources(struct row_kms *k)
 {
-	/* QEMU models the same primary and secondary mixer arrangement. */
-	static const u32 ctl[] = { [0] = 1, [1] = 2, [CTL_INTF / 4] = BIT(1) | BIT(2) };
-	static const u32 lm[2][0x320 / 4] = {
+	/* QEMU uses writable fixture RAM, never physical MMIO. */
+	static u32 ctl[] = { [0] = 1, [1] = 2, [CTL_INTF / 4] = BIT(1) | BIT(2) };
+	static u32 lm[2][0x320 / 4] = {
 		{ [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
 		{ [LM_OP / 4] = LM_RIGHT, [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
 	};
 	struct platform_device *pdev = k->pdev;
+	struct device *dev = &pdev->dev;
+	struct resource *res;
 	unsigned int i;
 	int ret;
 
@@ -352,21 +405,25 @@ static int row_resources(struct row_kms *k)
 	if (ret || k->index || k->mask != 3)
 		return -ENODEV;
 	if (k->fixture) {
-		k->ctl = (__force const void __iomem *)ctl;
+		k->ctl = (__force void __iomem *)ctl;
 		for (i = 0; i < ARRAY_SIZE(k->lm); i++)
-			k->lm[i].base = (__force const void __iomem *)lm[i];
+			k->lm[i].base = (__force void __iomem *)lm[i];
 	} else {
-		ret = row_map(pdev, "ctl", 0xae02000, SZ_4K, &k->ctl);
-		if (ret)
-			return ret;
-		k->ctl += k->index * 0x200;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ctl");
+		if (!res || res->start != 0xae02000 || resource_size(res) != SZ_4K)
+			return -EINVAL;
+		/* The read-only splash view already holds the CTL resource. */
+		k->ctl = devm_ioremap(dev, res->start, 0x1e0);
+		if (!k->ctl)
+			return -ENOMEM;
 		for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
-			if (!(k->mask & BIT(i)))
-				continue;
-			ret = row_map(pdev, i ? "lm1" : "lm0", 0xae45000 + i * 0x1000,
-				      0x320, &k->lm[i].base);
-			if (ret)
-				return ret;
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "lm1" : "lm0");
+			if (!res || res->start != 0xae45000 + i * 0x1000 ||
+			    resource_size(res) != 0x320)
+				return -EINVAL;
+			k->lm[i].base = devm_ioremap_resource(dev, res);
+			if (IS_ERR(k->lm[i].base))
+				return PTR_ERR(k->lm[i].base);
 		}
 	}
 	ret = row_dpu_map(pdev, &k->dpu, k->mask, k->fixture);

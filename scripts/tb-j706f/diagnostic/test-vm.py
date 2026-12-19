@@ -89,34 +89,54 @@ def check_kms(buf):
     drain_us = int(drain[1])
     duration += drain_us
 
+    # Both simulated hosts already have DONE latched before each kick.
+    # Samples 2..5 are busy and sample 6 is idle after four >=80 us sleeps.
+    frames = []
+    for restore in (0, 1):
+        prefix = f'KMS TX restore={restore} samples=5 us='.encode()
+        record = re.search(tag + prefix + rb'(\d+)', buf)
+        check(record and 320 <= int(record[1]) < 200_000, 'unexpected dual DSI transfer')
+        elapsed = int(record[1])
+        duration += elapsed
+        frames.append(prefix + str(elapsed).encode() + b' busy=3 fresh=0 idle=1 fifo=0 under=0')
+
     # Compare full lines so unplanned operations, errors or duplicates fail.
     phases = [
         b'SPLASH ADOPTED', b'MDP LINKED', b'KMS ROUTE ctl=0 mixers=3', b'KMS REGISTERED',
         b'START', b'CONSOLE-PASS', b'PID1-ARM64-RAM', b'CPU-TIMERS-8-PASS',
-        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK',
+        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK', b'KMS PATTERN-OK',
         b'KMS DSI link=0 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS DSI link=1 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS HANDOVER', b'KMS MIXER index=0 width=1280 height=1600',
         b'KMS MIXER index=1 width=1280 height=1600', b'KMS SNAPSHOT-OK',
         b'KMS MASTER intf=1 period=2 peer=0', tracks[0], b'KMS TE-OFF', b'KMS AUTO-OFF',
         f'KMS DRAIN samples=1 us={drain_us} busy=0 pending=0'.encode(),
-        b'KMS TE-ON', tracks[1], b'KMS CONFIG-RESTORED', tracks[2], b'KMS RESUMED',
-        b'KMS RESTORE-OK', b'KMS DISABLED', b'KMS USER-PASS', b'TIMER-PASS',
+        b'KMS TE-ON', tracks[1],
+        b'KMS PREPARE restore=0', frames[0], b'KMS READBACK restore=0 match=1',
+        b'KMS COMMIT-OK', b'KMS SHOW', b'KMS RESTORE-BEGIN',
+        b'KMS PREPARE restore=1', frames[1], b'KMS READBACK restore=1 match=1',
+        b'KMS MIXER-RESTORED', b'KMS CONFIG-RESTORED', tracks[2], b'KMS RESUMED',
+        b'KMS DISABLED', b'KMS RESTORE-OK', b'KMS USER-PASS', b'TIMER-PASS',
         b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH UNCHANGED',
         b'SPLASH RELEASED', b'MDP FIRMWARE refs=1', b'MDP RESTORED',
     ]
-    events = (line.partition(tag)[2] for line in buf.splitlines() if tag in line)
-    actual = [event for event in events if event.startswith(b'KMS') or event in phases]
-    check(actual == phases, 'unexpected KMS handover sequence ' + repr(actual))
-
-    def timestamp(event):
-        match = re.search(rb'\[\s*(\d+)\.(\d{6})\]\s*' + tag + event, buf)
+    actual = []
+    stamps = {}
+    for line in buf.splitlines():
+        prefix, _, event = line.partition(tag)
+        if not event.startswith(b'KMS') and event not in phases:
+            continue
+        match = re.search(rb'\[\s*(\d+)\.(\d{6})\]\s*$', prefix)
         check(match, 'missing KMS timestamp')
-        return int(match[1]) * 1_000_000 + int(match[2])
-
-    check(duration <= timestamp(b'KMS DISABLED') - timestamp(b'KMS SNAPSHOT-OK') < 8_000_000,
-          'KMS handover timing or unexpected hold')
-    return actual
+        stamps[event] = int(match[1]) * 1_000_000 + int(match[2])
+        actual.append(event)
+    check(actual == phases, 'unexpected KMS transaction sequence ' + repr(actual))
+    check(list(stamps.values()) == sorted(stamps.values()), 'KMS timestamps out of order')
+    hold = stamps[b'KMS RESTORE-BEGIN'] - stamps[b'KMS SHOW']
+    check(8_000_000 <= hold < 9_000_000, 'expected an 8-second KMS hold')
+    check(duration <= stamps[b'KMS DISABLED'] - stamps[b'KMS SNAPSHOT-OK'] - hold < 8_000_000,
+          'unexpected KMS transaction timing')
+    return stamps
 
 
 def run(mode, extra, payload=kernel):
@@ -249,8 +269,8 @@ def run(mode, extra, payload=kernel):
             print('PASS virtual splash guards, 15 clock references, adoption and release')
         if kms:
             check(check_kms(text) == check_kms(data[12:12+count]), 'serial and RAM KMS logs differ')
-            print('PASS simulated dual DSI activity, INTF1 stop, sustained idle, '
-                  'restoration and resumed activity')
+            print('PASS simulated dual DSI activity, INTF1 pause, 8-second bars, '
+                  'mixer restore and resumed autorefresh')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

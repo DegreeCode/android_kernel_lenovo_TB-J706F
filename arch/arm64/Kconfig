@@ -484,7 +484,7 @@ config TB_J706F_SCREEN_RAM
 	  Keep this off for normal boots and all other diagnostics.
 
 config TB_J706F_KMS_RAM
-	bool "TB-J706F guarded autorefresh handover"
+	bool "TB-J706F guarded frame during autorefresh handover"
 	depends on TB_J706F_ROW_HANDOFF && DRM=y && !DRM_MSM && !DRM_FBDEV_EMULATION
 	depends on !INPUT && !FB && !I2C_QCOM_GENI && !I2C_CHARDEV
 	depends on !BLOCK && !MODULES && !NET && !USB_SUPPORT && !SOUND
@@ -492,9 +492,10 @@ config TB_J706F_KMS_RAM
 	select DRM_KMS_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	help
-	  Stop and restore automatic refresh on the primary command
-	  interface. Check both inherited DSI links before, during and
-	  after the pause. Do not program the panel, pixels or mixers.
+	  Pause inherited command-mode refresh on the primary interface,
+	  check both links, display a fixed pattern and restore the saved
+	  mixers before restarting automatic refresh. Leave the panel,
+	  DSI configuration and scanout addresses unchanged.
 	  This diagnostic must not be used to boot Android.
 
 config TB_J706F_POWER_RAM

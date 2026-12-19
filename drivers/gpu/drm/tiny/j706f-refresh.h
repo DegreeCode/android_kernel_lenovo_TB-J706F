@@ -5,7 +5,7 @@
 /*
  * SM7150 ROW command-mode handoff. The first horizontal tile routes
  * PP0 to INTF1 (DSI0). INTF2 belongs to DSI1 and remains read-only.
- * Retain the firmware buffers, split, clocks, tear counts and mixers.
+ * Preserve firmware buffers, split and clocks throughout the handover.
  */
 #define ROW_EXT_TE	BIT(20)
 #define ROW_AUTO_EN	BIT(31)
@@ -13,11 +13,6 @@
 #define ROW_QUIET_US	100000
 #define ROW_TRACK_MAX	125000
 #define ROW_DRAIN_US	84000
-
-struct row_controls {
-	u32 te[2];
-	u32 ar[2];
-};
 
 static int row_refresh_map(struct row_kms *k)
 {
@@ -89,28 +84,18 @@ struct row_flow {
 	u32 busy, pending, fifo;
 };
 
-static int row_read_flow(struct row_kms *k, const struct row_controls *state,
-			 unsigned int sample, struct row_flow *flow)
+static int row_flow_readout(struct row_kms *k, const struct j706f_tx *tx,
+			    struct row_flow *flow)
 {
-	struct j706f_tx tx;
 	unsigned int i;
-	int ret;
 
-	ret = row_controls_check(k, state, sample);
-	if (ret)
-		return ret;
-	ret = j706f_kms_tx(k->pdev, &tx, sample);
-	if (ret)
-		return ret;
-	if (k->fixture && (!k->simulated[1] || !(k->simulated[0] & ROW_EXT_TE)))
-		tx.busy = 0;
-	flow->busy = tx.busy;
+	flow->busy = tx->busy;
 	flow->fifo = 0;
 	flow->pending = 0;
 	for (i = 0; i < 2; i++) {
 		u32 line;
 
-		if (tx.fifo[i])
+		if (tx->fifo[i])
 			flow->fifo |= BIT(i);
 		if (!j706f_kms_mdp_ready(k->pdev))
 			return -EAGAIN;
@@ -122,6 +107,28 @@ static int row_read_flow(struct row_kms *k, const struct row_controls *state,
 	}
 	return 0;
 }
+
+static int row_read_flow(struct row_kms *k, const struct row_controls *state,
+			 unsigned int sample, struct row_flow *flow)
+{
+	struct j706f_tx tx;
+	int ret;
+
+	ret = row_controls_check(k, state, sample);
+	if (ret)
+		return ret;
+	ret = j706f_kms_tx(k->pdev, &tx, sample);
+	/* A later failed IRQ or line read must not hide a FIFO fault. */
+	if ((k->dirty & BIT(1)) && (tx.under || tx.fifo[0] || tx.fifo[1]))
+		k->frame_fault = true;
+	if (ret)
+		return ret;
+	if (k->fixture && (!k->simulated[1] || !(k->simulated[0] & ROW_EXT_TE)))
+		tx.busy = 0;
+	return row_flow_readout(k, &tx, flow);
+}
+
+#include "j706f-frame.h"
 
 /* No arbitrary offsets or values. The only legal changes are the saved
  * master TE bit and the exact validated automatic refresh word.
@@ -138,6 +145,8 @@ static int row_switch(struct row_kms *k, struct row_controls *state,
 	if (automatic && enable) {
 		struct row_flow flow;
 
+		if (k->frame_dirty || k->pattern || k->frame_fault)
+			return -EIO;
 		ret = row_read_flow(k, state, 0, &flow);
 		if (!ret && (flow.busy || flow.pending || flow.fifo))
 			return -EBUSY;
@@ -281,6 +290,8 @@ static int row_recover(struct row_kms *k, const struct row_controls *orig)
 	struct row_controls live;
 	int ret;
 
+	if (k->frame_dirty || k->pattern)
+		return -EBUSY;
 	ret = row_guard(k, 0);
 	if (ret)
 		return ret;
@@ -309,9 +320,65 @@ static int row_recover(struct row_kms *k, const struct row_controls *orig)
 	return ret;
 }
 
+/*
+ * The initial modeset and the disable callback span the PID 1 hold.
+ * Only a confirmed mixer restoration permits automatic refresh again.
+ * A second DRM shutdown must never repeat an uncertain hardware request.
+ */
+static noinline int row_finish(struct row_kms *k)
+{
+	int ret, rollback;
+
+	if (k->restore_attempted || !k->frame_dirty)
+		return -EINVAL;
+	k->restore_attempted = true;
+	pr_info(TAG "RESTORE-BEGIN\n");
+	if (k->frame_fault || !k->pattern || k->dirty != BIT(1)) {
+		ret = -EIO;
+		goto mixer_fail;
+	}
+	ret = row_program(k, &k->state, true);
+	if (ret)
+		goto mixer_fail;
+	if (k->frame_dirty || k->pattern || k->frame_fault) {
+		ret = -EIO;
+		goto mixer_fail;
+	}
+	pr_info(TAG "MIXER-RESTORED\n");
+
+	ret = row_switch(k, &k->state, &k->orig, true, true);
+	if (ret)
+		goto recover;
+	ret = row_controls_check(k, &k->orig, 0);
+	if (ret)
+		goto fail;
+	pr_info(TAG "CONFIG-RESTORED\n");
+	ret = row_track(k, &k->orig, 2);
+	if (!ret)
+		ret = j706f_kms_streams_valid(k->pdev);
+	if (!ret)
+		ret = row_controls_check(k, &k->orig, 0);
+	if (ret)
+		goto fail;
+	pr_info(TAG "RESUMED\n");
+	return 0;
+
+mixer_fail:
+	pr_err(TAG "MIXER-FAIL code=%d\n", ret);
+	goto fail;
+recover:
+	if (k->dirty && !k->frame_fault) {
+		rollback = row_recover(k, &k->orig);
+		pr_err(TAG "ROLLBACK code=%d\n", rollback);
+	}
+fail:
+	pr_err(TAG "RESTORE-FAIL code=%d\n", ret);
+	return ret;
+}
+
 static noinline int row_handover(struct row_kms *k)
 {
-	struct row_controls orig, state;
+	struct row_controls *orig = &k->orig, *state = &k->state;
 	struct row_flow flow;
 	unsigned int step = 0;
 	int ret, rollback;
@@ -321,69 +388,60 @@ static noinline int row_handover(struct row_kms *k)
 	ret = row_guard(k, 0);
 	if (ret)
 		return ret;
-	ret = row_controls_read(k, &orig);
+	ret = row_controls_read(k, orig);
 	if (ret)
 		return ret;
-	if (!(orig.te[0] & ROW_EXT_TE) || !(orig.te[1] & ROW_EXT_TE) ||
-	    orig.ar[0] != ROW_MASTER_AR || orig.ar[1] != ROW_AUTO_EN)
+	if (!(orig->te[0] & ROW_EXT_TE) || !(orig->te[1] & ROW_EXT_TE) ||
+	    orig->ar[0] != ROW_MASTER_AR || orig->ar[1] != ROW_AUTO_EN)
 		return -EINVAL;
-	state = orig;
+	*state = *orig;
 	pr_info(TAG "MASTER intf=1 period=2 peer=0\n");
-	ret = row_track(k, &state, 0);
+	ret = row_track(k, state, 0);
 	if (ret)
 		goto fail;
 	step = 1;
-	ret = row_read_flow(k, &state, 0, &flow);
+	ret = row_read_flow(k, state, 0, &flow);
 	if (ret || flow.fifo) {
 		ret = ret ? ret : -EIO;
 		goto fail;
 	}
 
 	step = 2;
-	ret = row_switch(k, &state, &orig, false, false);
+	ret = row_switch(k, state, orig, false, false);
 	if (ret)
 		goto recover;
 	step = 3;
-	ret = row_switch(k, &state, &orig, true, false);
+	ret = row_switch(k, state, orig, true, false);
 	if (ret)
 		goto recover;
 	pr_info(TAG "TE-OFF\n");
 	pr_info(TAG "AUTO-OFF\n");
 	step = 4;
-	ret = row_drain(k, &state);
+	ret = row_drain(k, state);
 	if (ret)
 		goto recover;
 	step = 5;
-	ret = row_switch(k, &state, &orig, false, true);
+	ret = row_switch(k, state, orig, false, true);
 	if (ret)
 		goto recover;
 	pr_info(TAG "TE-ON\n");
 	step = 6;
-	ret = row_track(k, &state, 1);
+	ret = row_track(k, state, 1);
 	if (ret)
 		goto recover;
 	step = 7;
-	ret = row_switch(k, &state, &orig, true, true);
-	if (ret)
-		goto recover;
-	ret = row_controls_check(k, &orig, 0);
-	if (ret)
-		goto recover;
-	pr_info(TAG "CONFIG-RESTORED\n");
-	step = 8;
-	ret = row_track(k, &orig, 2);
+	ret = row_program(k, state, false);
+	if (!ret && (!k->frame_dirty || !k->pattern || k->frame_fault))
+		ret = -EIO;
 	if (!ret)
-		ret = j706f_kms_streams_valid(k->pdev);
-	if (!ret)
-		ret = row_controls_check(k, &orig, 0);
-	if (ret)
+		return 0;
+	if (k->frame_dirty) {
+		row_finish(k);
 		goto fail;
-	pr_info(TAG "RESUMED\n");
-	return 0;
-
+	}
 recover:
 	if (k->dirty) {
-		rollback = row_recover(k, &orig);
+		rollback = row_recover(k, orig);
 		pr_err(TAG "ROLLBACK code=%d\n", rollback);
 	}
 fail:

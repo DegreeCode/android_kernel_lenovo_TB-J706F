@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Guarded stop and restoration of the inherited automatic refresh.
+# Bounded autorefresh handover and one fixed command-mode frame.
 CONFIG_LOCALVERSION="-j706f-kms"
 CONFIG_INITRAMFS_SOURCE="kms.cpio"
 CONFIG_TB_J706F_KMS_RAM=y
