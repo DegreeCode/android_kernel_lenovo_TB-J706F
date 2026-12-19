@@ -18,7 +18,7 @@ BRANCH = 0x14000000
 VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
-    'touch-id': 20,
+    'touch-id': 20, 'touch-power': 21,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 
@@ -47,7 +47,8 @@ def validate_kernel(raw, profile=None):
     screen = tag == TAGS['screen']
     power = tag == TAGS['power']
     pins = tag == TAGS['pins']
-    touch = tag == TAGS['touch-id']
+    touch_power = tag == TAGS['touch-power']
+    touch = touch_power or tag == TAGS['touch-id']
     icc = tag == TAGS['icc']
     smmu = tag == TAGS['smmu']
     handoff = tag == TAGS['handoff']
@@ -85,15 +86,24 @@ def validate_kernel(raw, profile=None):
         require(b'-j706f-icc' in raw and b'isolated icc test tree selected' in raw,
                 'wrong interconnect test kernel')
     elif touch:
-        require(b'-j706f-touch-id' in raw and
-                b'TB-J706F: isolated touch-id test tree selected' in raw,
+        name = b'touch-power' if touch_power else b'touch-id'
+        require(b'-j706f-' + name in raw and
+                b'TB-J706F: isolated ' + name + b' test tree selected' in raw,
                 'wrong passive touch kernel')
-        # The VM handshake is distinct from every physical observation.
-        for op in (b'BEGIN', b'PADS flags=%u',
-                   b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
-                   b'UNAVAILABLE rail=0 cx=0 transfers=0', b'END', b'ERROR stage=%u code=%d',
-                   b'VM-PASS', b'VM-FAIL'):
-            require(tag + b'TOUCH ' + op + b'\n' in raw, 'missing touch marker ' + repr(op))
+        # Keep both VM outcomes and the complete physical trace in the
+        # kernel, even in the stalled-init image. Reject cross-profile traces.
+        expected = {b'BEGIN', b'PADS flags=%u', b'END', b'ERROR stage=%u code=%d',
+                    b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
+                    b'VM-PASS', b'VM-FAIL'}
+        if touch_power:
+            expected.update((b'L7C cache=%u selector=%u target=%u live=0',
+                             b'CX levels=%u low_svs=%u enabled=%u synced=%u live=0',
+                             b'BUS gpio=%u oe=%u bias=%u drive=%u',
+                             b'BLOCKED rail=0 cx=0 transfers=0', b'UNCHANGED samples=2 writes=0'))
+        else:
+            expected.add(b'UNAVAILABLE rail=0 cx=0 transfers=0')
+        actual = set(re.findall(tag + rb'TOUCH ([^\0\n]*)\n', raw))
+        require(actual == expected, 'unexpected touch markers ' + repr(actual ^ expected))
         for op in (b'KMS ', b'GOODIX-READY', b'TOUCH ID-OK', b'TOUCH TRANSFER'):
             require(tag + op not in raw, 'active hardware path in passive profile')
     elif pins:

@@ -93,7 +93,11 @@ static int j706f_touch_clock_sample(struct j706f_touch_clock *out)
 	int ret = -ENODEV;
 
 	*out = (struct j706f_touch_clock){};
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-power"))
+#else
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-id"))
+#endif
 		return -ENODEV;
 	node = of_find_node_by_path("/soc@0/clock-controller@100000");
 	if (!node)

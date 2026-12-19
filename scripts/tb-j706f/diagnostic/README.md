@@ -668,3 +668,36 @@ a working bus clock. Do not infer the L7C voltage from these samples.
 The device returned to the installed system without a touch transfer.
 Any future active test needs a verified power and pin sequence, clock
 ownership and cleanup before attempting the first controller read.
+
+## RAM diagnostic v21 for L7C, CX and touch bus restoration
+
+Build `touch-power` in a fresh directory. This profile extends v20
+with power provider evidence and a reversible transaction model. Keep
+the original unmodified ROW boot image and overlay available for
+recovery. Do not flash the diagnostic.
+
+The tablet uses the same reserved pin tree and no GENI, I2C or input
+driver. Read the L7C request snapshot saved at provider registration
+and check the CX level table against both power-domain peers. Observe
+the pad and clock state twice without issuing a power, clock, pin or
+touch request. Check for changes before returning to the installed
+system. The L7C cache is a single registration-time record. Reading
+it twice cannot detect a physical voltage change.
+
+* L7C cache 0 means unknown, 1 disabled and 2 enabled. Selector and
+  target denote a known voltage selection and a 3 V request.
+* CX levels is a count. The LOW_SVS bit describes support. Enabled
+  and synced use bit 0 for CX and bit 1 for the active-only peer.
+* The BUS masks use bit 0 for GPIO6 and bit 1 for GPIO7. They indicate
+  GPIO mux, output enable, disabled bias and the 2 mA drive encoding.
+* Neither provider can certify live L7C or CX in this image.
+  BLOCKED must report zero transfers. UNCHANGED requires matching
+  observations and no touch configuration writes. Neither marker
+  proves a direct chip read or a physical rollback.
+
+The QEMU-only fixture exercises an SE1 vote with the wrapper already
+running, a mux-only change on GPIO6 then GPIO7, two 12-byte GT7386
+version reads, and reverse-order release. It checks the original
+words after success and bad replies. Missing evidence denies entry.
+The simulated operations have no physical register or bus backend.
+Do not use request caches or a prior boot to authorize the active path.

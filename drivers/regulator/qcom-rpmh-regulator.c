@@ -16,6 +16,9 @@
 #include <linux/regulator/of_regulator.h>
 
 #include <soc/qcom/cmd-db.h>
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+#include <soc/qcom/j706f-touch-power.h>
+#endif
 #include <soc/qcom/rpmh.h>
 
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
@@ -1614,10 +1617,92 @@ static const struct rpmh_vreg_init_data pm660l_vreg_data[] = {
 	{}
 };
 
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+/* One immutable request snapshot from the isolated PM6150L provider. */
+#define L7C_ENABLE_MASK	GENMASK(1, 0)
+#define L7C_KNOWN	BIT(2)
+#define L7C_TARGET	BIT(3)
+#define L7C_VALID	BIT(4)
+
+static u32 l7c_snapshot;
+
+static void j706f_l7c_clear(void *unused)
+{
+	WRITE_ONCE(l7c_snapshot, 0);
+}
+
+static int j706f_l7c_capture(struct device *dev, const struct rpmh_vreg *vreg,
+			     const char *pmic_id)
+{
+	struct device_node *node __free(device_node) =
+		of_find_node_by_path("/soc@0/rsc@18200000/regulators-1/ldo7");
+	u32 addr, sample = L7C_VALID;
+	const char *name;
+	int ret, uv;
+
+	if (!vreg || !node || node->parent != dev->of_node || vreg->dev != dev ||
+	    !of_machine_is_compatible("lenovo,tb-j706f-touch-power") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,pm6150l-rpmh-regulators") ||
+	    !of_device_is_available(dev->of_node) || !of_device_is_available(node) ||
+	    strcmp(pmic_id, "c") || strcmp(vreg->rdesc.name, "ldo7") ||
+	    of_property_read_string(node, "regulator-name", &name) || strcmp(name, "vreg_l7c") ||
+	    vreg->hw_data != &pmic5_pldo || vreg->hw_data->regulator_type != VRM ||
+	    vreg->rdesc.linear_ranges != pmic5_pldo.voltage_ranges ||
+	    vreg->rdesc.n_linear_ranges != pmic5_pldo.n_linear_ranges ||
+	    vreg->rdesc.n_voltages != pmic5_pldo.n_voltages)
+		return -ENODEV;
+
+	/* The command DB describes a 16-byte VRM voting resource. */
+	addr = cmd_db_read_addr("ldoc7");
+	if (!addr || addr != vreg->addr || !IS_ALIGNED(addr, 16) ||
+	    cmd_db_read_slave_id("ldoc7") != CMD_DB_HW_VRM || addr >> 16 != CMD_DB_HW_VRM)
+		return -EINVAL;
+
+	if (vreg->enabled == 0 || vreg->enabled == 1)
+		sample |= vreg->enabled + 1;
+	else if (vreg->enabled != -EINVAL)
+		return -EINVAL;
+
+	if (vreg->voltage_selector != -ENOTRECOVERABLE) {
+		if (vreg->voltage_selector < 0 ||
+		    vreg->voltage_selector >= vreg->rdesc.n_voltages)
+			return -ERANGE;
+		uv = regulator_desc_list_voltage_linear_range(&vreg->rdesc,
+							      vreg->voltage_selector);
+		if (uv <= 0)
+			return -ERANGE;
+		sample |= L7C_KNOWN;
+		if (uv == 3000000)
+			sample |= L7C_TARGET;
+	}
+
+	ret = devm_add_action(dev, j706f_l7c_clear, NULL);
+	if (ret)
+		return ret;
+	WRITE_ONCE(l7c_snapshot, sample);
+	return 0;
+}
+
+int j706f_l7c_observe(u32 *enabled, u32 *known, u32 *target)
+{
+	u32 sample = READ_ONCE(l7c_snapshot);
+
+	if (!enabled || !known || !target)
+		return -EINVAL;
+	*enabled = sample & L7C_ENABLE_MASK;
+	*known = !!(sample & L7C_KNOWN);
+	*target = !!(sample & L7C_TARGET);
+	return sample & L7C_VALID ? 0 : -ENODEV;
+}
+#endif
+
 static int rpmh_regulator_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	const struct rpmh_vreg_init_data *vreg_data;
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+	const struct rpmh_vreg *l7c = NULL;
+#endif
 	struct rpmh_vreg *vreg;
 	const char *pmic_id;
 	int ret;
@@ -1641,8 +1726,19 @@ static int rpmh_regulator_probe(struct platform_device *pdev)
 						vreg_data);
 		if (ret < 0)
 			return ret;
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+		if (vreg_data == pm6150l_vreg_data && of_node_name_eq(node, "ldo7")) {
+			if (l7c)
+				return -EINVAL;
+			l7c = vreg;
+		}
+#endif
 	}
 
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+	if (vreg_data == pm6150l_vreg_data)
+		return j706f_l7c_capture(dev, l7c, pmic_id);
+#endif
 	return 0;
 }
 

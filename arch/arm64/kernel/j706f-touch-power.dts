@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* No new hardware nodes. The GENI port and its clients stay unbound. */
+#include "j706f-touch-id.dts"
+
+/ {
+	model = "TB-J706F isolated touch power test";
+	compatible = "lenovo,tb-j706f-touch-power";
+};

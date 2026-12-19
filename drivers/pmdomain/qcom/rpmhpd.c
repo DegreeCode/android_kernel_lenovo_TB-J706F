@@ -1123,3 +1123,93 @@ core_initcall(rpmhpd_init);
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. RPMh Power Domain Driver");
 MODULE_LICENSE("GPL v2");
+
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+#include <linux/of_platform.h>
+#include <linux/unaligned.h>
+#include <soc/qcom/j706f-touch-power.h>
+
+/*
+ * The two peers use one ARC resource. Check the original table against both
+ * probe-time copies, accounting for the retention entries skipped at probe.
+ * Neither the supported levels nor the driver's bookkeeping gives live CX.
+ */
+static int j706f_cx_snapshot(struct device *dev, u32 *levels, u32 *low_svs,
+			     u32 *enabled, u32 *synced)
+{
+	const struct rpmhpd *normal = sm7150_rpmhpds[RPMHPD_CX];
+	const struct rpmhpd *ao = sm7150_rpmhpds[RPMHPD_CX_AO];
+	const u8 *table;
+	u32 addr, previous = 0;
+	size_t bytes, i;
+	bool found = false;
+
+	guard(mutex)(&rpmhpd_lock);
+	if (!normal || !ao || normal->dev != dev || ao->dev != dev ||
+	    normal->peer != ao || ao->peer != normal || normal->active_only || !ao->active_only)
+		return -ENODEV;
+	addr = cmd_db_read_addr("cx.lvl");
+	if (!addr || normal->addr != addr || ao->addr != addr ||
+	    cmd_db_read_slave_id("cx.lvl") != CMD_DB_HW_ARC)
+		return -ENODEV;
+	table = cmd_db_read_aux_data("cx.lvl", &bytes);
+	if (IS_ERR(table))
+		return PTR_ERR(table);
+	if (!table || !normal->level_count || normal->level_count != ao->level_count ||
+	    bytes % sizeof(u16) || bytes > RPMH_ARC_MAX_LEVELS * sizeof(u16) ||
+	    normal->level_count > bytes / sizeof(u16))
+		return -EINVAL;
+
+	for (i = 0; i < bytes / sizeof(u16); i++) {
+		u32 raw = get_unaligned_le16(table + i * sizeof(u16));
+		u32 cached = raw == RPMH_REGULATOR_LEVEL_RETENTION ? 0 : raw;
+
+		/* Off at index zero is a level. Zeros after the table are padding. */
+		if (i >= normal->level_count) {
+			if (raw)
+				return -EINVAL;
+			continue;
+		}
+		if ((i && !raw) || raw < previous || raw == U16_MAX ||
+		    normal->level[i] != cached || ao->level[i] != cached)
+			return -EINVAL;
+		previous = raw;
+		if (raw == RPMH_REGULATOR_LEVEL_LOW_SVS)
+			found = true;
+	}
+
+	*levels = normal->level_count;
+	*low_svs = found;
+	*enabled = normal->enabled | (ao->enabled << 1);
+	*synced = normal->state_synced | (ao->state_synced << 1);
+	return 0;
+}
+
+int j706f_cx_observe(u32 *levels, u32 *low_svs, u32 *enabled, u32 *synced)
+{
+	struct platform_device *pdev;
+	struct device_node *node;
+	int ret = -ENODEV;
+
+	if (!levels || !low_svs || !enabled || !synced)
+		return -EINVAL;
+	*levels = *low_svs = *enabled = *synced = 0;
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-power"))
+		return -ENODEV;
+	node = of_find_node_by_path("/soc@0/rsc@18200000/power-controller");
+	if (!node)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return -ENODEV;
+
+	device_lock(&pdev->dev);
+	if (device_is_bound(&pdev->dev) && pdev->dev.driver == &rpmhpd_driver.driver &&
+	    of_device_get_match_data(&pdev->dev) == &sm7150_desc)
+		ret = j706f_cx_snapshot(&pdev->dev, levels, low_svs, enabled, synced);
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	return ret;
+}
+#endif /* CONFIG_TB_J706F_TOUCH_POWER_RAM */

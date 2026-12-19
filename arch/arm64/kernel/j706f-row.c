@@ -92,6 +92,8 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 			pr_info("TB-J706F: isolated smmu test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
 			pr_info("TB-J706F: isolated icc test tree selected\n");
+		else if (IS_ENABLED(CONFIG_TB_J706F_TOUCH_POWER_RAM))
+			pr_info("TB-J706F: isolated touch-power test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_TOUCH_RAM))
 			pr_info("TB-J706F: isolated touch-id test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))

@@ -6,7 +6,7 @@ from screen_check import parse, require
 
 
 def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False,
-                     mdp=False, splash=False, kms=False, touch=False):
+                     mdp=False, splash=False, kms=False, touch=False, touch_power=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -89,10 +89,12 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             same(dev, '#address-cells', '#size-cells')
             props.update(('#address-cells', '#size-cells'))
         require(set(dt[dev]) == props, 'unexpected PMIC config')
+    require(not touch_power or touch, 'missing base touch profile')
     if touch:
         require(pins and not any((icc, smmu, handoff, mdp, splash, kms)),
                 'touch observation requires the pins tree only')
-        require(dt['']['model'] == '"TB-J706F isolated touch identification test"',
+        test = 'power' if touch_power else 'identification'
+        require(dt['']['model'] == f'"TB-J706F isolated touch {test} test"',
                 'wrong passive touch model')
         for name, data in dt.items():
             require(not set(data).intersection(('interconnects', 'iommus', 'iommu-map',
@@ -109,7 +111,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             require(mdp, 'missing MDSS base')
             profile = 'kms' if kms else 'splash'
         if touch:
-            profile = 'touch-id'
+            profile = 'touch-power' if touch_power else 'touch-id'
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))

@@ -32,7 +32,8 @@ mdp = splash or tag == TAGS['mdp']
 handoff = mdp or tag == TAGS['handoff']
 smmu = handoff or tag == TAGS['smmu']
 icc = smmu or tag == TAGS['icc']
-touch = tag == TAGS['touch-id']
+touch_power = tag == TAGS['touch-power']
+touch = touch_power or tag == TAGS['touch-id']
 pins = icc or touch or tag == TAGS['pins']
 power = pins or tag == TAGS['power']
 screen = tag == TAGS['screen']
@@ -238,7 +239,10 @@ def run(mode, extra, payload=kernel):
     if touch:
         for buf in (text, data[12:12+count]):
             check_touch(buf)
-        print('PASS simulated GT7386 identification before PID 1, no physical touch transaction')
+        if touch_power:
+            print('PASS simulated touch power transaction and restoration, no physical touch transaction')
+        else:
+            print('PASS simulated GT7386 identification before PID 1, no physical touch transaction')
     if mode == 'deadline':
         # In interrupt context the asynchronous UART can still have pending
         # bytes when PSCI resets the CPUs. The tablet only has the RAM log.
@@ -270,7 +274,7 @@ def run(mode, extra, payload=kernel):
         if mdp:
             profile = b'kms' if kms else b'splash' if splash else b'mdp'
         if touch:
-            profile = b'touch-id'
+            profile = b'touch-power' if touch_power else b'touch-id'
         check(b'isolated ' + profile + b' test tree selected' in text and
               b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
               'unexpected power tree or memory')

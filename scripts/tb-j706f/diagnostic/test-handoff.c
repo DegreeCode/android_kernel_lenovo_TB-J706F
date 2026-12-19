@@ -407,7 +407,11 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(out, "/soc@0/interconnect@18321000") < 0);
 #else
 #ifdef CONFIG_TB_J706F_TOUCH_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
+	assert(diag_string(out, "/", "compatible", "lenovo,tb-j706f-touch-power"));
+#else
 	assert(diag_string(out, "/", "compatible", "lenovo,tb-j706f-touch-id"));
+#endif
 	assert(fdt_path_offset(out, "/soc@0/i2c@0xa84000") < 0);
 	assert(fdt_path_offset(out, "/soc@0/geniqup@ac0000") < 0);
 #else

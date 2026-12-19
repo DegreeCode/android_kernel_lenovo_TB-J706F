@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Overlay the touch-id profile, keeping all GPIOs reserved.
+CONFIG_LOCALVERSION="-j706f-touch-power"
+CONFIG_INITRAMFS_SOURCE="touch-power.cpio"
+CONFIG_TB_J706F_TOUCH_POWER_RAM=y

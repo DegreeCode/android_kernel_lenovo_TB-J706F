@@ -534,6 +534,15 @@ config TB_J706F_TOUCH_RAM
 	  transactions, reset, power votes or input registration.
 	  Only the virtual machine exercises synthetic chip ID reads.
 
+config TB_J706F_TOUCH_POWER_RAM
+	bool "TB-J706F touch power observations and virtual restoration test"
+	depends on TB_J706F_TOUCH_RAM && QCOM_COMMAND_DB=y && !QCOM_GENI_SE
+	help
+	  Inspect L7C and CX provider metadata and compare two pad and
+	  clock snapshots without making requests. The inherited votes
+	  cannot prove live power. Exercise reversible serial clock,
+	  pin mux and two-read transactions only on a virtual device.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

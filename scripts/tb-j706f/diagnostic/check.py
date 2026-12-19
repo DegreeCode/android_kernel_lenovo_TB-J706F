@@ -186,13 +186,25 @@ def check_refresh_mmio(source):
     check_mmio(source, allowed=(mapping, stores, '(!k->fixture && !k->master)'))
 
 
-def check_touch_observer(out):
+def check_touch_observer(out, touch_power=False):
     # The observer borrows provider read methods. It owns no mappings,
     # and only its VM fixture can supply a version packet.
     root = Path(__file__).resolve().parents[3]
     arch = root/'arch/arm64/kernel'
+    unit = 'j706f-touch-power' if touch_power else 'j706f-touch'
     sources = {name: c_source(arch/name) for name in
-               ('j706f-touch.c', 'j706f-touch-clock.h', 'j706f-touch-pads.h', 'j706f-touch-id.h')}
+               (unit + '.c', 'j706f-touch-clock.h', 'j706f-touch-pads.h', 'j706f-touch-id.h')}
+    if touch_power:
+        sources['j706f-touch-transaction.h'] = c_source(arch/'j706f-touch-transaction.h')
+        sources['j706f-touch-power.h'] = c_source(root/'include/soc/qcom/j706f-touch-power.h')
+        # The normal provider objects include voltage and performance
+        # setters. Inspect the diagnostic-only branches separately.
+        for file, reader in (('regulator/qcom-rpmh-regulator.c', 'j706f_l7c_observe'),
+                             ('pmdomain/qcom/rpmhpd.c', 'j706f_cx_observe')):
+            blocks = re.findall(r'^#ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM\s*$(.*?)^#endif\b',
+                                c_source(root/'drivers'/file), re.M | re.S)
+            sources[file] = '\n'.join(blocks)
+            require('int ' + reader + '(' in sources[file], 'missing touch reader ' + reader)
     # Restrict checks in the shared drivers to the new entry points.
     pins = root/'drivers/pinctrl/qcom'
     for fn, file in (('tlmm', 'pinctrl-msm.c'), ('pmic', 'pinctrl-spmi-gpio.c')):
@@ -202,33 +214,59 @@ def check_touch_observer(out):
     for name, code in sources.items():
         calls = re.findall(r'\b(\w+)\s*\(', code)
         for fn in calls:
+            if name == 'regulator/qcom-rpmh-regulator.c' and fn == 'regulator_desc_list_voltage_linear_range':
+                continue  # Decode the cached selector from the descriptor.
             require(not MMIO_WRITE.search(fn) and
-                    not re.search(r'ioremap|memremap|iomap|i2c_|geni_|clk_|regulator_|rpmh_|'
+                    not re.search(r'ioremap|memremap|iomap|i2c_|geni_|clk_|regulator_|rpmh_|rpmhpd_|'
+                                  r'pm_genpd_|dev_pm_opp_|icc_set_bw|icc_enable|icc_disable|'
                                   r'spmi_|gpiod_|gpio_set|gpio_request|pinctrl_|request_irq|'
                                   r'dma_|input_|drm_|reset_control|pm_runtime|^(__raw_)?read[bwlq]', fn),
                     'active touch operation in ' + name + ': ' + fn)
         require(not re.search(r'\b(__iomem|__asm__|asm)\b', code), 'direct device access in ' + name)
     code = '\n'.join(sources.values())
-    observer = sources['j706f-touch.c']
-    fixture, physical = observer.split('void __init j706f_touch_observe(', 1)
-    require(re.findall(r'\.read_version\s*=\s*(\w+)', code) == ['fixture_read'] and
-            'j706f_touch_identify(' in fixture and 'j706f_touch_identify(' not in physical and
-            physical.count('touch_fixture_check()') == 1 and
-            re.search(r'if \(fixture\)\s*\{\s*if \(providers_ok && '
-                      r'of_machine_is_compatible\("linux,dummy-virt"\) &&\s*touch_fixture_check\(\)\)',
-                      physical) and 'out->cx_proven = 0;' in sources['j706f-touch-clock.h'],
+    observer = sources[unit + '.c']
+    entry = 'j706f_touch_power_observe' if touch_power else 'j706f_touch_observe'
+    fixture, physical = observer.split('void __init ' + entry + '(', 1)
+    if touch_power:
+        vm = re.search(r'\btouch_power_fixture\(void\)\s*\{.*?^\}', fixture, re.M | re.S)
+        bindings = r'\.(change|read_version)\s*='
+        require(vm and sorted(re.findall(bindings, vm[0])) == ['change', 'read_version'] and
+                not re.search(bindings, code.replace(vm[0], '')),
+                'unexpected touch transaction callbacks')
+        require(physical.count('touch_power_fixture()') == 1 and
+                re.search(r'if \(fixture\)\s*\{\s*if \(providers_ok && '
+                          r'of_machine_is_compatible\("linux,dummy-virt"\) &&\s*touch_power_fixture\(\)\)'
+                          r'[^{}]*return;\s*\}', physical),
+                'touch power transaction outside VM fixture')
+        # The physical path exercises the denied gate with no callbacks.
+        hardware = re.sub(r'\s+', '', observer.replace(vm[0], ''))
+        require(hardware.count('touch_run(') == 1 and
+                'if(touch_run(&supply,NULL,NULL)!=J706F_TOUCH_UNAVAILABLE)' in hardware and
+                'touch_observe_once(&a,&stage)' in hardware and
+                'touch_observe_once(&b,&stage)' in hardware and 'memcmp(&a,&b,sizeof(a))' in hardware,
+                'unexpected physical touch operation or missing state comparison')
+    else:
+        require(re.findall(r'\.read_version\s*=\s*(\w+)', code) == ['fixture_read'] and
+                'j706f_touch_identify(' in fixture and physical.count('touch_fixture_check()') == 1 and
+                re.search(r'if \(fixture\)\s*\{\s*if \(providers_ok && '
+                          r'of_machine_is_compatible\("linux,dummy-virt"\) &&\s*touch_fixture_check\(\)\)',
+                          physical), 'unexpected touch identification fixture')
+    require('j706f_touch_identify(' not in physical and 'out->cx_proven = 0;' in sources['j706f-touch-clock.h'],
             'touch version reads must stay inside the virtual fixture')
     require(sorted(re.findall(r'\b(regmap_\w+)\s*\(', code)) ==
             ['regmap_get_max_register', 'regmap_read', 'regmap_read', 'regmap_read'],
             'unexpected touch register access')
-    deps = subprocess.check_output(['llvm-nm', '-u', out/'arch/arm64/kernel/j706f-touch.o'], text=True)
+    deps = subprocess.check_output(['llvm-nm', '-u', out/'arch/arm64/kernel'/(unit + '.o')], text=True)
     refs = {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
     reads = {'dev_get_regmap', 'regmap_get_max_register', 'regmap_read',
              'j706f_touch_pmic', 'j706f_touch_tlmm'}
+    if touch_power:
+        reads.update(('j706f_l7c_observe', 'j706f_cx_observe'))
     require(reads <= refs, 'missing touch provider references ' + repr(reads - refs))
     require(not any(re.search(r'ioremap|iomap|memremap|regmap|write|memcpy_toio|memset_io|'
                               r'gpio|pinctrl|clk_|regulator|rpmh|spmi|dma_|request_irq|reset_control|'
-                              r'pm_runtime|i2c_|geni_|input_|drm_', ref) for ref in refs - reads),
+                              r'pm_runtime|pm_genpd_|dev_pm_opp_|icc_|i2c_|geni_|input_|drm_', ref)
+                    for ref in refs - reads),
             'unexpected touch hardware dependency')
     print('PASS passive touch prerequisites, provider reads only, no I2C, input or MMIO writes')
 
@@ -321,7 +359,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch = profile == 'touch-id'
+    touch_power = profile == 'touch-power'
+    touch = touch_power or profile == 'touch-id'
     pins = icc or touch or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
@@ -343,6 +382,8 @@ def configuration(out, profile):
         configs = [wanted.with_name('tb-j706f-power.config'), wanted.with_name('tb-j706f-pins.fragment')]
     if touch:
         configs.append(wanted.with_name('tb-j706f-touch-id.fragment'))
+    if touch_power:
+        configs.append(wanted.with_name('tb-j706f-touch-power.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -368,6 +409,8 @@ def configuration(out, profile):
     require(('CONFIG_TB_J706F_POWER_RAM=y' in lines) == power, 'unexpected power profile')
     require(('CONFIG_TB_J706F_PINS_RAM=y' in lines) == pins, 'unexpected pin profile')
     require(('CONFIG_TB_J706F_TOUCH_RAM=y' in lines) == touch, 'unexpected touch profile')
+    require(('CONFIG_TB_J706F_TOUCH_POWER_RAM=y' in lines) == touch_power,
+            'unexpected touch power profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -499,7 +542,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch = profile == 'touch-id'
+    touch_power = profile == 'touch-power'
+    touch = touch_power or profile == 'touch-id'
     pins = icc or touch or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
@@ -555,7 +599,7 @@ def check(out, profile):
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
-                             handoff, mdp, splash, kms, touch)
+                             handoff, mdp, splash, kms, touch, touch_power)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -579,14 +623,18 @@ def check(out, profile):
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
     if power:
-        require(('j706f_touch_observe' in symbols) == touch, 'unexpected touch observer')
+        require(('j706f_touch_observe' in symbols) == (touch and not touch_power) and
+                ('j706f_touch_power_observe' in symbols) == touch_power,
+                'unexpected touch observer')
+        for provider in ('j706f_l7c_observe', 'j706f_cx_observe'):
+            require((provider in symbols) == touch_power, 'unexpected provider ' + provider)
         if touch:
             require(not symbols.intersection({'i2c_transfer', 'i2c_register_driver',
                                               'input_register_device', 'geni_se_init'}),
                     'unexpected touch client or bus')
             require(set(re.findall(rb'/dev/[^\0]+', init)) == {b'/dev/kmsg'} and
                     tag + b'TOUCH ' not in init, 'unexpected passive touch userspace')
-            check_touch_observer(out)
+            check_touch_observer(out, touch_power)
         if pins:
             require({'pmic_gpio_probe', 'sm7150_tlmm_probe', 'msm_pinctrl_probe',
                      'j706f_check_reserved'} <= symbols, 'pin controller or line check missing')
@@ -777,6 +825,6 @@ if __name__ == '__main__':
     parser.add_argument('out', type=Path)
     parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
-                                            'touch-id'), default='single')
+                                            'touch-id', 'touch-power'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)
