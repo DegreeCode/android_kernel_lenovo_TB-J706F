@@ -375,7 +375,7 @@ display. The panel showed only fragments of the pattern. The final
 v13 trial returned -EBUSY after SNAPSHOT-OK, before CTL PREPARE. That
 code combined a changed mixer, a failed DSI status check and a busy
 link. Its log cannot distinguish these cases. The current image
-checker rejects historical v13 and v14 images.
+checker rejects historical v13, v14 and v15 images.
 
 ### v14 hardware observation
 
@@ -386,45 +386,7 @@ the first sample and accepted the last with the same stable mixers.
 This explains a reproducible way to get -EBUSY. The exact release
 time and the v13 display artifacts remain unresolved.
 
-## RAM diagnostic v15 for a guarded KMS test
-
-The current `kms` profile retains the v14 physical tree, clock references,
-SMMU handoff and fixed XRGB8888 buffer. It can now update and restore
-the visible boot display. Use temporary boot only, with someone present
-to observe the panel and recover the device if startup stalls.
-
-Check both links together every 2 to 2.2 ms while busy. An idle pair
-must pass a second immediate check. Keep the same 200 ms deadline
-throughout, including any return to busy. Limit each wait to 101
-samples. Recheck the power, routing, streams and active mixer contents
-before each update. For restoration compare with the programmed
-pattern. A changed route or mixer stops the operation.
-
-Use the four available upper fill stages per mixer. Request four
-horizontal bands, red, green, blue and grey from top to bottom. Submit
-the stages through PREPARE, FLUSH and START. The only writable display
-resources are the selected CTL and the primary mixers. Leave the
-command hosts, panel, clocks, interrupt state, source addresses and
-firmware mappings unchanged.
-
-WAIT reports the pre-update sample count, first and combined busy
-masks, final idle mask and elapsed microseconds. The final checks and
-writes precede printing the WAIT and PREPARE lines. TX monitors the
-controller and command links for up to 200 ms and 2000 samples. Check
-the return to idle, no underflow and activity on both links. A DONE
-bit set before the request cannot prove fresh activity. Recheck the
-mixer contents independently. Firmware refresh can also cause link
-activity. The observer must report the actual displayed pattern.
-
-After a successful update request PID 1 holds the test for eight
-seconds, disables the DRM state and checks for a successful restore.
-Disable, failed enable and shutdown share at most one restoration
-attempt. A failed guard, timeout, missing activity or readback error
-must not be counted as a successful transaction. Check the retained
-console for resource release and separately verify the return to the
-installed kernel. No storage, touch or audio hardware is needed.
-
-### v15 hardware result
+### Prior v15 hardware result
 
 The ROW tablet reached dual idle in 14,977 microseconds after eight
 samples. After the update the DSI0 command FIFO reported underflow.
@@ -438,3 +400,63 @@ did not restore the test mixer settings before reset.
 This is a failed diagnostic retained for comparison. Do not repeat
 this image on hardware. Investigate the inherited transfer and FIFO
 status without further display writes before another visible test.
+
+## RAM diagnostic v16 for passive display monitoring
+
+The current `kms` profile has no display programming path. Use a
+separate output directory. Verify the profile and intended hardware
+before any attended temporary boot. Never flash the diagnostic.
+
+PID 1 submits a fixed XRGB8888 buffer held in RAM. The driver verifies
+the mode, pattern, routing, mixer snapshot and inherited DSI geometry.
+Disable releases software state only.
+There is no new scanout address, controller kick or visible test
+pattern. Touch, storage and audio remain excluded.
+
+Both the original and restricted device trees must match the SM7150
+register layout. Only the two DSI interfaces, associated ping-pongs
+and the LLCC monitor are added to the old windows. Verify the clocks
+and power before accessing the display and map the status views with
+read-only device permissions. Reject invalid reads and a changed
+route. The bandwidth monitor has no interrupt or interconnect client
+in this profile. Never start, reset or acknowledge the monitor.
+
+Read the following records from the retained console.
+
+| Marker | Interpretation |
+| --- | --- |
+| CLOCKS, MDPCLK, DSICLK | Gate masks, source selectors and encoded dividers. No PLL rate measurement. |
+| INTF | DSI interface mux, timing flag, external TE source, automatic refresh enable and period field, frame and line counters. |
+| PP | DSC and data swap for the active mixers. SM7150 tear control belongs to INTF. |
+| DDR | LLCC BWMON enable, existing sample window in 19.2 MHz ticks and four zone maxima. Disabled counters are skipped. |
+| WINDOW | Paired sample count, elapsed time and worst sample gap in microseconds. |
+| FIFO | First, combined and last error masks, samples with MDP underflow, combined completion bits. |
+| PERIOD | BUSY endpoints and sample count, observed rises and falls, extrema between consecutive rises in microseconds. |
+
+Phase 0 precedes sampling and phase 1 follows it. Collect both DSI
+hosts over approximately 200 ms with a 250 ms bound. A latched FIFO
+flag can persist across samples. Do not count those as separate
+events. Intervals are zero when fewer than two rises are seen. Short
+idle or busy periods can be missed. The frame counter can wrap, and
+the two interfaces are read sequentially.
+
+BWMON zone maxima may predate sampling and cover aggregate memory
+activity. Do not infer available display bandwidth or a measured
+DDR rate from a disabled monitor. Successful observation, release
+and reboot do not prove visible scanout or explain a previous fault
+without corroborating evidence.
+
+### v16 ROW observations
+
+The device reported automatic refresh enabled on both interfaces.
+The interval fields were 2 and 0. Both links showed six BUSY rises
+and six falls in 200,227 microseconds without a software kickoff.
+All 371 samples on each link had the monitored FIFO fault bits clear.
+The observed start intervals were about 33 ms. This is a command
+transfer cadence, not a measurement of the panel refresh rate.
+
+The clock selectors and divider fields were unchanged between the
+two snapshots. The LLCC monitor was disabled and stayed disabled.
+Available DDR bandwidth is unknown. Before another active test,
+review the handoff between firmware automatic refresh and manual
+kickoff. The observation alone cannot attribute the v15 fault.
