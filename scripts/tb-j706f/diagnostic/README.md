@@ -333,3 +333,27 @@ LINKED, FIRMWARE and RESTORED, followed by SMMU UNCHANGED. The two
 QEMU endpoints lack hardware resources and exercise the same OF,
 group, attach, client and release paths against RAM. Never accept their
 results in place of a physical boot. Use temporary boot only.
+
+## RAM diagnostic v12 for retained display resources
+
+The `splash` profile keeps the MDSS firmware stream from v11. Validate
+the two DSI windows, display clock controller, GDSC and six CTL offsets
+against the ROW handoff. Preserve the 23 MiB boot image reservation and
+1 MiB DFPS reservation outside test RAM. Never map their contents.
+
+Check live GCC branches and require stable, manually powered MDSS
+before sampling local clock gates. Use the Linux common clock framework
+to hold software references to running branches only. These references
+check existing state and do not program hardware. There are no PLL,
+regulator, panel, reset, brightness or DMA operations in this driver.
+
+Require both DSI scratch indicators and active DSI routing with staged
+layers before reporting ACTIVE and ADOPTED. SKIPPED means a prerequisite
+was absent. In that case inspect STATE to identify the stopping point.
+Read the status again and drop the clock references before releasing
+the MDSS client. Compare the SMMU state and check the actual return to
+the installed kernel separately.
+
+The ARM64 VM checks synthetic clock, power and display state and the
+reference lifecycle. This test does not prove that pixels were visible
+or perform a DRM modeset. Keep touch disabled. Never flash this image.
