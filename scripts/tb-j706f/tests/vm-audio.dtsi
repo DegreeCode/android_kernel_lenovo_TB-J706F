@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only the disposable virt machine has this I2C endpoint. */
+&{/} {
+	vm_vd: regulator-vd {
+		compatible = "regulator-fixed";
+		regulator-name = "virtual-1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
+
+	vm_va: regulator-va {
+		compatible = "regulator-fixed";
+		regulator-name = "virtual-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	virtual-audio {
+		compatible = "linux,j706f-test-bus";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		audio-codec@35 {
+			compatible = "lenovo,tb-j706f-ac108";
+			reg = <0x35>;
+			dvcc-supply = <&vm_vd>;
+			avcc-supply = <&vm_va>;
+		};
+	};
+};
+
+&{/} {
+	vm_vp: regulator-vp {
+		compatible = "regulator-fixed";
+		regulator-name = "virtual-vp";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+	};
+
+	amp-bank {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		amplifier@40 {
+			compatible = "cirrus,cs35l41";
+			reg = <0x40>;
+			#sound-dai-cells = <1>;
+			sound-name-prefix = "SPK1";
+			VA-supply = <&vm_vd>;
+			VP-supply = <&vm_vp>;
+			cirrus,shared-reset;
+			cirrus,subsystem-id = "tb-j706f";
+			cirrus,boost-type = <0>;
+			cirrus,boost-peak-milliamp = <3000>;
+			cirrus,boost-ind-nanohenry = <1000>;
+			cirrus,boost-cap-microfarad = <15>;
+			cirrus,asp-sdout-hiz = <3>;
+			cirrus,gpio2-output-enable;
+			cirrus,gpio2-src-select = <4>;
+		};
+
+		amplifier@41 {
+			compatible = "cirrus,cs35l41";
+			reg = <0x41>;
+			#sound-dai-cells = <1>;
+			sound-name-prefix = "SPK2";
+			VA-supply = <&vm_vd>;
+			VP-supply = <&vm_vp>;
+			cirrus,shared-reset;
+			cirrus,subsystem-id = "tb-j706f";
+			cirrus,boost-type = <0>;
+			cirrus,boost-peak-milliamp = <3000>;
+			cirrus,boost-ind-nanohenry = <1000>;
+			cirrus,boost-cap-microfarad = <15>;
+			cirrus,asp-sdout-hiz = <3>;
+			cirrus,gpio2-output-enable;
+			cirrus,gpio2-src-select = <4>;
+		};
+
+		amplifier@42 {
+			compatible = "cirrus,cs35l41";
+			reg = <0x42>;
+			#sound-dai-cells = <1>;
+			sound-name-prefix = "SPK3";
+			VA-supply = <&vm_vd>;
+			VP-supply = <&vm_vp>;
+			cirrus,shared-reset;
+			cirrus,subsystem-id = "tb-j706f";
+			cirrus,boost-type = <0>;
+			cirrus,boost-peak-milliamp = <3000>;
+			cirrus,boost-ind-nanohenry = <1000>;
+			cirrus,boost-cap-microfarad = <15>;
+			cirrus,asp-sdout-hiz = <3>;
+			cirrus,gpio2-output-enable;
+			cirrus,gpio2-src-select = <4>;
+		};
+
+		amplifier@43 {
+			compatible = "cirrus,cs35l41";
+			reg = <0x43>;
+			#sound-dai-cells = <1>;
+			sound-name-prefix = "SPK4";
+			VA-supply = <&vm_vd>;
+			VP-supply = <&vm_vp>;
+			cirrus,shared-reset;
+			cirrus,subsystem-id = "tb-j706f";
+			cirrus,boost-type = <0>;
+			cirrus,boost-peak-milliamp = <3000>;
+			cirrus,boost-ind-nanohenry = <1000>;
+			cirrus,boost-cap-microfarad = <15>;
+			cirrus,asp-sdout-hiz = <3>;
+			cirrus,gpio2-output-enable;
+			cirrus,gpio2-src-select = <4>;
+		};
+	};
+};

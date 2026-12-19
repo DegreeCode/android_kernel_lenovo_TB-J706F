@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+&{/} {
+	vm_touch_irq: virtual-touch-irq {
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+	};
+
+	vm_panel: virtual-panel {
+		compatible = "linux,j706f-test-panel";
+	};
+
+	vm_avdd: regulator-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "touch-3v";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+	};
+
+	virtual-touch {
+		compatible = "linux,j706f-test-touch";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		touchscreen@5d {
+			compatible = "goodix,gt7386";
+			reg = <0x5d>;
+			interrupts-extended = <&vm_touch_irq 9 2>;
+			avdd-supply = <&vm_avdd>;
+			wakeup-source;
+			touchscreen-size-x = <2561>;
+			touchscreen-size-y = <1601>;
+			panel = <&vm_panel>;
+		};
+	};
+};

@@ -16,6 +16,8 @@ struct probe_case {
 	unsigned int remaining;
 	unsigned int calls;
 	u16 flags;
+	u16 soc;
+	u16 temp;
 	s16 milliamps;
 };
 
@@ -44,7 +46,7 @@ static int gauge_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int co
 	}
 	switch (reg) {
 	case 0x06:
-		value = 2731 + 235;
+		value = test ? fixture.temp : 2731 + 235;
 		break;
 	case 0x08:
 		value = 3956;
@@ -53,6 +55,8 @@ static int gauge_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int co
 		value = test ? fixture.flags : 0;
 		break;
 	case 0x0c:
+		value = 8320;
+		break;
 	case 0x10:
 		value = 6400;
 		break;
@@ -72,7 +76,7 @@ static int gauge_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int co
 		value = 98;
 		break;
 	case 0x2c:
-		value = 80;
+		value = test ? fixture.soc : 80;
 		break;
 	case 0x3c:
 		value = 8400;
@@ -116,6 +120,79 @@ static int expect_value(struct power_supply *psy, enum power_supply_property pro
 	return ret ?: -ERANGE;
 }
 
+static int check_pm(struct bq27xxx_device_info *di)
+{
+	const struct dev_pm_ops *pm = di->dev->driver->pm;
+	unsigned int n;
+	int ret;
+
+	if (!pm || !pm->suspend || !pm->resume)
+		return -ENODEV;
+	for (n = 0; n < 32; n++) {
+		bool pending;
+
+		power_supply_external_power_changed(di->bat);
+		if (!delayed_work_pending(&di->work))
+			return -EIO;
+		ret = pm->suspend(di->dev);
+		if (ret)
+			return ret;
+		power_supply_external_power_changed(di->bat);
+		pending = delayed_work_pending(&di->work);
+		ret = pm->resume(di->dev);
+		if (ret)
+			return ret;
+		if (pending) {
+			pr_err("J706F battery poll queued during suspend\n");
+			return -EBUSY;
+		}
+		flush_delayed_work(&di->work);
+	}
+	pr_info("J706F GAUGE PASS 32 cable events during suspend and recovery\n");
+	return 0;
+}
+
+static int check_samples(struct bq27xxx_device_info *di)
+{
+	union power_supply_propval value;
+	unsigned int i;
+	int ret;
+
+	fixture.flags = 0;
+	fixture.milliamps = -1;
+	if (expect_value(di->bat, POWER_SUPPLY_PROP_CURRENT_AVG, -1000))
+		return -EIO;
+	for (i = 0; i < 2; i++) {
+		fixture.flags = BIT(14 + i);
+		bq27xxx_battery_update(di);
+		if (expect_value(di->bat, POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_HEALTH_OVERHEAT))
+			return -EIO;
+	}
+	fixture.flags = 0xffff;
+	bq27xxx_battery_update(di);
+	if (expect_value(di->bat, POWER_SUPPLY_PROP_PRESENT, 0))
+		return -EIO;
+	fixture.flags = 0;
+	fixture.soc = 101;
+	bq27xxx_battery_update(di);
+	ret = power_supply_get_property(di->bat, POWER_SUPPLY_PROP_CAPACITY, &value);
+	if (ret != -ERANGE)
+		return -EINVAL;
+	fixture.temp = 0xffff;
+	ret = power_supply_get_property(di->bat, POWER_SUPPLY_PROP_TEMP, &value);
+	if (ret != -ENODATA)
+		return -EINVAL;
+	fixture.soc = 80;
+	fixture.temp = 2731 + 235;
+	bq27xxx_battery_update(di);
+	if (expect_value(di->bat, POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_HEALTH_GOOD) ||
+	    expect_value(di->bat, POWER_SUPPLY_PROP_CAPACITY, 80) ||
+	    expect_value(di->bat, POWER_SUPPLY_PROP_TEMP, 235))
+		return -EIO;
+	pr_info("J706F GAUGE PASS two thermal flags, invalid readings and recovery\n");
+	return 0;
+}
+
 static int check_gauge(struct power_supply *psy)
 {
 	static const struct {
@@ -131,6 +208,7 @@ static int check_gauge(struct power_supply *psy)
 		{ POWER_SUPPLY_PROP_CHARGE_FULL, 8000000 },
 		{ POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, 8400000 },
 		{ POWER_SUPPLY_PROP_CHARGE_NOW, 6400000 },
+		{ POWER_SUPPLY_PROP_CURRENT_AVG, 120000 },
 		{ POWER_SUPPLY_PROP_CYCLE_COUNT, 98 },
 		{ POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_HEALTH_GOOD },
 	};
@@ -139,6 +217,8 @@ static int check_gauge(struct power_supply *psy)
 	int ret;
 
 	fixture.milliamps = 120;
+	fixture.soc = 80;
+	fixture.temp = 2731 + 235;
 	for (i = 0; i < ARRAY_SIZE(readings); i++) {
 		ret = expect_value(psy, readings[i].prop, readings[i].expected);
 		if (ret)
@@ -198,6 +278,10 @@ static int __init vm_gauge_init(void)
 	if (di && di->chip == BQ27541 && di->bat) {
 		WRITE_ONCE(fixture.task, current);
 		ret = check_gauge(di->bat);
+		if (check_pm(di))
+			ret = ret ?: -EBUSY;
+		if (check_samples(di))
+			ret = ret ?: -EINVAL;
 		WRITE_ONCE(fixture.task, NULL);
 	} else {
 		ret = -ENODEV;

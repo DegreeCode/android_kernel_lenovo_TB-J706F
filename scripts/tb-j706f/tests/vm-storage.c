@@ -7,6 +7,7 @@
 #include <linux/fsverity.h>
 #include <linux/mount.h>
 #include "vm-common.h"
+#include "vm-dm.h"
 
 #define BLOCK 4096
 #define KEY_LEN 64
@@ -216,6 +217,48 @@ static void encrypted_volume(const char *dev, const char *type, int probe_ice)
 	__asm__ volatile("" : : "r"(keybuf) : "memory");
 }
 
+/* Layer standard fscrypt and fs-verity above encrypted F2FS metadata. */
+static void metadata_volume(void)
+{
+	static _Alignas(BLOCK) unsigned char zeros[256 * BLOCK];
+	static const char prefix[] = "aes-xts-plain64 ";
+	static const char suffix[] = " 0 /dev/ram3 0 3 allow_discards"
+				     " sector_size:4096 iv_large_sectors";
+	static const char hex[] = "0123456789abcdef";
+	unsigned char key[64];
+	char args[sizeof(prefix) + 2 * sizeof(key) + sizeof(suffix)];
+	size_t pos;
+	long fd;
+
+	mount_fs("devtmpfs", "/dev");
+	vm_dm_ctl = open_file("/dev/mapper/control", O_RDWR);
+	amount("metadata key", call(getrandom, key, sizeof(key), 0, 0, 0), sizeof(key));
+	pos = vm_dm_copy(args, prefix, sizeof(args)) - 1;
+	for (size_t i = 0; i < sizeof(key); i++) {
+		args[pos++] = hex[key[i] >> 4];
+		args[pos++] = hex[key[i] & 15];
+	}
+	vm_dm_clear(key, sizeof(key));
+	vm_dm_copy(args + pos, suffix, sizeof(args) - pos);
+	vm_dm_create(2);
+	vm_dm_reset(2, DM_SECURE_DATA_FLAG);
+	vm_dm_target(sizeof(struct dm_ioctl), "default-key", 0, 262144, args);
+	vm_dm_clear(args, sizeof(args));
+	vm_dm_activate(2);
+	/* A zero-filled base RAM disk does not decrypt to zero-filled pages. */
+	fd = open_file("/dev/dm-2", O_WRONLY | O_DIRECT);
+	for (int i = 0; i < 128; i++)
+		amount("prepare encrypted disk", call(write, fd, zeros, sizeof(zeros), 0, 0),
+		       sizeof(zeros));
+	check("flush encrypted disk", call(fsync, fd, 0, 0, 0, 0));
+	close_fd(fd);
+	populate_disk("/f2fs.seed", "/dev/dm-2");
+	encrypted_volume("/dev/dm-2", "f2fs", 0);
+	vm_dm_remove_map(2);
+	close_fd(vm_dm_ctl);
+	write_str("J706F METADATA PASS F2FS with default-key, fscrypt and fs-verity\n");
+}
+
 void _start(void)
 {
 	static const char virt[] = "linux,dummy-virt";
@@ -241,6 +284,7 @@ void _start(void)
 	fd = call(openat, AT_FDCWD, "/volume/probe", O_WRONLY, 0, 0);
 	require("EROFS read only", fd == -EROFS);
 	release_disk();
+	metadata_volume();
 	write_str("J706F STORAGE PASS\n");
 	finish();
 }

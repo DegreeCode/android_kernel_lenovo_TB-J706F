@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only the synthetic ARM virt machine owns this buffer. */
+&{/} {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+
+		vm_fb: framebuffer@9c000000 {
+			reg = <0 0x9c000000 0 0x01700000>;
+			no-map;
+		};
+
+		dfps@9d700000 {
+			reg = <0 0x9d700000 0 0x100000>;
+			no-map;
+		};
+	};
+};
+
+&{/chosen} {
+	framebuffer {
+		compatible = "simple-framebuffer";
+		memory-region = <&vm_fb>;
+		width = <2560>;
+		height = <1600>;
+		stride = <10240>;
+		format = "x8r8g8b8";
+		status = "okay";
+	};
+};

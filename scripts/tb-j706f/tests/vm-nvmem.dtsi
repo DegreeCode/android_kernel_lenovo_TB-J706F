@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Each read-only resource is backed by anonymous guest memory. */
+&{/} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+
+		guest-ram@97000000 {
+			reg = <0 0x97000000 0 0x3000>;
+			no-map;
+		};
+
+		excluded: video-iova {
+			iommu-addresses = <&consumer 0 0 0 0x25800000>,
+					  <&consumer 0 0xe0000000 0 0x20000000>;
+		};
+	};
+
+	efuse@97000000 {
+		compatible = "qcom,sm7150-qfprom", "qcom,qfprom";
+		reg = <0 0x97000000 0 4>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		read-only;
+		v1: video-sku@1 {
+			reg = <1 1>;
+			bits = <2 1>;
+		};
+	};
+
+	efuse@97001000 {
+		compatible = "qcom,sm7150-qfprom", "qcom,qfprom";
+		reg = <0 0x97001000 0 4>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		read-only;
+		v0: video-sku@1 {
+			reg = <1 1>;
+			bits = <2 1>;
+		};
+	};
+
+	efuse@97002000 {
+		compatible = "qcom,sm7150-qfprom", "qcom,qfprom";
+		reg = <0 0x97002000 0 0x8ff>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		read-only;
+		sp0: gpu-speed-bin@1a2 { reg = <0x1a2 2>; bits = <5 8>; };
+		sp1: gpu-speed-bin@1a6 { reg = <0x1a6 2>; bits = <5 8>; };
+		sp2: gpu-speed-bin@1aa { reg = <0x1aa 2>; bits = <5 8>; };
+		sp3: gpu-speed-bin@1ae { reg = <0x1ae 2>; bits = <5 8>; };
+		sp4: gpu-speed-bin@1b2 { reg = <0x1b2 2>; bits = <5 8>; };
+		sp5: gpu-speed-bin@1b6 { reg = <0x1b6 2>; bits = <5 8>; };
+	};
+
+	consumer: virtual-chip {
+		compatible = "linux,j706f-test-config";
+		nvmem-cells = <&v1>, <&v0>, <&sp0>, <&sp1>, <&sp2>, <&sp3>, <&sp4>, <&sp5>;
+		nvmem-cell-names = "video-sku", "sku-zero", "bin-zero", "bin-128",
+				   "speed_bin", "bin-167", "bin-172", "unknown";
+		memory-region = <&excluded>;
+	};
+};
