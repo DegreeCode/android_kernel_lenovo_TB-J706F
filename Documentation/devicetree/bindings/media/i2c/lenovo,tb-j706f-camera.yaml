@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/lenovo,tb-j706f-camera.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Lenovo TB-J706F 24 MHz MIPI CSI-2 camera modules
+
+maintainers:
+  - Linux Media <linux-media@vger.kernel.org>
+
+description: |
+  The four module types have distinct reset and supply sequences.
+  The two front modules use the same physical chip on separate buses.
+  The board uses a separate D-PHY switch for the auxiliary and IR paths.
+
+properties:
+  compatible:
+    enum:
+      - lenovo,tb-j706f-ofilm-ov13b10
+      - lenovo,tb-j706f-kingcome-gc5035
+      - lenovo,tb-j706f-lce-s5k4h7
+      - lenovo,tb-j706f-kingcome-s5k4h7ir
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    description: External reference clock at 24 MHz.
+    maxItems: 1
+
+  reset-gpios:
+    description: Active low reset provided by the PM8009.
+    maxItems: 1
+
+  avdd-supply:
+    description: Analog supply at 2.8 V.
+
+  dvdd-supply:
+    description: Digital supply at 1.1 V or 1.2 V depending on the module.
+
+  dovdd-supply:
+    description: Interface supply at 1.8 V.
+
+  afvdd-supply:
+    description: Focus driver supply at 2.9 V.
+
+  rotation:
+    enum: [90, 270]
+
+  orientation:
+    enum: [0, 1]
+
+  port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    additionalProperties: false
+    properties:
+      endpoint:
+        $ref: /schemas/media/video-interfaces.yaml#
+        unevaluatedProperties: false
+        properties:
+          data-lanes:
+            minItems: 2
+            maxItems: 4
+          link-frequencies:
+            maxItems: 1
+        required:
+          - data-lanes
+          - link-frequencies
+    required:
+      - endpoint
+
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+  - if:
+      properties:
+        compatible:
+          const: lenovo,tb-j706f-ofilm-ov13b10
+    then:
+      required:
+        - afvdd-supply
+    else:
+      properties:
+        afvdd-supply: false
+  - if:
+      properties:
+        compatible:
+          const: lenovo,tb-j706f-kingcome-gc5035
+    then:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                data-lanes:
+                  items:
+                    - const: 1
+                    - const: 2
+    else:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                data-lanes:
+                  items:
+                    - const: 1
+                    - const: 2
+                    - const: 3
+                    - const: 4
+required:
+  - compatible
+  - reg
+  - clocks
+  - avdd-supply
+  - dvdd-supply
+  - dovdd-supply
+  - reset-gpios
+  - rotation
+  - orientation
+  - port
+
+unevaluatedProperties: false

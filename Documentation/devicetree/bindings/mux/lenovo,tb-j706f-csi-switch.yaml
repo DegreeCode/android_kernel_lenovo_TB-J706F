@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mux/lenovo,tb-j706f-csi-switch.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Lenovo TB-J706F shared camera CSI-2 switch
+
+maintainers:
+  - Linux Media <linux-media@vger.kernel.org>
+
+description: |
+  A two-input D-PHY switch connects either the front infrared sensor
+  (input 0) or the rear auxiliary sensor (input 1) to CSI PHY 1. The
+  output must stay disconnected for at least 1 ms after selection.
+
+properties:
+  compatible:
+    const: lenovo,tb-j706f-csi-switch
+
+  '#mux-control-cells':
+    const: 0
+
+  select-gpios:
+    description: Active high selects the rear auxiliary sensor.
+    maxItems: 1
+
+  enable-gpios:
+    description: Active low connects the selected route.
+    maxItems: 1
+
+required:
+  - compatible
+  - '#mux-control-cells'
+  - select-gpios
+  - enable-gpios
+
+additionalProperties: false

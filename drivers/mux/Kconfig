@@ -59,4 +59,13 @@ config MUX_MMIO
 	  To compile the driver as a module, choose M here: the module will
 	  be called mux-mmio.
 
+config MUX_TB_J706F_CSI
+	tristate "Lenovo TB-J706F camera switch"
+	depends on OF && GPIOLIB
+	help
+	  The rear auxiliary and front infrared camera modules on this
+	  tablet share a receiver. The switch requires the output to be
+	  disconnected while changing inputs and a settling delay before
+	  connection. If built as a module it is called tb-j706f-csi.
+
 endmenu

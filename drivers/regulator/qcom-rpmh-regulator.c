@@ -398,6 +398,37 @@ static const struct regulator_ops rpmh_regulator_xob_ops = {
 	.is_enabled		= rpmh_regulator_is_enabled,
 };
 
+static const struct rpmh_vreg_init_data pm8009_vreg_data[];
+
+/*
+ * The J706F camera stack asks the RPMh VRM for 1100 and 2900 mV.
+ * Neither vote is representable with the PMIC's generic selector steps.
+ * Keep the firmware requests distinct from physical voltage readback.
+ * Only allow the original, fixed constraints on these two supplies.
+ */
+static int rpmh_j706f_camera_vote(struct regulator_desc *desc,
+				 const struct regulation_constraints *c)
+{
+	static const struct linear_range digital = REGULATOR_LINEAR_RANGE(1100000, 0, 0, 0);
+	static const struct linear_range focus = REGULATOR_LINEAR_RANGE(2900000, 0, 0, 0);
+	const struct linear_range *vote;
+
+	if (!strcmp(desc->name, "ldo1"))
+		vote = &digital;
+	else if (!strcmp(desc->name, "smps2"))
+		vote = &focus;
+	else
+		return 0;
+
+	if (c->min_uV != vote->min || c->max_uV != vote->min)
+		return -EINVAL;
+
+	desc->linear_ranges = vote;
+	desc->n_linear_ranges = 1;
+	desc->n_voltages = 1;
+	return 0;
+}
+
 /**
  * rpmh_regulator_init_vreg() - initialize all attributes of an rpmh-regulator
  * @vreg:		Pointer to the individual rpmh-regulator resource
@@ -468,6 +499,13 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	init_data = of_get_regulator_init_data(dev, node, &vreg->rdesc);
 	if (!init_data)
 		return -ENOMEM;
+
+	if (pmic_rpmh_data == pm8009_vreg_data && !strcmp(pmic_id, "f") &&
+	    of_machine_is_compatible("lenovo,tb-j706f")) {
+		ret = rpmh_j706f_camera_vote(&vreg->rdesc, &init_data->constraints);
+		if (ret)
+			return ret;
+	}
 
 	if (rpmh_data->hw_data->regulator_type == XOB &&
 	    init_data->constraints.min_uV &&

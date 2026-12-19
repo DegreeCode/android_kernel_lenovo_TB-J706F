@@ -35,6 +35,17 @@ menuconfig VIDEO_CAMERA_SENSOR
 
 if VIDEO_CAMERA_SENSOR
 
+config VIDEO_TB_J706F
+	tristate "Lenovo TB-J706F factory RAW10 modules"
+	depends on OF && GPIOLIB && REGULATOR && PM
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	help
+	  Support the four camera sockets on the Lenovo TB-J706F with
+	  their original 24 MHz reference clocks and power sequences.
+	  The first full-resolution mode needs the matching sensor profile
+	  from the device firmware. The module is called tb-j706f-camera.
+
 config VIDEO_APTINA_PLL
 	tristate
 
