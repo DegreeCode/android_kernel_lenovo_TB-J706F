@@ -375,7 +375,7 @@ display. The panel showed only fragments of the pattern. The final
 v13 trial returned -EBUSY after SNAPSHOT-OK, before CTL PREPARE. That
 code combined a changed mixer, a failed DSI status check and a busy
 link. Its log cannot distinguish these cases. The current image
-checker rejects historical v13, v14 and v15 images.
+checker rejects historical v13 through v16 images.
 
 ### v14 hardware observation
 
@@ -401,51 +401,6 @@ This is a failed diagnostic retained for comparison. Do not repeat
 this image on hardware. Investigate the inherited transfer and FIFO
 status without further display writes before another visible test.
 
-## RAM diagnostic v16 for passive display monitoring
-
-The current `kms` profile has no display programming path. Use a
-separate output directory. Verify the profile and intended hardware
-before any attended temporary boot. Never flash the diagnostic.
-
-PID 1 submits a fixed XRGB8888 buffer held in RAM. The driver verifies
-the mode, pattern, routing, mixer snapshot and inherited DSI geometry.
-Disable releases software state only.
-There is no new scanout address, controller kick or visible test
-pattern. Touch, storage and audio remain excluded.
-
-Both the original and restricted device trees must match the SM7150
-register layout. Only the two DSI interfaces, associated ping-pongs
-and the LLCC monitor are added to the old windows. Verify the clocks
-and power before accessing the display and map the status views with
-read-only device permissions. Reject invalid reads and a changed
-route. The bandwidth monitor has no interrupt or interconnect client
-in this profile. Never start, reset or acknowledge the monitor.
-
-Read the following records from the retained console.
-
-| Marker | Interpretation |
-| --- | --- |
-| CLOCKS, MDPCLK, DSICLK | Gate masks, source selectors and encoded dividers. No PLL rate measurement. |
-| INTF | DSI interface mux, timing flag, external TE source, automatic refresh enable and period field, frame and line counters. |
-| PP | DSC and data swap for the active mixers. SM7150 tear control belongs to INTF. |
-| DDR | LLCC BWMON enable, existing sample window in 19.2 MHz ticks and four zone maxima. Disabled counters are skipped. |
-| WINDOW | Paired sample count, elapsed time and worst sample gap in microseconds. |
-| FIFO | First, combined and last error masks, samples with MDP underflow, combined completion bits. |
-| PERIOD | BUSY endpoints and sample count, observed rises and falls, extrema between consecutive rises in microseconds. |
-
-Phase 0 precedes sampling and phase 1 follows it. Collect both DSI
-hosts over approximately 200 ms with a 250 ms bound. A latched FIFO
-flag can persist across samples. Do not count those as separate
-events. Intervals are zero when fewer than two rises are seen. Short
-idle or busy periods can be missed. The frame counter can wrap, and
-the two interfaces are read sequentially.
-
-BWMON zone maxima may predate sampling and cover aggregate memory
-activity. Do not infer available display bandwidth or a measured
-DDR rate from a disabled monitor. Successful observation, release
-and reboot do not prove visible scanout or explain a previous fault
-without corroborating evidence.
-
 ### v16 ROW observations
 
 The device reported automatic refresh enabled on both interfaces.
@@ -460,3 +415,57 @@ two snapshots. The LLCC monitor was disabled and stayed disabled.
 Available DDR bandwidth is unknown. Before another active test,
 review the handoff between firmware automatic refresh and manual
 kickoff. The observation alone cannot attribute the v15 fault.
+
+## RAM diagnostic v17 for a command-mode autorefresh handover
+
+The current `kms` profile tests the firmware handoff in isolation.
+Use attended temporary boot only. Do not flash this diagnostic.
+PID 1 requests fixed DRM state on card0 without mapping or filling
+the buffer. The driver leaves pixels and fetch addresses alone.
+It sends no panel commands and never triggers a CTL update.
+
+The physical gate requires CTL0, both primary mixers, the INTF1
+to PP0 and INTF2 to PP1 routes, external TE on both interfaces,
+and the exact previously observed automatic refresh signature.
+On this ROW configuration DSI0 is the first horizontal tile. Its
+INTF1 is the master. Only the external TE bit at INTF1 + 0x288 and
+the automatic refresh word at INTF1 + 0x2b4 may change. ARM64 device
+mappings cover whole pages, so the store sites and target offsets
+are checked separately. INTF2 and both command hosts stay read-only.
+
+Follow the ROW master sequence in sde_encoder_phys_cmd_prepare_commit()
+and the write pointer test in dpu_hw_intf_disable_autorefresh().
+Disconnect external TE, clear the master refresh word and wait at
+least 2 ms before testing both DSI BUSY bits and both write pointers.
+The drain is bounded to 84 ms. Reconnect TE while automatic refresh
+remains disabled, verify a sustained pause, restore the saved refresh
+word and confirm the original controls and renewed activity.
+
+TRACK phase 0 measures the inherited state, phase 1 the pause with TE
+reconnected and phase 2 the restored state. Check at least 100 ms
+per phase and reject sampling gaps over 5 ms. Both active phases
+require at least two observed BUSY rises per link. A pause requires
+both hosts idle and both write pointers outside the active range at
+every sample. Sampling can miss pulses. Reject FIFO faults, power
+loss and route or mixer changes. Do not infer visible scanout from
+a successful handoff.
+
+On failure the driver attempts to undo only changes it issued, with
+revalidation before each store. Unknown ownership, a faulted route or
+an active transfer can prevent a safe restore. ROLLBACK reports the
+register cleanup result. It cannot turn a failed test into success.
+Verify the retained log and return to the installed kernel separately.
+
+### v17 ROW hardware result
+
+The master refresh interval field was 2 and the peer field was 0.
+Both links showed three BUSY rises in the initial 100.058 ms. The
+first poll 2.482 ms into the drain found both hosts idle and both
+write pointers outside the active range. With external TE restored
+and automatic refresh still disabled, all 131 paired samples were
+idle over 100.714 ms. The saved configuration matched on readback
+and both links showed three rises each in the next 100.485 ms.
+
+No monitored FIFO errors appeared. This establishes a reversible
+pause on this firmware in one run. It does not test a manual frame,
+a mixer update or a fix for the v15 underflow.
