@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Fixed-pattern atomic KMS on the existing command-mode display.
+# Read-only KMS guard checks on the inherited command-mode display.
 CONFIG_LOCALVERSION="-j706f-kms"
 CONFIG_INITRAMFS_SOURCE="kms.cpio"
 CONFIG_TB_J706F_KMS_RAM=y

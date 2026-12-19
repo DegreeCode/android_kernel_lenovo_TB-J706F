@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * One-shot DRM primary plane for the TB-J706F RAM diagnostic. The only
- * representable framebuffer is four solid bands. Use the inherited command
- * mode timing and four unused mixer fill stages, never a new fetch address.
+ * Read-only TB-J706F RAM diagnostic. Validate the submitted DRM framebuffer
+ * in memory and observe the inherited route at the former pre-write check.
+ * No framebuffer address, mixer state or command reaches the display.
  */
 #include <linux/delay.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <soc/qcom/j706f-diag.h>
@@ -30,7 +29,6 @@
 #define TAG J706F_POWER_TAG "KMS "
 #define CTL_FLUSH	0x018
 #define CTL_START	0x01c
-#define CTL_PREPARE	0x0d0
 #define CTL_WB		0x0ec
 #define CTL_CWB		0x0f0
 #define CTL_INTF	0x0f4
@@ -38,7 +36,7 @@
 #define LM_SIZE		0x004
 #define LM_RIGHT	BIT(31)
 #define FILL_ENABLE	BIT(16)
-#define FILL_MODE	(FILL_ENABLE | BIT(8))
+#define ROW_SAMPLES	10
 #define BAND_HEIGHT	400
 #define ROW_HEIGHT	1600
 #define DRM_IOCTL_J706F_STATUS DRM_IOR(DRM_COMMAND_BASE, __u32)
@@ -54,11 +52,9 @@ static const struct drm_display_mode row_mode = {
 };
 
 struct row_lm {
-	void __iomem *base;
+	const void __iomem *base;
 	u32 op, size;
-	u32 saved[4][6];
-	u32 programmed[4][6];
-	unsigned int count;
+	u32 saved[ARRAY_SIZE(stages)][6];
 };
 
 struct row_kms {
@@ -66,213 +62,151 @@ struct row_kms {
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
 	struct platform_device *pdev;
-	void __iomem *ctl;
+	const void __iomem *ctl;
 	unsigned int index, mask;
 	struct row_lm lm[2];
-	bool fixture, dirty;
+	bool fixture;
 	u32 status;
 };
 
-static int row_idle(struct row_kms *k)
+/* Revalidate all upstream guards after each sleep and before CTL/LM access. */
+static int row_route_valid(struct row_kms *k, unsigned int sample)
 {
-	u32 v;
-
-	if (readl_poll_timeout(k->ctl + CTL_START, v, !v, 100, 120000))
-		return -ETIMEDOUT;
-	return readl_poll_timeout(k->ctl + CTL_FLUSH, v, !v, 100, 120000);
-}
-
-static int row_route_valid(struct row_kms *k)
-{
-	unsigned int ctl, mask;
-
-	if (j706f_kms_route(k->pdev, &ctl, &mask) ||
-	    ctl != k->index || mask != k->mask)
-		return -ENODEV;
-	if (readl(k->ctl + CTL_INTF) != (BIT(1) | BIT(2)) ||
-	    readl(k->ctl + CTL_WB) || readl(k->ctl + CTL_CWB))
-		return -EBUSY;
-	return row_idle(k);
-}
-
-static int row_wait_frame(struct row_kms *k, const struct j706f_tx *prior, bool restore)
-{
-	struct j706f_tx tx;
-	u32 busy = 0, under = 0, fresh = 0;
-	unsigned int i;
+	unsigned int ctl, mask, i;
 	int ret;
 
-	/* A latched DONE bit from firmware alone cannot confirm this frame. */
-	for (i = 0; i < 500; i++) {
-		if (k->fixture) {
-			tx = (struct j706f_tx){ .busy = i ? 0 : 3, .done = i ? 3 : 0 };
-		} else {
-			ret = j706f_kms_tx(k->pdev, &tx);
-			if (ret)
-				return ret;
-		}
-		busy |= tx.busy;
-		under |= tx.under;
-		fresh |= tx.done & ~prior->done;
-		if (!tx.busy && ((busy | fresh | (fresh >> 2)) & 3) == 3)
-			break;
-		usleep_range(80, 120);
+	ret = j706f_kms_route(k->pdev, &ctl, &mask);
+	if (ret)
+		goto fail;
+	ret = -ENODEV;
+	if (ctl != k->index || mask != k->mask)
+		goto fail;
+	ret = -EBUSY;
+	if (readl(k->ctl + CTL_INTF) != (BIT(1) | BIT(2)) ||
+	    readl(k->ctl + CTL_WB) || readl(k->ctl + CTL_CWB))
+		goto fail;
+	/* Require idle immediately. Do not poll across an unguarded sleep. */
+	if (readl(k->ctl + CTL_START) || readl(k->ctl + CTL_FLUSH)) {
+		ret = -ETIMEDOUT;
+		goto fail;
 	}
-	pr_info(TAG "TX restore=%u busy=%u fresh=%u idle=%u under=%u\n",
-		restore, busy, fresh, !tx.busy, under);
-	return tx.busy ? -ETIMEDOUT : 0;
-}
-
-static int row_latch(struct row_kms *k, const struct j706f_tx *prior, bool restore)
-{
-	u32 bits = BIT(17) | (k->mask << 6);
-
-	/* Commit all staged mixer words before the CTL latch and kickoff. */
-	wmb();
-	writel(bits, k->ctl + CTL_FLUSH);
-	writel(1, k->ctl + CTL_START);
-	if (k->fixture) {
-		/* Emulate consumption only in the in-memory QEMU controller. */
-		writel(0, k->ctl + CTL_START);
-		writel(0, k->ctl + CTL_FLUSH);
-	}
-	if (row_idle(k))
-		return -ETIMEDOUT;
-	return row_wait_frame(k, prior, restore);
-}
-
-static int row_plan(struct row_lm *lm, unsigned int width, unsigned int x, const u32 *colors)
-{
-	unsigned int i;
-
-	if (lm->size != ((ROW_HEIGHT << 16) | width) ||
-	    (lm->op & GENMASK(11, 8)) || !!(lm->op & LM_RIGHT) != !!x)
-		return -EINVAL;
-
-	if ((width != 2560 && width != 1280) || (x && (width != 1280 || x != 1280)))
-		return -EINVAL;
-	lm->count = ARRAY_SIZE(stages);
-
-	for (i = 0; i < lm->count; i++) {
-		u32 color = colors[i];
-		u32 *p = lm->programmed[i];
-
-		if (lm->saved[i][0] & FILL_ENABLE)
-			return -EBUSY;
-		/* Mixer components 0, 1 and 2 are green, blue and red respectively. */
-		p[0] = FILL_MODE;
-		p[1] = 0xff << 16;
-		p[2] = (((color >> 8) & 0xff) << 4) | ((color & 0xff) << 20);
-		p[3] = (((color >> 16) & 0xff) << 4) | (0xffU << 20);
-		p[4] = (BAND_HEIGHT << 16) | width;
-		p[5] = (i * BAND_HEIGHT) << 16;
+	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
+		if (!(mask & BIT(i)))
+			continue;
+		/* Reject active upper SSPP stages and extra rectangles. */
+		if (!readl(k->ctl + 4 * i) || readl(k->ctl + 0x40 + 4 * i) ||
+		    readl(k->ctl + 0x70 + 4 * i) || readl(k->ctl + 0xa0 + 4 * i))
+			goto fail;
 	}
 	return 0;
+fail:
+	pr_err(TAG "ROUTE-FAIL sample=%u\n", sample);
+	return ret;
 }
 
-static int row_snapshot(struct row_kms *k, const u32 *colors)
+static int row_snapshot(struct row_kms *k)
 {
 	unsigned int i, j, n, x = 0;
 	unsigned int width = k->mask == 3 ? 1280 : 2560;
+	int ret;
 
-	if (row_route_valid(k))
-		return -EAGAIN;
+	ret = row_route_valid(k, 0);
+	if (ret)
+		return ret;
 	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
 		struct row_lm *lm = &k->lm[i];
 
 		if (!(k->mask & BIT(i)))
 			continue;
-		/* Reject active upper SSPP stages and extra rectangles. */
-		if (!readl(k->ctl + 4 * i) || readl(k->ctl + 0x40 + 4 * i) ||
-		    readl(k->ctl + 0x70 + 4 * i) || readl(k->ctl + 0xa0 + 4 * i))
-			return -EBUSY;
-
 		lm->op = readl(lm->base + LM_OP);
 		lm->size = readl(lm->base + LM_SIZE);
 		pr_info(TAG "MIXER index=%u width=%u height=%u\n",
 			i, lm->size & 0xffff, lm->size >> 16);
-		for (j = 0; j < ARRAY_SIZE(stages); j++)
-			for (n = 0; n < 6; n++)
-				lm->saved[j][n] = readl(lm->base + stages[j] + 4 * n);
-		if (row_plan(lm, width, x, colors))
+		if (lm->size != ((ROW_HEIGHT << 16) | width) ||
+		    (lm->op & GENMASK(11, 8)) || !!(lm->op & LM_RIGHT) != !!x)
 			return -EINVAL;
+		for (j = 0; j < ARRAY_SIZE(stages); j++) {
+			for (n = 0; n < ARRAY_SIZE(lm->saved[j]); n++)
+				lm->saved[j][n] = readl(lm->base + stages[j] + 4 * n);
+			if (lm->saved[j][0] & FILL_ENABLE)
+				return -EINVAL;
+		}
 		x += width;
 	}
 	return x == 2560 ? 0 : -EINVAL;
 }
 
-static bool row_matches(struct row_kms *k, bool restore)
+/* Report the first changed word, never its contents or an absolute address. */
+static int row_compare(const struct row_kms *k, unsigned int sample)
 {
-	unsigned int i, j, n;
+	unsigned int i, j, n, offset;
 
 	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
-		struct row_lm *lm = &k->lm[i];
-		u32 op;
+		const struct row_lm *lm = &k->lm[i];
 
 		if (!(k->mask & BIT(i)))
 			continue;
-		op = lm->op | (restore ? 0 : GENMASK(7 + lm->count, 8));
-		if (readl(lm->base + LM_OP) != op || readl(lm->base + LM_SIZE) != lm->size)
-			return false;
-		for (j = 0; j < lm->count; j++) {
-			u32 *p = restore ? lm->saved[j] : lm->programmed[j];
-
-			for (n = 0; n < 6; n++)
-				if (readl(lm->base + stages[j] + n * 4) != p[n])
-					return false;
+		offset = LM_OP;
+		if (readl(lm->base + offset) != lm->op)
+			goto changed;
+		offset = LM_SIZE;
+		if (readl(lm->base + offset) != lm->size)
+			goto changed;
+		for (j = 0; j < ARRAY_SIZE(stages); j++) {
+			for (n = 0; n < ARRAY_SIZE(lm->saved[j]); n++) {
+				offset = stages[j] + 4 * n;
+				if (readl(lm->base + offset) != lm->saved[j][n])
+					goto changed;
+			}
 		}
 	}
-	return true;
-}
-
-static int row_program(struct row_kms *k, bool restore)
-{
-	struct j706f_tx prior = {};
-	unsigned int i, j, n;
-
-	if (row_route_valid(k))
-		return -EAGAIN;
-	if (!restore && !row_matches(k, true))
-		return -EBUSY;
-	if (!k->fixture && (j706f_kms_tx(k->pdev, &prior) || prior.busy))
-		return -EBUSY;
-	k->dirty = true;
-	/* Match the command-mode atomic begin sequence before mixer writes. */
-	writel(1, k->ctl + CTL_PREPARE);
-	pr_info(TAG "PREPARE restore=%u\n", restore);
-	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
-		struct row_lm *lm = &k->lm[i];
-
-		if (!(k->mask & BIT(i)))
-			continue;
-		for (j = 0; j < lm->count; j++) {
-			void __iomem *stage = lm->base + stages[j];
-			u32 *p = restore ? lm->saved[j] : lm->programmed[j];
-
-			for (n = 1; n < 6; n++)
-				writel(p[n], stage + 4 * n);
-			writel(p[0], stage);
-		}
-		writel(lm->op | (restore ? 0 : GENMASK(7 + lm->count, 8)), lm->base + LM_OP);
-	}
-	if (row_latch(k, &prior, restore) || !row_matches(k, restore))
-		return -EIO;
-	k->dirty = !restore;
 	return 0;
+changed:
+	pr_err(TAG "MISMATCH sample=%u mixer=%u offset=%u\n", sample, i, offset);
+	return -EBUSY;
 }
 
-static void row_restore(struct row_kms *k)
+static int row_observe(struct row_kms *k)
 {
-	if (!k->dirty)
-		return;
-	if (row_program(k, true)) {
-		k->status = 3;
-		pr_err(TAG "RESTORE-FAIL\n");
-		return;
+	u32 first = 0, seen = 0, last = 0, cleared = 0, persistent = 3;
+	unsigned int i, link;
+	struct j706f_tx tx;
+	int ret;
+
+	for (i = 0; i < ROW_SAMPLES; i++) {
+		/* Sample zero follows the same checks as the v13 rejection. */
+		if (i)
+			usleep_range(5000, 5500);
+		ret = row_route_valid(k, i);
+		if (ret)
+			return ret;
+		ret = row_compare(k, i);
+		if (ret)
+			return ret;
+		ret = j706f_kms_tx(k->pdev, &tx, i);
+		if (ret)
+			return ret;
+
+		if (!i)
+			first = tx.busy;
+		seen |= tx.busy;
+		cleared |= last & ~tx.busy;
+		persistent &= tx.busy;
+		last = tx.busy;
+		if (i && i != ROW_SAMPLES - 1)
+			continue;
+		for (link = 0; link < 2; link++) {
+			u32 done = ((tx.done >> link) & 1) |
+				   (((tx.done >> (link + 2)) & 1) << 1);
+
+			pr_info(TAG "LINK sample=%u link=%u busy=%u under=%u done=%u\n",
+				i, link, !!(tx.busy & BIT(link)), !!(tx.under & BIT(link)), done);
+		}
 	}
-	if (k->status == 1)
-		k->status = 2;
-	pr_info(TAG "RESTORED\n");
+	/* A continuously busy link is a valid observation. No kick follows. */
+	pr_info(TAG "OBSERVE samples=%u first=%u seen=%u last=%u cleared=%u persistent=%u\n",
+		ROW_SAMPLES, first, seen, last, cleared, persistent);
+	return 0;
 }
 
 static int row_modes(struct drm_connector *conn)
@@ -307,7 +241,7 @@ static int row_check(struct drm_simple_display_pipe *pipe, struct drm_plane_stat
 }
 
 /* Only accept the exact low-brightness bars submitted by the built-in PID 1. */
-static int row_colors(struct drm_plane_state *plane, u32 *colors)
+static int row_colors(struct drm_plane_state *plane)
 {
 	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(plane);
 	const u32 *data;
@@ -316,13 +250,9 @@ static int row_colors(struct drm_plane_state *plane, u32 *colors)
 	if (shadow->data[0].is_iomem || iosys_map_is_null(&shadow->data[0]))
 		return -EINVAL;
 	data = shadow->data[0].vaddr;
-	for (x = 0; x < 4; x++)
-		colors[x] = data[x * BAND_HEIGHT * 2560];
-	if (memcmp(colors, palette, sizeof(palette)))
-		return -EINVAL;
 	for (y = 0; y < ROW_HEIGHT; y++)
 		for (x = 0; x < 2560; x++)
-			if (data[y * 2560 + x] != colors[y / BAND_HEIGHT])
+			if (data[y * 2560 + x] != palette[y / BAND_HEIGHT])
 				return -EINVAL;
 	return 0;
 }
@@ -331,36 +261,38 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 		       struct drm_plane_state *plane)
 {
 	struct row_kms *k = container_of(pipe, struct row_kms, pipe);
-	u32 colors[4];
 	int ret;
 
 	k->status = 3;
-	ret = row_colors(plane, colors);
+	ret = row_colors(plane);
 	if (ret)
 		goto fail;
 	pr_info(TAG "PATTERN-OK\n");
 	ret = j706f_kms_streams(k->pdev);
 	if (ret)
 		goto fail;
-	pr_info(TAG "GBR-ROWS\n");
-	ret = row_snapshot(k, colors);
+	pr_info(TAG "READONLY\n");
+	ret = row_snapshot(k);
 	if (ret)
 		goto fail;
 	pr_info(TAG "SNAPSHOT-OK\n");
-	ret = row_program(k, false);
+	ret = row_observe(k);
 	if (ret)
 		goto fail;
 	k->status = 1;
-	pr_info(TAG "COMMIT-OK\n");
 	return;
 fail:
 	pr_err(TAG "REJECT code=%d\n", ret);
-	row_restore(k);
 }
 
 static void row_disable(struct drm_simple_display_pipe *pipe)
 {
-	row_restore(container_of(pipe, struct row_kms, pipe));
+	struct row_kms *k = container_of(pipe, struct row_kms, pipe);
+
+	if (k->status == 1) {
+		k->status = 2;
+		pr_info(TAG "DISABLED\n");
+	}
 }
 
 static const struct drm_simple_display_pipe_funcs row_pipe = {
@@ -387,7 +319,7 @@ DEFINE_DRM_GEM_FOPS(row_fops);
 static const struct drm_driver row_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 	.name = "j706f-kms",
-	.desc = "J706F fixed pattern",
+	.desc = "J706F read-only display diagnostic",
 	.major = 1,
 	.fops = &row_fops,
 	.ioctls = row_ioctls,
@@ -407,58 +339,65 @@ static void row_unregister(void *data)
 
 	drm_dev_unregister(&k->drm);
 	drm_atomic_helper_shutdown(&k->drm);
-	row_restore(k);
 	pr_info(TAG "UNREGISTERED\n");
+}
+
+static void row_unmap(void *addr)
+{
+	iounmap((void __iomem *)addr);
+}
+
+static int row_map(struct platform_device *pdev, const char *name, phys_addr_t addr,
+		   unsigned int size, const void __iomem **base)
+{
+	pgprot_t prot = pgprot_device(PAGE_KERNEL_RO);
+	const struct resource *res;
+	struct device *dev = &pdev->dev;
+
+	if (!(pgprot_val(prot) & PTE_RDONLY) || (pgprot_val(prot) & (PTE_WRITE | PTE_USER)))
+		return -EINVAL;
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res || res->start != addr || resource_size(res) != size)
+		return -EINVAL;
+	/* The inherited splash status view already owns the CTL resource. */
+	if (addr != 0xae02000 && !devm_request_mem_region(dev, addr, size, dev_name(dev)))
+		return -EBUSY;
+	*base = __ioremap_prot(addr, size, prot);
+	if (!*base)
+		return -ENOMEM;
+	return devm_add_action_or_reset(dev, row_unmap, (__force void *)*base);
 }
 
 static int row_resources(struct row_kms *k)
 {
+	/* QEMU models one static, full-width mixer and a quiet controller. */
+	static const u32 ctl[] = { [0] = 1, [CTL_INTF / 4] = BIT(1) | BIT(2) };
+	static const u32 lm[0x320 / 4] = { [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 2560 };
 	struct platform_device *pdev = k->pdev;
-	struct device *dev = &pdev->dev;
-	struct resource *res;
 	unsigned int i;
 	int ret;
 
 	ret = j706f_kms_route(pdev, &k->index, &k->mask);
 	if (ret || k->index >= 6 || !k->mask || k->mask > 3)
 		return -ENODEV;
-
 	if (k->fixture) {
-		void *mem = devm_kzalloc(dev, SZ_4K, GFP_KERNEL);
-
-		k->ctl = (__force void __iomem *)mem;
-		if (!k->ctl)
-			return -ENOMEM;
-		writel(BIT(1) | BIT(2), k->ctl + CTL_INTF);
-		writel(1, k->ctl);
+		if (k->index || k->mask != 1)
+			return -EINVAL;
+		k->ctl = (__force const void __iomem *)ctl;
+		k->lm[0].base = (__force const void __iomem *)lm;
 	} else {
-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ctl");
-		if (!res || res->start != 0xae02000 || resource_size(res) != SZ_4K)
-			return -EINVAL;
-		/* The v12 status view already holds this CTL resource. */
-		k->ctl = devm_ioremap(dev, res->start + k->index * 0x200, 0x1e0);
-		if (!k->ctl)
-			return -ENOMEM;
-	}
-
-	for (i = 0; i < 2; i++) {
-		if (!(k->mask & BIT(i)))
-			continue;
-		if (k->fixture) {
-			void *mem = devm_kzalloc(dev, SZ_4K, GFP_KERNEL);
-
-			k->lm[i].base = (__force void __iomem *)mem;
-			if (!k->lm[i].base)
-				return -ENOMEM;
-			writel((ROW_HEIGHT << 16) | 2560, k->lm[i].base + LM_SIZE);
-			continue;
+		ret = row_map(pdev, "ctl", 0xae02000, SZ_4K, &k->ctl);
+		if (ret)
+			return ret;
+		k->ctl += k->index * 0x200;
+		for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
+			if (!(k->mask & BIT(i)))
+				continue;
+			ret = row_map(pdev, i ? "lm1" : "lm0", 0xae45000 + i * 0x1000,
+				      0x320, &k->lm[i].base);
+			if (ret)
+				return ret;
 		}
-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "lm1" : "lm0");
-		if (!res || res->start != 0xae45000 + i * 0x1000 || resource_size(res) != 0x320)
-			return -EINVAL;
-		k->lm[i].base = devm_ioremap_resource(dev, res);
-		if (IS_ERR(k->lm[i].base))
-			return PTR_ERR(k->lm[i].base);
 	}
 	pr_info(TAG "ROUTE ctl=%u mixers=%u\n", k->index, k->mask);
 	return 0;

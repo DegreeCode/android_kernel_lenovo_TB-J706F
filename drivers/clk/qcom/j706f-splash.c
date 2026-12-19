@@ -478,27 +478,94 @@ fail:
 }
 
 #ifdef CONFIG_TB_J706F_KMS_RAM
-/* Read status without acknowledging or altering any interrupt. */
-int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx)
+#define KMS_TAG J706F_POWER_TAG "KMS "
+
+enum row_dsi_reg {
+	ROW_CTRL, ROW_FMT, ROW_STREAM, ROW_TOTAL, ROW_DSC, ROW_FIFO, ROW_STATUS, ROW_IRQ,
+};
+
+/* Relative to the DSI block, including its version word. */
+static const struct {
+	const char *name;
+	unsigned int offset;
+	u32 fixture;
+} dsi_regs[] = {
+	[ROW_CTRL] = { "ctrl", 0x004, 5 },
+	[ROW_FMT] = { "fmt", 0x040, 8 },
+	[ROW_STREAM] = { "stream", 0x058, (3841 << 16) | 0x39 },
+	[ROW_TOTAL] = { "total", 0x05c, (1600 << 16) | 1280 },
+	[ROW_DSC] = { "dsc", 0x2a8, 0 },
+	[ROW_FIFO] = { "fifo", 0x00c, 0 },
+	[ROW_STATUS] = { "status", 0x008, BIT(2) },
+	[ROW_IRQ] = { "irq", 0x110, 0 },
+};
+
+static int row_dsi_read(struct platform_device *pdev, unsigned int sample, unsigned int link,
+			enum row_dsi_reg reg, u32 *value)
 {
 	struct row_splash *d = platform_get_drvdata(pdev);
-	unsigned int i;
+	enum gate byte = link ? BYTE1 : BYTE0;
+	const char *reason = NULL;
+	u32 v;
 
-	if (!d || d->fixture || d->first.stage != INHERITED ||
-	    !row_power_on(d) || !running(row_gate(d, AHB)))
+	/* Stop before accessing a gated host, including between status reads. */
+	if (!d || d->first.stage != INHERITED || !j706f_mdp_ready(pdev))
+		reason = "state";
+	else if (!row_power_on(d))
+		reason = "power";
+	else if (!running(row_gate(d, AHB)))
+		reason = "ahb";
+	else if (!running(row_gate(d, byte)) || !running(row_gate(d, byte + 1)) ||
+		 !running(row_gate(d, byte + 2)) || !running(row_gate(d, byte + 3)))
+		reason = "clock";
+	if (reason) {
+		pr_err(KMS_TAG "GUARD sample=%u link=%u reason=%s\n", sample, link, reason);
 		return -EAGAIN;
+	}
+
+	if (d->fixture) {
+		v = dsi_regs[reg].fixture;
+		if (sample && reg == ROW_STATUS)
+			v = 0;
+		if (sample && reg == ROW_IRQ)
+			v = BIT(8);
+	} else {
+		v = row_read(d, DSI0 + link, dsi_regs[reg].offset);
+	}
+	if (v == U32_MAX) {
+		pr_err(KMS_TAG "INVALID sample=%u link=%u reg=%s\n",
+		       sample, link, dsi_regs[reg].name);
+		return -EIO;
+	}
+	*value = v;
+	return 0;
+}
+
+/* Read status without acknowledging or altering any interrupt. */
+int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx, unsigned int sample)
+{
+	unsigned int i;
+	int ret;
+
 	*tx = (struct j706f_tx){};
 	for (i = 0; i < 2; i++) {
-		u32 status = row_read(d, DSI0 + i, 0x008);
-		u32 fifo = row_read(d, DSI0 + i, 0x00c);
-		u32 irq = row_read(d, DSI0 + i, 0x110);
+		u32 status, fifo, irq;
 
-		if (status == U32_MAX || fifo == U32_MAX || irq == U32_MAX)
+		ret = row_dsi_read(pdev, sample, i, ROW_STATUS, &status);
+		if (ret)
+			return ret;
+		ret = row_dsi_read(pdev, sample, i, ROW_FIFO, &fifo);
+		if (ret)
+			return ret;
+		if (fifo & BIT(7)) {
+			pr_err(KMS_TAG "UNDERFLOW sample=%u link=%u\n", sample, i);
 			return -EIO;
+		}
+		ret = row_dsi_read(pdev, sample, i, ROW_IRQ, &irq);
+		if (ret)
+			return ret;
 		if (status & BIT(2))
 			tx->busy |= BIT(i);
-		if (fifo & BIT(7))
-			tx->under |= BIT(i);
 		if (irq & BIT(8))
 			tx->done |= BIT(i);
 		if (irq & BIT(10))
@@ -507,47 +574,42 @@ int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx)
 	return 0;
 }
 
-/* Offsets are relative to the ROW DSI block, including its version word. */
 int j706f_kms_streams(struct platform_device *pdev)
 {
-	struct row_splash *d = platform_get_drvdata(pdev);
 	unsigned int i;
-	int ret = 0;
-
-	if (!d || !j706f_mdp_ready(pdev) || d->first.stage != INHERITED)
-		return -ENODEV;
+	int ret;
 
 	for (i = 0; i < 2; i++) {
-		enum window w = DSI0 + i;
 		u32 ctrl, stream, total, fmt, dsc, fifo;
 
-		if (!row_power_on(d) || !running(row_gate(d, AHB)))
-			return -EAGAIN;
-		if (d->fixture) {
-			ctrl = 5;
-			stream = (3841 << 16) | 0x39;
-			total = (1600 << 16) | 1280;
-			fmt = 8;
-			dsc = fifo = 0;
-		} else {
-			ctrl = row_read(d, w, 0x004);
-			fmt = row_read(d, w, 0x040);
-			stream = row_read(d, w, 0x058);
-			total = row_read(d, w, 0x05c);
-			dsc = row_read(d, w, 0x2a8);
-			fifo = row_read(d, w, 0x00c);
-		}
-		pr_info(J706F_POWER_TAG "KMS DSI link=%u w=%u h=%u wc=%u fmt=%u "
-			"mode=%u dsc=%u dt=%u under=%u\n",
+		ret = row_dsi_read(pdev, 0, i, ROW_CTRL, &ctrl);
+		if (ret)
+			return ret;
+		ret = row_dsi_read(pdev, 0, i, ROW_FMT, &fmt);
+		if (ret)
+			return ret;
+		ret = row_dsi_read(pdev, 0, i, ROW_STREAM, &stream);
+		if (ret)
+			return ret;
+		ret = row_dsi_read(pdev, 0, i, ROW_TOTAL, &total);
+		if (ret)
+			return ret;
+		ret = row_dsi_read(pdev, 0, i, ROW_DSC, &dsc);
+		if (ret)
+			return ret;
+		ret = row_dsi_read(pdev, 0, i, ROW_FIFO, &fifo);
+		if (ret)
+			return ret;
+		pr_info(KMS_TAG "DSI link=%u w=%u h=%u wc=%u fmt=%u mode=%u dsc=%u dt=%u under=%u\n",
 			i, total & 0xffff, total >> 16, stream >> 16, fmt & 15,
 			ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & BIT(7)));
-		/* Only use full-width, uncompressed RGB888, VC0 DCS long writes. */
+		/* Only accept full-width, uncompressed RGB888, VC0 DCS long writes. */
 		if ((ctrl & 7) != 5 || (fmt & 15) != 8 || (dsc & 1) ||
 		    (stream & 0x33f) != 0x39 || (stream >> 16) != 3841 ||
 		    total != ((1600 << 16) | 1280) || (fifo & BIT(7)))
-			ret = -EINVAL;
+			return -EINVAL;
 	}
-	return ret;
+	return 0;
 }
 
 /* Require the very same command links, clock requests and mixer routing. */

@@ -12,7 +12,7 @@ import subprocess as sp
 import tempfile
 import time
 
-from row_image import unwrap, wrap
+from row_image import TAGS, image_tag, unwrap, wrap
 
 parser = argparse.ArgumentParser()
 parser.add_argument('kernel', type=Path, help='ROW diagnostic Image-row.gz')
@@ -24,18 +24,18 @@ work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
 image = unwrap(gzip.decompress(kernel.read_bytes()))
-kms = b'J706F-DIAG-v13 ' in image
-splash = kms or b'J706F-DIAG-v12 ' in image
-mdp = splash or b'J706F-DIAG-v11 ' in image
-handoff = mdp or b'J706F-DIAG-v10 ' in image
-smmu = handoff or b'J706F-DIAG-v9 ' in image
-icc = smmu or b'J706F-DIAG-v8 ' in image
-pins = icc or b'J706F-DIAG-v7 ' in image
-power = pins or b'J706F-DIAG-v6 ' in image
-screen = b'J706F-DIAG-v5 ' in image
-ack = b'J706F-DIAG-v4 ' in image
-smp = power or screen or ack or b'J706F-DIAG-v3 ' in image
-tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 14)) if t in image)
+tag = image_tag(image)
+kms = tag == TAGS['kms']
+splash = kms or tag == TAGS['splash']
+mdp = splash or tag == TAGS['mdp']
+handoff = mdp or tag == TAGS['handoff']
+smmu = handoff or tag == TAGS['smmu']
+icc = smmu or tag == TAGS['icc']
+pins = icc or tag == TAGS['pins']
+power = pins or tag == TAGS['power']
+screen = tag == TAGS['screen']
+ack = tag == TAGS['ack']
+smp = power or screen or ack or tag == TAGS['smp']
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
 if smp:
     required[:0] = ['SMP online=8 mapped=8']
@@ -57,6 +57,28 @@ base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
 def check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def check_kms(buf):
+    # Compare complete lines so extra writes, errors or duplicate samples fail.
+    phases = [
+        b'SPLASH ADOPTED', b'MDP LINKED', b'KMS ROUTE ctl=0 mixers=1', b'KMS REGISTERED',
+        b'START', b'CPU-TIMERS-8-PASS', b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK',
+        b'KMS PATTERN-OK',
+        b'KMS DSI link=0 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
+        b'KMS DSI link=1 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
+        b'KMS READONLY', b'KMS MIXER index=0 width=2560 height=1600', b'KMS SNAPSHOT-OK',
+        b'KMS LINK sample=0 link=0 busy=1 under=0 done=0',
+        b'KMS LINK sample=0 link=1 busy=1 under=0 done=0',
+        b'KMS LINK sample=9 link=0 busy=0 under=0 done=1',
+        b'KMS LINK sample=9 link=1 busy=0 under=0 done=1',
+        b'KMS OBSERVE samples=10 first=3 seen=3 last=0 cleared=3 persistent=0',
+        b'KMS OBSERVED', b'KMS DISABLED', b'KMS USER-PASS', b'TIMER-PASS',
+        b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH RELEASED',
+    ]
+    events = (line.partition(tag)[2] for line in buf.splitlines() if tag in line)
+    actual = [event for event in events if event.startswith(b'KMS ') or event in phases]
+    check(actual == phases, 'unexpected read-only KMS sequence ' + repr(actual))
 
 
 def run(mode, extra, payload=kernel):
@@ -182,19 +204,9 @@ def run(mode, extra, payload=kernel):
                       'display references released out of sequence')
             print('PASS virtual splash guards, 15 clock references, adoption and release')
         if kms:
-            phases = [tag + m for m in (b'SPLASH ADOPTED', b'MDP LINKED', b'KMS REGISTERED',
-                      b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK', b'KMS PATTERN-OK', b'KMS GBR-ROWS',
-                      b'KMS SNAPSHOT-OK', b'KMS PREPARE restore=0',
-                      b'KMS TX restore=0 busy=3 fresh=3 idle=1 under=0',
-                      b'KMS COMMIT-OK', b'KMS SHOW', b'KMS PREPARE restore=1',
-                      b'KMS TX restore=1 busy=3 fresh=3 idle=1 under=0', b'KMS RESTORED',
-                      b'KMS USER-PASS', b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RELEASED')]
             for buf in (text, data[12:12+count]):
-                check(all(buf.count(m) == 1 for m in phases), 'incomplete KMS transaction')
-                check([buf.index(m) for m in phases] == sorted(buf.index(m) for m in phases),
-                      'KMS stage order')
-                check(tag + b'KMS REJECT' not in buf and b'RESTORE-FAIL' not in buf, 'KMS failure')
-            print('PASS DRM atomic modeset, XRGB bars, mixer restore and device removal')
+                check_kms(buf)
+            print('PASS DRM RAM pattern, read-only dual DSI observation, disable and device removal')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

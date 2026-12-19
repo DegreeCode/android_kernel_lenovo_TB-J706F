@@ -484,7 +484,7 @@ config TB_J706F_SCREEN_RAM
 	  Keep this off for normal boots and all other diagnostics.
 
 config TB_J706F_KMS_RAM
-	bool "TB-J706F isolated first-frame KMS test"
+	bool "TB-J706F read-only KMS guard diagnostic"
 	depends on TB_J706F_ROW_HANDOFF && DRM=y && !DRM_MSM && !DRM_FBDEV_EMULATION
 	depends on !INPUT && !FB && !I2C_QCOM_GENI && !I2C_CHARDEV
 	depends on !BLOCK && !MODULES && !NET && !USB_SUPPORT && !SOUND
@@ -492,9 +492,11 @@ config TB_J706F_KMS_RAM
 	select DRM_KMS_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	help
-	  Exercise one fixed atomic display mode on the bootloader route.
-	  DRM requires the I2C core. Do not load an I2C controller or input
-	  device. Use only with the retained display RAM profile.
+	  Check the bootloader's command-mode route during a fixed KMS
+	  request. Observe mixer stability and the two DSI links through
+	  read-only mappings. Never trigger an update or load an I2C
+	  controller or input device. Use only with the retained display
+	  RAM profile.
 	  This diagnostic must not be used to boot Android.
 
 config TB_J706F_POWER_RAM

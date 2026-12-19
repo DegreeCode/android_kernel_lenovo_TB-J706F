@@ -4,6 +4,7 @@
 import argparse
 import gzip
 from pathlib import Path
+import re
 import struct
 
 ALIGN = 2 * 1024 * 1024
@@ -13,6 +14,12 @@ MAGIC = b'ARMd'
 HEADER = struct.Struct('<II6Q4sI')
 NOP = 0xd503201f
 BRANCH = 0x14000000
+# v13 programmed the display. Only the read-only KMS profile is buildable.
+VERSIONS = {
+    'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
+    'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 14,
+}
+TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 
 
 def require(ok, message):
@@ -20,26 +27,38 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def validate_kernel(raw):
+def image_tag(raw):
+    tags = set(re.findall(rb'J706F-DIAG-v\d+ ', raw))
+    require(len(tags) == 1, 'ambiguous diagnostic profile')
+    tag = tags.pop()
+    require(tag in TAGS.values(), 'unsupported diagnostic version')
+    return tag
+
+
+def validate_kernel(raw, profile=None):
     require(len(raw) >= HEADER.size, 'truncated kernel')
     _, _, offset, span, flags, r1, r2, r3, magic, pe = HEADER.unpack_from(raw)
     require(magic == MAGIC and flags == 10 and offset == pe == r1 == r2 == r3 == 0,
             'expected a non-EFI 4 KiB little-endian arm64 kernel with zero text offset')
-    tags = [tag for tag in (f'J706F-DIAG-v{n} '.encode() for n in range(2, 14)) if tag in raw]
-    require(len(tags) == 1, 'ambiguous diagnostic profile')
-    ack = tags[0] == b'J706F-DIAG-v4 '
-    screen = tags[0] == b'J706F-DIAG-v5 '
-    power = tags[0] == b'J706F-DIAG-v6 '
-    pins = tags[0] == b'J706F-DIAG-v7 '
-    icc = tags[0] == b'J706F-DIAG-v8 '
-    smmu = tags[0] == b'J706F-DIAG-v9 '
-    handoff = tags[0] == b'J706F-DIAG-v10 '
-    mdp = tags[0] == b'J706F-DIAG-v11 '
-    splash = tags[0] == b'J706F-DIAG-v12 '
-    kms = tags[0] == b'J706F-DIAG-v13 '
+    tag = image_tag(raw)
+    require(profile is None or tag == TAGS[profile], 'unexpected diagnostic profile')
+    ack = tag == TAGS['ack']
+    screen = tag == TAGS['screen']
+    power = tag == TAGS['power']
+    pins = tag == TAGS['pins']
+    icc = tag == TAGS['icc']
+    smmu = tag == TAGS['smmu']
+    handoff = tag == TAGS['handoff']
+    mdp = tag == TAGS['mdp']
+    splash = tag == TAGS['splash']
+    kms = tag == TAGS['kms']
     if kms:
-        require(b'-j706f-kms' in raw and b'isolated kms test tree selected' in raw,
-                'wrong first-frame kernel')
+        require(b'-j706f-kms' in raw and b'isolated kms test tree selected' in raw and
+                tag + b'KMS READONLY' in raw and tag + b'KMS OBSERVE samples=' in raw,
+                'wrong read-only KMS kernel')
+        require(not any(tag + b'KMS ' + op in raw for op in
+                        (b'GBR-ROWS', b'PREPARE', b'TX ', b'COMMIT', b'SHOW', b'RESTORE')),
+                'display programming marker in read-only KMS image')
     elif splash:
         require(b'-j706f-splash' in raw and b'isolated splash test tree selected' in raw,
                 'wrong continuous splash kernel')

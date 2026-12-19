@@ -16,6 +16,18 @@ def require(ok, why):
         raise ValueError(why)
 
 
+def check_readonly_mmio(source):
+    # ARM64 inlines register stores. They can be invisible to llvm-nm.
+    code = re.sub(r'/\*.*?\*/|//[^\n]*', '', source.read_text(), flags=re.S)
+    require(re.search(r'\bpgprot_device\s*\(\s*PAGE_KERNEL_RO\s*\)', code),
+            'missing read-only device protection in ' + source.name)
+    calls = set(re.findall(r'\b(\w+)\s*\(', code))
+    require({fn for fn in calls if 'ioremap' in fn} == {'__ioremap_prot'},
+            'unexpected MMIO mapping in ' + source.name)
+    require(not any(re.search(r'writes?[bwlq]|iowrite|memcpy_toio|memset_io', fn)
+                    for fn in calls), 'MMIO write in ' + source.name)
+
+
 def check_cpio(blob, init, ack=False, screen=False, kms=False):
     expected = {
         b'dev': (0o40755, 0, 0, b''),
@@ -263,6 +275,8 @@ def configuration(out, profile):
 
 
 def check(out, profile):
+    from row_image import TAGS, validate_kernel
+
     config, release, disabled = configuration(out, profile)
     smmu = profile == 'smmu'
     kms = profile == 'kms'
@@ -295,8 +309,8 @@ def check(out, profile):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init, ack, screen, kms)
-    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms').index(profile) + 2
-    tag = f'J706F-DIAG-v{version} '.encode()
+    validate_kernel(raw, profile)
+    tag = TAGS[profile]
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
     suffix = '-smp' if smp else ''
@@ -457,17 +471,31 @@ def check(out, profile):
                  'clk_rpmh_probe', 'rpmh_rsc_probe', 'rpmhpd_probe'} <= symbols,
                 'missing power probe or notifier')
         if kms:
+            drivers = Path(__file__).resolve().parents[3]/'drivers'
+            check_readonly_mmio(drivers/'gpu/drm/tiny/j706f-kms.c')
+            check_readonly_mmio(drivers/'clk/qcom/j706f-splash.c')
             require({'drm_dev_register', 'drm_simple_display_pipe_init', 'j706f_kms_register',
-                     'row_enable', 'row_disable', 'row_program', 'j706f_kms_route',
+                     'row_enable', 'row_disable', 'row_status', 'j706f_kms_route',
                      'drm_atomic_helper_commit'} <= symbols, 'missing atomic KMS pipeline')
+            require(not symbols.intersection({'row_program', 'row_latch', 'row_wait_frame',
+                                              'row_restore'}), 'KMS display write path present')
             require(b'/dev/dri/card0' in init and b'/dev/input' not in init and
-                    tag+b'KMS USER-PASS' in init, 'unexpected KMS userspace')
+                    tag + b'KMS OBSERVED' in init and tag + b'KMS USER-PASS' in init,
+                    'unexpected KMS userspace')
+            for marker in (b'LINK sample=', b'GUARD sample=', b'INVALID sample=', b'UNDERFLOW sample=',
+                           b'MISMATCH sample=', b'ROUTE-FAIL sample=', b'DISABLED'):
+                require(tag + b'KMS ' + marker in raw, 'missing KMS trace ' + repr(marker))
             obj = out/'drivers/gpu/drm/tiny/j706f-kms.o'
             calls = subprocess.check_output(['llvm-nm', '-u', obj], text=True)
-            require(not re.search(r' U (iommu_|dma_map|dma_alloc|i2c_|clk_|regulator_|'
-                                  r'mipi_dsi|memremap|request_irq|reset_control)', calls),
-                    'unexpected mapping or power operation')
-            print('PASS fixed-mode KMS, one DRM card, no touch, panel programming or new DMA mapping')
+            refs = {line.split()[-1] for line in calls.splitlines() if ' U ' in line}
+            require({'__ioremap_prot', 'iounmap', 'j706f_kms_route', 'j706f_kms_streams',
+                     'j706f_kms_tx'} <= refs, 'missing KMS protected MMIO or link checks')
+            require(not any(re.search(r'ioremap|iommu_|dma_|i2c_|clk_|regulator_|mipi_dsi|'
+                                      r'memremap|request_irq|reset_control|regmap|write|'
+                                      r'memcpy_toio|memset_io', ref)
+                            for ref in refs - {'__ioremap_prot'}),
+                    'unexpected KMS mapping, write or power operation')
+            print('PASS fixed-mode KMS, protected CTL and mixer mappings, no panel programming or DMA mapping')
         else:
             require(not symbols.intersection({'drm_dev_register', 'drm_atomic_commit'}),
                     'DRM driver in non-KMS power profile')
