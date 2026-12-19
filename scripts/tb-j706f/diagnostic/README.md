@@ -941,3 +941,40 @@ enable BOB, measure a physical supply or enter system suspend.
 The board returned to the installed kernel after one temporary boot.
 The signed recovery hashes and all eight sampled Linux regulator
 request records matched the preflight state.
+
+## RAM diagnostic v26 for BOB and the shared L7C and L11C input
+
+Build `touch-bob` in a dedicated output directory. Use an attended RAM
+boot only. Do not flash it. Keep the v25 active-only CPU bus consumer
+and the storage and input exclusions. The BOB provider must register
+before both LDOs. The PM6150L input `vdd-l7-l11-supply` points to BOB
+in this profile. BOB's own input remains a dummy supply.
+
+The original PMIC5 configuration requests 3296 mV on the normal and
+active-only BOB regulators. Normal applies PASS in both sets. The
+active-only default selects AUTO even though the load-dependent mode
+list omits AUTO. Aggregate the voltage and raw mode independently.
+Check the three initial batches in sleep, wake and active order.
+The voltage is 3296 mV in each. The mode words are 2, 6 and 6. There is
+no initial enable field. PASS does not imply a measured output voltage.
+
+The 6.18 generic selector tables cannot express 3296 mV on BOB or the
+2950 mV L11C initial vote. Use fixed diagnostic requests for those two
+values. Keep the existing 3000 mV L7C selector. Do not substitute a
+later runtime request for the initial L11C setting.
+
+After the six default words, count the Linux framework's enable and
+disable sequence independently. This models the newly linked supplies.
+It also checks the deferred BOB voltage word at first enable. Each LDO
+requests voltage and low-power mode before its first enable.
+
+* Enable L7C then L11C. Release L7C first. L11C alone must hold BOB.
+* Enable L11C then L7C. Release L11C first. L7C alone must hold BOB.
+* In each run the BOB counts must be 0, 1, 2, 1, 0. No disable may
+  reach the parent until both children release their references.
+  Require exact closure and stable CPU bus requests after 250 ms.
+
+The regulator and power domain transports are excluded at build time.
+The defaults and the framework's 17 regulator words describe software
+requests. The temporary graph cannot establish actual voltage, mode
+switching, electrical isolation or the state of other firmware users.

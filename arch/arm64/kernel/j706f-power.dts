@@ -196,6 +196,16 @@
 	regulators-1 {
 		compatible = "qcom,pm6150l-rpmh-regulators";
 		qcom,pmic-id = "c";
+#ifdef J706F_BOB_INPUT
+		/* Register the shared parent before either consumer. */
+		vdd-l7-l11-supply = <&vreg_bob>;
+
+		vreg_bob: bob {
+			regulator-name = "vreg_bob";
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3296000>;
+		};
+#endif
 		ldo3 { regulator-name = "vreg_l3c"; };
 		ldo7 { regulator-name = "vreg_l7c"; };
 	};

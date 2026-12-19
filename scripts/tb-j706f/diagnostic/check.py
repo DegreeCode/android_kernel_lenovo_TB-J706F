@@ -288,7 +288,7 @@ def check_sync_cycle(code):
     return path
 
 
-def check_ao_clock(root, refs):
+def check_ao_clock(root, refs, bob=False):
     # This profile checks CCF's parent, cached rate and existing references.
     # The only clock handles acquired here are lookup references.
     code = touch_blocks(root/'drivers/clk/qcom/gcc-sm7150.c', 'AO')
@@ -296,8 +296,9 @@ def check_ao_clock(root, refs):
              'clk_hw_get_parent', 'clk_hw_get_parent_by_index', 'clk_hw_get_rate', 'clk_put',
              'of_clk_get_from_provider'}
     calls = set(re.findall(r'\b(\w+)\s*\(', code))
+    profile = 'touch-bob' if bob else 'touch-ao'
     require({fn for fn in calls if 'clk_' in fn} == reads and
-            'of_machine_is_compatible("lenovo,tb-j706f-touch-ao")' in code and
+            f'of_machine_is_compatible("lenovo,tb-j706f-{profile}")' in code and
             'hz != 19200000' in code and 'CLK_IS_CRITICAL' in code and
             '__clk_get_enable_count(clk) < min_refs' in code and
             'clk_hw_get_parent(hw) != src' in code,
@@ -337,7 +338,12 @@ def check_ao_cycle(code):
                       r'\s*ret = ao_run\(&t\);', code) and
             re.search(r'if \(ret && t.step != BOARD\)\s*\{\s*int clean = j706f_owner_ao_abort\(\);',
                       code), 'missing machine or failure-only abort check')
-    require(re.search(r'if \(\!ret\)\s*msleep\(250\);\s*sample\(&t\);', code),
+    require(code.count('shared != !t->fixture || dummy != 1') == 2,
+            'missing shared supply check')
+
+
+def check_retained_floor(code):
+    require(re.search(r'if \(!ret\)\s*msleep\(250\);\s*sample\(&t\);', code),
             'missing retained floor observation interval')
     require(code.count('j706f_ao_clock(') == 1 and
             re.search(r'if \(fixture\)\s*\{\s*\*hz = 19200000;\s*\*branches = 3;\s*\} else \{\s*'
@@ -349,16 +355,83 @@ def check_ao_cycle(code):
             'c->cx_target == target && c->mx_target == target' in code and
             'c->mx_level == (t->fixture ? 64 : 192)' in code and
             'c->ao_users == !!arc && c->ao_level == (arc ? 64 : 0)' in code and
-            'c->retained == (arc == 30)' in code and
-            code.count('shared != !t->fixture || dummy != 1') == 2,
-            'missing active-only floor or shared supply check')
+            'c->retained == (arc == 30)' in code,
+            'missing active-only floor check')
 
 
-def check_touch_owner(out, sync=False, ao=False):
+def check_bob_cycle(code):
+    require(re.search(r'if \(providers_ok && \(fixture \? of_machine_is_compatible\("linux,dummy-virt"\) :'
+                      r'\s*of_machine_is_compatible\("lenovo,tb-j706f-touch-bob"\)\)\)'
+                      r'\s*ret = bob_run\(&t\);', code) and
+            re.search(r'if \(ret && t.step >= OPEN_CX\)\s*\{\s*int clean = j706f_owner_ao_abort\(\);',
+                      code), 'missing BOB machine or abort guard')
+    # Expand the two fixed orders at the call sites. Each operation must
+    # match a supply snapshot and a separate active-only domain snapshot.
+    transfer = re.search(r'^static int __init transfer\([^;]+?\)\s*\{(.*?)^\}', code, re.M | re.S)
+    cycle = re.search(r'^static int __init cycle\([^;]+?\)\s*\{(.*?)^\}', code, re.M | re.S)
+    require(transfer and cycle and code.count('transfer(t)') == 1 and
+            re.findall(r'\bcycle\(t, (\w+)\)', code) == ['false', 'true'] and
+            'first = reverse ? 11 : 7;' in cycle[1] and 'second = reverse ? 7 : 11;' in cycle[1],
+            'unexpected shared LDO orders')
+    path = code.replace(transfer[0], '').replace('transfer(t)', transfer[1]).replace(cycle[0], '')
+    for value, other in (('false', 'true'), ('true', 'false')):
+        body = re.sub(r'reverse \? (\d+) : (\d+)', r'\1' if value == 'true' else r'\2', cycle[1])
+        path = path.replace(f'cycle(t, {value})', body.replace('!reverse', other).replace('reverse', value))
+    calls = re.findall(r'\b(?:j706f_(?:owner_|bob_)(?!\w*status)(\w+)\((first|second)?|'
+                       r'(sample)\(&?t\)|'
+                       r'(check_bus)\((?:t->)?fixture, &hz, &branches\))', path)
+    order = ['enablefirst', 'sample', 'enablesecond', 'sample',
+             'disablefirst', 'sample', 'disablesecond', 'sample']
+    require([''.join(call) for call in calls] == [
+        'check_bus', 'open', 'cx_open', 'sample', 'ao_get', 'sample', 'defaults', 'sample',
+        'cx_get', 'sample', 'cx_sync', 'sample', *order, *order, 'cx_put', 'sample', 'ao_safe',
+        'cx_close', 'close', 'sample', 'ao_safe', 'check_bus', 'ao_abort', 'sample',
+    ], 'unexpected shared LDO operation or cleanup')
+    domains = re.findall(r'!domain_ok\(&?t, ([\d, ]+)\)', path)
+    require(domains == ['0, 0, 0', '6, 0, 0', '6, 0, 0', '12, 0, 0'] +
+            ['24, 15, 0'] * 9 + ['30, 15, 0', '30, 15, 1'], 'unexpected domain snapshots')
+    supplies = re.findall(r'!supply_ok\(&?t, ([\w, ]+)\)', path)
+    require(supplies == ['false, false, 0, false, false'] * 2 + ['false, false, 0, true, false'] * 3 + [
+        'true, false, 5, true, false', 'true, true, 8, true, false',
+        'false, true, 9, true, false', 'false, false, 11, true, false',
+        'false, true, 13, true, false', 'true, true, 14, true, false',
+        'true, false, 15, true, false', 'false, false, 17, true, false',
+        'false, false, 17, true, false', 'false, false, 17, true, true',
+    ], 'unexpected BOB users, commands or restoration')
+    require('b->users == (u32)l7 + l11 && b->l7 == l7 && b->l11 == l11' in code and
+            'b->commands == words && b->exact == closed' in code and
+            all(f'b->{field} == (defaults ? {value} : 0)' in code for field, value in
+                (('defaults', 6), ('mv', 3296), ('sleep', 2), ('wake', 6), ('active', 6))),
+            'missing BOB state or policy check')
+
+
+def check_bob_driver(source, code):
+    # The BOB implementation replaces the earlier single-rail helper
+    # inside the same object. Inspect both headers for inlined accesses.
+    owner = source.with_name('j706f-bob-owner.h')
+    policy = source.with_name('j706f-bob-policy.h')
+    check_mmio(owner)
+    check_mmio(policy)
+    body = c_source(owner)
+    require(re.search(r'^#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM\s+#include "j706f-bob-owner.h"',
+                      code, re.M) and '#include "j706f-bob-policy.h"' in body and
+            'static int j706f_owner_capture(' in body, 'missing BOB capture implementation')
+    defaults = c_source(policy)
+    require(re.findall(r'\bcapture\(ctx, (RPMH_\w+), votes\[(\d)\], 2, (\w+)\)', defaults) ==
+            [('RPMH_SLEEP_STATE', '1', 'false'), ('RPMH_WAKE_ONLY_STATE', '0', 'false'),
+             ('RPMH_ACTIVE_ONLY_STATE', '0', 'true')] and
+            '{ ROW_ACTIVE | ROW_SLEEP, 3296000, ROW_PASS }' in defaults and
+            '{ ROW_ACTIVE, 3296000, ROW_AUTO }' in defaults,
+            'unexpected BOB defaults or capture order')
+    return body
+
+
+def check_touch_owner(out, sync=False, ao=False, bob=False):
     # Each provider intercepts its normal send function, including calls
     # before acquisition and during error recovery. Check the compiled
     # providers separately from the observer, which has no hardware API.
     require(not ao or sync, 'missing synchronization for active-only ownership')
+    require(not bob or ao, 'missing active-only floor for BOB')
     root = Path(__file__).resolve().parents[3]
 
     def references(obj):
@@ -391,6 +464,9 @@ def check_touch_owner(out, sync=False, ao=False):
                 methods.add('j706f_owner_rail_parent')
             else:
                 methods.update(('j706f_owner_ao_get', 'j706f_owner_ao_safe', 'j706f_owner_ao_abort'))
+        if bob and name == 'rail':
+            code = check_bob_driver(source, code)
+            methods = {'j706f_bob_' + op for op in ('open', 'defaults', 'enable', 'disable', 'close', 'status')}
         require(all(re.search(r'^(?:int|bool|void) ' + method + r'\(', code, re.M) for method in methods),
                 'missing owner callbacks in ' + path)
         api.update(methods)
@@ -399,20 +475,28 @@ def check_touch_owner(out, sync=False, ao=False):
                     if name == 'rail' else
                     {'pm_genpd_add_device', 'pm_genpd_remove_device', 'dev_pm_genpd_set_performance_state',
                      '__pm_runtime_resume', '__pm_runtime_suspend'})
+        if bob and name == 'rail':
+            required.update(('regulator_register', 'regulator_unregister', 'regulator_get_voltage',
+                             'dummy_regulator_rdev'))
         require(required <= refs, 'missing ' + name + ' operations ' + repr(required - refs))
         forbidden = {fn for fn in refs if re.search(
             r'rpmh|mbox_|mailbox|tcs_|rsc_send|submit|write|ioremap|iomap|memremap|regmap_|'
             r'memcpy_toio|memset_io|gpio|pinctrl|i2c_|geni_|spmi_|icc_|clk_|scm_|dma_|request_irq', fn)}
         require(not forbidden, 'unexpected ' + name + ' transport dependency ' + repr(forbidden))
 
-    unit = 'arch/arm64/kernel/j706f-touch-' + ('ao' if ao else 'sync' if sync else 'owner')
+    profile = 'bob' if bob else 'ao' if ao else 'sync' if sync else 'owner'
+    unit = 'arch/arm64/kernel/j706f-touch-' + profile
     check_mmio(root/(unit + '.c'))
     code = c_source(root/(unit + '.c'))
     steps = ['rail_open', 'cx_open', 'rail_get', 'cx_get']
     if ao:
         api.update(('j706f_ao_clock', 'msleep'))
-        check_ao_clock(root, references('drivers/clk/qcom/gcc-sm7150.o'))
-        check_ao_cycle(code)
+        check_ao_clock(root, references('drivers/clk/qcom/gcc-sm7150.o'), bob)
+        check_retained_floor(code)
+        if bob:
+            check_bob_cycle(code)
+        else:
+            check_ao_cycle(code)
     elif sync:
         code = check_sync_cycle(code)
         steps.extend(('cx_sync', 'rail_join', 'rail_handoff'))
@@ -665,7 +749,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_ao = profile == 'touch-ao'
+    touch_bob = profile == 'touch-bob'
+    touch_ao = touch_bob or profile == 'touch-ao'
     touch_sync = touch_ao or profile == 'touch-sync'
     touch_owner = touch_sync or profile == 'touch-owner'
     touch_bias = profile == 'touch-bias'
@@ -702,6 +787,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-touch-sync.fragment'))
     if touch_ao:
         configs.append(wanted.with_name('tb-j706f-touch-ao.fragment'))
+    if touch_bob:
+        configs.append(wanted.with_name('tb-j706f-touch-bob.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -737,6 +824,8 @@ def configuration(out, profile):
             'unexpected touch sync profile')
     require(('CONFIG_TB_J706F_TOUCH_AO_RAM=y' in lines) == touch_ao,
             'unexpected active-only touch profile')
+    require(('CONFIG_TB_J706F_TOUCH_BOB_RAM=y' in lines) == touch_bob,
+            'unexpected shared BOB profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -868,7 +957,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_ao = profile == 'touch-ao'
+    touch_bob = profile == 'touch-bob'
+    touch_ao = touch_bob or profile == 'touch-ao'
     touch_sync = touch_ao or profile == 'touch-sync'
     touch_owner = touch_sync or profile == 'touch-owner'
     touch_bias = profile == 'touch-bias'
@@ -930,7 +1020,7 @@ def check(out, profile):
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
                              handoff, mdp, splash, kms, touch, touch_power, touch_bias,
-                             touch_owner, touch_sync, touch_ao)
+                             touch_owner, touch_sync, touch_ao, touch_bob)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -959,13 +1049,20 @@ def check(out, profile):
                 ('j706f_touch_bias_observe' in symbols) == touch_bias and
                 ('j706f_touch_owner_observe' in symbols) == (profile == 'touch-owner') and
                 ('j706f_touch_sync_observe' in symbols) == (profile == 'touch-sync') and
-                ('j706f_touch_ao_observe' in symbols) == touch_ao,
+                ('j706f_touch_ao_observe' in symbols) == (profile == 'touch-ao') and
+                ('j706f_touch_bob_observe' in symbols) == touch_bob,
                 'unexpected touch observer')
+        for step in ('open', 'defaults', 'enable', 'disable', 'close', 'status'):
+            require(('j706f_bob_' + step in symbols) == touch_bob, 'unexpected BOB operation ' + step)
         for helper in ('j706f_owner_ao_get', 'j706f_owner_ao_safe', 'j706f_owner_ao_abort',
-                       'j706f_owner_rail_parent', 'j706f_ao_clock'):
+                       'j706f_ao_clock'):
             require((helper in symbols) == touch_ao, 'unexpected active-only helper ' + helper)
-        for helper in ('j706f_owner_cx_sync', 'j706f_owner_rail_join', 'j706f_owner_rail_handoff'):
-            require((helper in symbols) == touch_sync, 'unexpected touch sync helper ' + helper)
+        require(('j706f_owner_rail_parent' in symbols) == (profile == 'touch-ao'),
+                'unexpected L7C parent check')
+        require(('j706f_owner_cx_sync' in symbols) == touch_sync, 'unexpected CX sync helper')
+        for helper in ('j706f_owner_rail_join', 'j706f_owner_rail_handoff'):
+            require((helper in symbols) == (touch_sync and not touch_bob),
+                    'unexpected touch sync helper ' + helper)
         for provider in ('j706f_l7c_observe', 'j706f_cx_observe'):
             require((provider in symbols) == touch_power, 'unexpected provider ' + provider)
         for helper in ('j706f_bias_fixture', 'j706f_touch_bias_probe', 'j706f_touch_bias'):
@@ -977,7 +1074,7 @@ def check(out, profile):
             require(set(re.findall(rb'/dev/[^\0]+', init)) == {b'/dev/kmsg'} and
                     tag + b'TOUCH ' not in init, 'unexpected touch userspace')
             if touch_owner:
-                check_touch_owner(out, sync=touch_sync, ao=touch_ao)
+                check_touch_owner(out, sync=touch_sync, ao=touch_ao, bob=touch_bob)
             else:
                 check_touch_observer(out, touch_power, touch_bias)
         if pins:
@@ -1171,7 +1268,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
                                             'touch-id', 'touch-power', 'touch-bias', 'touch-owner',
-                                            'touch-sync', 'touch-ao'),
+                                            'touch-sync', 'touch-ao', 'touch-bob'),
                         default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

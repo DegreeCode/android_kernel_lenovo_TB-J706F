@@ -1204,7 +1204,9 @@ int j706f_cx_observe(u32 *levels, u32 *low_svs, u32 *enabled, u32 *synced)
 	if (!levels || !low_svs || !enabled || !synced)
 		return -EINVAL;
 	*levels = *low_svs = *enabled = *synced = 0;
-#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bob"))
+#elif defined(CONFIG_TB_J706F_TOUCH_AO_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-ao"))
 #elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-sync"))
@@ -2112,7 +2114,10 @@ int j706f_owner_cx_open(bool fixture)
 
 	if (owner_cx.started)
 		return -EBUSY;
-#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
+				      "lenovo,tb-j706f-touch-bob"))
+#elif defined(CONFIG_TB_J706F_TOUCH_AO_RAM)
 	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
 				      "lenovo,tb-j706f-touch-ao"))
 #elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)

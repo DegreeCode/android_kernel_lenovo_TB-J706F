@@ -19,7 +19,7 @@ VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
     'touch-id': 20, 'touch-power': 21, 'touch-bias': 22, 'touch-owner': 23, 'touch-sync': 24,
-    'touch-ao': 25,
+    'touch-ao': 25, 'touch-bob': 26,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 TOUCH_NAMES = {tag: name.encode() for name, tag in TAGS.items() if name.startswith('touch-')}
@@ -98,7 +98,17 @@ def validate_kernel(raw, profile=None):
         expected = {b'BEGIN', b'PADS flags=%u', b'END', b'ERROR stage=%u code=%d',
                     b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
                     b'VM-PASS', b'VM-FAIL'}
-        if name == b'touch-ao':
+        if name == b'touch-bob':
+            expected = {b'BEGIN fixture=%u capture=1',
+                        b'SOURCE hz=%u branches=%u', b'AO users=%u level=%u arc=%u',
+                        b'DEFAULT mv=%u sleep=%u wake=%u active=%u words=%u',
+                        b'SYNC mask=%u cx=%u mx=%u mx_level=%u arc=%u',
+                        b'FIRST both=%u survivor=%u users=%u full=%u single=%u off=%u',
+                        b'SECOND both=%u survivor=%u users=%u full=%u single=%u off=%u',
+                        b'FLOOR users=%u cx=%u mx=%u arc=%u',
+                        b'CLOSED bob=%u cx=%u mask=%u retained=%u users=%u submitted=0 transfers=0',
+                        b'ERROR stage=%u code=%d', b'END result=%d'}
+        elif name == b'touch-ao':
             expected = {b'BEGIN fixture=%u capture=1',
                         b'SOURCE hz=%u branches=%u shared=%u dummy=%u',
                         b'AO users=%u level=%u arc=%u',

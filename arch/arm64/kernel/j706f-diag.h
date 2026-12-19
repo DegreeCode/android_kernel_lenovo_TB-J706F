@@ -5,7 +5,9 @@
 #ifdef CONFIG_TB_J706F_POWER_RAM
 #include <soc/qcom/j706f-diag.h>
 #define DIAG_TAG J706F_POWER_TAG
-#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+void __init j706f_touch_bob_observe(bool fixture, bool providers_ok);
+#elif defined(CONFIG_TB_J706F_TOUCH_AO_RAM)
 void __init j706f_touch_ao_observe(bool fixture, bool providers_ok);
 #elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 void __init j706f_touch_sync_observe(bool fixture, bool providers_ok);

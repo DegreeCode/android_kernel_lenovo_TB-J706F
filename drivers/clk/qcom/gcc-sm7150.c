@@ -3141,7 +3141,11 @@ int j706f_ao_clock(u32 *rate, u32 *branches)
 		return -EINVAL;
 	*rate = 0;
 	*branches = 0;
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bob"))
+#else
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-ao"))
+#endif
 		return -ENODEV;
 	node = of_find_node_by_path("/soc@0/clock-controller@100000");
 	if (!node)

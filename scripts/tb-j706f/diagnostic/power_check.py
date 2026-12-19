@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Verify the physical power test by enumerating every permitted node."""
 import re
+import subprocess
 
 from screen_check import parse, require
 
 
 def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False,
                      mdp=False, splash=False, kms=False, touch=False, touch_power=False,
-                     touch_bias=False, touch_owner=False, touch_sync=False, touch_ao=False):
+                     touch_bias=False, touch_owner=False, touch_sync=False, touch_ao=False,
+                     touch_bob=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -91,6 +93,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             props.update(('#address-cells', '#size-cells'))
         require(set(dt[dev]) == props, 'unexpected PMIC config')
     require(not touch_bias or touch_power, 'missing touch power profile')
+    require(not touch_bob or touch_ao, 'missing touch active-only profile')
     require(not touch_ao or touch_sync, 'missing touch sync profile')
     require(not touch_sync or touch_owner, 'missing touch owner profile')
     require(not touch_owner or (touch_power and not touch_bias), 'invalid touch owner profile')
@@ -104,7 +107,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         if touch_owner:
             test = 'sync' if touch_sync else 'owner'
         if touch_ao:
-            test = 'ao'
+            test = 'bob' if touch_bob else 'ao'
         require(dt['']['model'] == f'"TB-J706F isolated touch {test} test"',
                 'wrong touch test model')
         for name, data in dt.items():
@@ -270,25 +273,63 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             print('PASS exactly one MDSS link, native SID and mask, no active display children')
         else:
             print('PASS isolated GR0 page, no IOMMU clients, IRQ or context bank resources')
-    for i, numbers in enumerate(((4, 13, 18), (3, 7))):
+    parent = rsc + '/regulators-1'
+    supply = 'vdd-l7-l11-supply'
+    links = set()
+    voltages = {'ldo7': 3000000} if touch_owner else {}
+    if touch_bob:
+        bob = parent + '/bob'
+        require(bob in dt and 'phandle' in dt[bob] and supply in dt[parent],
+                'missing BOB parent or supply link')
+        handle = ref(bob)
+        require(handle < 0xffffffff and get(parent, supply) == [handle] and
+                sum('phandle' in data and get(n, 'phandle') == [handle] for n, data in dt.items()) == 1,
+                'wrong or ambiguous BOB supply')
+        children = [n for n in dt if n.startswith(parent + '/')]
+        require(all(parent + '/' + name in children and children.index(bob) < children.index(parent + '/' + name)
+                    for name in ('ldo7', 'ldo11')), 'BOB must register before L7C and L11C')
+        links.add((parent, supply))
+        voltages.update(bob=3296000, ldo11=2950000)
+    for i, names in enumerate((('ldo4', 'ldo13', 'ldo18'),
+                               ('bob', 'ldo3', 'ldo7', 'ldo11') if touch_bob else ('ldo3', 'ldo7'))):
         group = f'{rsc}/regulators-{i}'
         allowed.add(group)
         same(group, 'compatible', 'qcom,pmic-id')
-        for number in numbers:
-            node = f'{group}/ldo{number}'
+        if touch_bob:
+            expected = {'compatible', 'qcom,pmic-id'} | ({supply} if i == 1 else set())
+            require(set(dt[group]) == expected, 'unexpected regulator provider property')
+        for name in names:
+            node = group + '/' + name
             allowed.add(node)
-            same(node, 'regulator-name')
+            require(node in dt and 'regulator-name' in dt[node], 'missing regulator ' + name)
             props = {'regulator-name'}
-            if touch_owner and (i, number) == (1, 7):
+            if name == 'bob':
+                require(dt[node]['regulator-name'] == '"vreg_bob"', 'unexpected BOB regulator name')
+                props.add('phandle')
+            else:
+                same(node, 'regulator-name')
+            if i == 1 and name in voltages:
                 for limit in ('regulator-min-microvolt', 'regulator-max-microvolt'):
                     props.add(limit)
-                    require(limit in dt[node] and get(node, limit) == [3000000],
-                            'L7C must be fixed at 3 V')
+                    require(limit in dt[node], 'missing voltage constraint on ' + name)
+                    if name == 'bob':
+                        # dtc may print the cell 00 32 4b 00 as two strings.
+                        # Validate the actual bytes, including the exact size.
+                        raw = subprocess.check_output(['fdtget', '-tbx', path, node, limit], text=True)
+                        require(bytes(int(b, 16) for b in raw.split()) == voltages[name].to_bytes(4, 'big'),
+                                'unexpected BOB voltage cell')
+                        if dt[node][limit].startswith('"'):
+                            continue
+                    require(get(node, limit) == [voltages[name]], 'unexpected fixed voltage for ' + name)
             require(set(dt[node]) == props, 'unexpected power vote')
     require(set(dt) == allowed, 'unexpected power test nodes '+repr(set(dt) ^ allowed))
     actual = {c for data in dt.values() for c in re.findall(r'"([^"]+)"', data.get('compatible', ''))}
     require(types == actual, 'unexpected devices '+repr(actual ^ types))
     for name, data in dt.items():
         require('status' not in data and 'pinctrl-0' not in data and
-                not any(key.endswith('-supply') for key in data), 'consumer in '+name)
-    print('PASS provider-only tree, CPU clocks, RPMh DB, 5 regulator descriptions and SPMI IRQ')
+                not any(key.endswith('-supply') and (name, key) not in links for key in data),
+                'consumer in '+name)
+    if touch_bob:
+        print('PASS seven regulators, BOB shared by L7C and L11C only, no peripheral consumers')
+    else:
+        print('PASS provider-only tree, CPU clocks, RPMh DB, 5 regulator descriptions and SPMI IRQ')

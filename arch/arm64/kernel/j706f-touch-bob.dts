@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define J706F_BOB_INPUT
+#include "j706f-touch-ao.dts"
+
+/ {
+	model = "TB-J706F isolated touch bob test";
+	compatible = "lenovo,tb-j706f-touch-bob";
+};
+
+/* L7C already requests 3 V. Match the original L11C initial request. */
+&apps_rsc {
+	regulators-1 {
+		ldo11 {
+			regulator-name = "vreg_l11c";
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+		};
+	};
+};

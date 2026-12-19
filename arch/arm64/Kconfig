@@ -580,6 +580,15 @@ config TB_J706F_TOUCH_AO_RAM
 	  requests with the provider transports disabled. Never drive the
 	  serial engine or switch the physical supply in this diagnostic.
 
+config TB_J706F_TOUCH_BOB_RAM
+	bool "TB-J706F BOB defaults and shared L7C and L11C input"
+	depends on TB_J706F_TOUCH_AO_RAM
+	help
+	  Test the stock BOB voltage and mode votes and both regulator
+	  consumer orders on a common parent. Keep the CPU bus requests
+	  active while releasing the normal domain. Both providers capture
+	  commands without remote submission. RAM diagnostics only.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

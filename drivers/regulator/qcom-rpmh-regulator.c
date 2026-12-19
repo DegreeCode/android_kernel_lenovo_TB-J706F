@@ -29,6 +29,9 @@
 #ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
 #include <soc/qcom/j706f-owner-rail.h>
 #endif
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+#include <soc/qcom/j706f-bob.h>
+#endif
 #include <soc/qcom/rpmh.h>
 
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
@@ -255,6 +258,11 @@ static int rpmh_regulator_is_enabled(struct regulator_dev *rdev)
 	return vreg->enabled;
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+static const struct rpmh_vreg_hw_data pmic5_pldo;
+static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev, unsigned int mode);
+#endif
+
 static int rpmh_regulator_set_enable_state(struct regulator_dev *rdev,
 					bool enable)
 {
@@ -271,6 +279,14 @@ static int rpmh_regulator_set_enable_state(struct regulator_dev *rdev,
 						vreg->voltage_selector, true);
 		if (ret < 0)
 			return ret;
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+		/* ROW LDO defaults precede the first enable. Capture only. */
+		if (enable && vreg->hw_data == &pmic5_pldo) {
+			ret = rpmh_regulator_vrm_set_mode(rdev, REGULATOR_MODE_IDLE);
+			if (ret)
+				return ret;
+		}
+#endif
 	}
 
 	ret = rpmh_regulator_send_request(vreg, &cmd, enable);
@@ -428,6 +444,10 @@ static const struct regulator_ops rpmh_regulator_xob_ops = {
 };
 
 static const struct rpmh_vreg_init_data pm8009_vreg_data[];
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+static const struct rpmh_vreg_init_data pm6150l_vreg_data[];
+static int j706f_bob_fixed_vote(struct rpmh_vreg *vreg, const struct regulation_constraints *c);
+#endif
 
 /*
  * The J706F camera stack asks the RPMh VRM for 1100 and 2900 mV.
@@ -528,6 +548,15 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	init_data = of_get_regulator_init_data(dev, node, &vreg->rdesc);
 	if (!init_data)
 		return -ENOMEM;
+
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+	if (pmic_rpmh_data == pm6150l_vreg_data && !strcmp(pmic_id, "c") &&
+	    of_machine_is_compatible("lenovo,tb-j706f-touch-bob")) {
+		ret = j706f_bob_fixed_vote(vreg, &init_data->constraints);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	if (pmic_rpmh_data == pm8009_vreg_data && !strcmp(pmic_id, "f") &&
 	    of_machine_is_compatible("lenovo,tb-j706f")) {
@@ -1664,7 +1693,9 @@ static int j706f_l7c_capture(struct device *dev, const struct rpmh_vreg *vreg,
 	const char *name;
 	int ret, uv;
 
-# ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+# ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bob"))
+# elif defined(CONFIG_TB_J706F_TOUCH_AO_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-ao"))
 # elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-sync"))
@@ -1920,7 +1951,9 @@ static struct platform_driver rpmh_regulator_driver = {
 };
 module_platform_driver(rpmh_regulator_driver);
 
-#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_BOB_RAM
+#include "j706f-bob-owner.h"
+#elif defined(CONFIG_TB_J706F_TOUCH_OWNER_RAM)
 /*
  * Only this regulator's Linux state changes. The diagnostic build has no
  * RPMh transport in this driver, even before the test opens its handle.
