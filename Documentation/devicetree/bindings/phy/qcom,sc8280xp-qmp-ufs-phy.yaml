@@ -17,6 +17,9 @@ properties:
   compatible:
     oneOf:
       - items:
+          - const: lenovo,tb-j706f-qmp-ufs-phy
+          - const: qcom,sm7150-qmp-ufs-phy
+      - items:
           - enum:
               - qcom,qcs615-qmp-ufs-phy
           - const: qcom,sm6115-qmp-ufs-phy
