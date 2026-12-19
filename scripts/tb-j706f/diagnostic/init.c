@@ -19,6 +19,8 @@
 #define TAG "<3>J706F-DIAG-v9 "
 #elif defined(DIAG_ICC)
 #define TAG "<3>J706F-DIAG-v8 "
+#elif defined(DIAG_TOUCH_BIAS)
+#define TAG "<3>J706F-DIAG-v22 "
 #elif defined(DIAG_TOUCH_POWER)
 #define TAG "<3>J706F-DIAG-v21 "
 #elif defined(DIAG_TOUCH)

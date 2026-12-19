@@ -135,6 +135,248 @@ int j706f_touch_tlmm(struct platform_device *pdev, struct j706f_touch_pads *pads
 }
 #endif
 
+#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+/* Only the two ROW SE7 pads. Keep GPIO8 and GPIO9 as read-only witnesses. */
+struct j706f_bias_snapshot {
+	u32 ctl[4], io[4], cfg[2], status[2];
+	struct j706f_bias_info info;
+};
+
+static int j706f_bias_provider(struct platform_device *pdev, struct msm_pinctrl **out)
+{
+	struct msm_pinctrl *pctrl;
+	const struct resource *res;
+	unsigned int i;
+
+	device_lock_assert(&pdev->dev);
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias") ||
+	    !device_is_bound(&pdev->dev) ||
+	    strcmp(dev_driver_string(&pdev->dev), "sm7150-tlmm") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "qcom,sm7150-tlmm"))
+		return -ENODEV;
+	pctrl = platform_get_drvdata(pdev);
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "north");
+	if (!pctrl || pctrl->dev != &pdev->dev || pctrl->chip.ngpio != 120 ||
+	    !pctrl->soc || !pctrl->soc->groups || !pctrl->soc->tiles ||
+	    pctrl->soc->ngroups < 10 || pctrl->soc->ntiles != 3 ||
+	    strcmp(pctrl->soc->tiles[0], "north") || !pctrl->regs[0] ||
+	    !res || res->start != 0x03900000 || resource_size(res) != 0x300000)
+		return -ENODEV;
+
+	for (i = 6; i <= 9; i++) {
+		const struct msm_pingroup *g = &pctrl->soc->groups[i];
+
+		if (g->tile || g->ctl_reg != i * 0x1000 || g->io_reg != g->ctl_reg + 4 ||
+		    g->intr_cfg_reg != g->ctl_reg + 8 || g->intr_status_reg != g->ctl_reg + 12 ||
+		    g->pull_bit || g->mux_bit != 2 || g->drv_bit != 6 || g->oe_bit != 9 ||
+		    g->in_bit || g->out_bit != 1 || g->intr_enable_bit ||
+		    g->intr_raw_status_bit != 4 || g->intr_status_bit)
+			return -EINVAL;
+	}
+	*out = pctrl;
+	return 0;
+}
+
+/* Read every word even after a bad value. GPIO6 has wake route PDC 41. */
+static int j706f_bias_read(struct msm_pinctrl *pctrl, struct j706f_bias_snapshot *s)
+{
+	struct gpio_chip *gc = &pctrl->chip;
+	unsigned int i;
+	int ret = 0;
+
+	*s = (struct j706f_bias_snapshot){};
+	for (i = 0; i < ARRAY_SIZE(s->ctl); i++) {
+		unsigned int pin = 6 + i;
+		const struct msm_pingroup *g = &pctrl->soc->groups[pin];
+
+		s->ctl[i] = msm_readl_ctl(pctrl, g);
+		s->io[i] = msm_readl_io(pctrl, g);
+		if (s->ctl[i] == U32_MAX || s->io[i] == U32_MAX)
+			ret = -EIO;
+		if (i >= 2)
+			continue;
+		s->cfg[i] = msm_readl_intr_cfg(pctrl, g);
+		s->status[i] = msm_readl_intr_status(pctrl, g);
+		if (s->cfg[i] == U32_MAX || s->status[i] == U32_MAX)
+			ret = -EIO;
+		s->info.pull[i] = s->ctl[i] & GENMASK(1, 0);
+		if (!gpiochip_line_is_valid(gc, pin))
+			s->info.reserved |= BIT(i);
+		if (gc->irq.domain && gc->irq.parent_domain && !gpiochip_line_is_irq(gc, pin) &&
+		    !test_bit(pin, pctrl->enabled_irqs) &&
+		    !test_bit(pin, pctrl->disabled_for_mux) &&
+		    !irq_find_mapping(gc->irq.domain, pin) &&
+		    (i || !irq_find_mapping(gc->irq.parent_domain, 41)))
+			s->info.irq_free |= BIT(i);
+		if (!(s->cfg[i] & (BIT(0) | BIT(4))) && !(s->status[i] & BIT(0)))
+			s->info.irq_quiet |= BIT(i);
+	}
+	return ret;
+}
+
+static int j706f_bias_pair(struct msm_pinctrl *pctrl, struct j706f_bias_snapshot *live)
+{
+	struct j706f_bias_snapshot first;
+	int ret;
+
+	ret = j706f_bias_read(pctrl, &first);
+	if (j706f_bias_read(pctrl, live) || ret)
+		return -EIO;
+	return memcmp(&first, live, sizeof(first)) ? -ESTALE : 0;
+}
+
+static int j706f_bias_start(struct msm_pinctrl *pctrl, const struct j706f_touch_pads *expected,
+			    struct j706f_bias_snapshot *saved)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!raw_spin_trylock_irqsave(&pctrl->lock, flags))
+		return -EBUSY;
+	ret = j706f_bias_pair(pctrl, saved);
+	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+	if (ret)
+		return ret;
+	if (memcmp(expected->ctl, saved->ctl, sizeof(saved->ctl)) ||
+	    memcmp(expected->io, saved->io, sizeof(saved->io)))
+		return -ESTALE;
+	return 0;
+}
+
+int j706f_touch_bias_probe(struct platform_device *pdev, const struct j706f_touch_pads *expected,
+			   struct j706f_bias_info *info)
+{
+	struct j706f_bias_snapshot saved;
+	struct msm_pinctrl *pctrl;
+	int ret;
+
+	if (!info || !pdev || !expected)
+		return -EINVAL;
+	*info = (struct j706f_bias_info){};
+	ret = j706f_bias_provider(pdev, &pctrl);
+	if (!ret)
+		ret = j706f_bias_start(pctrl, expected, &saved);
+	if (!ret)
+		*info = saved.info;
+	return ret;
+}
+
+static int j706f_bias_released(struct msm_pinctrl *pctrl, unsigned int i,
+			       const struct j706f_bias_snapshot *target, bool *high)
+{
+	struct j706f_bias_snapshot live;
+	int ret;
+
+	ret = j706f_bias_read(pctrl, &live);
+	if (ret)
+		return ret;
+	if (!(live.io[i] & BIT(0)))
+		*high = false;
+	live.io[i] |= BIT(0);
+	return memcmp(&live, target, sizeof(live)) ? -ESTALE : 0;
+}
+
+/* Hold the raw lock from the last comparison through exact readback.
+ * The only permitted deviation during release is this pad's IN level.
+ */
+static int j706f_bias_one(struct msm_pinctrl *pctrl, const struct j706f_bias_snapshot *saved,
+			  unsigned int i, struct j706f_bias_result *r)
+{
+	struct j706f_bias_snapshot live, target = *saved;
+	const struct msm_pingroup *g = &pctrl->soc->groups[6 + i];
+	unsigned long flags;
+	bool high = true;
+	int ret, check;
+
+	target.ctl[i] &= ~GENMASK(1, 0);
+	target.info.pull[i] = 0;
+	r->exact = false;
+	if (!raw_spin_trylock_irqsave(&pctrl->lock, flags))
+		return -EBUSY;
+	ret = j706f_bias_pair(pctrl, &live);
+	if (ret)
+		goto out;
+	if (memcmp(&live, saved, sizeof(live))) {
+		ret = -ESTALE;
+		goto out;
+	}
+
+	msm_writel_ctl(target.ctl[i], pctrl, g);
+	r->issued |= BIT(i);
+	ret = j706f_bias_released(pctrl, i, &target, &high);
+	if (!ret && high)
+		udelay(2);
+
+	/* Revalidate ownership independently, even on a failed first read.
+	 * Restore our pull if IN fell. Never overwrite any foreign setting.
+	 */
+	check = j706f_bias_released(pctrl, i, &target, &high);
+	if (!check)
+		check = j706f_bias_released(pctrl, i, &target, &high);
+	if (check == -EIO) {
+		/* One fresh pair can still establish ownership after a read
+		 * error. Preserve failure and never retry a store.
+		 */
+		ret = check;
+		check = j706f_bias_released(pctrl, i, &target, &high);
+		if (!check)
+			check = j706f_bias_released(pctrl, i, &target, &high);
+	}
+	if (!check) {
+		r->released |= BIT(i);
+		if (!ret && high)
+			r->high |= BIT(i);
+		msm_writel_ctl(saved->ctl[i], pctrl, g);
+	} else {
+		ret = check;
+	}
+	check = j706f_bias_pair(pctrl, &live);
+	r->exact = !check && !memcmp(&live, saved, sizeof(live));
+	if (!r->exact)
+		ret = check ?: -ESTALE;
+	else if (r->released & BIT(i))
+		r->restored |= BIT(i);
+	if (!ret && !high)
+		ret = -ENODATA;
+out:
+	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+	return ret;
+}
+
+int j706f_touch_bias(struct platform_device *pdev, const struct j706f_touch_pads *expected,
+		     bool (*safe)(void *), void *ctx, struct j706f_bias_result *result)
+{
+	struct j706f_bias_snapshot saved;
+	struct msm_pinctrl *pctrl;
+	unsigned int i;
+	int ret;
+
+	if (!result || !pdev || !expected || !safe || !ctx)
+		return -EINVAL;
+	*result = (struct j706f_bias_result){};
+	ret = j706f_bias_provider(pdev, &pctrl);
+	if (ret)
+		return ret;
+	ret = j706f_bias_start(pctrl, expected, &saved);
+	if (ret)
+		return ret;
+	if (saved.info.reserved != 3 || saved.info.irq_free != 3 || saved.info.irq_quiet != 3)
+		return -EBUSY;
+	for (i = 0; i < 2; i++)
+		if ((saved.ctl[i] & GENMASK(9, 0)) != 3 || !(saved.io[i] & BIT(0)))
+			return -EPERM;
+
+	for (i = 0; i < 2; i++) {
+		if (!safe(ctx))
+			return -EACCES;
+		ret = j706f_bias_one(pctrl, &saved, i, result);
+		if (ret)
+			return ret;
+	}
+	return safe(ctx) ? 0 : -EACCES;
+}
+#endif
+
 static void msm_ack_intr_status(struct msm_pinctrl *pctrl,
 				const struct msm_pingroup *g)
 {

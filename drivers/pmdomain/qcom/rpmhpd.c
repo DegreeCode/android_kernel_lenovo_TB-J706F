@@ -1194,7 +1194,11 @@ int j706f_cx_observe(u32 *levels, u32 *low_svs, u32 *enabled, u32 *synced)
 	if (!levels || !low_svs || !enabled || !synced)
 		return -EINVAL;
 	*levels = *low_svs = *enabled = *synced = 0;
+#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias"))
+#else
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-power"))
+#endif
 		return -ENODEV;
 	node = of_find_node_by_path("/soc@0/rsc@18200000/power-controller");
 	if (!node)
@@ -1213,3 +1217,272 @@ int j706f_cx_observe(u32 *levels, u32 *low_svs, u32 *enabled, u32 *synced)
 	return ret;
 }
 #endif /* CONFIG_TB_J706F_TOUCH_POWER_RAM */
+
+#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+#include <linux/pm_runtime.h>
+#include <soc/qcom/j706f-touch-cx.h>
+
+struct j706f_cx_record {
+	struct j706f_cx_state state;
+	u32 corner[4], active[4], requests[4], flags[4];
+	u32 status, performance;
+};
+
+struct j706f_cx_lease {
+	struct device *provider, *client, *candidate, *held;
+	struct j706f_cx_record initial;
+};
+
+enum j706f_cx_phase {
+	CX_BEFORE, CX_ATTACHED, CX_TAKE, CX_AFTER,
+};
+
+/* Only a direct client already using the requested corner may be pinned. */
+static bool j706f_cx_in_use(struct device *dev, bool held)
+{
+	unsigned long flags;
+	bool active;
+
+	/* Never wait on an owner that may be detaching from this domain. */
+	if (!device_trylock(dev))
+		return false;
+	spin_lock_irqsave(&dev->power.lock, flags);
+	active = device_is_bound(dev) && dev->pm_domain == &cx_w_mx_parent.pd.domain &&
+		 pm_runtime_enabled(dev) && pm_runtime_active(dev) &&
+		 !dev->power.runtime_error && atomic_read(&dev->power.usage_count) > held;
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	device_unlock(dev);
+	return active;
+}
+
+/*
+ * Take the same lock order as genpd then rpmhpd. RPMh domains use a mutex.
+ * Inspect both CX peers and both MX peers without attaching to the parent.
+ * Never call a provider power callback, even to try to undo a failed hold.
+ */
+static int j706f_cx_record(struct j706f_cx_lease *lease, struct j706f_cx_record *r,
+			   enum j706f_cx_phase phase)
+{
+	const struct rpmhpd * const rails[] = {
+		&cx_w_mx_parent, &cx_ao_w_mx_parent, &mx, &mx_ao,
+	};
+	struct generic_pm_domain *pd = &cx_w_mx_parent.pd;
+	struct j706f_cx_state *s = &r->state;
+	struct device *dev = lease->provider, *owner = NULL;
+	bool attached = phase == CX_ATTACHED || phase == CX_TAKE;
+	struct pm_domain_data *pdd;
+	u32 levels, low_svs, enabled, synced;
+	unsigned int i;
+	int ret;
+
+	*r = (struct j706f_cx_record){};
+	guard(device)(dev);
+	if (!device_is_bound(dev) || dev->driver != &rpmhpd_driver.driver ||
+	    of_device_get_match_data(dev) != &sm7150_desc || !pd->has_provider ||
+	    pd->provider != of_fwnode_handle(dev->of_node) ||
+	    pd->flags & (GENPD_FLAG_CPU_DOMAIN | GENPD_FLAG_IRQ_SAFE) ||
+	    pd->attach_dev || pd->detach_dev || pd->get_hwmode_dev)
+		return -ENODEV;
+	ret = j706f_cx_snapshot(dev, &levels, &low_svs, &enabled, &synced);
+	if (ret)
+		return ret;
+	guard(mutex)(&pd->mlock);
+	guard(mutex)(&rpmhpd_lock);
+	if (pd->prepared_count || rails[0]->parent != &mx.pd || rails[1]->parent != &mx_ao.pd)
+		return -EBUSY;
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		const struct rpmhpd *p = rails[i];
+		u32 requested = max(p->corner, p->enable_corner);
+
+		if (p->dev != dev || !p->level_count || p->level_count > RPMH_ARC_MAX_LEVELS ||
+		    requested >= p->level_count || p->active_corner >= p->level_count)
+			return -EINVAL;
+		r->corner[i] = p->corner;
+		r->active[i] = p->active_corner;
+		r->requests[i] = p->enabled ? p->level[requested] : 0;
+		r->flags[i] = p->enabled | (p->state_synced << 1);
+	}
+	r->status = pd->status;
+	r->performance = pd->performance_state;
+	s->enabled = rails[0]->enabled | (rails[1]->enabled << 1);
+	s->synced = rails[0]->state_synced | (rails[1]->state_synced << 1);
+	s->level = r->requests[0];
+	s->peer = r->requests[1];
+	if (enabled != s->enabled || synced != s->synced)
+		return -ESTALE;
+
+	list_for_each_entry(pdd, &pd->dev_list, list_node) {
+		struct generic_pm_domain_data *data = to_gpd_data(pdd);
+
+		if (pdd->dev == lease->client) {
+			if (data->performance_state || lease->client->pm_domain != &pd->domain)
+				return -ESTALE;
+			s->attached++;
+			continue;
+		}
+		s->clients++;
+		if (data->performance_state == s->level && !data->hw_mode &&
+		    j706f_cx_in_use(pdd->dev, lease->held == pdd->dev))
+			owner = pdd->dev;
+	}
+	if (s->attached != attached || pd->device_count != s->clients + s->attached)
+		return -ESTALE;
+	s->owner = owner && s->clients == 1 && low_svs && s->synced == 3 &&
+		(s->enabled & 1) && (s->level == RPMH_REGULATOR_LEVEL_LOW_SVS ||
+				    s->level == RPMH_REGULATOR_LEVEL_SVS) &&
+		r->status == GENPD_STATE_ON && r->performance == s->level &&
+		s->peer <= s->level && rails[0]->level[r->active[0]] == s->level &&
+		r->active[0] == r->active[1] && r->flags[2] == 3 && (r->flags[3] & 2) &&
+		r->requests[2] >= s->level && rails[2]->level[r->active[2]] >= s->level &&
+		r->active[2] == r->active[3];
+	if (phase == CX_BEFORE && s->owner)
+		lease->candidate = get_device(owner);
+	if ((s->owner && owner != lease->candidate) || (lease->held && !s->owner))
+		return -ESTALE;
+	if (phase == CX_TAKE) {
+		if (memcmp(r, &lease->initial, sizeof(*r)))
+			return -ESTALE;
+		if (!s->owner || pm_runtime_get_if_in_use(owner) != 1)
+			return -EAGAIN;
+		lease->held = owner;
+	}
+	return 0;
+}
+
+/*
+ * A driverless root device cannot match a bus driver or inherit a DT OPP.
+ * The direct genpd add/remove pair performs no resume or power-off work.
+ */
+static int j706f_cx_attach(struct device *client, bool attach)
+{
+	guard(device)(client);
+	if (attach)
+		return pm_genpd_add_device(&cx_w_mx_parent.pd, client);
+	return pm_genpd_remove_device(client);
+}
+
+static void j706f_cx_free(struct j706f_cx_lease *lease)
+{
+	/* A failed detach must leave the device in the genpd list alive. */
+	if (!lease->client->pm_domain)
+		root_device_unregister(lease->client);
+	if (lease->candidate)
+		put_device(lease->candidate);
+	put_device(lease->provider);
+	kfree(lease);
+}
+
+int j706f_cx_open(struct j706f_cx_lease **out, struct j706f_cx_state *before)
+{
+	struct j706f_cx_record initial;
+	struct j706f_cx_lease *lease;
+	struct platform_device *pdev;
+	struct device_node *node;
+	int ret;
+
+	if (!out || *out || !before)
+		return -EINVAL;
+	*before = (struct j706f_cx_state){};
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias"))
+		return -ENODEV;
+	node = of_find_node_by_path("/soc@0/rsc@18200000/power-controller");
+	if (!node)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return -ENODEV;
+	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
+	if (!lease) {
+		put_device(&pdev->dev);
+		return -ENOMEM;
+	}
+	lease->provider = &pdev->dev;
+	lease->client = root_device_register("j706f-touch-cx");
+	if (IS_ERR(lease->client)) {
+		ret = PTR_ERR(lease->client);
+		put_device(lease->provider);
+		kfree(lease);
+		return ret;
+	}
+	ret = j706f_cx_record(lease, &initial, CX_BEFORE);
+	if (ret)
+		goto free;
+	ret = j706f_cx_attach(lease->client, true);
+	if (ret)
+		goto free;
+	ret = j706f_cx_record(lease, &lease->initial, CX_ATTACHED);
+	initial.state.attached = 1;
+	if (ret || memcmp(&initial, &lease->initial, sizeof(initial))) {
+		ret = ret ?: -ESTALE;
+		if (j706f_cx_attach(lease->client, false))
+			ret = -EBUSY;
+		goto free;
+	}
+	*before = lease->initial.state;
+	*out = lease;
+	return 0;
+free:
+	j706f_cx_free(lease);
+	return ret;
+}
+
+bool j706f_cx_safe(struct j706f_cx_lease *lease)
+{
+	struct j706f_cx_record live;
+
+	return lease && lease->held && !j706f_cx_record(lease, &live, CX_ATTACHED) &&
+		!memcmp(&live, &lease->initial, sizeof(live));
+}
+
+int j706f_cx_drop(struct j706f_cx_lease *lease)
+{
+	bool ok;
+
+	if (!lease || !lease->held)
+		return -EINVAL;
+	ok = j706f_cx_safe(lease);
+	pm_runtime_put_noidle(lease->held);
+	lease->held = NULL;
+	return ok ? 0 : -ESTALE;
+}
+
+int j706f_cx_hold(struct j706f_cx_lease *lease)
+{
+	struct j706f_cx_record live;
+	int ret;
+
+	if (!lease || lease->held)
+		return -EINVAL;
+	ret = j706f_cx_record(lease, &live, CX_TAKE);
+	if (!ret && !j706f_cx_safe(lease)) {
+		j706f_cx_drop(lease);
+		return -ESTALE;
+	}
+	return ret;
+}
+
+int j706f_cx_close(struct j706f_cx_lease *lease, struct j706f_cx_state *after)
+{
+	struct j706f_cx_record live;
+	int ret, check;
+
+	if (!lease || !after)
+		return -EINVAL;
+	*after = (struct j706f_cx_state){};
+	ret = lease->held ? j706f_cx_drop(lease) : 0;
+	check = j706f_cx_attach(lease->client, false);
+	if (check)
+		after->attached = 1;
+	else
+		check = j706f_cx_record(lease, &live, CX_AFTER);
+	if (!check) {
+		*after = live.state;
+		lease->initial.state.attached = 0;
+		if (memcmp(&live, &lease->initial, sizeof(live)))
+			check = -ESTALE;
+	}
+	j706f_cx_free(lease);
+	return ret ?: check;
+}
+#endif /* CONFIG_TB_J706F_TOUCH_BIAS_RAM */

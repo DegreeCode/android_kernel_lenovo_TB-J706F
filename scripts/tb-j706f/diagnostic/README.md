@@ -720,3 +720,44 @@ The gate and reset checks also lacked a positive result. The two
 observations matched. There were no touch configuration writes or
 I2C transfers. The tablet returned to the installed system. The
 direct controller read and physical restoration remain untested.
+
+## RAM diagnostic v22 for shared power references and GPIO bias
+
+Build `touch-bias` in a fresh output directory. This is an attended,
+one-shot RAM diagnostic. It uses the v21 device set. Storage, input,
+GENI and display clients remain absent. Do not flash this image.
+
+The stock Goodix driver obtains an AVDD consumer and balances its own
+regulator request. The ROW pin states use pull-ups in sleep and disable
+bias in the active state. A Linux client attached after boot cannot
+reconstruct a firmware vote by reading a cached voltage or level.
+
+The diagnostic opens L7C before CX. The L7C provider and regulator
+device stay pinned. An optional consumer is opened only if it will not
+resolve an unknown upstream supply. A temporary software device joins
+the CX domain without a performance vote. Close CX before L7C and
+compare the Linux counts, pad configuration and GCC observations.
+
+* L7C consumer describes the extra handle. Users counts enable requests.
+  Holding a second reference requires an existing permanent 3 V owner.
+* CX attached records domain membership. Clients excludes the temporary
+  device. A runtime reference requires a synced, active Linux owner at
+  a supported level and stable CX and MX state. Never resume an idle
+  client or replace an unknown firmware request.
+* BIAS p6 and p7 encode none, pull-down, keeper and pull-up as 0 through
+  3. Reserved, free and quiet are two-bit masks for GPIO6 and GPIO7.
+  IRQ ownership and inactive register state are separate checks.
+* LEASE records additional power holds, independently of the open and
+  close results. A physical bias change also needs an independent
+  external pull-up guarantee. ROW provides no such guarantee. Do not
+  infer it from an input sampled high while its internal pull is on.
+* Under proven conditions the pad helper clears only one pull field,
+  compares the observed state, restores the exact saved word and then
+  proceeds to the other input. It must never overwrite a foreign setting.
+  RESTORE with zero issued stores means a comparison without a transition.
+
+Only QEMU creates the software regulator and power domain. Two virtual
+clients exercise Linux enable and performance request aggregation and
+release. The host tests exercise the guarded TLMM code with simulated
+registers, including transient lows, lost stores and ownership changes.
+These checks do not establish the electrical behavior of the tablet.

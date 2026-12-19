@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Preserve the v21 power and reserved pin configuration.
+CONFIG_LOCALVERSION="-j706f-touch-bias"
+CONFIG_INITRAMFS_SOURCE="touch-bias.cpio"
+CONFIG_TB_J706F_TOUCH_BIAS_RAM=y

@@ -18,7 +18,7 @@ BRANCH = 0x14000000
 VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
-    'touch-id': 20, 'touch-power': 21,
+    'touch-id': 20, 'touch-power': 21, 'touch-bias': 22,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 
@@ -47,7 +47,8 @@ def validate_kernel(raw, profile=None):
     screen = tag == TAGS['screen']
     power = tag == TAGS['power']
     pins = tag == TAGS['pins']
-    touch_power = tag == TAGS['touch-power']
+    touch_bias = tag == TAGS['touch-bias']
+    touch_power = touch_bias or tag == TAGS['touch-power']
     touch = touch_power or tag == TAGS['touch-id']
     icc = tag == TAGS['icc']
     smmu = tag == TAGS['smmu']
@@ -86,16 +87,24 @@ def validate_kernel(raw, profile=None):
         require(b'-j706f-icc' in raw and b'isolated icc test tree selected' in raw,
                 'wrong interconnect test kernel')
     elif touch:
-        name = b'touch-power' if touch_power else b'touch-id'
+        name = b'touch-bias' if touch_bias else b'touch-power' if touch_power else b'touch-id'
         require(b'-j706f-' + name in raw and
                 b'TB-J706F: isolated ' + name + b' test tree selected' in raw,
-                'wrong passive touch kernel')
+                'wrong isolated touch kernel')
         # Keep both VM outcomes and the complete physical trace in the
         # kernel, even in the stalled-init image. Reject cross-profile traces.
         expected = {b'BEGIN', b'PADS flags=%u', b'END', b'ERROR stage=%u code=%d',
                     b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
                     b'VM-PASS', b'VM-FAIL'}
-        if touch_power:
+        if touch_bias:
+            expected.update((b'L7C consumer=%u users=%u cache=%u selector=%u target=%u eligible=%u',
+                             b'CX attached=%u clients=%u enabled=%u synced=%u level=%u peer=%u owner=%u',
+                             b'BIAS p6=%u p7=%u reserved=%u free=%u quiet=%u',
+                             b'LEASE l7=%u cx=%u external=%u',
+                             b'RESTORE issued=%u changed=%u restored=%u exact=%u',
+                             b'RELEASE rail_closed=1 cx_closed=1 users=%u clients=%u',
+                             b'UNCHANGED samples=2 transfers=0'))
+        elif touch_power:
             expected.update((b'L7C cache=%u selector=%u target=%u live=0',
                              b'CX levels=%u low_svs=%u enabled=%u synced=%u live=0',
                              b'BUS gpio=%u oe=%u bias=%u drive=%u',
@@ -105,7 +114,7 @@ def validate_kernel(raw, profile=None):
         actual = set(re.findall(tag + rb'TOUCH ([^\0\n]*)\n', raw))
         require(actual == expected, 'unexpected touch markers ' + repr(actual ^ expected))
         for op in (b'KMS ', b'GOODIX-READY', b'TOUCH ID-OK', b'TOUCH TRANSFER'):
-            require(tag + op not in raw, 'active hardware path in passive profile')
+            require(tag + op not in raw, 'unexpected transfer or display path in touch profile')
     elif pins:
         require(b'-j706f-pins' in raw and b'isolated pins test tree selected' in raw,
                 'wrong pin test kernel')

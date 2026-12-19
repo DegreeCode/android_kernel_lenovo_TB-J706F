@@ -19,6 +19,11 @@
 #ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
 #include <soc/qcom/j706f-touch-power.h>
 #endif
+#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+#include <linux/of_platform.h>
+#include <linux/regulator/consumer.h>
+#include <soc/qcom/j706f-touch-rail.h>
+#endif
 #include <soc/qcom/rpmh.h>
 
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
@@ -1640,8 +1645,13 @@ static int j706f_l7c_capture(struct device *dev, const struct rpmh_vreg *vreg,
 	const char *name;
 	int ret, uv;
 
+# ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias"))
+# else
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-power"))
+# endif
+		return -ENODEV;
 	if (!vreg || !node || node->parent != dev->of_node || vreg->dev != dev ||
-	    !of_machine_is_compatible("lenovo,tb-j706f-touch-power") ||
 	    !of_device_is_compatible(dev->of_node, "qcom,pm6150l-rpmh-regulators") ||
 	    !of_device_is_available(dev->of_node) || !of_device_is_available(node) ||
 	    strcmp(pmic_id, "c") || strcmp(vreg->rdesc.name, "ldo7") ||
@@ -1884,6 +1894,212 @@ static struct platform_driver rpmh_regulator_driver = {
 	.probe = rpmh_regulator_probe,
 };
 module_platform_driver(rpmh_regulator_driver);
+
+#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+/* Compare the provider's cached request with the snapshot and optional handle. */
+static bool j706f_rail_matches(const struct j706f_rail *r)
+{
+	struct rpmh_vreg *vreg = rdev_get_drvdata(dev_get_drvdata(r->supply));
+	int enabled = r->enabled ? (int)r->enabled - 1 : -EINVAL;
+	int uv = -ENOTRECOVERABLE;
+
+	if (READ_ONCE(vreg->enabled) != enabled ||
+	    READ_ONCE(vreg->voltage_selector) != r->selector)
+		return false;
+	if (r->known) {
+		if (r->selector < 0 || r->selector >= vreg->rdesc.n_voltages)
+			return false;
+		uv = regulator_desc_list_voltage_linear_range(&vreg->rdesc, r->selector);
+		if (uv <= 0 || (uv == 3000000) != r->target)
+			return false;
+	} else if (r->selector != -ENOTRECOVERABLE) {
+		return false;
+	}
+	return !r->handle || (regulator_is_enabled(r->handle) == enabled &&
+			      regulator_get_voltage(r->handle) == uv);
+}
+
+/*
+ * The provider lock pins the registered regulator and its immutable
+ * constraints. The lock alone cannot stop a consumer dropping its vote.
+ * Only an existing permanent core reference can guarantee that floor.
+ */
+static bool j706f_rail_owner(const struct j706f_rail *r, u32 users)
+{
+	struct regulator_dev *rdev = dev_get_drvdata(r->supply);
+	const struct regulation_constraints *c = rdev->constraints;
+
+	return r->consumer && r->handle && r->enabled == 2 && r->known && r->target &&
+		c && c->always_on &&
+		c->min_uV == 3000000 && c->max_uV == 3000000 &&
+		!(c->valid_ops_mask & (REGULATOR_CHANGE_STATUS | REGULATOR_CHANGE_VOLTAGE)) &&
+		rdev->coupling_desc.n_coupled == 1 && READ_ONCE(rdev->use_count) == users &&
+		j706f_rail_matches(r) &&
+		READ_ONCE(rdev->use_count) == users;
+}
+
+static void j706f_rail_release(struct j706f_rail *r)
+{
+	/* Never put a still-enabled consumer. Always unblock device shutdown. */
+	if (r->handle && !r->held) {
+		regulator_put(r->handle);
+		r->handle = NULL;
+	}
+	put_device(r->supply);
+	device_unlock(r->provider);
+	put_device(r->provider);
+	r->supply = NULL;
+	r->provider = NULL;
+	r->opened = false;
+}
+
+int j706f_rail_open(struct j706f_rail *r)
+{
+	struct device_node *node __free(device_node) =
+		of_find_node_by_path("/soc@0/rsc@18200000/regulators-1/ldo7");
+	struct platform_device *pdev;
+	struct regulator_dev *rdev;
+	struct rpmh_vreg *vreg;
+	struct regulator *handle;
+	int ret = -ENODEV;
+
+	if (!r || r->opened || r->held || r->handle || r->provider || r->supply)
+		return -EINVAL;
+	*r = (struct j706f_rail){};
+	if (!node || !of_machine_is_compatible("lenovo,tb-j706f-touch-bias") ||
+	    !of_device_is_available(node) || !of_device_is_available(node->parent) ||
+	    !of_device_is_compatible(node->parent, "qcom,pm6150l-rpmh-regulators"))
+		return -ENODEV;
+	pdev = of_find_device_by_node(node->parent);
+	if (!pdev)
+		return -ENODEV;
+	r->provider = &pdev->dev;
+	device_lock(r->provider);
+	if (!device_is_bound(r->provider) || r->provider->driver != &rpmh_regulator_driver.driver ||
+	    of_device_get_match_data(r->provider) != pm6150l_vreg_data)
+		goto fail;
+	r->supply = device_find_child(r->provider, node, device_match_of_node);
+	if (!r->supply || !r->supply->class || strcmp(r->supply->class->name, "regulator"))
+		goto fail;
+	rdev = dev_get_drvdata(r->supply);
+	if (!rdev || rdev_get_dev(rdev) != r->supply || strcmp(rdev_get_name(rdev), "vreg_l7c"))
+		goto fail;
+	vreg = rdev_get_drvdata(rdev);
+	if (!vreg || vreg->dev != r->provider || vreg->hw_data != &pmic5_pldo ||
+	    !vreg->addr || vreg->addr != cmd_db_read_addr("ldoc7") ||
+	    cmd_db_read_slave_id("ldoc7") != CMD_DB_HW_VRM)
+		goto fail;
+	ret = j706f_l7c_observe(&r->enabled, &r->known, &r->target);
+	if (ret)
+		goto fail;
+	r->selector = READ_ONCE(vreg->voltage_selector);
+	r->before = READ_ONCE(rdev->use_count);
+	r->during = r->before;
+	/*
+	 * Even optional lookup can resolve a missing upstream supply, create
+	 * a dummy parent and propagate a vote. Keep just the provider pin if
+	 * the parent has not already been resolved by the regulator core.
+	 */
+	if (!rdev->supply_name || READ_ONCE(rdev->supply)) {
+		handle = regulator_get_optional(NULL, "vreg_l7c");
+		if (IS_ERR(handle)) {
+			ret = PTR_ERR(handle);
+			goto fail;
+		}
+		r->handle = handle;
+		if (regulator_get_drvdata(handle) != vreg) {
+			ret = -ESTALE;
+			goto fail;
+		}
+		r->consumer = true;
+	}
+	if (!j706f_rail_matches(r) || READ_ONCE(rdev->use_count) != r->before) {
+		ret = -ESTALE;
+		goto fail;
+	}
+	r->eligible = r->before == 1 && j706f_rail_owner(r, 1);
+	r->opened = true;
+	return 0;
+fail:
+	j706f_rail_release(r);
+	return ret;
+}
+
+bool j706f_rail_safe(const struct j706f_rail *r)
+{
+	return r && r->opened && r->held && r->eligible && r->before == 1 &&
+		r->during == 2 && j706f_rail_owner(r, 2);
+}
+
+int j706f_rail_hold(struct j706f_rail *r)
+{
+	struct regulator_dev *rdev;
+	int ret;
+
+	if (!r || !r->opened || r->held)
+		return -EINVAL;
+	if (!r->eligible || !j706f_rail_owner(r, 1))
+		return -EAGAIN;
+	rdev = dev_get_drvdata(r->supply);
+	ret = regulator_enable(r->handle);
+	if (ret)
+		return ret;
+	r->held = true;
+	r->during = READ_ONCE(rdev->use_count);
+	return j706f_rail_safe(r) ? 0 : -ESTALE;
+}
+
+int j706f_rail_drop(struct j706f_rail *r)
+{
+	struct regulator_dev *rdev;
+	int ret;
+
+	if (!r || !r->opened)
+		return -EINVAL;
+	if (!r->held)
+		return 0;
+	rdev = dev_get_drvdata(r->supply);
+	if (!rdev->constraints || !rdev->constraints->always_on ||
+	    READ_ONCE(rdev->use_count) < 2)
+		ret = -EBUSY;
+	else
+		ret = regulator_disable(r->handle);
+	if (!ret) {
+		r->held = false;
+		if (j706f_rail_owner(r, 1))
+			return 0;
+		ret = -ESTALE;
+	}
+	r->after = READ_ONCE(rdev->use_count);
+	j706f_rail_release(r);
+	return ret;
+}
+
+int j706f_rail_close(struct j706f_rail *r)
+{
+	struct regulator_dev *rdev;
+	bool match;
+	int ret;
+
+	if (!r || !r->opened)
+		return -EINVAL;
+	if (r->held) {
+		ret = j706f_rail_drop(r);
+		if (ret)
+			return ret;
+	}
+	rdev = dev_get_drvdata(r->supply);
+	match = j706f_rail_matches(r);
+	if (r->handle) {
+		regulator_put(r->handle);
+		r->handle = NULL;
+	}
+	r->after = READ_ONCE(rdev->use_count);
+	match = match && j706f_rail_matches(r) && r->after == r->before;
+	j706f_rail_release(r);
+	return match ? 0 : -ESTALE;
+}
+#endif
 
 MODULE_DESCRIPTION("Qualcomm RPMh regulator driver");
 MODULE_LICENSE("GPL v2");

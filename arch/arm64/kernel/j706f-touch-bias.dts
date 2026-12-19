@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* No new hardware nodes, supply constraints or pin states. */
+#include "j706f-touch-power.dts"
+
+/ {
+	model = "TB-J706F isolated touch bias test";
+	compatible = "lenovo,tb-j706f-touch-bias";
+};

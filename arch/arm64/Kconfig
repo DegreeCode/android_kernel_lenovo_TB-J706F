@@ -543,6 +543,15 @@ config TB_J706F_TOUCH_POWER_RAM
 	  cannot prove live power. Exercise reversible serial clock,
 	  pin mux and two-read transactions only on a virtual device.
 
+config TB_J706F_TOUCH_BIAS_RAM
+	bool "TB-J706F shared power references and touch bias check"
+	depends on TB_J706F_TOUCH_POWER_RAM && PM_GENERIC_DOMAINS && REGULATOR
+	help
+	  Inspect the L7C and CX owners and acquire only balanced references.
+	  Test the two input bias fields only under proven ownership and
+	  electrical conditions. Do not power-cycle a shared rail or start
+	  the serial engine. The QEMU fixture uses software devices.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y
