@@ -748,6 +748,7 @@ static enum power_supply_property bq27541_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_TEMP,
@@ -1147,6 +1148,24 @@ MODULE_PARM_DESC(poll_interval,
  * Common code for BQ27xxx devices
  */
 
+static int bq27541_validate(int reg, int value)
+{
+	/* AverageCurrent is signed. 0xffff is a valid reading of -1 mA. */
+	switch (reg) {
+	case BQ27XXX_REG_SOC:
+		return value > 100 ? -ERANGE : value;
+	case BQ27XXX_REG_FLAGS:
+	case BQ27XXX_REG_TEMP:
+	case BQ27XXX_REG_VOLT:
+	case BQ27XXX_REG_RC:
+	case BQ27XXX_REG_DCAP:
+	case BQ27XXX_REG_FCC:
+		return value == 0xffff ? -ENODATA : value;
+	default:
+		return value;
+	}
+}
+
 static inline int bq27xxx_read(struct bq27xxx_device_info *di, int reg_index,
 			       bool single)
 {
@@ -1156,6 +1175,8 @@ static inline int bq27xxx_read(struct bq27xxx_device_info *di, int reg_index,
 		return -EINVAL;
 
 	ret = di->bus.read(di, di->regs[reg_index], single);
+	if (di->chip == BQ27541 && ret >= 0)
+		ret = bq27541_validate(reg_index, ret);
 	if (ret < 0)
 		dev_dbg(di->dev, "failed to read register 0x%02x (index %d)\n",
 			di->regs[reg_index], reg_index);
@@ -2145,6 +2166,7 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = di->cache.flags < 0 ? 0 : 1;
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = bq27xxx_battery_current_and_status(di, val, NULL, NULL);
 		break;
@@ -2173,10 +2195,11 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
-		if (di->regs[BQ27XXX_REG_NAC] != INVALID_REG_ADDR)
-			ret = bq27xxx_battery_read_nac(di, val);
-		else
+		/* The BQ27541 pairs load-compensated remaining and full capacities. */
+		if (di->chip == BQ27541 || di->regs[BQ27XXX_REG_NAC] == INVALID_REG_ADDR)
 			ret = bq27xxx_battery_read_rc(di, val);
+		else
+			ret = bq27xxx_battery_read_nac(di, val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		ret = bq27xxx_battery_read_fcc(di, val);
@@ -2284,7 +2307,8 @@ void bq27xxx_battery_teardown(struct bq27xxx_device_info *di)
 	di->removed = true;
 	mutex_unlock(&di->lock);
 
-	cancel_delayed_work_sync(&di->work);
+	/* The power-supply notifier may still run until devres cleanup. */
+	disable_delayed_work_sync(&di->work);
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_teardown);
 
@@ -2293,7 +2317,8 @@ static int bq27xxx_battery_suspend(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
 
-	cancel_delayed_work(&di->work);
+	/* Drain an in-flight poll and inhibit charger notifications while asleep. */
+	disable_delayed_work_sync(&di->work);
 	return 0;
 }
 
@@ -2301,7 +2326,8 @@ static int bq27xxx_battery_resume(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
 
-	schedule_delayed_work(&di->work, 0);
+	if (enable_delayed_work(&di->work))
+		mod_delayed_work(system_percpu_wq, &di->work, 0);
 	return 0;
 }
 #endif /* CONFIG_PM_SLEEP */

@@ -76,6 +76,7 @@ for key in ('BQ27XXX_O_ZERO', 'BQ27XXX_O_OTDC', 'BQ27Z561_O_BITS', 'BQ27XXX_RS',
 table = driver.split('bq27541_regs[BQ27XXX_REG_MAX] = {', 1)[1].split('},', 1)[0]
 for key, val in re.findall(r'\[(BQ27XXX_REG_\w+)\] = (0x\w+)', table):
     test += f'#define {key} {val}\n'
+test += function(driver, 'bq27541_validate')
 test += function(bus, 'bq27xxx_battery_i2c_read')
 test += '#define bq27xxx_read bq27xxx_battery_i2c_read\n'
 for name in ('voltage', 'read_temperature', 'read_charge', 'read_cyct',
@@ -88,6 +89,12 @@ int main(void)
 	struct bq27xxx_device_info di = { &client, BQ27XXX_O_OTDC };
 	union power_supply_propval value, status;
 
+	for (int i = 0; i < 65536; i++) {
+		assert(bq27541_validate(BQ27XXX_REG_SOC, i) == (i > 100 ? -ERANGE : i));
+		assert(bq27541_validate(BQ27XXX_REG_AI, i) == i);
+		assert(bq27541_validate(BQ27XXX_REG_TEMP, i) == (i == 65535 ? -ENODATA : i));
+		assert(bq27541_validate(BQ27XXX_REG_FLAGS, i) == (i == 65535 ? -ENODATA : i));
+	}
 	registers[0x06] = 2731 + 238;
 	registers[0x08] = 4358;
 	registers[0x12] = 7332;
@@ -135,4 +142,4 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
                     '-x', 'c', '-', '-o', exe], input=test, text=True,
                    env=dict(os.environ, TMPDIR=tmp), check=True)
     subprocess.run([exe], cwd=tmp, check=True)
-print('PASS BQ27541 units, 65536 currents, status, retries and incomplete transfers')
+print('PASS BQ27541 units, 65536 currents, SOC values, temperature and flag words, transfer failures')

@@ -344,14 +344,15 @@ static const struct qcom_adc5_scale_type scale_adc5_fn[] = {
 };
 
 static int qcom_vadc_map_voltage_temp(const struct vadc_map_pt *pts,
-				      u32 tablesize, s32 input, int *output)
+				      u32 tablesize, s32 input, int *output,
+				      int xscale)
 {
 	u32 i = 0;
 
 	if (!pts)
 		return -EINVAL;
 
-	while (i < tablesize && pts[i].x > input)
+	while (i < tablesize && pts[i].x * xscale > input)
 		i++;
 
 	if (i == 0) {
@@ -360,8 +361,8 @@ static int qcom_vadc_map_voltage_temp(const struct vadc_map_pt *pts,
 		*output = pts[tablesize - 1].y;
 	} else {
 		/* interpolate linearly */
-		*output = fixp_linear_interpolate(pts[i - 1].x, pts[i - 1].y,
-						  pts[i].x, pts[i].y,
+		*output = fixp_linear_interpolate(pts[i - 1].x * xscale, pts[i - 1].y,
+						  pts[i].x * xscale, pts[i].y,
 						  input);
 	}
 
@@ -436,7 +437,7 @@ static int qcom_vadc_scale_therm(const struct vadc_linear_graph *calib_graph,
 
 	ret = qcom_vadc_map_voltage_temp(adcmap_100k_104ef_104fb,
 					 ARRAY_SIZE(adcmap_100k_104ef_104fb),
-					 voltage, result_mdec);
+					 voltage, result_mdec, 1);
 	if (ret)
 		return ret;
 
@@ -547,7 +548,7 @@ static int qcom_vadc7_scale_hw_calib_therm(
 
 	ret = qcom_vadc_map_voltage_temp(adcmap7_100k,
 				 ARRAY_SIZE(adcmap7_100k),
-				 resistance, &result);
+				 resistance, &result, 1);
 	if (ret)
 		return ret;
 
@@ -574,13 +575,12 @@ static int qcom_vadc_scale_hw_calib_therm(
 {
 	int voltage;
 
-	voltage = qcom_vadc_scale_code_voltage_factor(adc_code,
-				prescale, data, 1000);
+	/* Preserve microvolts through interpolation. The shared LUT is in mV. */
+	voltage = qcom_vadc_scale_code_voltage_factor(adc_code, prescale, data, 1);
 
-	/* Map voltage to temperature from look-up table */
 	return qcom_vadc_map_voltage_temp(adcmap_100k_104ef_104fb_1875_vref,
-				 ARRAY_SIZE(adcmap_100k_104ef_104fb_1875_vref),
-				 voltage, result_mdec);
+					  ARRAY_SIZE(adcmap_100k_104ef_104fb_1875_vref),
+					  voltage, result_mdec, 1000);
 }
 
 static int qcom_vadc_scale_hw_calib_die_temp(
@@ -607,7 +607,7 @@ static int qcom_vadc7_scale_hw_calib_die_temp(
 				prescale, data, 1);
 
 	return qcom_vadc_map_voltage_temp(adcmap7_die_temp, ARRAY_SIZE(adcmap7_die_temp),
-			voltage, result_mdec);
+			voltage, result_mdec, 1);
 }
 
 static int qcom_vadc_scale_hw_smb_temp(
@@ -615,8 +615,12 @@ static int qcom_vadc_scale_hw_smb_temp(
 				const struct adc5_data *data,
 				u16 adc_code, int *result_mdec)
 {
-	*result_mdec = qcom_vadc_scale_code_voltage_factor(adc_code * 100,
-				prescale, data, PMIC5_SMB_TEMP_SCALE_FACTOR);
+	struct u32_fract gain = *prescale;
+
+	/* Scale the 64-bit voltage after validating the original 16-bit ADC code. */
+	gain.denominator *= 100;
+	*result_mdec = qcom_vadc_scale_code_voltage_factor(adc_code, &gain, data,
+							 PMIC5_SMB_TEMP_SCALE_FACTOR);
 	*result_mdec = PMIC5_SMB_TEMP_CONSTANT - *result_mdec;
 
 	return 0;
