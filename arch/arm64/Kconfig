@@ -457,6 +457,19 @@ config TB_J706F_ROW_HANDOFF
 	  before copying approved handoff properties into the native tree.
 	  Never enable this for a multi-board distribution kernel.
 
+config TB_J706F_ACK_RAM
+	bool "TB-J706F diskless ACK interface test"
+	depends on TB_J706F_ROW_HANDOFF && NR_CPUS = 8
+	depends on CMDLINE_FORCE && INITRAMFS_FORCE && !BOOT_CONFIG
+	depends on !BLOCK && !MODULES && !MTD && !USB_SUPPORT && !PCI
+	depends on !I2C && !SPMI && !SOUND && !KVM && !EFI && !HOTPLUG_CPU
+	depends on !CPU_IDLE && !SUSPEND && !CPU_FREQ && !WATCHDOG
+	help
+	  Validate the ROW handoff without probing any device on the old
+	  peripheral bus. Pass a small, isolated CPU and RAM tree to Linux,
+	  exercise selected Android interfaces and automatically restart.
+	  This is a separate test profile. Never select it for Android.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

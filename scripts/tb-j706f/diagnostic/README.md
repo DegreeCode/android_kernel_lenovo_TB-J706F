@@ -85,3 +85,30 @@ and four mapped leaves on the tablet, and CONSOLE-PASS precedes
 PID1-ARM64-RAM and TIMER-PASS. PASS-RESTART records the request, not proof of a successful
 return. A missing marker is inconclusive. Do not infer a successful boot
 from a dark screen or a USB disconnect.
+
+## Diskless ACK interface test
+
+For the optional v4 profile use `bash "$diag/build.sh" "$out" ack` in a new
+output directory. Run the same VM test with `"$out/stage.cpio"` in place
+of `diag.cpio`. This profile starts with the ACK GKI configuration and
+the board fragment. It retains the arm64 hardening and Android Binder
+and BPF interfaces. It removes block devices, loadable modules, PCI,
+USB support, SPMI, I2C, audio, display, CPU frequency control, idle
+drivers and system suspend. It does not certify a generic kernel binary.
+
+The board path validates the downstream firmware against the normal
+native template before selecting the restricted test tree. A direct
+native tree cannot enable normal device probing in this profile. The only
+physical RAM banks exposed to the test kernel are 80 MiB at 0x80000000
+and 256 MiB at 0xa2000000. A 512 MiB virt guest models both banks at
+different addresses. The separate RAM console is unchanged. Check the
+physical layout afresh before any attended test.
+
+The built-in CPIO adds one empty directory for a memory-only Binder
+filesystem. PID 1 checks its protocol, an anonymous array BPF map and
+memfd, without a shell, storage, networking or persistent files. Expect
+the v3 sequence with the prefix `J706F-DIAG-v4` and additional
+`BINDER8-PASS`, `BPF-MAP-PASS` and `MEMFD-PASS` markers immediately after
+`CPU-TIMERS-8-PASS`. A pinned 20-second software timer covers the longer
+initialization, subject to the same early-hang limitations. A late
+software reset cannot recover from a fault before timer initialization.

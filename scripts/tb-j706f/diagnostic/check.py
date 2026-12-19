@@ -16,13 +16,15 @@ def require(ok, why):
         raise ValueError(why)
 
 
-def check_cpio(blob, init):
+def check_cpio(blob, init, ack=False):
     expected = {
         b'dev': (0o40755, 0, 0, b''),
         b'dev/console': (0o20600, 5, 1, b''),
         b'dev/kmsg': (0o20200, 1, 11, b''),
         b'init': (0o100700, 0, 0, init),
     }
+    if ack:
+        expected[b'binder'] = (0o40700, 0, 0, b'')
     offset = 0
     while True:
         require(blob[offset:offset+6] == b'070701', 'bad initramfs header')
@@ -42,14 +44,44 @@ def check_cpio(blob, init):
         offset = (offset + size + 3) & ~3
 
 
-def check(out, profile):
+def check_stage_tree(path, virt):
+    def get(node, key):
+        vals = subprocess.check_output(['fdtget', '-tx', path, node, key], text=True)
+        return [int(v, 16) for v in vals.split()]
+
+    def children(node):
+        return set(subprocess.check_output(['fdtget', '-l', path, node], text=True).split())
+
+    low, extra, gic, log = ((0x40000000, 0x48000000, 0x8000000, 0x46000000) if virt else
+                            (0x80000000, 0xa2000000, 0x17a00000, 0xfff40000))
+    root = {'cpus', 'timer', 'psci', 'chosen', 'reserved-memory',
+            f'interrupt-controller@{gic:x}', f'memory@{low:x}', f'memory@{extra:x}'}
+    if virt:
+        root |= {'apb-pclk', 'pl011@9000000'}
+    require(children('/') == root, 'unexpected test tree nodes')
+    require(children('/cpus') == {f'cpu@{i if virt else i << 8:x}' for i in range(8)},
+            'unexpected CPU layout')
+    for start, span in [(low, 0x05000000), (extra, 0x10000000)]:
+        require(get(f'/memory@{start:x}', 'reg') == [0, start, 0, span], 'RAM bank')
+    require(children('/reserved-memory') == {f'ramoops@{log:x}'} and
+            get(f'/reserved-memory/ramoops@{log:x}', 'reg') == [0, log, 0, 0x40000],
+            'invalid persistent console range')
+    tree = subprocess.check_output(['dtc', '-q', '-I', 'dtb', '-O', 'dts', path], text=True)
+    allowed = {'arm,armv8', 'arm,psci-1.0', 'arm,gic-v3', 'arm,armv8-timer', 'cache', 'ramoops'}
+    allowed |= {'linux,dummy-virt', 'fixed-clock', 'arm,pl011'} if virt else {'lenovo,tb-j706f-ackram'}
+    require(set(re.findall(r'compatible = "([^"]+)"', tree)) == allowed, 'unexpected devices')
+
+
+def configuration(out, profile):
+    ack = profile == 'ack'
     release = (out/'include/config/kernel.release').read_text().strip()
-    require(re.fullmatch(r'6\.18\.\d+-j706f-ramdiag', release), 'release mismatch')
+    suffix = 'ackram' if ack else 'ramdiag'
+    require(re.fullmatch(r'6\.18\.\d+-j706f-' + suffix, release), 'release mismatch')
     config = (out/'.config').read_bytes()
     lines = config.decode().splitlines()
     wanted = Path(__file__).resolve().parents[3]/'arch/arm64/configs/tb-j706f-diagnostic.config'
     smp = profile == 'smp'
-    configs = [wanted]
+    configs = [wanted.with_name('tb-j706f-ack-ram.fragment') if ack else wanted]
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -57,14 +89,44 @@ def check(out, profile):
     for line in requested.values():
         require(lines.count(line) == 1, 'missing configuration ' + line)
     require(('CONFIG_TB_J706F_RAM_SMP=y' in lines) == smp, 'wrong CPU profile')
+    require(('CONFIG_TB_J706F_ACK_RAM=y' in lines) == ack and
+            ('CONFIG_TB_J706F_RAM_DIAG=y' in lines) != ack, 'unexpected test variant')
     disabled = '''
-        BLOCK MODULES NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
+        BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
         I2C SPI DRM SOUND PWM INPUT SUSPEND HIBERNATION KEXEC
         EFI DEVTMPFS DEVMEM DEBUG_FS PROC_FS CONFIGFS_FS COREDUMP SYSVIPC
         BINFMT_SCRIPT BINFMT_MISC BOOT_CONFIG PSTORE_PMSG PSTORE_FTRACE
         PSTORE_BLK UEVENT_HELPER EXT4_FS F2FS_FS EROFS_FS SQUASHFS
     '''.split()
+    if ack:
+        for present in ('NET', 'ARCH_QCOM', 'PROC_FS'):
+            disabled.remove(present)
+        disabled += """
+            NETDEVICES SPMI I3C RESET_GPIO MEDIA_SUPPORT POWER_RESET_QCOM_PON BATTERY_BQ27XXX
+            RTC_CLASS QCOM_SCM QCOM_SMEM QCOM_TSENS QCOM_PM6150_USBIN CORESIGHT
+            REGULATOR NVMEM KVM REMOTEPROC IIO PHY_QCOM_QMP_COMBO PWM FUSE_FS
+            OVERLAY_FS NETWORK_FILESYSTEMS TYPEC QCOM_SMP2P MFD_SPMI_PMIC
+            VFIO VFIO_PKVM_IOMMU PKVM_PVIOMMU UIO RFKILL NFC NET_9P SERIO
+            SERIAL_8250 SERIAL_DEV_BUS SERIAL_SAMSUNG SERIAL_SPRD
+            TYPEC_QCOM_PM6150_CC TYPEC_MUX_NB7VPQ904M
+        """.split()
+        disabled = sorted(set(disabled))
+        required = """
+            TB_J706F_ROW_HANDOFF ANDROID_BINDER_IPC ANDROID_BINDERFS BPF_SYSCALL
+            BPF_LSM BPF_JIT_ALWAYS_ON BPF_UNPRIV_DEFAULT_OFF MEMFD_CREATE NET INET UNIX
+            ARCH_QCOM PANIC_ON_OOPS STRICT_KERNEL_RWX HARDENED_USERCOPY
+            SECURITY_SELINUX INIT_STACK_ALL_ZERO CFI ARM64_BTI_KERNEL RANDOMIZE_BASE
+            UNMAP_KERNEL_AT_EL0 ARM64_SW_TTBR0_PAN ARM64_PAN STACKPROTECTOR_STRONG
+            ARM64_PTR_AUTH_KERNEL FORTIFY_SOURCE DEBUG_LIST SLAB_FREELIST_RANDOM
+            SLAB_FREELIST_HARDENED SECURITY_DMESG_RESTRICT SECCOMP_FILTER
+        """.split()
+        for key in required:
+            require('CONFIG_' + key + '=y' in lines, 'missing ACK feature ' + key)
+        for line in configs[0].read_text().splitlines():
+            if line.startswith('# CONFIG_') and line.endswith(' is not set'):
+                forbidden = line.split()[1] + '='
+                require(not any(v.startswith(forbidden) for v in lines), line)
     for key in disabled:
         require(not any(line.startswith('CONFIG_' + key + '=') for line in lines),
                 'unexpected setting ' + key)
@@ -74,18 +136,25 @@ def check(out, profile):
         if line.startswith(('CONFIG_BATTERY_', 'CONFIG_CHARGER_', 'CONFIG_POWER_RESET_',
                             'CONFIG_REGULATOR_', 'CONFIG_WATCHDOG_')):
             require(not line.endswith(('=y', '=m')), 'unexpected power driver ' + line)
+    return config, release, disabled
+
+
+def check(out, profile):
+    config, release, disabled = configuration(out, profile)
+    ack = profile == 'ack'
+    smp = profile == 'smp'
     raw = (out/'arch/arm64/boot/Image').read_bytes()
     compressed = (out/'arch/arm64/boot/Image.gz').read_bytes()
     require(raw[56:60] == b'ARMd' and gzip.decompress(compressed) == raw, 'arm64 image mismatch')
     offset, span, flags = struct.unpack_from('<QQQ', raw, 8)
-    require(offset == 0 and len(raw) <= span <= 0x01000000 and flags == 10,
+    require(offset == 0 and len(raw) <= span <= (78 << 20 if ack else 16 << 20) and flags == 10,
             'unexpected kernel placement requirements')
     at = raw.index(b'IKCFG_ST' + bytes.fromhex('1f8b'))
     decoder = zlib.decompressobj(31)
     require(decoder.decompress(raw[at+8:]) == config and decoder.eof and
             decoder.unused_data.startswith(b'IKCFG_ED'), 'embedded config')
     require(b'Linux version ' + release.encode() + b' ' in raw, 'image version')
-    cpio = (out/'diag.cpio').read_bytes()
+    cpio = (out/('stage.cpio' if ack else 'diag.cpio')).read_bytes()
     require(raw.count(cpio) == 1 and cpio == (out/'usr/initramfs_inc_data').read_bytes(),
             'built-in initramfs mismatch')
     init = (out/'diag/init').read_bytes()
@@ -93,28 +162,42 @@ def check(out, profile):
             struct.unpack_from('<HH', init, 16) == (2, 183), 'init ELF')
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
-    check_cpio(cpio, init)
-    tag = b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+    check_cpio(cpio, init, ack)
+    tag = b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
-    require((tag + b'CPU-TIMERS-8-PASS' in init) == smp, 'CPU check mismatch')
+    require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack), 'CPU check mismatch')
     suffix = '-smp' if smp else ''
-    for name in ['diag', 'virt']:
-        dtb = (out/f'arch/arm64/kernel/j706f-{name}{suffix}.dtb').read_bytes()
+    names = ['stage', 'stage-virt', 'native'] if ack else ['diag' + suffix, 'virt' + suffix]
+    for name in names:
+        path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
+        dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
+        if name.startswith('stage'):
+            check_stage_tree(path, name == 'stage-virt')
+        if name == 'native':
+            external = out/'arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb'
+            require(dtb == external.read_bytes(), 'native template mismatch')
+    if ack:
+        for key in (b'BINDER8-PASS', b'BPF-MAP-PASS', b'MEMFD-PASS'):
+            require(tag + key in init, 'missing ACK selftest')
+        require(b'isolated ACK test tree selected' in raw and
+                b'accepted ROW handoff into the native board tree' not in raw,
+                'unrestricted native path available')
     symbols = {line.split()[-1] for line in (out/'System.map').read_text().splitlines() if line}
-    require({'j706f_diag_handoff', 'ramoops_probe', 'psci_sys_reset', 'diag_reset'} <= symbols,
+    hook = 'j706f_row_handoff' if ack else 'j706f_diag_handoff'
+    require({hook, 'ramoops_probe', 'psci_sys_reset', 'diag_reset'} <= symbols,
             'missing diagnostic hooks')
     require(not symbols.intersection({'ufshcd_init', 'mmc_add_host', 'submit_bio',
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
     require({'ttynull_open', 'diag_report'} <= symbols, 'console or diagnosis missing')
-    print(f'PASS {release} {profile}, {len(disabled)} excluded features, four-entry static initramfs')
+    print(f'PASS {release} {profile}, {len(disabled)} excluded features, {5 if ack else 4} initramfs entries')
     print(f'Image.gz {len(compressed)} bytes, sha256 {hashlib.sha256(compressed).hexdigest()}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

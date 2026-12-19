@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-diag-smp.dts"
+
+/ {
+	model = "TB-J706F isolated ACK interface test";
+	compatible = "lenovo,tb-j706f-ackram";
+
+	/* The verified fixed firmware map leaves a1600000..ffefffff in RAM. */
+	memory@a2000000 {
+		device_type = "memory";
+		reg = <0 0xa2000000 0 0x10000000>;
+	};
+};

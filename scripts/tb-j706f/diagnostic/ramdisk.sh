@@ -6,10 +6,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out/diag"
 cd "$out"
 release=$(cat include/config/kernel.release)
-[[ "$release" =~ ^6\.18\.[0-9]+-j706f-ramdiag$ ]]
 flags=()
-if grep -Fxq CONFIG_TB_J706F_RAM_SMP=y .config; then
-    flags+=(-DDIAG_SMP)
+archive=diag.cpio
+if grep -Fxq CONFIG_TB_J706F_ACK_RAM=y .config; then
+    [[ "$release" =~ ^6\.18\.[0-9]+-j706f-ackram$ ]]
+    flags+=(-DDIAG_SMP -DDIAG_ACK)
+    archive=stage.cpio
+else
+    [[ "$release" =~ ^6\.18\.[0-9]+-j706f-ramdiag$ ]]
+    if grep -Fxq CONFIG_TB_J706F_RAM_SMP=y .config; then
+        flags+=(-DDIAG_SMP)
+    fi
 fi
 clang "${flags[@]}" --target=aarch64-linux-gnu -fuse-ld=lld -ffreestanding -fno-builtin \
     -fno-stack-protector -fno-pie -static -nostdlib -Os -Wall -Werror \
@@ -21,4 +28,7 @@ nod /dev/console 0600 0 0 c 5 1
 nod /dev/kmsg 0200 0 0 c 1 11
 file /init diag/init 0700 0 0
 EOF
-diag/gen_init_cpio -t 0 diag/spec >diag.cpio
+if [[ $archive == stage.cpio ]]; then
+    echo 'dir /binder 0700 0 0' >>diag/spec
+fi
+diag/gen_init_cpio -t 0 diag/spec >"$archive"

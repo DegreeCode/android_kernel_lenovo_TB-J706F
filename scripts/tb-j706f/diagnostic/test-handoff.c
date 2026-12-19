@@ -76,7 +76,7 @@ static void check_topology(const void *dt, bool row)
 {
 	int node, shared = -1;
 	unsigned int seen = 0;
-#ifdef CONFIG_TB_J706F_RAM_SMP
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ACK_RAM)
 	const unsigned int count = 8;
 #else
 	const unsigned int count = 1;
@@ -122,7 +122,13 @@ int main(int argc, char **argv)
 	assert(!convert(0x80200000, 0x81000000));
 	check_topology(out, true);
 	assert(!fdt_check_full(out, fdt_totalsize(out)));
+#ifdef CONFIG_TB_J706F_ACK_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-ackram"));
+	assert(fdt_path_offset(out, "/memory@a2000000") > 0);
+	assert(fdt_path_offset(out, "/memory@80000000") > 0);
+#else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-ramdiag"));
+#endif
 	assert(!fdt_get_mem_rsv(out, fdt_num_mem_rsv(out) - 1, &addr, &size));
 	assert(addr == 0x84f00000 && size == 0x10000);
 	assert(fdt_path_offset(out, "/soc") < 0);
@@ -146,7 +152,7 @@ int main(int argc, char **argv)
 		assert(convert(0x80080000, 0x81000000) < 0);
 	}
 
-#ifdef CONFIG_TB_J706F_RAM_SMP
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ACK_RAM)
 	for (unsigned int i = 1; i < 8; i++) {
 		char path[32];
 
@@ -170,6 +176,9 @@ int main(int argc, char **argv)
 	check_topology(out, false);
 	assert(!fdt_node_check_compatible(out, 0, "linux,dummy-virt"));
 	assert(fdt_path_offset(out, "/pl011@9000000") > 0);
+#ifdef CONFIG_TB_J706F_ACK_RAM
+	assert(fdt_path_offset(out, "/memory@48000000") > 0);
+#endif
 	assert(convert(0x80080000, 0x81000000) < 0);
 	puts("PASS ROW and virt handoff, reserve map, blocked storage and incorrect identities");
 	return 0;

@@ -24,19 +24,39 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 	/* Let the normal early scanner handle a missing or invalid FDT header. */
 	if (!fdt || size < (int)sizeof(struct fdt_header) || fdt_check_header(fdt))
 		return;
+#ifdef CONFIG_TB_J706F_ACK_RAM
+	BUILD_BUG_ON(IS_ENABLED(CONFIG_BLOCK) || IS_ENABLED(CONFIG_MODULES) ||
+		     IS_ENABLED(CONFIG_SCSI_UFSHCD) || IS_ENABLED(CONFIG_MMC) ||
+		     IS_ENABLED(CONFIG_USB_SUPPORT) || IS_ENABLED(CONFIG_SPMI) ||
+		     !IS_ENABLED(CONFIG_CMDLINE_FORCE) || !IS_ENABLED(CONFIG_INITRAMFS_FORCE));
+#else
 	/* Native boot and the test machine need no downstream translation. */
 	if (row_passthrough(fdt))
 		return;
-
-	ret = row_handoff_tree(fdt, size, phys, __pa_symbol(_text), __pa_symbol(_end),
-			       __dtb_j706f_native_begin,
-			       __dtb_j706f_native_end - __dtb_j706f_native_begin,
-			       row_fdt, sizeof(row_fdt));
+#endif
+	if (IS_ENABLED(CONFIG_TB_J706F_ACK_RAM) && diag_virt(fdt)) {
+		ret = 0;
+	} else {
+		ret = row_handoff_tree(fdt, size, phys, __pa_symbol(_text), __pa_symbol(_end),
+				       __dtb_j706f_native_begin,
+				       __dtb_j706f_native_end - __dtb_j706f_native_begin,
+				       row_fdt, sizeof(row_fdt));
+	}
+#ifdef CONFIG_TB_J706F_ACK_RAM
+	/* Validate the real tree above but expose only the isolated test tree. */
+	if (!ret)
+		ret = diag_build_tree(fdt, size, __pa_symbol(_text), __pa_symbol(_end),
+				      __dtb_j706f_stage_begin, __dtb_j706f_stage_virt_begin,
+				      row_fdt, sizeof(row_fdt));
+#endif
 	if (!ret)
 		memcpy(fdt, row_fdt, fdt_totalsize(row_fdt));
 	memzero_explicit(row_fdt, sizeof(row_fdt));
 	if (!ret) {
-		pr_info("TB-J706F: accepted ROW handoff into the native board tree\n");
+		if (IS_ENABLED(CONFIG_TB_J706F_ACK_RAM))
+			pr_info("TB-J706F: isolated ACK test tree selected\n");
+		else
+			pr_info("TB-J706F: accepted ROW handoff into the native board tree\n");
 		return;
 	}
 

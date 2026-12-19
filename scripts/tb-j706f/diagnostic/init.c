@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_SMP
+#ifdef DIAG_ACK
+#define TAG "<3>J706F-DIAG-v4 "
+#elif defined(DIAG_SMP)
 #define TAG "<3>J706F-DIAG-v3 "
 #else
 #define TAG "<3>J706F-DIAG-v2 "
@@ -20,13 +22,18 @@ static long sys(long nr, unsigned long a, unsigned long b,
 	register unsigned long x1 __asm__("x1") = b;
 	register unsigned long x2 __asm__("x2") = c;
 	register unsigned long x3 __asm__("x3") = d;
+	register unsigned long x4 __asm__("x4") = 0;
 	register long x8 __asm__("x8") = nr;
 
 	__asm__ volatile("svc #0" : "+r"(x0)
-			 : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+			 : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
 			 : "memory", "cc");
 	return (long)x0;
 }
+
+#ifdef DIAG_ACK
+#include "ack-check.h"
+#endif
 
 static long logfd;
 
@@ -95,12 +102,27 @@ void _start(void)
 	     equal(name.machine, "aarch64") && equal(name.release, DIAG_RELEASE) &&
 	     !sys(__NR_sysinfo, (unsigned long)&info, 0, 0, 0) &&
 	     info.totalram * info.mem_unit >= 16UL * 1024 * 1024;
+#ifdef DIAG_ACK
+	ok = ok && info.totalram * info.mem_unit >= 192UL * 1024 * 1024 &&
+		info.totalram * info.mem_unit <= 336UL * 1024 * 1024;
+#endif
 	if (ok)
 		note(TAG "PID1-ARM64-RAM\n");
 #ifdef DIAG_SMP
 	ok = ok && check_cpus();
 	if (ok)
 		note(TAG "CPU-TIMERS-8-PASS\n");
+#endif
+#ifdef DIAG_ACK
+	ok = ok && check_binder();
+	if (ok)
+		note(TAG "BINDER8-PASS\n");
+	ok = ok && check_map();
+	if (ok)
+		note(TAG "BPF-MAP-PASS\n");
+	ok = ok && check_memory();
+	if (ok)
+		note(TAG "MEMFD-PASS\n");
 #endif
 	ok = ok && !sys(__NR_clock_gettime, 1, (unsigned long)&a, 0, 0) &&
 	     !sys(__NR_nanosleep, (unsigned long)&delay, 0, 0, 0) &&

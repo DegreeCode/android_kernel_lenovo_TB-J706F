@@ -126,9 +126,15 @@ static inline bool diag_pearl(const void *dt)
 
 static inline bool diag_virt(const void *dt)
 {
+#ifdef CONFIG_TB_J706F_ACK_RAM
+	const unsigned int size = 0x20000000;
+#else
+	const unsigned int size = 0x08000000;
+#endif
+
 	return diag_string(dt, "/", "compatible", "linux,dummy-virt") &&
 		diag_string(dt, "/psci", "method", "hvc") && diag_cpu_map(dt, false) &&
-		MATCH_CELLS(dt, "/memory", "reg", 0, 0x40000000, 0, 0x08000000) &&
+		MATCH_CELLS(dt, "/memory", "reg", 0, 0x40000000, 0, size) &&
 		MATCH_CELLS(dt, "/intc@8000000", "reg",
 			    0, 0x8000000, 0, 0x10000, 0, 0x80a0000, 0, 0xf60000);
 }
@@ -140,7 +146,12 @@ static inline bool diag_virt(const void *dt)
  * Preserve the reserve map and random seed, never the firmware's device
  * nodes, initrd locations, boot arguments or storage configuration.
  */
-static inline int diag_build_tree(const void *dt, unsigned long size,
+#ifdef __KERNEL__
+#define DIAG_INIT __init
+#else
+#define DIAG_INIT
+#endif
+static inline int DIAG_INIT diag_build_tree(const void *dt, unsigned long size,
 				   unsigned long long start, unsigned long long end,
 				   const void *pearl, const void *virt,
 				   void *output, int capacity)
@@ -181,13 +192,14 @@ static inline int diag_build_tree(const void *dt, unsigned long size,
 	if (chosen >= 0) {
 		seed = fdt_getprop(dt, chosen, "rng-seed", &len);
 		if (seed && len > 0 && len <= 512 &&
-		    fdt_setprop(output, fdt_path_offset(output, "/chosen"),
-				"rng-seed", seed, len))
+		    fdt_setprop_namelen(output, fdt_path_offset(output, "/chosen"),
+					"rng-seed", 8, seed, len))
 			return -FDT_ERR_NOSPACE;
 	}
 	if (fdt_pack(output) || fdt_totalsize(output) > size)
 		return -FDT_ERR_NOSPACE;
 	return 0;
 }
+#undef DIAG_INIT
 
 #endif

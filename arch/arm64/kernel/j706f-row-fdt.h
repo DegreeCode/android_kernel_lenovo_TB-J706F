@@ -74,6 +74,44 @@ static inline bool ROW_INIT row_covered(const struct row_range *map, unsigned in
 	return true;
 }
 
+/*
+ * The video IOVA exclusion has no physical backing. Verify its exact extent
+ * and both ends of the link before omitting it from the physical map.
+ */
+static inline int ROW_INIT row_video_iova(const void *native)
+{
+	const char *path = "/reserved-memory/video-iova";
+	const char *vpu = "/soc@0/video-codec@aa00000";
+	int node = fdt_path_offset(native, path);
+	int video = fdt_path_offset(native, vpu);
+	int fw = fdt_path_offset(native, "/reserved-memory/venus@93400000");
+	unsigned int device_id, area, reserved;
+	int at;
+
+	if (node < 0 || video < 0 || fw < 0)
+		return -FDT_ERR_NOTFOUND;
+	device_id = fdt_get_phandle(native, video);
+	area = fdt_get_phandle(native, fw);
+	reserved = fdt_get_phandle(native, node);
+	if (!device_id || !area || !reserved || area == reserved ||
+	    area == device_id || reserved == device_id ||
+	    !diag_cells(native, vpu, "memory-region", (unsigned int[]){ area, reserved }, 2) ||
+	    !diag_cells(native, path, "iommu-addresses", (unsigned int[]){
+			device_id, 0, 0, 0, 0x25800000,
+			device_id, 0, 0xe0000000, 0, 0x20000000 }, 10) ||
+	    fdt_first_subnode(native, node) != -FDT_ERR_NOTFOUND)
+		return -FDT_ERR_BADVALUE;
+
+	fdt_for_each_property_offset(at, native, node) {
+		const char *key;
+
+		if (!fdt_getprop_by_offset(native, at, &key, NULL) ||
+		    (strcmp(key, "phandle") && strcmp(key, "iommu-addresses")))
+			return -FDT_ERR_BADVALUE;
+	}
+	return at == -FDT_ERR_NOTFOUND ? node : -FDT_ERR_BADVALUE;
+}
+
 static inline bool ROW_INIT row_reservations(const void *dt, const void *native)
 {
 	static const struct row_range fixed[] = {
@@ -94,11 +132,14 @@ static inline bool ROW_INIT row_reservations(const void *dt, const void *native)
 	unsigned int count = 0, seen = 0, i;
 	int node, root, len;
 	const fdt32_t *p;
+	int iova = row_video_iova(native);
 
 	root = fdt_path_offset(native, "/reserved-memory");
-	if (root < 0)
+	if (root < 0 || iova < 0)
 		return false;
 	fdt_for_each_subnode(node, native, root) {
+		if (node == iova)
+			continue;
 		p = fdt_getprop(native, node, "reg", &len);
 		if (count >= ARRAY_SIZE(map) ||
 		    !row_flag(native, node, "no-map") || !row_read_range(p, len, &r) ||
@@ -144,12 +185,42 @@ static inline bool ROW_INIT row_reservations(const void *dt, const void *native)
 static inline bool ROW_INIT row_board(const void *dt)
 {
 	return diag_pearl(dt) &&
+		diag_string(dt, "/soc/qcom,dsi-display@24", "label",
+			    "dsi_rm69380_edo_amoled_cmd_display") &&
 		diag_string(dt, "/soc/i2c@0xa8c000/bq27541@55", "compatible", "ti,bq27541") &&
 		diag_string(dt, "/soc/i2c@0xa84000/goodix-gt738x@5d", "compatible",
 			    "goodix,gt738x") &&
 		diag_string(dt, "/soc/qusb@88e2000", "compatible", "qcom,qusb2phy-v2") &&
 		diag_string(dt, "/soc/ssphy@88e8000", "compatible",
 			    "qcom,usb-ssphy-qmp-dp-combo");
+}
+
+/* The same Lenovo DTB also describes RM692E6 and a video-mode panel. */
+static inline bool ROW_INIT row_panel_selected(const char *args, unsigned int length)
+{
+	static const char prefix[] = "msm_drm.dsi_display";
+	static const char token[] = "msm_drm.dsi_display0=dsi_rm69380_edo_amoled_cmd_display:";
+	unsigned int pos = 0;
+	bool selected = false;
+
+	while (pos < length) {
+		unsigned int start = pos, size;
+
+		while (pos < length && args[pos] != ' ' && args[pos] != '\t')
+			pos++;
+		size = pos - start;
+		pos++;
+		if (size == 2 && !memcmp(args + start, "--", 2))
+			break;
+		if (size < sizeof(prefix) - 1 ||
+		    memcmp(args + start, prefix, sizeof(prefix) - 1))
+			continue;
+		if (selected || size != sizeof(token) - 1 ||
+		    memcmp(args + start, token, sizeof(token) - 1))
+			return false;
+		selected = true;
+	}
+	return selected;
 }
 
 static inline bool ROW_INIT row_passthrough(const void *dt)
@@ -232,7 +303,8 @@ static inline int ROW_INIT row_handoff_tree(const void *dt, unsigned int size, u
 			continue;
 		if (!value || len < 1 ||
 		    (j == 0 && (len > ROW_MAX_ARGS ||
-				memchr(value, 0, len) != (const char *)value + len - 1)) ||
+				memchr(value, 0, len) != (const char *)value + len - 1 ||
+				!row_panel_selected(value, len - 1))) ||
 		    (j == 3 && len > 512) || (j == 4 && len != 8))
 			return -FDT_ERR_BADVALUE;
 		if (fdt_setprop_namelen(out, fdt_path_offset(out, "/chosen"),

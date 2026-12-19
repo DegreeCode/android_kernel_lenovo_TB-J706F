@@ -2,6 +2,11 @@
 #ifndef J706F_ROW_H
 #define J706F_ROW_H
 
+#ifdef CONFIG_TB_J706F_ACK_RAM
+extern const u8 __dtb_j706f_stage_begin[];
+extern const u8 __dtb_j706f_stage_virt_begin[];
+#endif
+
 #ifdef CONFIG_TB_J706F_ROW_HANDOFF
 extern const u8 __dtb_j706f_native_begin[];
 extern const u8 __dtb_j706f_native_end[];

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Early, opt-in handoff for the isolated TB-J706F RAM test. */
 #include <linux/arm-smccc.h>
-#include <linux/cacheinfo.h>
 #include <linux/init.h>
 #include <linux/libfdt.h>
-#include <linux/reboot.h>
-#include <linux/timer.h>
 #include <uapi/linux/psci.h>
 
 #include <asm/boot.h>
 #include <asm/memory.h>
+#include <asm/processor.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
 
@@ -17,48 +15,6 @@
 #include "j706f-handoff.h"
 
 static u8 diag_fdt[DIAG_TREE_SIZE] __initdata __aligned(8);
-static struct timer_list deadline;
-
-static void diag_reset(struct timer_list *timer)
-{
-	pr_emerg(DIAG_TAG "DEADLINE\n");
-	emergency_restart();
-}
-
-static int __init diag_deadline(void)
-{
-	timer_setup(&deadline, diag_reset, TIMER_PINNED);
-	mod_timer(&deadline, jiffies + 10 * HZ);
-	return 0;
-}
-/* Arm the boot CPU timer before bringing up any secondary interfaces. */
-early_initcall(diag_deadline);
-
-static int __init diag_report(void)
-{
-	const struct cpu_cacheinfo *ci = get_cpu_cacheinfo(0);
-#ifdef CONFIG_TB_J706F_RAM_SMP
-	unsigned int cpu, mapped = 0;
-#endif
-
-	/* Record only the alignment remainder, never a full kernel address. */
-	pr_info(DIAG_TAG "IMAGE-MOD-2M=%#lx\n",
-		(unsigned long)(__pa_symbol(_text) % MIN_KIMG_ALIGN));
-	pr_info(DIAG_TAG "CACHE levels=%u leaves=%u mapped=%u\n",
-		ci->num_levels, ci->num_leaves, ci->cpu_map_populated);
-#ifdef CONFIG_TB_J706F_RAM_SMP
-	for_each_online_cpu(cpu) {
-		const struct cpu_cacheinfo *other = get_cpu_cacheinfo(cpu);
-
-		if (other->cpu_map_populated && other->num_levels == ci->num_levels &&
-		    other->num_leaves == ci->num_leaves)
-			mapped++;
-	}
-	pr_info(DIAG_TAG "SMP online=%u mapped=%u\n", num_online_cpus(), mapped);
-#endif
-	return 0;
-}
-late_initcall_sync(diag_report);
 
 void __init j706f_diag_handoff(void *dt, int size)
 {

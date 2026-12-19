@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Diskless ACK userspace and firmware-handoff development target.
+CONFIG_LOCALVERSION="-j706f-ackram"
+CONFIG_EXPERT=y
+CONFIG_TB_J706F_ACK_RAM=y
+CONFIG_NR_CPUS=8
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_INITRAMFS_SOURCE="stage.cpio"
+CONFIG_INITRAMFS_FORCE=y
+CONFIG_INITRAMFS_COMPRESSION_NONE=y
+CONFIG_CMDLINE="rdinit=/init maxcpus=8 nr_cpus=8 panic=3 console=ttyAMA0,115200 console=ttynull"
+# CONFIG_CMDLINE_EXTEND is not set
+CONFIG_CMDLINE_FORCE=y
+CONFIG_NULL_TTY=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_PSTORE=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_RAM=y
+# CONFIG_PSTORE_PMSG is not set
+# CONFIG_PSTORE_COMPRESS is not set
+# CONFIG_PSTORE_FTRACE is not set
+CONFIG_PANIC_ON_OOPS=y
+CONFIG_PANIC_TIMEOUT=3
+CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set
+# CONFIG_KUNIT is not set
+# CONFIG_MODULES is not set
+# CONFIG_BLOCK is not set
+# CONFIG_MTD is not set
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_PCI is not set
+# CONFIG_MMC is not set
+# CONFIG_SCSI is not set
+# CONFIG_SPMI is not set
+# CONFIG_MFD_SPMI_PMIC is not set
+# CONFIG_REGULATOR is not set
+# CONFIG_RESET_GPIO is not set
+# CONFIG_I2C is not set
+# CONFIG_SPI is not set
+# CONFIG_SOUND is not set
+# CONFIG_DRM is not set
+# CONFIG_FB is not set
+# CONFIG_WATCHDOG is not set
+# CONFIG_CPU_FREQ is not set
+# CONFIG_CPU_IDLE is not set
+# CONFIG_HOTPLUG_CPU is not set
+# CONFIG_SUSPEND is not set
+# CONFIG_HIBERNATION is not set
+# CONFIG_KEXEC is not set
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_VIRTUALIZATION is not set
+# CONFIG_KVM is not set
+# CONFIG_EFI is not set
+# CONFIG_DEVMEM is not set
+# CONFIG_DEBUG_FS is not set
+# CONFIG_MAGIC_SYSRQ is not set
+# CONFIG_DEVTMPFS is not set
+# CONFIG_BOOT_CONFIG is not set
+# CONFIG_INPUT is not set
+# CONFIG_BT is not set
+# CONFIG_REMOTEPROC is not set
+# CONFIG_RPMSG_QCOM_GLINK_SMEM is not set
+# CONFIG_QCOM_SMEM is not set
+# CONFIG_QCOM_SYSMON is not set
+# CONFIG_QCOM_SMP2P is not set
+# CONFIG_QCOM_WDT is not set
+# CONFIG_QCOM_RPMH is not set
+# CONFIG_QCOM_GPI_DMA is not set
+# CONFIG_QCOM_BAM_DMA is not set
+# CONFIG_QCOM_SCM is not set
+# CONFIG_QCOM_AOSS_QMP is not set
+# CONFIG_QCOM_TSENS is not set
+# CONFIG_QCOM_Q6V5_PAS is not set
+# CONFIG_REGULATOR_QCOM_RPMH is not set
+# CONFIG_TYPEC is not set
+# CONFIG_NETDEVICES is not set
+# CONFIG_CAN is not set
+# CONFIG_CFG80211 is not set
+# CONFIG_WIRELESS is not set
+# CONFIG_WLAN is not set
+# CONFIG_HID is not set
+# CONFIG_PHY_QCOM_QMP is not set
+# CONFIG_QCOM_MDT_LOADER is not set
+# CONFIG_BLK_DEV_DM is not set
+# CONFIG_DAX is not set
+# CONFIG_NVMEM is not set
+# CONFIG_NVMEM_QCOM_QFPROM is not set
+# CONFIG_CRYPTO_DEV_QCOM_RNG is not set
+# CONFIG_ARM_SMMU is not set
+# CONFIG_THERMAL is not set
+# CONFIG_IIO is not set
+# CONFIG_SENSORS_IIO_HWMON is not set
+# CONFIG_PWM is not set
+# CONFIG_PHY_QCOM_QUSB2 is not set
+# CONFIG_PHY_QCOM_QMP_COMBO is not set
+# CONFIG_MEDIA_SUPPORT is not set
+# CONFIG_BATTERY_BQ27XXX is not set
+# CONFIG_QCOM_PM6150_USBIN is not set
+# CONFIG_VIDEO_DEV is not set
+# CONFIG_GKI_HACKS_TO_FIX is not set
+# CONFIG_NVMEM_SPMI_SDAM is not set
+# CONFIG_SPMI_MSM_PMIC_ARB is not set
+# CONFIG_I2C_QCOM_GENI is not set
+# CONFIG_ARM_QCOM_CPUFREQ_HW is not set
+# CONFIG_QCOM_SPMI_ADC5 is not set
+# CONFIG_QCOM_SPMI_TEMP_ALARM is not set
+# CONFIG_QCOM_SPMI_ADC_TM5 is not set
+# CONFIG_QCOM_RPMHPD is not set
+# CONFIG_QCOM_COMMAND_DB is not set
+# CONFIG_QCOM_INLINE_CRYPTO_ENGINE is not set
+# CONFIG_QCOM_QMI_HELPERS is not set
+# CONFIG_QCOM_RMTFS_MEM is not set
+# CONFIG_QCOM_SPM is not set
+# CONFIG_QCOM_IPCC is not set
+# CONFIG_QCOM_GENI_SE is not set
+# CONFIG_PINCTRL_QCOM_SPMI_PMIC is not set
+# CONFIG_SERIAL_QCOM_GENI is not set
+# CONFIG_CRYPTO_DEV_QCE is not set
+# CONFIG_HW_RANDOM_QCOM is not set
+# CONFIG_POWER_RESET_SYSCON is not set
+# CONFIG_LEDS_QCOM_LPG is not set
+# CONFIG_TOUCHSCREEN_GOODIX_GT7386 is not set
+# CONFIG_I2C_HID_OF is not set
+# CONFIG_I3C is not set
+# CONFIG_RTC_CLASS is not set
+# CONFIG_PAGE_OWNER is not set
+# CONFIG_PAGE_PINNER is not set
+# CONFIG_PINCTRL_SM7150 is not set
+# CONFIG_PINCTRL_MSM is not set
+# CONFIG_MFD_ACT8945A is not set
+# CONFIG_COMMON_CLK_QCOM is not set
+# CONFIG_HW_RANDOM is not set
+# CONFIG_QCOM_EBI2 is not set
+# CONFIG_QCOM_APCS_IPC is not set
+# CONFIG_QCOM_LLCC is not set
+# CONFIG_QCOM_PDC is not set
+# CONFIG_EFI_PARTITION is not set
+# CONFIG_CPU_THERMAL is not set
+# CONFIG_BACKLIGHT_CLASS_DEVICE is not set
+# CONFIG_BINFMT_MISC is not set
+# CONFIG_BINFMT_SCRIPT is not set
+# CONFIG_COREDUMP is not set
+# CONFIG_CONFIGFS_FS is not set
+# CONFIG_CORESIGHT is not set
+# CONFIG_NETWORK_FILESYSTEMS is not set
+# CONFIG_FUSE_FS is not set
+# CONFIG_OVERLAY_FS is not set
+# CONFIG_VIRT_DRIVERS is not set
+# CONFIG_MTK_GZVM is not set
+# CONFIG_GUNYAH is not set
+# CONFIG_GUNYAH_IRQFD is not set
+# CONFIG_GUNYAH_IOEVENTFD is not set
+# CONFIG_GUNYAH_QCOM_TRUSTED_VM is not set
+# CONFIG_VHOST_MENU is not set
+# CONFIG_VSOCKETS is not set
+# CONFIG_VIRTIO_MENU is not set
+# CONFIG_VIRTIO_VSOCKETS is not set
+# CONFIG_VIRTIO_CONSOLE is not set
+# CONFIG_VIRTIO_BALLOON is not set
+# CONFIG_ARM_SCMI_PROTOCOL is not set
+# CONFIG_ARM_SMCCC_SOC_ID is not set
+# CONFIG_HVC_DCC is not set
+# CONFIG_HWSPINLOCK is not set
+# CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2 is not set
+# CONFIG_INTERCONNECT is not set
+# CONFIG_GPIO_GENERIC_PLATFORM is not set
+# CONFIG_GPIO_CDEV is not set
+# No physical network interfaces. Keep SELinux and Binder prerequisites explicit.
+CONFIG_INET=y
+CONFIG_UNIX=y
+# CONFIG_NET_9P is not set
+# CONFIG_NFC is not set
+# CONFIG_RFKILL is not set
+# CONFIG_VFIO is not set
+# CONFIG_UIO is not set
+# CONFIG_PKVM_PVIOMMU is not set
+# CONFIG_SERIAL_8250 is not set
+# CONFIG_SERIAL_SAMSUNG is not set
+# CONFIG_SERIAL_SPRD is not set
+# CONFIG_SERIAL_DEV_BUS is not set
+# CONFIG_SERIO is not set

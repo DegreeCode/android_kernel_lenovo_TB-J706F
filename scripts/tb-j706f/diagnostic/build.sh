@@ -6,12 +6,14 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 src=$(realpath "$here/../../..")
 out=$(realpath -m "${1:?pass a separate diagnostic output directory}")
 profile=${2:-single}
-[[ $# -le 2 && ( $profile == single || $profile == smp ) ]] || exit 2
+[[ $# -le 2 && ( $profile == single || $profile == smp || $profile == ack ) ]] || exit 2
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
-[[ ! -f "$out/.config" ]] || grep -Fxq CONFIG_TB_J706F_RAM_DIAG=y "$out/.config" || {
-    echo "Use a separate output directory for the RAM diagnostic." >&2
+marker=CONFIG_TB_J706F_RAM_DIAG=y
+if [[ $profile == ack ]]; then marker=CONFIG_TB_J706F_ACK_RAM=y; fi
+if [[ -f "$out/.config" ]] && ! grep -Fxq "$marker" "$out/.config"; then
+    echo "Use a separate output directory for each RAM profile." >&2
     exit 2
-}
+fi
 export ARCH=arm64 LLVM=1 LC_ALL=C LOCALVERSION= PYTHONDONTWRITEBYTECODE=1
 export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP='2026-12-19 00:00:00 UTC'
@@ -25,10 +27,20 @@ if [[ $profile == smp ]]; then
     config="$out/smp.config"
 fi
 kmake=(make -j"${JOBS:-4}" O="$out")
-"${kmake[@]}" KCONFIG_ALLCONFIG="$config" allnoconfig
+targets=(Image.gz)
+if [[ $profile == ack ]]; then
+    base="$src/arch/arm64/configs"
+    (cd "$out"; "$src/scripts/kconfig/merge_config.sh" -m "$base/gki_defconfig" \
+        "$base/tb-j706f.fragment" "$base/tb-j706f-ack-ram.fragment" >merge.log)
+    "${kmake[@]}" olddefconfig
+    targets+=(qcom/sm7150-lenovo-tb-j706f.dtb)
+else
+    "${kmake[@]}" KCONFIG_ALLCONFIG="$config" allnoconfig
+fi
+grep -Fxq "$marker" "$out/.config"
 "${kmake[@]}" headers include/config/kernel.release
 gcc -O2 -Wall -o "$out/diag/gen_init_cpio" usr/gen_init_cpio.c
 bash "$here/ramdisk.sh" "$out"
-"${kmake[@]}" Image.gz
+"${kmake[@]}" "${targets[@]}"
 python3 -B "$here/check.py" "$out" --profile "$profile"
 python3 -B "$here/row_image.py" "$out"

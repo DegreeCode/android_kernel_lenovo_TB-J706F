@@ -16,7 +16,8 @@ _Alignas(8) static unsigned char source[ROW_MAX_INPUT], input[ROW_MAX_INPUT];
 _Alignas(8) static unsigned char board[ROW_TREE_SIZE], native[ROW_TREE_SIZE];
 _Alignas(8) static unsigned char output[ROW_TREE_SIZE];
 static unsigned int rejected;
-static const char args[] = "androidboot.hardware=qcom androidboot.slot_suffix=_a";
+#define PANEL "msm_drm.dsi_display0=dsi_rm69380_edo_amoled_cmd_display:"
+static const char args[] = "androidboot.hardware=qcom " PANEL " androidboot.slot_suffix=_a";
 
 static void load(const char *path, unsigned char *dst, size_t size)
 {
@@ -90,6 +91,7 @@ static void compare_prop(const char *path, const char *property)
 
 static void valid(void)
 {
+	char same_size[966];
 	uint64_t addr, size;
 	int chosen, len;
 
@@ -121,6 +123,19 @@ static void valid(void)
 	assert(!fdt_delprop(input, chosen, "rng-seed"));
 	assert(!fdt_delprop(input, chosen, "kaslr-seed"));
 	assert(!convert(DT_ADDR, LOAD_ADDR, LOAD_END, sizeof(output)));
+
+	/* Recreate the observed ROW lengths without device identifiers or real seeds. */
+	restore();
+	memset(same_size, ' ', sizeof(same_size));
+	memcpy(same_size + sizeof(same_size) - sizeof(PANEL), PANEL, sizeof(PANEL));
+	assert(!fdt_setprop(input, node(input, "/chosen"), "bootargs",
+			    same_size, sizeof(same_size)));
+	assert(!fdt_del_mem_rsv(input, 0));
+	assert(!convert(DT_ADDR, LOAD_ADDR, LOAD_END, sizeof(output)));
+	assert(!fdt_num_mem_rsv(output));
+	compare_prop("/chosen", "bootargs");
+	compare_prop("/chosen", "rng-seed");
+	compare_prop("/chosen", "kaslr-seed");
 }
 
 static void bad_layouts(void)
@@ -169,6 +184,7 @@ static void bad_props(void)
 		{ "/soc/i2c@0xa84000/goodix-gt738x@5d", "compatible" },
 		{ "/soc/ssphy@88e8000", "compatible" },
 		{ "/soc/qusb@88e2000", "compatible" },
+		{ "/soc/qcom,dsi-display@24", "label" },
 		{ "/reserved-memory/linux,cma", "reusable" },
 	};
 	static const char long_args[ROW_MAX_ARGS + 1] = {};
@@ -194,15 +210,67 @@ static void bad_props(void)
 	reject();
 }
 
+static void panel_selection(void)
+{
+	static const char * const bad[] = {
+		"", "androidboot.hardware=qcom", "copy=" PANEL, PANEL "wrong",
+		"msm_drm.dsi_display0=dsi_rm692e6_edo_amoled_cmd_display:",
+		"msm_drm.dsi_display0=dsi_rm69380_edo_amoled_video_display:",
+		"msm_drm.dsi_display1=dsi_rm69380_edo_amoled_cmd_display:",
+		PANEL " " PANEL, PANEL " msm_drm.dsi_display0=other",
+		"msm_drm.dsi_display0=other " PANEL, "quiet -- " PANEL,
+	};
+	static const char spaced[] = "  \t" PANEL "   \t";
+
+	assert(row_panel_selected(PANEL, sizeof(PANEL) - 1));
+	assert(row_panel_selected(spaced, sizeof(spaced) - 1));
+	for (unsigned int i = 0; i < ARRAY_SIZE(bad); i++) {
+		restore();
+		assert(!fdt_setprop_string(input, node(input, "/chosen"), "bootargs", bad[i]));
+		reject();
+	}
+}
+
 static void bad_reservations(void)
 {
 	const char *path = "/reserved-memory";
 	int at;
 
 	fdt_for_each_subnode(at, board, node(board, path)) {
+		const char *name = fdt_get_name(board, at, NULL);
+		int target;
+
 		restore();
-		assert(!fdt_delprop(native, fdt_subnode_offset(native, node(native, path),
-					fdt_get_name(board, at, NULL)), "no-map"));
+		target = fdt_subnode_offset(native, node(native, path), name);
+		assert(!fdt_delprop(native, target,
+				    strcmp(name, "video-iova") ? "no-map" : "iommu-addresses"));
+		reject();
+	}
+	restore();
+	at = node(native, "/reserved-memory/video-iova");
+	assert(!fdt_setprop_empty(native, at, "no-map"));
+	reject();
+	restore();
+	at = node(native, "/reserved-memory/video-iova");
+	assert(!fdt_setprop_u32(native, at, "size", 4096));
+	reject();
+	restore();
+	at = node(native, "/reserved-memory/video-iova");
+	assert(!fdt_del_node(native, at));
+	reject();
+	restore();
+	at = node(native, "/soc@0/video-codec@aa00000");
+	assert(!fdt_setprop_u32(native, at, "memory-region", 1));
+	reject();
+	for (int i = 0; i < 10; i++) {
+		int len;
+		fdt32_t *data;
+
+		restore();
+		at = node(native, "/reserved-memory/video-iova");
+		data = fdt_getprop_w(native, at, "iommu-addresses", &len);
+		assert(data && len == 40);
+		data[i] ^= cpu_to_fdt32(1);
 		reject();
 	}
 	fdt_for_each_subnode(at, source, node(source, path)) {
@@ -239,7 +307,8 @@ int main(int argc, char **argv)
 	valid();
 	bad_layouts();
 	bad_props();
+	panel_selection();
 	bad_reservations();
-	printf("PASS ROW firmware handoff, two valid fixtures and %u rejected inputs\n", rejected);
+	printf("PASS ROW firmware handoff, three valid fixtures and %u rejected inputs\n", rejected);
 	return 0;
 }

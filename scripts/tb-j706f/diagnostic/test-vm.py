@@ -24,15 +24,18 @@ work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
 image = unwrap(gzip.decompress(kernel.read_bytes()))
-smp = b'J706F-DIAG-v3 ' in image
-tag = b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+ack = b'J706F-DIAG-v4 ' in image
+smp = ack or b'J706F-DIAG-v3 ' in image
+tag = b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
 if smp:
     required[:0] = ['SMP online=8 mapped=8']
     required.insert(-2, 'CPU-TIMERS-8-PASS')
+if ack:
+    required[-2:-2] = ['BINDER8-PASS', 'BPF-MAP-PASS', 'MEMFD-PASS']
 markers = [tag + s.encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
-        '-accel', 'tcg', '-m', '128M', '-smp', '8' if smp else '1', '-nodefaults',
+        '-accel', 'tcg', '-m', '512M' if ack else '128M', '-smp', '8' if smp else '1', '-nodefaults',
         '-no-user-config', '-display', 'none', '-nic', 'none']
 
 
@@ -53,8 +56,8 @@ def run(mode, extra, payload=kernel):
         proc = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, cwd=tmp)
         try:
             with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(35)
-                limit = time.monotonic() + 45
+                sock.settimeout(65 if ack else 35)
+                limit = time.monotonic() + (75 if ack else 45)
                 for _ in range(500):
                     try:
                         sock.connect(str(Path(tmp)/'qmp'))
@@ -106,7 +109,8 @@ def run(mode, extra, payload=kernel):
     if mode == 'deadline':
         # In interrupt context the asynchronous UART can still have pending
         # bytes when PSCI resets the CPUs. The tablet only has the RAM log.
-        check(time.monotonic() - start_time >= 9.5, 'emergency restart occurred too soon')
+        check(time.monotonic() - start_time >= (19 if ack else 9.5),
+              'emergency restart occurred too soon')
         check(data[12:12+count].count(tag + b'DEADLINE') == 1, 'missing RAM deadline')
         check(text.count(tag + b'DEADLINE') <= 1, 'duplicate serial deadline')
         for buf in [text, data[12:12+count]]:
@@ -128,6 +132,13 @@ def run(mode, extra, payload=kernel):
           tag + b'IMAGE-MOD-2M=0x0\n' in text, 'physical kernel alignment')
     check(tag + b'CACHE levels=2 leaves=3 mapped=1' in text, 'virt cache map')
     check(b'RAM diagnostic preserving firmware suspend mode' in text, 'PSCI mode policy')
+    if ack:
+        check(b'isolated ACK test tree selected' in text,
+              'ACK tree selection')
+        check(b'TB-J706F isolated ACK test on QEMU virt' in text and b'/344064K' in text,
+              'ACK memory budget and machine')
+        check(b'accepted ROW handoff into the native board tree' not in text,
+              'full board exposed during the diagnostic')
     check(b'Run /init as init process' in text and b'reboot: Restarting system' in text,
           'missing init/reboot messages')
     print(f'PASS {mode}: init, timer, normal restart and console RAM ({count} bytes)')
@@ -162,7 +173,7 @@ run('normal', ['-initrd', str(cpio)])
 (work/'bad.cpio').write_bytes(b'UNTRUSTED ramdisk')
 run('override', ['-initrd', str(work/'bad.cpio'), '-append',
                  'init=/UNTRUSTED rdinit=/UNTRUSTED root=/dev/vda panic=0'])
-# The 128 MiB fixture is required. A different RAM size must be refused.
+# Each fixture accepts only its corresponding input memory layout.
 run('reject-memory', ['-m', '160M'])
 if smp:
     run('reject-cpus', ['-smp', '4'])
