@@ -112,3 +112,54 @@ the v3 sequence with the prefix `J706F-DIAG-v4` and additional
 `CPU-TIMERS-8-PASS`. A pinned 20-second software timer covers the longer
 initialization, subject to the same early-hang limitations. A late
 software reset cannot recover from a fault before timer initialization.
+
+## Diskless display and touch diagnostic
+
+**Experimental. The initial hardware test stopped before the test UI
+and required a manual restart. Do not reuse the initial image.** The
+follow-up configuration leaves the unneeded AOSS endpoint disabled
+together with its mailbox and excludes the CE1 and GPU SNOC DVM clock
+gates from GCC registration. Driver initialization tracing is enabled
+only for this diagnostic. None of these changes proves that the cause
+of the stop has been isolated.
+
+Build the dedicated profile using a separate output directory.
+
+```sh
+out=../out-screen
+diag=scripts/tb-j706f/diagnostic
+bash "$diag/build.sh" "$out" screen
+python3 -B "$diag/test-screen.py" "$out/test-ui" --preview
+python3 -B "$diag/test-vm.py" "$out/arch/arm64/boot/Image-row.gz" \
+    "$out/screen.cpio" "$out/vm"
+```
+
+The physical boot must pass the ROW loader, memory map and panel
+selection checks. The kernel then chooses an embedded board tree with
+80 MiB and 256 MiB of working RAM, two MIPI DSI links and an EDO RM69380
+panel. Only the I2C bus with the GT7386 is active. The display and touch
+supplies stay at their device-specific voltages. The diagnostic keeps
+firmware clocks and power domains that have no test consumer. It does
+not change CPU speed or configure the charger.
+
+There are no block storage drivers or loadable modules. No shell or
+filesystem mounts are used by PID 1. The CPIO contains the static init
+and only the console, log, DRI and event nodes and directories. PID 1
+requires the Goodix controller name, bus and axis range before reading
+input. It never persists raw input or framebuffer data. Only this
+dedicated profile lifts the userspace kmsg rate limit so that progress
+markers can be read from the reserved console after returning to ROW.
+
+On the tablet, tap the four corner targets and the center, then use two
+fingers at once. Keep fingers away from the power button. An illuminated
+pattern and a completed five-target test require separate confirmation.
+A successful modeset or page flip alone cannot establish panel output.
+The test runs for up to 50 seconds, with a short completion screen.
+On a missing display it attempts a restart after a bounded wait. A
+90-second kernel timer is a last resort if the kernel is still able to
+service interrupts. Early faults can still require manual recovery.
+
+QEMU virt uses a separate RAM-only simple framebuffer and no Goodix
+controller. Its VIRTUAL-OUTPUT and VIRTUAL-KMS-PASS markers cannot
+substitute for a physical DSI-READY, PAGE-FLIP-PASS, GOODIX-READY,
+TARGETS-5-PASS and MULTI-PASS sequence. Never flash these images.

@@ -78,6 +78,8 @@ SCREEN_CPU(cpu7)
 
 &cpufreq_hw { status = "disabled"; };
 &osm_l3 { status = "disabled"; };
+/* The remote processors and GPU are off. Do not bind an orphan QMP client. */
+&aoss_qmp { status = "disabled"; };
 &apss_shared { status = "disabled"; };
 &smem { status = "disabled"; };
 &tcsr_mutex { status = "disabled"; };
@@ -95,6 +97,14 @@ SCREEN_CPU(cpu7)
 &usb_1_hsphy { status = "disabled"; };
 
 &{/reserved-memory/video-iova} { status = "disabled"; };
+
+/*
+ * Neither the crypto engine nor the GPU is a consumer in this test.
+ * Leave their gates to firmware instead of voting during GCC registration.
+ */
+&gcc {
+	protected-clocks = <GCC_CE1_CLK>, <GCC_GPU_SNOC_DVM_GFX_CLK>;
+};
 
 /* Only SE7, with the fixed Goodix input controller, is active. */
 &qupv3_id_0 { status = "disabled"; };

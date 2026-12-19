@@ -92,11 +92,11 @@ def check_screen_tree(path, virt):
         qcom,sdm845-refgen-regulator qcom,sc7180-rpmh-clk qcom,smmu-500
         qcom,pm6150-rpmh-regulators qcom,pm6150l-rpmh-regulators qcom,spmi-pmic-arb
         qcom,pm6150l qcom,spmi-pmic qcom,pm6150l-gpio qcom,spmi-gpio
-        qcom,geni-se-qup qcom,geni-i2c qcom,aoss-qmp qcom,mdss-dsi-ctrl
+        qcom,geni-se-qup qcom,geni-i2c qcom,mdss-dsi-ctrl
         qcom,dsi-phy-10nm lenovo,j706f-edo-rm69380 raydium,rm69380 goodix,gt7386
     '''.split())
     allowed.update('qcom,sm7150-' + s for s in '''
-        aggre1-noc aggre2-noc aoss-qmp camnoc-virt compute-noc config-noc dc-noc
+        aggre1-noc aggre2-noc camnoc-virt compute-noc config-noc dc-noc
         dispcc dpu dsi-ctrl gcc gem-noc gpi-dma mc-virt mdss mmss-noc pdc
         refgen-regulator rpmh-clk rpmhpd smmu-500 system-noc tcsr tlmm
     '''.split())
@@ -106,6 +106,34 @@ def check_screen_tree(path, virt):
             types['qcom,dsi-phy-10nm'] == 2 and types['raydium,rm69380'] == 1,
             'unexpected controller count')
     soc = '/soc@0/'
+    gcc = soc + 'clock-controller@100000'
+    matches(gcc, 'protected-clocks', 15, 35)
+    require(soc + 'mailbox@17c00000' not in live and
+            soc + 'power-management@c300000' not in live, 'AOSS and mailbox must stay off')
+    # Walk each live clock array by provider cell count. Do not confuse a
+    # clock ID with another provider's phandle when checking consumers.
+    providers = {phandle(n): n for n in live if '#clock-cells' in nodes[n] and
+                 'phandle' in nodes[n]}
+    for node in live:
+        for key in ('clocks', 'assigned-clocks', 'assigned-clock-parents'):
+            if key not in nodes[node]:
+                continue
+            params = cells(node, key)
+            if node == soc + 'clock-controller@af00000' and key == 'clocks':
+                # The display clock array ends with two absent DisplayPort PLLs.
+                require(len(params) == 17 and params[-2:] == [0, 0], 'display clock inputs')
+                params = params[:-2]
+            while params:
+                ref, *params = params
+                if not ref and key == 'assigned-clock-parents':
+                    continue
+                require(ref in providers, 'unavailable clock provider ' + node)
+                provider = providers[ref]
+                count, = cells(provider, '#clock-cells')
+                require(count <= len(params), 'clock arguments ' + node)
+                if provider == gcc:
+                    require(count == 1 and params[0] not in (15, 35), 'excluded clock ' + node)
+                params = params[count:]
     regs = soc + 'rsc@18200000/regulators-'
     supplies = {'0/ldo4': 880000, '0/ldo13': 1904000, '0/ldo18': 3000000,
                 '1/ldo3': 1200000, '1/ldo7': 3000000}
