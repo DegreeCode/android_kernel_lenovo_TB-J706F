@@ -923,3 +923,21 @@ submission count covers those requests only. A successful result does
 not establish electrical voltage or suspend behavior. In particular,
 Linux's shared input name and the presence of BOB in the command DB
 alone do not establish board wiring. No BOB supply is enabled here.
+
+### v25 ROW hardware result
+
+All eleven providers bound. The two critical clock branches held the
+same 19.2 MHz source in the Linux clock framework. A single active-only
+client requested level 64. The two tables mapped CX to level 64 and MX
+to 192, both at selector 2. After normal release, active and wake kept
+selector 2 on each rail. Both sleep requests were zero. The reference
+and sync flags were still present at the check about 257 ms later.
+
+The ROW and ZUI AOP power tables identify bobc1 as the parent resource
+for both ldoc7 and ldoc11. The installed slot A AOP image matched the
+padded ROW input. The Linux diagnostic kept the dummy parent. It did not
+enable BOB, measure a physical supply or enter system suspend.
+
+The board returned to the installed kernel after one temporary boot.
+The signed recovery hashes and all eight sampled Linux regulator
+request records matched the preflight state.
