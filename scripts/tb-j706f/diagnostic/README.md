@@ -366,57 +366,67 @@ instantaneous state. AHB ACTIVITY indicates a change in the idle bit
 while both enable and hardware gating stayed set. Any other gate,
 mode or power change still fails the comparison.
 
-## RAM diagnostic v13 for a first KMS frame
+## RAM diagnostic v14 for read-only KMS observations
 
-Build the `kms` profile separately. The DRM core selects I2C support.
-The physical tree has no I2C controller or touch device. Only card0
-is added to the v12 initramfs. Keep this isolated from the regular
-Android, MSM, panel and framebuffer drivers.
+Build the `kms` profile separately. The physical tree, hardware
+addresses and driver selection match the previous KMS profile.
+Use temporary boot only. Never flash this diagnostic.
 
-PID 1 opens the DRM card, enumerates one 2560 by 1600 DSI connector and
-requests a linear XRGB8888 dumb buffer. It draws four horizontal bands
-and submits a CRTC configuration via the DRM atomic helpers. A status
-ioctl distinguishes a hardware rejection from a successful ioctl return.
+PID 1 opens card0 and prepares one fixed 2560 by 1600 XRGB8888 pattern
+in a GEM buffer in RAM. The driver verifies every pixel during the DRM
+atomic request. It observes the inherited command-mode hardware without
+programming any display register. The primary plane has no DMA scanout
+and does not acquire a physical framebuffer address. The DRM disable
+operation releases software state. The boot logo can remain visible
+until automatic restart. No touch, storage or audio hardware is needed.
 
-This pipe is restricted to one pattern on the retained boot display.
-It verifies every pixel in the test buffer and converts uniform regions
-into constant-color mixer rectangles. It does not scan out the GEM buffer
-by DMA or access the original splash pixels. It never programs the PLL,
-panel, DSI host, SMMU route, source addresses or brightness.
+Use read-only device mappings for the controller, mixer, clock status
+and DSI windows. Validate power, clocks and routing on each sample.
+Compare the saved mixer state, including the 24 words in the four upper
+stages of each active mixer. A MISMATCH identifies the sample, mixer
+and byte offset of the first changed word. ROUTE-FAIL, GUARD, INVALID
+and UNDERFLOW identify separate rejection paths. End the observation
+on a failed check. No acknowledgment or recovery write is allowed.
 
-Require the active command-mode path, matching geometry, idle CTL and
-unused upper blend stages. Preserve the mixer words, trigger one update,
-check completion and hold the pattern for eight seconds. On disable
-restore and recheck the saved state before returning the MDSS reference.
-Do not issue further writes to a busy or changed route. A firmware stall
-can require manual recovery despite the normal restart deadline.
+The first sample follows the snapshot immediately. Nine more samples
+follow at intervals of about 5 ms. LINK reports the first and last
+per-host status. The done field records latched frame and stream-zero
+flags. Flags retained from firmware cannot establish a new transfer.
+OBSERVE summarizes command-mode MDP busy status using bit 0 for DSI0
+and bit 1 for DSI1.
 
-The VM runs the same KMS ioctls using RAM-backed mixer and control
-registers. On hardware, compare the register checkpoints with a human
-observation of the bars and the actual return to the original kernel.
-Do not equate a software event with a physical vblank or visible pixels.
-Use temporary boot only. Never flash this image.
+| Field | Meaning |
+| --- | --- |
+| first | Busy in sample 0, at the previous pre-write check |
+| seen | Busy in at least one sample |
+| last | Busy in sample 9 |
+| cleared | At least one observed transition from busy to idle |
+| persistent | Busy in all ten samples |
 
-The follow-up horizontal test uses the documented green, blue, red
-mixer component order. Both command-mode host configurations matched
-the intended geometry and 3841-byte packet size on the ROW tablet.
-The restored registers and completed atomic commit did not guarantee
-a full visible frame. The first vertical and second horizontal patterns
-both failed the visual check. Do not use these images as display drivers.
+A busy link is a valid observation. USER-PASS means the observation
+and release completed. It does not certify display output or imply
+the links were idle between samples. Check the subsequent release of
+display resources, restoration of the firmware reference, SMMU state
+and return to the installed kernel separately.
 
-The command-mode follow-up issues CTL PREPARE for both the test and
-restore commits. TX reports contain the two-bit observed busy mask,
-new frame and stream-zero completion flags relative to the previous
-sample, final idle state, and the two-bit command FIFO underflow mask.
-No status flags are cleared. Pre-existing flags do not establish a
-new transfer. Activity can be missed between samples. Report missing
-evidence or underflow separately even on a successful DRM commit.
+The VM uses static RAM fixtures with an initial busy indication on
+both hosts that clears. It exercises the same DRM ioctls and verifies
+the ordered markers in the serial and persistent RAM consoles.
 
-The physical trial rejected the update with -EBUSY immediately after
-SNAPSHOT-OK. Neither CTL PREPARE nor the mixer writes ran. PID 1
-reported USER-FAIL and requested a restart. The boot logo briefly
-appeared and the installed system returned. The guard combines a
-changed mixer, an unavailable DSI status read and a busy link into
-one error code. This run cannot identify the particular condition.
-Keep the guard in place. Separate these checks in a read-only trace
-before testing another update. Full panel output remains unverified.
+### Previous v13 trials
+
+The physical v13 tests attempted a mixer update on the retained
+display. The panel showed only fragments of the pattern. The final
+v13 trial returned -EBUSY after SNAPSHOT-OK, before CTL PREPARE. That
+code combined a changed mixer, a failed DSI status check and a busy
+link. Its log cannot distinguish these cases. The current image
+checker rejects the historical v13 profile.
+
+### v14 hardware observation
+
+On the ROW tablet the first sample found both links busy. The tenth
+sample, logged about 51 ms later, found both idle. All sampled mixer
+comparisons matched. The previous pre-write check would have rejected
+the first sample and accepted the last with the same stable mixers.
+This explains a reproducible way to get -EBUSY. The exact release
+time and the v13 display artifacts remain unresolved.
