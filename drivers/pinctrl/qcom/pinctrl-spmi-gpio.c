@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/spmi.h>
 #include <linux/string_choices.h>
+#include <soc/qcom/j706f-diag.h>
 #include <linux/types.h>
 
 #include <linux/pinctrl/pinconf-generic.h>
@@ -1117,6 +1118,8 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 
 		pad->base = reg + i * PMIC_GPIO_ADDRESS_RANGE;
 
+		if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))
+			pr_info(J706F_POWER_TAG "PMIC-GPIO READ pin=%d\n", i + 1);
 		ret = pmic_gpio_populate(state, pad);
 		if (ret < 0)
 			return ret;
@@ -1134,6 +1137,8 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 	if (IS_ERR(state->ctrl))
 		return PTR_ERR(state->ctrl);
 
+	if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))
+		pr_info(J706F_POWER_TAG "PMIC-GPIO PINCTRL\n");
 	parent_node = of_irq_find_parent(state->dev->of_node);
 	if (!parent_node)
 		return -ENXIO;
@@ -1179,6 +1184,11 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM)) {
+		ret = j706f_check_reserved(&state->chip, "PMIC-GPIO", 12);
+		if (ret)
+			goto err_range;
+	}
 	return 0;
 
 err_range:

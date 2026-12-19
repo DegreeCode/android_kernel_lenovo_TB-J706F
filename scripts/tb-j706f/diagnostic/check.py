@@ -80,7 +80,8 @@ def check_stage_tree(path, virt):
 
 
 def configuration(out, profile):
-    power = profile == 'power'
+    pins = profile == 'pins'
+    power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
     release = (out/'include/config/kernel.release').read_text().strip()
@@ -93,6 +94,8 @@ def configuration(out, profile):
     configs = [wanted.with_name('tb-j706f-ack-ram.fragment') if ack else wanted]
     if screen or power:
         configs = [wanted.with_name(f'tb-j706f-{profile}.config')]
+    if pins:
+        configs = [wanted.with_name('tb-j706f-power.config'), wanted.with_name('tb-j706f-pins.fragment')]
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -104,6 +107,7 @@ def configuration(out, profile):
             ('CONFIG_TB_J706F_RAM_DIAG=y' in lines) == (not ack and not screen and not power), 'unexpected test variant')
     require(('CONFIG_TB_J706F_SCREEN_RAM=y' in lines) == screen, 'unexpected screen profile')
     require(('CONFIG_TB_J706F_POWER_RAM=y' in lines) == power, 'unexpected power profile')
+    require(('CONFIG_TB_J706F_PINS_RAM=y' in lines) == pins, 'unexpected pin profile')
     disabled = '''
         BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -168,9 +172,17 @@ def configuration(out, profile):
             POWER_RESET_QCOM_PON POWER_RESET_SYSCON SCSI_UFS_QCOM PHY_QCOM_QMP_UFS
             SPMI_HISI3670 QCOM_PM6150_USBIN TYPEC USB_STORAGE ARM_SMMU NETDEVICES
             ARM_QCOM_CPUFREQ_HW HID RTC_CLASS MEDIA_SUPPORT IIO KVM GPIO_CDEV'''.split()
-        for line in configs[0].read_text().splitlines():
-            if line.startswith('# CONFIG_') and line.endswith(' is not set'):
-                require(line.split()[1] + '=y' not in lines, 'unexpected setting '+line)
+        if pins:
+            # PINCTRL_MSM selects SCM. No SCM device is in the restricted tree.
+            for option in ('PINCTRL_SM7150', 'PINCTRL_QCOM_SPMI_PMIC', 'QCOM_SCM'):
+                disabled.remove(option)
+            disabled += ['GPIO_SYSFS', 'GPIO_SIM', 'GPIO_MOCKUP', 'GPIO_AGGREGATOR']
+        for fragment in configs:
+            for line in fragment.read_text().splitlines():
+                if line.startswith('# CONFIG_') and line.endswith(' is not set'):
+                    key = line.split()[1]
+                    if key not in requested:
+                        require(key + '=y' not in lines, 'unexpected setting '+line)
     for key in disabled:
         require(not any(line.startswith('CONFIG_' + key + '=') for line in lines),
                 'unexpected setting ' + key)
@@ -190,7 +202,8 @@ def configuration(out, profile):
 
 def check(out, profile):
     config, release, disabled = configuration(out, profile)
-    power = profile == 'power'
+    pins = profile == 'pins'
+    power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
     smp = profile == 'smp'
@@ -214,7 +227,7 @@ def check(out, profile):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init, ack, screen)
-    tag = b'J706F-DIAG-v6 ' if power else b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+    tag = b'J706F-DIAG-v7 ' if pins else b'J706F-DIAG-v6 ' if power else b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
     suffix = '-smp' if smp else ''
@@ -230,8 +243,8 @@ def check(out, profile):
                 'screen tree not isolated')
     if power:
         from power_check import check_power_tree
-        names = ['power', 'power-virt', 'native']
-        require(b'isolated power test tree selected' in raw and
+        names = [profile, 'power-virt', 'native']
+        require(b'isolated ' + profile.encode() + b' test tree selected' in raw and
                 b'accepted ROW handoff into the native board tree' not in raw and
                 b'isolated screen test tree selected' not in raw, 'power tree not isolated')
         for item in (b'WATCH-BEGIN', b'PROBE ', b'PROVIDERS bound=', b'SPMI APID-BEGIN',
@@ -241,8 +254,8 @@ def check(out, profile):
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
-        if name == 'power':
-            check_power_tree(path, path.with_name('j706f-native.dtb'))
+        if name in ('power', 'pins'):
+            check_power_tree(path, path.with_name('j706f-native.dtb'), pins)
         if name == 'power-virt':
             check_stage_tree(path, True)
         if name.startswith('screen'):
@@ -266,6 +279,13 @@ def check(out, profile):
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
     if power:
+        if pins:
+            require({'pmic_gpio_probe', 'sm7150_tlmm_probe', 'msm_pinctrl_probe',
+                     'j706f_check_reserved'} <= symbols, 'pin controller or line check missing')
+            require(not symbols.intersection({'msm_ps_hold_restart', 'msm_ps_hold_poweroff'}),
+                    'unexpected pin controller reset handler')
+            for marker in (b'TLMM MAPPED', b'PMIC-GPIO READ', b'%s RESERVED lines='):
+                require(tag + marker in raw, 'missing pin trace')
         clocks = out/'drivers/clk/qcom/gcc-sm7150.o'
         nm = subprocess.check_output(['llvm-nm', clocks], text=True)
         registered = {line.split()[-1] for line in nm.splitlines()
@@ -292,6 +312,6 @@ def check(out, profile):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

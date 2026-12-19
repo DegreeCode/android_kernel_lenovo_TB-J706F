@@ -2,6 +2,7 @@
 /* Log only fixed provider labels, never arbitrary properties from the board. */
 #include <linux/bitops.h>
 #include <linux/device/driver.h>
+#include <linux/gpio/driver.h>
 #include <linux/init.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -23,7 +24,27 @@ static const struct {
 	{ "qcom,pm6150-rpmh-regulators", "REG-A" },
 	{ "qcom,pm6150l-rpmh-regulators", "REG-C" },
 	{ "qcom,spmi-pmic-arb", "SPMI" },
+#ifdef CONFIG_TB_J706F_PINS_RAM
+	{ "qcom,pm6150l-gpio", "PMIC-GPIO" },
+	{ "qcom,sm7150-tlmm", "TLMM" },
+#endif
 };
+
+#ifdef CONFIG_TB_J706F_PINS_RAM
+int j706f_check_reserved(const struct gpio_chip *chip, const char *name,
+			 unsigned int expected)
+{
+	unsigned int i;
+
+	if (chip->ngpio != expected)
+		return -EINVAL;
+	for (i = 0; i < expected; i++)
+		if (gpiochip_line_is_valid(chip, i))
+			return -EINVAL;
+	pr_info(DIAG_TAG "%s RESERVED lines=%u\n", name, expected);
+	return 0;
+}
+#endif
 
 static unsigned long ready;
 static bool watching;

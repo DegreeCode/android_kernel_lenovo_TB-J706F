@@ -3,7 +3,8 @@
 #define J706F_DIAG_H
 
 #ifdef CONFIG_TB_J706F_POWER_RAM
-#define DIAG_TAG "J706F-DIAG-v6 "
+#include <soc/qcom/j706f-diag.h>
+#define DIAG_TAG J706F_POWER_TAG
 #elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 #define DIAG_TAG "J706F-DIAG-v5 "
 #elif defined(CONFIG_TB_J706F_ACK_RAM)

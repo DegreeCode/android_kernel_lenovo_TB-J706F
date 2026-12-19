@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
+#include <soc/qcom/j706f-diag.h>
 
 #include <linux/pinctrl/machine.h>
 #include <linux/pinctrl/pinconf-generic.h>
@@ -1563,7 +1564,10 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 		pctrl->phys_base[0] = res->start;
 	}
 
-	msm_pinctrl_setup_pm_reset(pctrl);
+	if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))
+		pr_info(J706F_POWER_TAG "TLMM MAPPED\n");
+	else
+		msm_pinctrl_setup_pm_reset(pctrl);
 
 	pctrl->irq = platform_get_irq(pdev, 0);
 	if (pctrl->irq < 0)
@@ -1591,10 +1595,17 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 			return ret;
 	}
 
+	if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))
+		pr_info(J706F_POWER_TAG "TLMM PINCTRL\n");
 	ret = msm_gpio_init(pctrl);
 	if (ret)
 		return ret;
 
+	if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM)) {
+		ret = j706f_check_reserved(&pctrl->chip, "TLMM", 120);
+		if (ret)
+			return ret;
+	}
 	platform_set_drvdata(pdev, pctrl);
 
 	dev_dbg(&pdev->dev, "Probed Qualcomm pinctrl driver\n");

@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_POWER
+#ifdef DIAG_PINS
+#define TAG "<3>J706F-DIAG-v7 "
+#elif defined(DIAG_POWER)
 #define TAG "<3>J706F-DIAG-v6 "
 #elif defined(DIAG_SCREEN)
 #define TAG "<3>J706F-DIAG-v5 "

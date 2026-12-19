@@ -3,7 +3,12 @@
 #define J706F_ROW_H
 
 #ifdef CONFIG_TB_J706F_POWER_RAM
-extern const u8 __dtb_j706f_power_begin[];
+#ifdef CONFIG_TB_J706F_PINS_RAM
+#define J706F_POWER_TREE __dtb_j706f_pins_begin
+#else
+#define J706F_POWER_TREE __dtb_j706f_power_begin
+#endif
+extern const u8 J706F_POWER_TREE[];
 extern const u8 __dtb_j706f_power_virt_begin[];
 #elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 extern const u8 __dtb_j706f_screen_begin[];

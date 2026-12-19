@@ -18,11 +18,12 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
+#include <soc/qcom/j706f-diag.h>
 
 /* Checkpoints only in the diskless TB-J706F power profile. */
 #define power_step(label) do {							\
 	if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))				\
-		pr_info("J706F-DIAG-v6 SPMI " label "\n");				\
+		pr_info(J706F_POWER_TAG "SPMI " label "\n");				\
 } while (0)
 
 /* PMIC Arbiter configuration registers */

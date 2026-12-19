@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __SOC_QCOM_J706F_DIAG_H
+#define __SOC_QCOM_J706F_DIAG_H
+
+#ifdef CONFIG_TB_J706F_PINS_RAM
+#define J706F_POWER_TAG "J706F-DIAG-v7 "
+#else
+#define J706F_POWER_TAG "J706F-DIAG-v6 "
+#endif
+
+struct gpio_chip;
+int j706f_check_reserved(const struct gpio_chip *chip, const char *name,
+			 unsigned int expected);
+
+#endif

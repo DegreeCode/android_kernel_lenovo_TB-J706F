@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Register both controllers without granting consumers access to any line. */
+#include "j706f-power.dts"
+
+/ {
+	model = "TB-J706F isolated pin controller test";
+	compatible = "lenovo,tb-j706f-pins";
+};
+
+&{/soc@0} {
+	tlmm: pinctrl@3500000 {
+		compatible = "qcom,sm7150-tlmm";
+		reg = <0 0x03500000 0 0x300000>,
+		      <0 0x03900000 0 0x300000>,
+		      <0 0x03d00000 0 0x300000>;
+		reg-names = "west", "north", "south";
+		interrupts = <GIC_SPI 208 IRQ_TYPE_LEVEL_HIGH>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		gpio-ranges = <&tlmm 0 0 120>;
+		/* Also prevent gpiolib's initial direction scan. */
+		gpio-reserved-ranges = <0 120>;
+		wakeup-parent = <&pdc>;
+	};
+};
+
+&{/soc@0/spmi@c440000/pmic@4} {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	pm6150l_gpios: gpio@c000 {
+		compatible = "qcom,pm6150l-gpio", "qcom,spmi-gpio";
+		reg = <0xc000>;
+		gpio-controller;
+		gpio-ranges = <&pm6150l_gpios 0 0 12>;
+		gpio-reserved-ranges = <0 12>;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};

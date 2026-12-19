@@ -56,7 +56,7 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 	/* The normal board validates the handoff only. No peripheral consumers. */
 	if (!ret)
 		ret = diag_build_tree(fdt, size, __pa_symbol(_text), __pa_symbol(_end),
-				      __dtb_j706f_power_begin, __dtb_j706f_power_virt_begin,
+				      J706F_POWER_TREE, __dtb_j706f_power_virt_begin,
 				      row_fdt, sizeof(row_fdt));
 #elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 	/* Never probe the unrestricted native tree in the screen profile. */
@@ -75,7 +75,9 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 		memcpy(fdt, row_fdt, fdt_totalsize(row_fdt));
 	memzero_explicit(row_fdt, sizeof(row_fdt));
 	if (!ret) {
-		if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
+		if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))
+			pr_info("TB-J706F: isolated pins test tree selected\n");
+		else if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
 			pr_info("TB-J706F: isolated power test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM))
 			pr_info("TB-J706F: isolated screen test tree selected\n");

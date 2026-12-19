@@ -12,6 +12,7 @@
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/spmi.h>
+#include <soc/qcom/j706f-diag.h>
 #include <linux/types.h>
 #include <linux/regmap.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
@@ -269,14 +270,14 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 	/* Only the first slave id for a PMIC contains this information */
 	if (sdev->usid % ctx->num_usids == 0) {
 		if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
-			pr_info("J706F-DIAG-v6 PMIC REV-BEGIN\n");
+			pr_info(J706F_POWER_TAG "PMIC REV-BEGIN\n");
 		ret = pmic_spmi_load_revid(regmap, &sdev->dev, &ctx->pmic);
 		if (ret < 0)
 			return ret;
 		if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM)) {
 			if (ctx->pmic.type != PMIC_TYPE_VALUE)
 				return -ENODEV;
-			pr_info("J706F-DIAG-v6 PMIC REV-DONE\n");
+			pr_info(J706F_POWER_TAG "PMIC REV-DONE\n");
 		}
 	} else {
 		ret = pmic_spmi_get_base_revid(sdev, ctx);
@@ -289,7 +290,7 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 	mutex_unlock(&pmic_spmi_revid_lock);
 
 	if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
-		pr_info("J706F-DIAG-v6 PMIC READY usid=%u\n", sdev->usid);
+		pr_info(J706F_POWER_TAG "PMIC READY usid=%u\n", sdev->usid);
 	return devm_of_platform_populate(&sdev->dev);
 }
 

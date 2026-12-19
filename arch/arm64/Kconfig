@@ -498,6 +498,16 @@ config TB_J706F_POWER_RAM
 	  progress in the reserved RAM console and request a restart.
 	  This profile must never be used to boot Android.
 
+config TB_J706F_PINS_RAM
+	bool "TB-J706F isolated pin controller registration test"
+	depends on TB_J706F_POWER_RAM && PINCTRL_SM7150=y && PINCTRL_QCOM_SPMI_PMIC=y
+	depends on !GPIO_CDEV && !GPIO_SYSFS
+	help
+	  Extend the RAM power test with SM7150 TLMM and PM6150L GPIO.
+	  Reserve all lines and include no pin states or consumers.
+	  Trace the PMIC pad discovery and both controller registrations.
+	  Use the dedicated pins profile only for a temporary RAM boot.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

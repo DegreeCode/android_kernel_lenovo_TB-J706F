@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native):
+def check_power_tree(path, native, pins=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -83,7 +83,34 @@ def check_power_tree(path, native):
         dev = spmi + f'/pmic@{sid}'
         allowed.add(dev)
         same(dev, 'compatible', 'reg')
-        require(set(dt[dev]) == {'compatible', 'reg'}, 'unexpected PMIC config')
+        props = {'compatible', 'reg'}
+        if pins and sid == 4:
+            same(dev, '#address-cells', '#size-cells')
+            props.update(('#address-cells', '#size-cells'))
+        require(set(dt[dev]) == props, 'unexpected PMIC config')
+    if pins:
+        tlmm = soc + '/pinctrl@3500000'
+        pmic = spmi + '/pmic@4/gpio@c000'
+        allowed.update((tlmm, pmic))
+        types.remove('lenovo,tb-j706f-power')
+        types.update(('lenovo,tb-j706f-pins', 'qcom,sm7150-tlmm',
+                      'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
+        require(dt['']['compatible'] == '"lenovo,tb-j706f-pins"', 'wrong pin profile')
+        for node, count in ((pmic, 12), (tlmm, 120)):
+            same(node, 'compatible', 'reg', 'gpio-controller', 'interrupt-controller',
+                 '#gpio-cells', '#interrupt-cells')
+            require(set(dt[node]) == set(base[node]) | {'gpio-reserved-ranges'}, 'pin properties')
+            require(get(node, 'gpio-ranges') == [ref(node), 0, 0, count], 'GPIO range')
+            require(get(node, 'gpio-reserved-ranges') == [0, count], 'exposed GPIO')
+        same(tlmm, 'reg-names', 'interrupts')
+        require(get(tlmm, 'wakeup-parent') == [ref(pdc)], 'TLMM wake routing')
+        require(get(tlmm, 'interrupts') == [0, 208, 4] and get(pmic, 'reg') == [0xc000],
+                'unexpected GPIO hardware')
+        for name, data in dt.items():
+            require(not any(k.startswith('pinctrl-') or k.endswith('-gpios') or k in
+                            ('gpio-hog', 'gpios', 'output-low', 'output-high', 'function', 'pins')
+                            for k in data), 'pin consumer or state in '+name)
+        print('PASS PM6150L and SM7150 controllers, 132 lines reserved, no pin consumers')
     for i, numbers in enumerate(((4, 13, 18), (3, 7))):
         group = f'{rsc}/regulators-{i}'
         allowed.add(group)
