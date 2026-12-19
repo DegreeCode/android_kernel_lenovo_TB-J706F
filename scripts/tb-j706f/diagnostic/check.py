@@ -217,7 +217,8 @@ def check_touch_bias_pins(source):
         'conststructmsm_pingroup*g=&pctrl->soc->groups[6+i];',
         'target.ctl[i]&=~GENMASK(1,0);',
         'if(saved.info.reserved!=3||saved.info.irq_free!=3||saved.info.irq_quiet!=3)return-EBUSY;',
-        'if((saved.ctl[i]&GENMASK(9,0))!=3||!(saved.io[i]&BIT(0)))return-EPERM;',
+        'if(saved.info.pull[0]!=1&&saved.info.pull[0]!=3)return-EPERM;',
+        'if((saved.ctl[i]&GENMASK(9,0))!=saved.info.pull[0]||!(saved.io[i]&BIT(0)))return-EPERM;',
         'for(i=0;i<2;i++){if(!safe(ctx))return-EACCES;ret=j706f_bias_one(pctrl,&saved,i,result);',
         'if(memcmp(&live,saved,sizeof(live))){ret=-ESTALE;gotoout;}msm_writel_ctl(target.ctl[i],pctrl,g);',
         'if(!check){r->released|=BIT(i);if(!ret&&high)r->high|=BIT(i);'

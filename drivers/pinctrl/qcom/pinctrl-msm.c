@@ -362,8 +362,14 @@ int j706f_touch_bias(struct platform_device *pdev, const struct j706f_touch_pads
 		return ret;
 	if (saved.info.reserved != 3 || saved.info.irq_free != 3 || saved.info.irq_quiet != 3)
 		return -EBUSY;
+	/* Both ROW boot pulls are down (1), both stock sleep pulls are up (3).
+	 * The two inputs must match. Never substitute the sleep state on exit.
+	 */
+	if (saved.info.pull[0] != 1 && saved.info.pull[0] != 3)
+		return -EPERM;
 	for (i = 0; i < 2; i++)
-		if ((saved.ctl[i] & GENMASK(9, 0)) != 3 || !(saved.io[i] & BIT(0)))
+		if ((saved.ctl[i] & GENMASK(9, 0)) != saved.info.pull[0] ||
+		    !(saved.io[i] & BIT(0)))
 			return -EPERM;
 
 	for (i = 0; i < 2; i++) {
