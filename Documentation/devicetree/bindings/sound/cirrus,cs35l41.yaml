@@ -33,6 +33,13 @@ properties:
   reset-gpios:
     maxItems: 1
 
+  cirrus,shared-reset:
+    type: boolean
+    description:
+      The active-low reset signal is wired to more than one amplifier.
+      Keep it inactive until all amplifiers have released the line.
+      In this mode reset-gpios uses GPIO_ACTIVE_LOW.
+
   VA-supply:
     description: voltage regulator phandle for the VA supply
 
@@ -161,6 +168,9 @@ required:
   - compatible
   - reg
   - "#sound-dai-cells"
+
+dependencies:
+  cirrus,shared-reset: [reset-gpios]
 
 allOf:
   - $ref: dai-common.yaml#

@@ -16,6 +16,7 @@
 #include <linux/moduleparam.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
+#include <linux/reset.h>
 #include <sound/initval.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -911,8 +912,8 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 
 	/* Optional */
 	if (hw_cfg->dout_hiz <= CS35L41_ASP_DOUT_HIZ_MASK && hw_cfg->dout_hiz >= 0)
-		regmap_update_bits(cs35l41->regmap, CS35L41_SP_HIZ_CTRL, CS35L41_ASP_DOUT_HIZ_MASK,
-				   hw_cfg->dout_hiz);
+		return regmap_update_bits(cs35l41->regmap, CS35L41_SP_HIZ_CTRL,
+					  CS35L41_ASP_DOUT_HIZ_MASK, hw_cfg->dout_hiz);
 
 	return 0;
 }
@@ -1112,6 +1113,7 @@ static int cs35l41_dsp_init(struct cs35l41_private *cs35l41)
 		dsp1rx5_src = CS35L41_INPUT_SRC_VBSTMON;
 		break;
 	default:
+		ret = -EINVAL;
 		dev_err(cs35l41->dev, "wm_halo_init failed - Invalid Boost Type: %d\n",
 			cs35l41->hw_cfg.bst_type);
 		goto err_dsp;
@@ -1199,6 +1201,75 @@ err:
 	return ret;
 }
 
+/* Restore protected access even after a partially completed transaction. */
+static int cs35l41_apply_calibration(struct cs35l41_private *cs35l41, u32 rev)
+{
+	struct regmap *map = cs35l41->regmap;
+	struct device *dev = cs35l41->dev;
+	int ret, lock;
+
+	ret = cs35l41_test_key_unlock(dev, map);
+	if (!ret)
+		ret = cs35l41_register_errata_patch(dev, map, rev);
+	if (!ret)
+		ret = cs35l41_otp_unpack(dev, map);
+
+	lock = cs35l41_test_key_lock(dev, map);
+	if (lock)
+		cs35l41_test_key_lock(dev, map);
+	return ret ?: lock;
+}
+
+static int cs35l41_release_reset(struct cs35l41_private *cs35l41)
+{
+	struct device *dev = cs35l41->dev;
+	struct reset_control *rst;
+	int ret;
+
+	if (device_property_read_bool(dev, "cirrus,shared-reset")) {
+		/* One consumer leaving must not reset the remaining amplifiers. */
+		rst = devm_reset_control_get_shared(dev, NULL);
+		if (IS_ERR(rst))
+			return dev_err_probe(dev, PTR_ERR(rst), "Shared reset unavailable\n");
+
+		usleep_range(2000, 2100);
+		ret = reset_control_deassert(rst);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to release shared reset\n");
+
+		cs35l41->shared_reset = rst;
+		return 0;
+	}
+
+	/* Preserve existing stereo descriptions without controller sharing. */
+	cs35l41->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(cs35l41->reset_gpio)) {
+		ret = PTR_ERR(cs35l41->reset_gpio);
+		cs35l41->reset_gpio = NULL;
+		if (ret != -EBUSY)
+			return dev_err_probe(dev, ret, "Failed to get reset GPIO\n");
+
+		dev_info(dev, "Reset line busy, assuming shared reset\n");
+	}
+	if (cs35l41->reset_gpio) {
+		usleep_range(2000, 2100);
+		gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
+	}
+
+	return 0;
+}
+
+static void cs35l41_assert_reset(struct cs35l41_private *cs35l41)
+{
+	if (cs35l41->shared_reset) {
+		if (reset_control_assert(cs35l41->shared_reset))
+			dev_err(cs35l41->dev, "Failed to assert shared reset\n");
+		cs35l41->shared_reset = NULL;
+	} else {
+		gpiod_set_value_cansleep(cs35l41->reset_gpio, 0);
+	}
+}
+
 int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg)
 {
 	u32 regid, reg_revid, i, mtl_revid, int_status, chipid_match;
@@ -1227,26 +1298,9 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 		return dev_err_probe(cs35l41->dev, ret,
 				     "Failed to enable core supplies\n");
 
-	/* returning NULL can be an option if in stereo mode */
-	cs35l41->reset_gpio = devm_gpiod_get_optional(cs35l41->dev, "reset",
-						      GPIOD_OUT_LOW);
-	if (IS_ERR(cs35l41->reset_gpio)) {
-		ret = PTR_ERR(cs35l41->reset_gpio);
-		cs35l41->reset_gpio = NULL;
-		if (ret == -EBUSY) {
-			dev_info(cs35l41->dev,
-				 "Reset line busy, assuming shared reset\n");
-		} else {
-			dev_err_probe(cs35l41->dev, ret,
-				      "Failed to get reset GPIO\n");
-			goto err;
-		}
-	}
-	if (cs35l41->reset_gpio) {
-		/* satisfy minimum reset pulse width spec */
-		usleep_range(2000, 2100);
-		gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
-	}
+	ret = cs35l41_release_reset(cs35l41);
+	if (ret)
+		goto err;
 
 	usleep_range(2000, 2100);
 
@@ -1259,7 +1313,9 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 		goto err;
 	}
 
-	regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
+	ret = regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
+	if (ret)
+		goto err;
 	if (int_status & CS35L41_OTP_BOOT_ERR) {
 		dev_err(cs35l41->dev, "OTP Boot error\n");
 		ret = -EINVAL;
@@ -1291,51 +1347,49 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 		goto err;
 	}
 
-	cs35l41_test_key_unlock(cs35l41->dev, cs35l41->regmap);
-
-	ret = cs35l41_register_errata_patch(cs35l41->dev, cs35l41->regmap, reg_revid);
+	ret = cs35l41_apply_calibration(cs35l41, reg_revid);
 	if (ret)
 		goto err;
 
-	ret = cs35l41_otp_unpack(cs35l41->dev, cs35l41->regmap);
-	if (ret < 0) {
-		dev_err_probe(cs35l41->dev, ret, "OTP Unpack failed\n");
+	irq_pol = cs35l41_gpio_config(cs35l41->regmap, &cs35l41->hw_cfg);
+	if (irq_pol < 0) {
+		ret = irq_pol;
 		goto err;
 	}
 
-	cs35l41_test_key_lock(cs35l41->dev, cs35l41->regmap);
-
-	irq_pol = cs35l41_gpio_config(cs35l41->regmap, &cs35l41->hw_cfg);
-
-	/* Set interrupt masks for critical errors */
-	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1,
-		     CS35L41_INT1_MASK_DEFAULT);
+	/* Set interrupt masks for critical errors before exposing the codec. */
+	ret = regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, CS35L41_INT1_MASK_DEFAULT);
+	if (ret)
+		goto err;
 	if (cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_PASS ||
-	    cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_ACTV)
-		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK3, CS35L41_INT3_PLL_LOCK_MASK,
-				   0 << CS35L41_INT3_PLL_LOCK_SHIFT);
+	    cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_ACTV) {
+		ret = regmap_clear_bits(cs35l41->regmap, CS35L41_IRQ1_MASK3,
+					CS35L41_INT3_PLL_LOCK_MASK);
+		if (ret)
+			goto err_mask;
+	}
 
 	ret = devm_request_threaded_irq(cs35l41->dev, cs35l41->irq, NULL, cs35l41_irq,
 					IRQF_ONESHOT | IRQF_SHARED | irq_pol,
 					"cs35l41", cs35l41);
 	if (ret != 0) {
 		dev_err_probe(cs35l41->dev, ret, "Failed to request IRQ\n");
-		goto err;
+		goto err_mask;
 	}
 
 	ret = cs35l41_set_pdata(cs35l41);
 	if (ret < 0) {
 		dev_err_probe(cs35l41->dev, ret, "Set pdata failed\n");
-		goto err;
+		goto err_irq;
 	}
 
 	ret = cs35l41_get_system_name(cs35l41);
 	if (ret < 0)
-		goto err;
+		goto err_irq;
 
 	ret = cs35l41_dsp_init(cs35l41);
 	if (ret < 0)
-		goto err;
+		goto err_name;
 
 	pm_runtime_set_autosuspend_delay(cs35l41->dev, 3000);
 	pm_runtime_use_autosuspend(cs35l41->dev);
@@ -1364,10 +1418,16 @@ err_pm:
 	pm_runtime_put_noidle(cs35l41->dev);
 
 	wm_adsp2_remove(&cs35l41->dsp);
+err_name:
+	kfree(cs35l41->dsp.system_name);
+err_irq:
+	devm_free_irq(cs35l41->dev, cs35l41->irq, cs35l41);
+err_mask:
+	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xffffffff);
 err:
 	cs35l41_safe_reset(cs35l41->regmap, cs35l41->hw_cfg.bst_type);
+	cs35l41_assert_reset(cs35l41);
 	regulator_bulk_disable(CS35L41_NUM_SUPPLIES, cs35l41->supplies);
-	gpiod_set_value_cansleep(cs35l41->reset_gpio, 0);
 
 	return ret;
 }
@@ -1384,14 +1444,15 @@ void cs35l41_remove(struct cs35l41_private *cs35l41)
 	    cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_ACTV)
 		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK3, CS35L41_INT3_PLL_LOCK_MASK,
 				   1 << CS35L41_INT3_PLL_LOCK_SHIFT);
-	kfree(cs35l41->dsp.system_name);
+	devm_free_irq(cs35l41->dev, cs35l41->irq, cs35l41);
 	wm_adsp2_remove(&cs35l41->dsp);
+	kfree(cs35l41->dsp.system_name);
 	cs35l41_safe_reset(cs35l41->regmap, cs35l41->hw_cfg.bst_type);
 
 	pm_runtime_put_noidle(cs35l41->dev);
 
+	cs35l41_assert_reset(cs35l41);
 	regulator_bulk_disable(CS35L41_NUM_SUPPLIES, cs35l41->supplies);
-	gpiod_set_value_cansleep(cs35l41->reset_gpio, 0);
 }
 EXPORT_SYMBOL_GPL(cs35l41_remove);
 

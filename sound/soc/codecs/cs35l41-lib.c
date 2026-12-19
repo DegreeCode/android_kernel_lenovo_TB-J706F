@@ -900,7 +900,7 @@ EXPORT_SYMBOL_GPL(cs35l41_otp_unpack);
 int cs35l41_register_errata_patch(struct device *dev, struct regmap *reg, unsigned int reg_revid)
 {
 	char *rev;
-	int ret;
+	int ret, halt;
 
 	switch (reg_revid) {
 	case CS35L41_REVID_A0:
@@ -927,11 +927,11 @@ int cs35l41_register_errata_patch(struct device *dev, struct regmap *reg, unsign
 	if (ret)
 		dev_err(dev, "Failed to apply %s errata patch: %d\n", rev, ret);
 
-	ret = regmap_write(reg, CS35L41_DSP1_CCM_CORE_CTRL, 0);
-	if (ret < 0)
-		dev_err(dev, "Write CCM_CORE_CTRL failed: %d\n", ret);
+	halt = regmap_write(reg, CS35L41_DSP1_CCM_CORE_CTRL, 0);
+	if (halt < 0)
+		dev_err(dev, "Write CCM_CORE_CTRL failed: %d\n", halt);
 
-	return ret;
+	return ret ?: halt;
 }
 EXPORT_SYMBOL_GPL(cs35l41_register_errata_patch);
 
@@ -1066,10 +1066,8 @@ static int cs35l41_boost_config(struct device *dev, struct regmap *regmap, int b
 		return ret;
 	}
 
-	regmap_update_bits(regmap, CS35L41_PWR_CTRL2, CS35L41_BST_EN_MASK,
-			   CS35L41_BST_EN_DEFAULT << CS35L41_BST_EN_SHIFT);
-
-	return 0;
+	return regmap_update_bits(regmap, CS35L41_PWR_CTRL2, CS35L41_BST_EN_MASK,
+				  CS35L41_BST_EN_DEFAULT << CS35L41_BST_EN_SHIFT);
 }
 
 static const struct reg_sequence cs35l41_safe_to_reset[] = {
@@ -1370,24 +1368,36 @@ int cs35l41_gpio_config(struct regmap *regmap, struct cs35l41_hw_cfg *hw_cfg)
 	struct cs35l41_gpio_cfg *gpio1 = &hw_cfg->gpio1;
 	struct cs35l41_gpio_cfg *gpio2 = &hw_cfg->gpio2;
 	int irq_pol = IRQF_TRIGGER_NONE;
+	int ret;
 
-	regmap_update_bits(regmap, CS35L41_GPIO1_CTRL1,
-			   CS35L41_GPIO_POL_MASK | CS35L41_GPIO_DIR_MASK,
-			   gpio1->pol_inv << CS35L41_GPIO_POL_SHIFT |
-			   !gpio1->out_en << CS35L41_GPIO_DIR_SHIFT);
+	ret = regmap_update_bits(regmap, CS35L41_GPIO1_CTRL1,
+				 CS35L41_GPIO_POL_MASK | CS35L41_GPIO_DIR_MASK,
+				 gpio1->pol_inv << CS35L41_GPIO_POL_SHIFT |
+				 !gpio1->out_en << CS35L41_GPIO_DIR_SHIFT);
+	if (ret)
+		return ret;
 
-	regmap_update_bits(regmap, CS35L41_GPIO2_CTRL1,
-			   CS35L41_GPIO_POL_MASK | CS35L41_GPIO_DIR_MASK,
-			   gpio2->pol_inv << CS35L41_GPIO_POL_SHIFT |
-			   !gpio2->out_en << CS35L41_GPIO_DIR_SHIFT);
+	ret = regmap_update_bits(regmap, CS35L41_GPIO2_CTRL1,
+				 CS35L41_GPIO_POL_MASK | CS35L41_GPIO_DIR_MASK,
+				 gpio2->pol_inv << CS35L41_GPIO_POL_SHIFT |
+				 !gpio2->out_en << CS35L41_GPIO_DIR_SHIFT);
+	if (ret)
+		return ret;
 
-	if (gpio1->valid)
-		regmap_update_bits(regmap, CS35L41_GPIO_PAD_CONTROL, CS35L41_GPIO1_CTRL_MASK,
-				   gpio1->func << CS35L41_GPIO1_CTRL_SHIFT);
+	if (gpio1->valid) {
+		ret = regmap_update_bits(regmap, CS35L41_GPIO_PAD_CONTROL,
+					 CS35L41_GPIO1_CTRL_MASK,
+					 gpio1->func << CS35L41_GPIO1_CTRL_SHIFT);
+		if (ret)
+			return ret;
+	}
 
 	if (gpio2->valid) {
-		regmap_update_bits(regmap, CS35L41_GPIO_PAD_CONTROL, CS35L41_GPIO2_CTRL_MASK,
-				   gpio2->func << CS35L41_GPIO2_CTRL_SHIFT);
+		ret = regmap_update_bits(regmap, CS35L41_GPIO_PAD_CONTROL,
+					 CS35L41_GPIO2_CTRL_MASK,
+					 gpio2->func << CS35L41_GPIO2_CTRL_SHIFT);
+		if (ret)
+			return ret;
 
 		switch (gpio2->func) {
 		case CS35L41_GPIO2_INT_PUSH_PULL_LOW:

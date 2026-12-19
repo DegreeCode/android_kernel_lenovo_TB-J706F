@@ -432,6 +432,15 @@ config SND_SOC_AC97_CODEC
 	select SND_AC97_CODEC
 	select SND_SOC_AC97_BUS
 
+config SND_SOC_J706F_AC108
+	tristate "Lenovo TB-J706F AC108 microphone array power"
+	depends on I2C && OF && REGULATOR
+	help
+	  Handle the microphone ADC power sequence on the Lenovo Tab P11 Pro.
+	  This auxiliary component requires a board capture route and does not
+	  provide a standalone PCM interface. There is no control to activate
+	  the array independently. The module is called snd-soc-j706f-ac108.
+
 config SND_SOC_AD1836
 	tristate
 	depends on SPI_MASTER

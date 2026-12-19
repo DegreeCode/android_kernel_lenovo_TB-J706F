@@ -1747,6 +1747,8 @@ static int cs35l41_hda_apply_properties(struct cs35l41_hda *cs35l41)
 	}
 
 	irq_pol = cs35l41_gpio_config(cs35l41->regmap, hw_cfg);
+	if (irq_pol < 0)
+		return irq_pol;
 
 	if (using_irq)
 		cs35l41_configure_interrupt(cs35l41, irq_pol);

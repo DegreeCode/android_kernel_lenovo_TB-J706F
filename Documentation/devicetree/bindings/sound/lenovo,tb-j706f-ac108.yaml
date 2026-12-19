@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/lenovo,tb-j706f-ac108.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Lenovo TB-J706F AC108 microphone array
+
+maintainers:
+  - Linux Sound <linux-sound@vger.kernel.org>
+
+description: |
+  The X-Powers AC108 on this board provides microphone acquisition for
+  a separate audio DSP. It is managed as an auxiliary capture supply.
+
+properties:
+  compatible:
+    const: lenovo,tb-j706f-ac108
+
+  reg:
+    const: 0x35
+
+  dvcc-supply:
+    description: Shared 1.8 V digital supply
+
+  avcc-supply:
+    description: Shared nominal 3.3 V analog and IO supply
+
+required:
+  - compatible
+  - reg
+  - dvcc-supply
+  - avcc-supply
+
+additionalProperties: false
+...
