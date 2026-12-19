@@ -136,6 +136,10 @@ def image(out, config):
     embedded = dec.decompress(raw[raw.index(needle) + 8:])
     require(dec.eof and dec.unused_data.startswith(b'IKCFG_ED') and embedded == config,
             'Embedded config mismatch')
+    require(b'icc-debugfs-client\0' not in raw, 'Writable interconnect test client enabled')
+    if b'CONFIG_DEBUG_FS=y' in config.splitlines():
+        require(b'interconnect_summary\0' in raw and b'interconnect_graph\0' in raw,
+                'Missing interconnect status files')
     for token in (b'lenovo,j706f-edo-rm69380', b'goodix,gt7386', b'qcom,sm7150-tlmm',
                   b'qcom,sm7150-gcc', b'qcom,sm7150-qmp-ufs-phy', b'ti,bq27541',
                   b'qcom,sm7150-qmp-usb3-dp-phy', b'qcom,pm6150-usbin'):
