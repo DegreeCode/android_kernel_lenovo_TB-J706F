@@ -309,3 +309,27 @@ Do not use the virtual result to certify a hardware handoff.
 This profile does not attach DMA clients, release firmware references,
 switch live page tables or exercise real display output. It is for
 temporary boot only and must not be flashed.
+
+## RAM diagnostic v11 for the display controller IOMMU link
+
+The `mdp` profile imports the firmware mappings as in v10 and exposes
+one MDSS client to the Linux IOMMU core. The device tree supplies the
+original display stream ID and mask. The diagnostic MDSS driver never
+maps controller registers or enables display clocks. The platform
+domain represents an existing translated stream. No identity mapping,
+new page tables, DMA submission or display output are part of the test.
+
+Select exactly one inherited stream entirely contained in the MDSS
+range. A subset stays a subset. Keep every other route pinned, including
+any sharing its context bank. Acquire the client reference before
+dropping the firmware pin. The held state has two references. The
+attached state has one and must have a real group and platform domain.
+On restart unbind the client, unregister the provider and return the
+reference to firmware before comparing the v10 tables and GR0 again.
+
+Require the client to be BOUND at the 24-device checkpoint and UNBOUND
+after PASS-RESTART. Require the ordered MDP markers MATCH, HOLD, CLIENT,
+LINKED, FIRMWARE and RESTORED, followed by SMMU UNCHANGED. The two
+QEMU endpoints lack hardware resources and exercise the same OF,
+group, attach, client and release paths against RAM. Never accept their
+results in place of a physical boot. Use temporary boot only.
