@@ -761,3 +761,23 @@ clients exercise Linux enable and performance request aggregation and
 release. The host tests exercise the guarded TLMM code with simulated
 registers, including transient lows, lost stores and ownership changes.
 These checks do not establish the electrical behavior of the tablet.
+
+### v22 ROW hardware result
+
+One attended boot of the original v22 opened an L7C regulator
+consumer and attached a non-voting CX client. Both were released.
+The existing Linux enable and client counts were zero before and
+after the diagnostic. No additional active reference was eligible.
+
+Both bias fields were 1 (pull-down), unlike the pull-ups in the
+stock sleep state. Both lines sampled high. No conflicting interrupt
+was observed. The electrical source of the high levels is unknown.
+The two snapshots matched without an actual pin change. The tablet
+returned to the installed system with its boot partition hashes intact.
+
+After this measurement the provider and its validator were updated
+to recognize the matched boot pull-down pair as well as the matched
+sleep pull-up pair. The safety checks still apply to both. Exact
+restoration of each pair was checked with synthetic registers. The
+updated build was verified in QEMU only. No physical power cycling,
+bias transition or live GT7386 read is claimed.

@@ -26,6 +26,11 @@ providers could not confirm live supply levels, so the test left
 the pins and clock unchanged. Touch input on the 6.18 port still
 needs hardware validation.
 
+The [v22 power and bias trial](scripts/tb-j706f/diagnostic/README.md#v22-row-hardware-result)
+opened and released both power handles. GPIO6 and GPIO7 had internal
+pull-downs. The trial left them unchanged because power ownership
+and independent external pull-ups could not be confirmed.
+
 ## Build the Android 17 kernel
 
 Install the tools in the [device build guide](scripts/tb-j706f/README.md#build).
