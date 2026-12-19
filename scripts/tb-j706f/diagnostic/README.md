@@ -701,3 +701,22 @@ version reads, and reverse-order release. It checks the original
 words after success and bad replies. Missing evidence denies entry.
 The simulated operations have no physical register or bus backend.
 Do not use request caches or a prior boot to authorize the active path.
+
+### v21 ROW hardware result
+
+The 6.18.68 RAM image bound all 11 providers. L7C had no cached
+enable decision or voltage selection at registration. CX exposed
+seven levels including LOW_SVS. Neither CX peer had a Linux enable
+request or a completed state sync. These values leave the actual
+voltage and operating level unknown.
+
+The QUP wrapper and both AHB branches were running. SE1 was stopped.
+GPIO6 and GPIO7 were inputs in GPIO mode at the 2 mA drive setting.
+Both lines sampled high and both bias fields were nonzero. The
+observation cannot distinguish the individual pull settings. Even
+with proven power this would fail the mux-only model's no-bias gate.
+
+The gate and reset checks also lacked a positive result. The two
+observations matched. There were no touch configuration writes or
+I2C transfers. The tablet returned to the installed system. The
+direct controller read and physical restoration remain untested.

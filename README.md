@@ -19,8 +19,12 @@ Android userspace and the Android compositor were outside its scope.
 
 The installed 4.14 driver identified the Goodix GT7386. The
 [v20 RAM diagnostic](scripts/tb-j706f/diagnostic/README.md#v20-row-hardware-result)
-found the touch pins and serial clock unprepared at handoff. Touch
-input on the 6.18 port still needs hardware validation.
+found the touch pins and serial clock unprepared at handoff. The
+[v21 power observations](scripts/tb-j706f/diagnostic/README.md#v21-row-hardware-result)
+confirmed the GPIO input modes and stopped serial clock. The power
+providers could not confirm live supply levels, so the test left
+the pins and clock unchanged. Touch input on the 6.18 port still
+needs hardware validation.
 
 ## Build the Android 17 kernel
 
