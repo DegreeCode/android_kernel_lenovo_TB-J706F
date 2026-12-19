@@ -396,3 +396,10 @@ registers. On hardware, compare the register checkpoints with a human
 observation of the bars and the actual return to the original kernel.
 Do not equate a software event with a physical vblank or visible pixels.
 Use temporary boot only. Never flash this image.
+
+The follow-up horizontal test uses the documented green, blue, red
+mixer component order. Both command-mode host configurations matched
+the intended geometry and 3841-byte packet size on the ROW tablet.
+The restored registers and completed atomic commit did not guarantee
+a full visible frame. The first vertical and second horizontal patterns
+both failed the visual check. Do not use these images as display drivers.
