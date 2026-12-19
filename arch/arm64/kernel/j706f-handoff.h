@@ -3,7 +3,11 @@
 #ifndef J706F_HANDOFF_H
 #define J706F_HANDOFF_H
 
+#ifdef CONFIG_TB_J706F_SCREEN_RAM
+#define DIAG_TREE_SIZE (128 * 1024)
+#else
 #define DIAG_TREE_SIZE 8192
+#endif
 
 static inline bool diag_string(const void *dt, const char *node,
 			       const char *key, const char *want)
@@ -126,7 +130,7 @@ static inline bool diag_pearl(const void *dt)
 
 static inline bool diag_virt(const void *dt)
 {
-#ifdef CONFIG_TB_J706F_ACK_RAM
+#if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM)
 	const unsigned int size = 0x20000000;
 #else
 	const unsigned int size = 0x08000000;

@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Standalone screen diagnostic. Use the same panel and touch wiring as next. */
+#include "j706f-native.dts"
+
+/ {
+	model = "TB-J706F isolated display and touch test";
+
+	memory@80000000 {
+		reg = <0 0x80000000 0 0x05000000>;
+	};
+
+	memory@a2000000 {
+		device_type = "memory";
+		reg = <0 0xa2000000 0 0x10000000>;
+	};
+
+	timer {
+		clock-frequency = <19200000>;
+	};
+
+	/delete-node/ iio-hwmon;
+	/delete-node/ gpio-keys;
+	/delete-node/ thermal-zones;
+	/delete-node/ pmu-a55;
+	/delete-node/ pmu-a76;
+	smp2p-adsp { status = "disabled"; };
+	smp2p-cdsp { status = "disabled"; };
+	smp2p-modem { status = "disabled"; };
+};
+
+&intc {
+	redistributor-stride = <0 0x20000>;
+};
+
+&reserved_memory {
+	/delete-node/ pstore@fff00000;
+
+	ramoops@fff40000 {
+		compatible = "ramoops";
+		reg = <0 0xfff40000 0 0x40000>;
+		console-size = <0x40000>;
+		no-map;
+	};
+};
+
+/* There are no suspend, idle or frequency transitions in this profile. */
+&apps_rsc {
+	/delete-property/ power-domains;
+};
+
+&soc {
+	/delete-node/ timer@17c20000;
+	/delete-node/ watchdog@17c10000;
+	/delete-node/ sram@146aa000;
+	/delete-node/ pmu@90b6300;
+	/delete-node/ pmu@90cd000;
+	/delete-node/ sram@c3f0000;
+};
+
+#define SCREEN_CPU(label) \
+	&label { \
+		/delete-property/ clocks; \
+		/delete-property/ interconnects; \
+		/delete-property/ power-domains; \
+		/delete-property/ power-domain-names; \
+		/delete-property/ qcom,freq-domain; \
+		/delete-property/ operating-points-v2; \
+	};
+SCREEN_CPU(cpu0)
+SCREEN_CPU(cpu1)
+SCREEN_CPU(cpu2)
+SCREEN_CPU(cpu3)
+SCREEN_CPU(cpu4)
+SCREEN_CPU(cpu5)
+SCREEN_CPU(cpu6)
+SCREEN_CPU(cpu7)
+#undef SCREEN_CPU
+
+&cpufreq_hw { status = "disabled"; };
+&osm_l3 { status = "disabled"; };
+&apss_shared { status = "disabled"; };
+&smem { status = "disabled"; };
+&tcsr_mutex { status = "disabled"; };
+&qfprom { status = "disabled"; };
+&camcc { status = "disabled"; };
+&tsens0 { status = "disabled"; };
+&tsens1 { status = "disabled"; };
+&{/soc@0/system-cache-controller@9200000} { status = "disabled"; };
+&ufs_mem_hc { status = "disabled"; };
+&ufs_mem_phy { status = "disabled"; };
+&ice { status = "disabled"; };
+&sdhc_2 { status = "disabled"; };
+&usb_1 { status = "disabled"; };
+&usb_1_dwc3 { status = "disabled"; };
+&usb_1_hsphy { status = "disabled"; };
+
+&{/reserved-memory/video-iova} { status = "disabled"; };
+
+/* Only SE7, with the fixed Goodix input controller, is active. */
+&qupv3_id_0 { status = "disabled"; };
+&i2c2 { status = "disabled"; };
+&i2c9 { status = "disabled"; };
+&gpi_dma0 { status = "disabled"; };
+&{/soc@0/geniqup@ac0000/i2c@a84000/touchscreen@5d} {
+	/delete-property/ wakeup-source;
+};
+
+/* Only PM6150L GPIOs and the five display/touch RPMh rails are needed. */
+&pm6150_lsid0 { status = "disabled"; };
+&pm6150_lsid1 { status = "disabled"; };
+&pm6150l_temp { status = "disabled"; };
+&pm6150l_adc { status = "disabled"; };
+&vreg_l11a { status = "disabled"; };
+&vreg_l12a { status = "disabled"; };
+&vreg_l16a { status = "disabled"; };
+&vreg_l17a { status = "disabled"; };
+&vreg_l19a { status = "disabled"; };
+&vreg_l6c { status = "disabled"; };
+&vreg_l8c { status = "disabled"; };
+&vreg_l9c { status = "disabled"; };
+
+&vreg_l7c {
+	regulator-max-microvolt = <3000000>;
+};

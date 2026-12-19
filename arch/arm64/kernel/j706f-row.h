@@ -2,7 +2,10 @@
 #ifndef J706F_ROW_H
 #define J706F_ROW_H
 
-#ifdef CONFIG_TB_J706F_ACK_RAM
+#ifdef CONFIG_TB_J706F_SCREEN_RAM
+extern const u8 __dtb_j706f_screen_begin[];
+extern const u8 __dtb_j706f_screen_virt_begin[];
+#elif defined(CONFIG_TB_J706F_ACK_RAM)
 extern const u8 __dtb_j706f_stage_begin[];
 extern const u8 __dtb_j706f_stage_virt_begin[];
 #endif

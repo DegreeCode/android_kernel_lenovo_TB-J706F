@@ -25,15 +25,19 @@ def validate_kernel(raw):
     _, _, offset, span, flags, r1, r2, r3, magic, pe = HEADER.unpack_from(raw)
     require(magic == MAGIC and flags == 10 and offset == pe == r1 == r2 == r3 == 0,
             'expected a non-EFI 4 KiB little-endian arm64 kernel with zero text offset')
-    tags = [t for t in (b'J706F-DIAG-v2 ', b'J706F-DIAG-v3 ', b'J706F-DIAG-v4 ') if t in raw]
+    tags = [t for t in (b'J706F-DIAG-v2 ', b'J706F-DIAG-v3 ', b'J706F-DIAG-v4 ', b'J706F-DIAG-v5 ') if t in raw]
     require(len(tags) == 1, 'ambiguous diagnostic profile')
     ack = tags[0] == b'J706F-DIAG-v4 '
-    if ack:
+    screen = tags[0] == b'J706F-DIAG-v5 '
+    if screen:
+        require(b'-j706f-screen' in raw and b'isolated screen test tree selected' in raw,
+                'wrong screen test kernel')
+    elif ack:
         require(b'-j706f-ackram' in raw and b'isolated ACK test tree selected' in raw,
                 'wrong ACK test kernel')
     else:
         require(b'-j706f-ramdiag' in raw, 'wrong diagnostic build')
-    limit = 80 if ack else 16
+    limit = 80 if ack or screen else 16
     require(len(raw) <= span and ROW_OFFSET + PAD + span <= limit * 1024 * 1024,
             'image footprint too large for this diagnostic profile')
     return span

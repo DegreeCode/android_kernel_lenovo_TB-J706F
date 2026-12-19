@@ -470,6 +470,19 @@ config TB_J706F_ACK_RAM
 	  exercise selected Android interfaces and automatically restart.
 	  This is a separate test profile. Never select it for Android.
 
+config TB_J706F_SCREEN_RAM
+	bool "TB-J706F diskless panel and touch test"
+	depends on TB_J706F_ROW_HANDOFF && NR_CPUS = 8
+	depends on CMDLINE_FORCE && INITRAMFS_FORCE && !BOOT_CONFIG
+	depends on !BLOCK && !MODULES && !MTD && !USB_SUPPORT && !PCI
+	depends on !NET && !SOUND && !KVM && !EFI && !HOTPLUG_CPU
+	depends on !CPU_IDLE && !SUSPEND && !CPU_FREQ && !WATCHDOG
+	help
+	  Exercise only the bonded EDO panel and built-in Goodix touch
+	  controller on a validated ROW boot. Use an isolated device tree
+	  and an embedded initramfs with a fixed restart deadline.
+	  Keep this off for normal boots and all other diagnostics.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

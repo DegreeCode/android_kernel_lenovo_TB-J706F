@@ -21,8 +21,12 @@ static void diag_reset(struct timer_list *timer)
 
 static int __init diag_deadline(void)
 {
+	unsigned int seconds = IS_ENABLED(CONFIG_TB_J706F_ACK_RAM) ? 20 : 10;
+
+	if (IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM))
+		seconds = 90;
 	timer_setup(&deadline, diag_reset, TIMER_PINNED);
-	mod_timer(&deadline, jiffies + (IS_ENABLED(CONFIG_TB_J706F_ACK_RAM) ? 20 : 10) * HZ);
+	mod_timer(&deadline, jiffies + seconds * HZ);
 	return 0;
 }
 /* Arm the boot CPU timer before bringing up any secondary interfaces. */
@@ -31,7 +35,7 @@ early_initcall(diag_deadline);
 static int __init diag_report(void)
 {
 	const struct cpu_cacheinfo *ci = get_cpu_cacheinfo(0);
-#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ACK_RAM)
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	unsigned int cpu, mapped = 0;
 #endif
 
@@ -40,7 +44,7 @@ static int __init diag_report(void)
 		(unsigned long)(__pa_symbol(_text) % MIN_KIMG_ALIGN));
 	pr_info(DIAG_TAG "CACHE levels=%u leaves=%u mapped=%u\n",
 		ci->num_levels, ci->num_leaves, ci->cpu_map_populated);
-#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ACK_RAM)
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	for_each_online_cpu(cpu) {
 		const struct cpu_cacheinfo *other = get_cpu_cacheinfo(cpu);
 

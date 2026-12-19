@@ -2,7 +2,9 @@
 #ifndef J706F_DIAG_H
 #define J706F_DIAG_H
 
-#ifdef CONFIG_TB_J706F_ACK_RAM
+#ifdef CONFIG_TB_J706F_SCREEN_RAM
+#define DIAG_TAG "J706F-DIAG-v5 "
+#elif defined(CONFIG_TB_J706F_ACK_RAM)
 #define DIAG_TAG "J706F-DIAG-v4 "
 #endif
 

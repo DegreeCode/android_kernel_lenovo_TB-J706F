@@ -8,7 +8,18 @@ cd "$out"
 release=$(cat include/config/kernel.release)
 flags=()
 archive=diag.cpio
-if grep -Fxq CONFIG_TB_J706F_ACK_RAM=y .config; then
+if grep -Fxq CONFIG_TB_J706F_SCREEN_RAM=y .config; then
+    [[ "$release" =~ ^6\.18\.[0-9]+-j706f-screen$ ]]
+    mkdir -p diag/sys
+    cat >diag/sys/time.h <<'EOF'
+struct timeval { long tv_sec, tv_usec; };
+struct timespec { long tv_sec, tv_nsec; };
+EOF
+    printf '#include <asm/ioctl.h>\n' >diag/sys/ioctl.h
+    printf '#include <linux/types.h>\n' >diag/sys/types.h
+    flags+=(-DDIAG_SMP -DDIAG_SCREEN -Idiag)
+    archive=screen.cpio
+elif grep -Fxq CONFIG_TB_J706F_ACK_RAM=y .config; then
     [[ "$release" =~ ^6\.18\.[0-9]+-j706f-ackram$ ]]
     flags+=(-DDIAG_SMP -DDIAG_ACK)
     archive=stage.cpio
@@ -30,5 +41,17 @@ file /init diag/init 0700 0 0
 EOF
 if [[ $archive == stage.cpio ]]; then
     echo 'dir /binder 0700 0 0' >>diag/spec
+fi
+if [[ $archive == screen.cpio ]]; then
+    cat >>diag/spec <<'EOF'
+dir /dev/dri 0700 0 0
+nod /dev/dri/card0 0600 0 0 c 226 0
+nod /dev/dri/card1 0600 0 0 c 226 1
+dir /dev/input 0700 0 0
+nod /dev/input/event0 0400 0 0 c 13 64
+nod /dev/input/event1 0400 0 0 c 13 65
+nod /dev/input/event2 0400 0 0 c 13 66
+nod /dev/input/event3 0400 0 0 c 13 67
+EOF
 fi
 diag/gen_init_cpio -t 0 diag/spec >"$archive"

@@ -39,6 +39,8 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
 obj-$(CONFIG_TB_J706F_ROW_HANDOFF)	+= j706f-row.o j706f-native.dtb.o
 obj-$(CONFIG_TB_J706F_ACK_RAM)		+= j706f-guard.o j706f-stage.dtb.o \
 					   j706f-stage-virt.dtb.o
+obj-$(CONFIG_TB_J706F_SCREEN_RAM)	+= j706f-guard.o j706f-screen.dtb.o \
+					   j706f-screen-virt.dtb.o
 obj-$(CONFIG_TB_J706F_RAM_DIAG)		+= j706f-diag.o j706f-guard.o
 ifeq ($(CONFIG_TB_J706F_RAM_SMP),y)
 obj-y					+= j706f-diag-smp.dtb.o j706f-virt-smp.dtb.o

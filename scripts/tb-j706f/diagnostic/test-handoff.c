@@ -76,7 +76,7 @@ static void check_topology(const void *dt, bool row)
 {
 	int node, shared = -1;
 	unsigned int seen = 0;
-#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ACK_RAM)
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	const unsigned int count = 8;
 #else
 	const unsigned int count = 1;
@@ -87,6 +87,8 @@ static void check_topology(const void *dt, bool row)
 		char path[32];
 		int last;
 
+		if (strncmp(fdt_get_name(dt, node, NULL), "cpu@", 4))
+			continue;
 		snprintf(path, sizeof(path), "/cpus/cpu@%x", row ? seen << 8 : seen);
 		assert(node == fdt_path_offset(dt, path));
 		last = check_caches(dt, node, row ? 3 : 2);
@@ -122,7 +124,16 @@ int main(int argc, char **argv)
 	assert(!convert(0x80200000, 0x81000000));
 	check_topology(out, true);
 	assert(!fdt_check_full(out, fdt_totalsize(out)));
-#ifdef CONFIG_TB_J706F_ACK_RAM
+#ifdef CONFIG_TB_J706F_SCREEN_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f"));
+	assert(fdt_path_offset(out, "/memory@a2000000") > 0);
+	assert(fdt_path_offset(out, "/memory@80000000") > 0);
+	assert(diag_string(out, "/soc@0/ufshc@1d84000", "status", "disabled"));
+	assert(diag_string(out, "/soc@0/mmc@8804000", "status", "disabled"));
+	assert(diag_string(out, "/soc@0/usb@a6f8800", "status", "disabled"));
+	assert(diag_string(out, "/soc@0/display-subsystem@ae00000", "status", "okay"));
+	assert(diag_string(out, "/soc@0/geniqup@ac0000/i2c@a84000", "status", "okay"));
+#elif defined(CONFIG_TB_J706F_ACK_RAM)
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-ackram"));
 	assert(fdt_path_offset(out, "/memory@a2000000") > 0);
 	assert(fdt_path_offset(out, "/memory@80000000") > 0);
@@ -131,8 +142,10 @@ int main(int argc, char **argv)
 #endif
 	assert(!fdt_get_mem_rsv(out, fdt_num_mem_rsv(out) - 1, &addr, &size));
 	assert(addr == 0x84f00000 && size == 0x10000);
+#ifndef CONFIG_TB_J706F_SCREEN_RAM
 	assert(fdt_path_offset(out, "/soc") < 0);
 	assert(fdt_path_offset(out, "/firmware") < 0);
+#endif
 	assert(fdt_path_offset(out, "/reserved-memory/ramoops@fff40000") > 0);
 	node = fdt_path_offset(out, "/chosen");
 	assert(node > 0 && fdt_first_property_offset(out, node) == -FDT_ERR_NOTFOUND);
@@ -152,7 +165,7 @@ int main(int argc, char **argv)
 		assert(convert(0x80080000, 0x81000000) < 0);
 	}
 
-#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ACK_RAM)
+#if defined(CONFIG_TB_J706F_RAM_SMP) || defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	for (unsigned int i = 1; i < 8; i++) {
 		char path[32];
 
@@ -176,7 +189,7 @@ int main(int argc, char **argv)
 	check_topology(out, false);
 	assert(!fdt_node_check_compatible(out, 0, "linux,dummy-virt"));
 	assert(fdt_path_offset(out, "/pl011@9000000") > 0);
-#ifdef CONFIG_TB_J706F_ACK_RAM
+#if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM)
 	assert(fdt_path_offset(out, "/memory@48000000") > 0);
 #endif
 	assert(convert(0x80080000, 0x81000000) < 0);

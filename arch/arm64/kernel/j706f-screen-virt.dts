@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Memory-backed scanout is exclusively for the emulated machine. */
+#include "j706f-stage-virt.dts"
+
+/ {
+	model = "TB-J706F display test on QEMU virt";
+
+	reserved-memory {
+		vm_fb: framebuffer@54000000 {
+			reg = <0 0x54000000 0 0x01000000>;
+			no-map;
+		};
+	};
+
+	chosen {
+		framebuffer {
+			compatible = "simple-framebuffer";
+			memory-region = <&vm_fb>;
+			width = <2560>;
+			height = <1600>;
+			stride = <10240>;
+			format = "x8r8g8b8";
+		};
+	};
+};

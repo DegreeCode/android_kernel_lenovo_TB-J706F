@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_ACK
+#ifdef DIAG_SCREEN
+#define TAG "<3>J706F-DIAG-v5 "
+#elif defined(DIAG_ACK)
 #define TAG "<3>J706F-DIAG-v4 "
 #elif defined(DIAG_SMP)
 #define TAG "<3>J706F-DIAG-v3 "
@@ -56,6 +58,10 @@ static int equal(const char *a, const char *b)
 	return *a == *b;
 }
 
+#ifdef DIAG_SCREEN
+#include "screen.h"
+#endif
+
 #ifdef DIAG_SMP
 /* Move the same task through every CPU, then return it to CPU 0. */
 static int check_cpus(void)
@@ -102,7 +108,7 @@ void _start(void)
 	     equal(name.machine, "aarch64") && equal(name.release, DIAG_RELEASE) &&
 	     !sys(__NR_sysinfo, (unsigned long)&info, 0, 0, 0) &&
 	     info.totalram * info.mem_unit >= 16UL * 1024 * 1024;
-#ifdef DIAG_ACK
+#if defined(DIAG_ACK) || defined(DIAG_SCREEN)
 	ok = ok && info.totalram * info.mem_unit >= 192UL * 1024 * 1024 &&
 		info.totalram * info.mem_unit <= 336UL * 1024 * 1024;
 #endif
@@ -124,6 +130,9 @@ void _start(void)
 	if (ok)
 		note(TAG "MEMFD-PASS\n");
 #endif
+#ifdef DIAG_SCREEN
+	ok = ok && screen_test();
+#endif
 	ok = ok && !sys(__NR_clock_gettime, 1, (unsigned long)&a, 0, 0) &&
 	     !sys(__NR_nanosleep, (unsigned long)&delay, 0, 0, 0) &&
 	     !sys(__NR_clock_gettime, 1, (unsigned long)&b, 0, 0) &&
@@ -132,6 +141,10 @@ void _start(void)
 		note(TAG "TIMER-PASS\n");
 	note(ok ? TAG "PASS-RESTART\n" :
 		  TAG "FAIL-RESTART\n");
+#ifdef DIAG_SCREEN
+	/* Let both consoles drain before initiating a firmware reset. */
+	delay_ms(150);
+#endif
 	sys(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 	    LINUX_REBOOT_CMD_RESTART, 0);
 	note(TAG "RESET-FAILED\n");
