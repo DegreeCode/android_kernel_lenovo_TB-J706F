@@ -196,3 +196,30 @@ A pinned 25-second CPU timer requests a reset on a stalled test. It
 cannot recover failures in firmware, pre-timer setup or interrupt
 delivery. Confirm a change of boot ID and restoration of the original
 kernel and partition hashes separately after power-on.
+
+## RAM diagnostic v7 for pin controller registration
+
+Build with the `pins` profile in its own output directory. The kernel
+uses the `power` configuration and physical tree as a base. Only the
+SM7150 TLMM and the PM6150L GPIO controller at USID 4 are added as
+physical devices. The TLMM build selects the SCM library. The restricted
+tree has no SCM device. The virtual machine uses the existing power test
+tree with neither controller present.
+
+All 120 TLMM lines, including UFS reset, and all 12 PMIC GPIOs are
+reserved. There are no pin states, hogs, or GPIO consumers. This keeps
+the GPIO core from automatically querying TLMM directions. The PMIC
+driver still reads each pad's configuration during discovery. The
+diagnostic logs only pad indices and progress. It does not test output
+levels, pin multiplexing, interrupt delivery or wake events.
+
+On the tablet, look for these `J706F-DIAG-v7` messages in the RAM console.
+
+* TLMM reports MAPPED, PINCTRL and RESERVED lines=120.
+* PMIC-GPIO reports READ pin=1 through pin=12, PINCTRL and RESERVED lines=12.
+* Each controller must reach BOUND and the provider count must be 11/11.
+* Check the eight CPU timers, PASS-RESTART and the actual return to the
+  original kernel separately. PASS-RESTART alone only covers PID 1.
+
+The same 25-second fallback timer, block-free configuration and temporary
+boot restrictions as the power profile apply. Do not flash this image.
