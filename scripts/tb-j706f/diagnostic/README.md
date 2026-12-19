@@ -375,7 +375,7 @@ display. The panel showed only fragments of the pattern. The final
 v13 trial returned -EBUSY after SNAPSHOT-OK, before CTL PREPARE. That
 code combined a changed mixer, a failed DSI status check and a busy
 link. Its log cannot distinguish these cases. The current image
-checker rejects historical v13 through v17 images.
+checker rejects historical v13 through v18 images.
 
 ### v14 hardware observation
 
@@ -472,7 +472,7 @@ a mixer update or a fix for the v15 underflow.
 
 ## RAM diagnostic v18 for a single frame during the pause
 
-The `kms` profile now combines the v17 command-mode handover with
+The v18 profile combined the v17 command-mode handover with
 the v15 fixed pattern. Use attended temporary boot only. Never flash
 this image. A loss of the display route or a FIFO fault can prevent
 restoration before reset. An early stall may require manual recovery.
@@ -529,3 +529,88 @@ link showed three BUSY rises in 100.173 ms.
 This single attended test covers the retained command-mode path and
 a fixed solid-fill pattern. It does not establish that arbitrary GEM
 buffers, continuous scanout or Android graphics can use the panel.
+
+## RAM diagnostic v19 for inherited framebuffer scanout
+
+The current `kms` profile is an attended temporary boot diagnostic.
+Do not flash this image. It adds a read-only view of selected source
+pipes and the inherited display context, and can temporarily change
+one validated boot framebuffer in reserved volatile memory. An early
+stall may require manual recovery. Touch, block storage, audio, USB
+and network drivers remain excluded.
+
+Check the restricted tree against ROW splash, dump and DFPS reservations.
+Decode the two CTL mixer layers and the inherited linear RGB fetches.
+Require a single contiguous 2560 by 1600 image with 10240-byte rows,
+a supported channel order, and no extra planes, scaling or compression.
+Pin the observed layout for the transaction. Reject source drift.
+Do not derive a physical address from an untrusted buffer request.
+
+The firmware retains the MMU-500. Verify the exact inherited display
+stream, the stage 2 bypass setting and disabled stage 1 translation
+before using the source offset. Only the GR1 and selected context
+status pages are added to the existing read-only GR0 checks. Do not
+change SMMU registers or inspect translation tables. An unsupported
+source or translation must stop the test before changing the pixels.
+
+Retain the v18 handover, with the layer mixers now read-only. After
+both links stop, save the boot image in private RAM and check it
+twice. PID 1 renders into a persistent XRGB8888 dumb buffer. The
+driver converts the pixels into the native channel order, compares
+each changed page against its last confirmed contents, copies to
+the write-combined boot framebuffer and reads back the result.
+Only the first and final passes verify every page. The display
+engine fetches the pixels from the original address. No new client
+mapping, source address, panel command or mixer stage is programmed.
+
+SETCRTC requests frame 0. The master-only ADVANCE ioctl takes the
+next sequential index, never a pointer or an address. Wait for
+both DSI links to complete each request before returning to PID 1.
+The test targets 32 updates at four frames per second. The image
+shows a landscape, a moving marker, central alignment lines, corner
+labels and counters on both sides. Confirm the two counters advance
+together, the marker moves and the center is continuous. Hardware
+markers cannot establish the actual appearance of the panel.
+
+FRAME indices 0 through 31 are the test sequence and 32 is the
+restored original. Require PIXELS-RESTORED, CONFIG-RESTORED and
+observed recurring activity on both links. BUFFER-RESTORED alone is
+memory-only cleanup and cannot establish a completed transfer.
+No further kickoff or automatic refresh rearm is allowed after a
+FIFO fault. Incomplete writes or a changed route can prevent full
+restoration. Verify the return to the installed system separately.
+
+### v19 ROW source layout
+
+The first device run returned SOURCE-FAIL reason=1 before any pixel
+access. A separate read-only probe observed VIG0 on LM0 and VIG1 on
+LM1, both at STAGE_3 (layer field 5) with the border bit set. Each
+pipe takes a 1280 by 1600 crop of the same image at x=0 or x=1280.
+Both use four 8-bit channels with alpha and pixel extension enabled,
+with requested sizes equal to their source sizes. The identity check
+succeeded and the probe exited deliberately before buffer mapping.
+
+The corrected profile accepts this exact additional layer pair. It
+also rejects solid fill at that stage on either mixer at snapshot
+and throughout the transaction. The virtual fixture models this
+pair and the observed crops with a synthetic framebuffer address.
+
+### v19 ROW hardware result
+
+The corrected profile completed one 32-frame sequence. Each transfer
+and the final boot image transfer showed activity on both links,
+followed by idle with no sampled FIFO errors or underflows. The
+landscape appeared, both counters matched, the yellow marker moved
+clockwise and the alignment lines met at the center. The logo
+reappeared before the device returned to the installed system.
+
+The interval from SHOW to RESTORE-BEGIN was 8.002 s. Completions
+were 230.815 to 346.567 ms apart, averaging 253.468 ms. The first
+interval was the longest. The original pixel transfer took 20.558 ms
+from kickoff to observed idle. Automatic refresh resumed on both
+links and the final display and SMMU comparisons matched.
+
+This trial exercises paced copies into the existing scanout buffer.
+It does not test direct scanout of new GEM allocations, page flips at
+panel refresh rate, physical synchronization within a frame, display
+power cycling or the Android compositor.
