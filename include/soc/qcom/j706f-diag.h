@@ -2,7 +2,9 @@
 #ifndef __SOC_QCOM_J706F_DIAG_H
 #define __SOC_QCOM_J706F_DIAG_H
 
-#ifdef CONFIG_TB_J706F_SPLASH_RAM
+#ifdef CONFIG_TB_J706F_KMS_RAM
+#define J706F_POWER_TAG "J706F-DIAG-v13 "
+#elif defined(CONFIG_TB_J706F_SPLASH_RAM)
 #define J706F_POWER_TAG "J706F-DIAG-v12 "
 #elif defined(CONFIG_TB_J706F_MDP_RAM)
 #define J706F_POWER_TAG "J706F-DIAG-v11 "
@@ -19,6 +21,11 @@
 #endif
 
 struct platform_device;
+#ifdef CONFIG_TB_J706F_KMS_RAM
+int j706f_kms_register(struct platform_device *pdev);
+int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned int *mixers);
+bool j706f_mdp_ready(struct platform_device *pdev);
+#endif
 int j706f_splash_acquire(struct platform_device *pdev);
 
 struct gpio_chip;

@@ -332,7 +332,8 @@ static int row_map(struct platform_device *pdev, struct row_splash *d)
 	pgprot_t prot = pgprot_device(PAGE_KERNEL_RO);
 	int ret, i;
 
-	if (!of_machine_is_compatible("lenovo,tb-j706f-splash") ||
+	if (!of_machine_is_compatible(IS_ENABLED(CONFIG_TB_J706F_KMS_RAM) ?
+				      "lenovo,tb-j706f-kms" : "lenovo,tb-j706f-splash") ||
 	    !(pgprot_val(prot) & PTE_RDONLY) || (pgprot_val(prot) & (PTE_WRITE | PTE_USER)))
 		return -EINVAL;
 	node = of_find_compatible_node(NULL, NULL, "qcom,sm7150-gcc");
@@ -462,6 +463,9 @@ int j706f_splash_acquire(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, row_release, d);
 	if (ret)
 		goto fail;
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	platform_set_drvdata(pdev, d);
+#endif
 	pr_info(TAG "HELD refs=%u\n", d->held);
 	if (d->first.stage == INHERITED)
 		pr_info(TAG "ADOPTED\n");
@@ -472,3 +476,32 @@ fail:
 	pr_err(TAG "REJECT code=%d\n", ret);
 	return ret;
 }
+
+#ifdef CONFIG_TB_J706F_KMS_RAM
+/* Require the very same command links, clock requests and mixer routing. */
+int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned int *mixers)
+{
+	struct row_splash *d = platform_get_drvdata(pdev);
+	struct row_state s = {};
+	unsigned int i, found = 0;
+
+	if (!d || !j706f_mdp_ready(pdev) || d->first.stage != INHERITED ||
+	    row_capture(d, &s) || s.stage != INHERITED || s.power != d->first.power ||
+	    s.ahb_hwcg != d->first.ahb_hwcg || s.enabled != d->first.enabled ||
+	    row_usable(&s) != row_usable(&d->first) ||
+	    memcmp(s.paths, d->first.paths, sizeof(s.paths)) ||
+	    memcmp(s.mixers, d->first.mixers, sizeof(s.mixers)))
+		return -EAGAIN;
+
+	for (i = 0; i < ARRAY_SIZE(s.paths); i++) {
+		if (!s.paths[i])
+			continue;
+		if (s.paths[i] != DSI_PORTS || !s.mixers[i] || (s.mixers[i] & ~3U))
+			return -ENODEV;
+		*ctl = i;
+		*mixers = s.mixers[i];
+		found++;
+	}
+	return found == 1 ? 0 : -EINVAL;
+}
+#endif

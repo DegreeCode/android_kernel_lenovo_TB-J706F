@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_SPLASH
+#ifdef DIAG_KMS
+#define TAG "<3>J706F-DIAG-v13 "
+#elif defined(DIAG_SPLASH)
 #define TAG "<3>J706F-DIAG-v12 "
 #elif defined(DIAG_MDP)
 #define TAG "<3>J706F-DIAG-v11 "
@@ -74,6 +76,8 @@ static int equal(const char *a, const char *b)
 
 #ifdef DIAG_SCREEN
 #include "screen.h"
+#elif defined(DIAG_KMS)
+#include "kms.h"
 #endif
 
 #ifdef DIAG_SMP
@@ -146,6 +150,8 @@ void _start(void)
 #endif
 #ifdef DIAG_SCREEN
 	ok = ok && screen_test();
+#elif defined(DIAG_KMS)
+	ok = ok && test_frame();
 #endif
 	ok = ok && !sys(__NR_clock_gettime, 1, (unsigned long)&a, 0, 0) &&
 	     !sys(__NR_nanosleep, (unsigned long)&delay, 0, 0, 0) &&

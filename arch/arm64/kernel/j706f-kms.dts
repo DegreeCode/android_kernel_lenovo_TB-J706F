@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-splash.dts"
+
+/ {
+	model = "TB-J706F retained display KMS test";
+	compatible = "lenovo,tb-j706f-kms";
+};
+
+/* Keep the v12 resource indices. Only the first two primary mixers are eligible. */
+&{/soc@0/display-subsystem@ae00000} {
+	reg = <0 0x0ae00000 0 0x1000>,
+	      <0 0x0af03000 0 0x1000>,
+	      <0 0x0af02000 0 0x1000>,
+	      <0 0x0ae94000 0 0x400>,
+	      <0 0x0ae96000 0 0x400>,
+	      <0 0x0ae02000 0 0x1000>,
+	      <0 0x0ae45000 0 0x320>,
+	      <0 0x0ae46000 0 0x320>;
+	reg-names = "mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl", "lm0", "lm1";
+};

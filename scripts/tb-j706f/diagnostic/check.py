@@ -16,7 +16,7 @@ def require(ok, why):
         raise ValueError(why)
 
 
-def check_cpio(blob, init, ack=False, screen=False):
+def check_cpio(blob, init, ack=False, screen=False, kms=False):
     expected = {
         b'dev': (0o40755, 0, 0, b''),
         b'dev/console': (0o20600, 5, 1, b''),
@@ -25,6 +25,9 @@ def check_cpio(blob, init, ack=False, screen=False):
     }
     if ack:
         expected[b'binder'] = (0o40700, 0, 0, b'')
+    if kms:
+        expected[b'dev/dri'] = (0o40700, 0, 0, b'')
+        expected[b'dev/dri/card0'] = (0o20600, 226, 0, b'')
     if screen:
         for subdir in ('dri', 'input'):
             expected[('dev/' + subdir).encode()] = (0o40700, 0, 0, b'')
@@ -96,7 +99,8 @@ def check_stage_tree(path, virt, mdp=False):
 
 def configuration(out, profile):
     smmu = profile == 'smmu'
-    splash = profile == 'splash'
+    kms = profile == 'kms'
+    splash = kms or profile == 'splash'
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
@@ -126,6 +130,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-mdp.fragment'))
     if splash:
         configs.append(wanted.with_name('tb-j706f-splash.fragment'))
+    if kms:
+        configs.append(wanted.with_name('tb-j706f-kms.fragment'))
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -143,6 +149,7 @@ def configuration(out, profile):
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
     require(('CONFIG_TB_J706F_MDP_RAM=y' in lines) == mdp, 'unexpected MDSS profile')
     require(('CONFIG_TB_J706F_SPLASH_RAM=y' in lines) == splash, 'unexpected splash profile')
+    require(('CONFIG_TB_J706F_KMS_RAM=y' in lines) == kms, 'unexpected KMS profile')
     disabled = '''
         BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -226,6 +233,12 @@ def configuration(out, profile):
             disabled.remove('ARM_SMMU')
             disabled += ['ARM_SMMU_V3', 'ARM_SMMU_LEGACY_DT_BINDINGS', 'QCOM_IOMMU',
                          'IOMMU_DEFAULT_DMA_LAZY', 'IOMMU_DEFAULT_PASSTHROUGH', 'VFIO', 'IOMMUFD']
+        if kms:
+            disabled.remove('DRM')
+            disabled.remove('I2C')
+            disabled += ['DRM_SIMPLEDRM', 'DRM_MIPI_DSI', 'I2C_CHARDEV', 'DRM_FBDEV_EMULATION']
+            require({l.split('=')[0] for l in lines if l.startswith('CONFIG_I2C') and l.endswith('=y')}
+                    == {'CONFIG_I2C', 'CONFIG_I2C_BOARDINFO'}, 'unexpected I2C hardware')
         for fragment in configs:
             for line in fragment.read_text().splitlines():
                 if line.startswith('# CONFIG_') and line.endswith(' is not set'):
@@ -252,7 +265,8 @@ def configuration(out, profile):
 def check(out, profile):
     config, release, disabled = configuration(out, profile)
     smmu = profile == 'smmu'
-    splash = profile == 'splash'
+    kms = profile == 'kms'
+    splash = kms or profile == 'splash'
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
@@ -280,8 +294,8 @@ def check(out, profile):
             struct.unpack_from('<HH', init, 16) == (2, 183), 'init ELF')
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
-    check_cpio(cpio, init, ack, screen)
-    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash').index(profile) + 2
+    check_cpio(cpio, init, ack, screen, kms)
+    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms').index(profile) + 2
     tag = f'J706F-DIAG-v{version} '.encode()
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
@@ -309,8 +323,8 @@ def check(out, profile):
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
-        if name in ('power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash'):
-            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu, handoff, mdp, splash)
+        if name in ('power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms'):
+            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu, handoff, mdp, splash, kms)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -412,7 +426,7 @@ def check(out, profile):
             require({'j706f_splash_acquire', 'row_capture', 'row_release', 'row_prepare'} <= symbols,
                     'missing splash lifecycle')
             require(not symbols.intersection({'dispcc_sm7150_probe', 'dsi_host_transfer',
-                                             'drm_atomic_commit', 'fb_register_client'}),
+                                             'fb_register_client'}),
                     'unexpected panel, clock or scanout path')
             fixture = out/'drivers/clk/qcom/j706f-splash.o'
             deps = subprocess.check_output(['llvm-nm', '-u', fixture], text=True)
@@ -427,7 +441,7 @@ def check(out, profile):
             for marker in (b'READONLY', b'ADOPTED', b'SKIPPED', b'VM-GUARDS', b'RECHECK',
                            b'UNCHANGED', b'CHANGED', b'RELEASED'):
                 require(tag + b'SPLASH '+marker in raw, 'missing splash marker')
-            print('PASS retained display clocks, protected status pages, no DSI writes or scanout')
+            print('PASS retained display clocks and protected status pages, no DSI register writes')
         clocks = out/'drivers/clk/qcom/gcc-sm7150.o'
         nm = subprocess.check_output(['llvm-nm', clocks], text=True)
         registered = {line.split()[-1] for line in nm.splitlines()
@@ -442,18 +456,33 @@ def check(out, profile):
                  'spmi_pmic_arb_probe', 'pmic_spmi_probe', 'rpmh_regulator_probe',
                  'clk_rpmh_probe', 'rpmh_rsc_probe', 'rpmhpd_probe'} <= symbols,
                 'missing power probe or notifier')
+        if kms:
+            require({'drm_dev_register', 'drm_simple_display_pipe_init', 'j706f_kms_register',
+                     'row_enable', 'row_disable', 'row_program', 'j706f_kms_route',
+                     'drm_atomic_helper_commit'} <= symbols, 'missing atomic KMS pipeline')
+            require(b'/dev/dri/card0' in init and b'/dev/input' not in init and
+                    tag+b'KMS USER-PASS' in init, 'unexpected KMS userspace')
+            obj = out/'drivers/gpu/drm/tiny/j706f-kms.o'
+            calls = subprocess.check_output(['llvm-nm', '-u', obj], text=True)
+            require(not re.search(r' U (iommu_|dma_map|dma_alloc|i2c_|clk_|regulator_|'
+                                  r'mipi_dsi|memremap|request_irq|reset_control)', calls),
+                    'unexpected mapping or power operation')
+            print('PASS fixed-mode KMS, one DRM card, no touch, panel programming or new DMA mapping')
+        else:
+            require(not symbols.intersection({'drm_dev_register', 'drm_atomic_commit'}),
+                    'DRM driver in non-KMS power profile')
         require(not symbols.intersection({'gt7386_probe', 'geni_i2c_probe', 'rm69380_probe',
-                                         'drm_dev_register', 'msm_drm_init', 'evdev_init',
+                                         'msm_drm_init', 'evdev_init',
                                          'dsi_host_attach', 'disp_cc_sm7150_probe'}),
                 'display or input driver present')
     require({'ttynull_open', 'diag_report'} <= symbols, 'console or diagnosis missing')
-    print(f'PASS {release} {profile}, {len(disabled)} excluded features, {12 if screen else 5 if ack else 4} initramfs entries')
+    print(f'PASS {release} {profile}, {len(disabled)} excluded features, {12 if screen else 5 if ack else 6 if kms else 4} initramfs entries')
     print(f'Image.gz {len(compressed)} bytes, sha256 {hashlib.sha256(compressed).hexdigest()}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

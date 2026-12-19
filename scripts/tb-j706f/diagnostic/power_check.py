@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False, mdp=False, splash=False):
+def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False, mdp=False, splash=False, kms=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -96,7 +96,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         profile = 'mdp' if mdp else 'handoff' if handoff else 'smmu' if smmu else 'icc' if icc else 'pins'
         if splash:
             require(mdp, 'missing MDSS base')
-            profile = 'splash'
+            profile = 'kms' if kms else 'splash'
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
@@ -187,8 +187,10 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                 require(get(display, 'memory-region') == [ref(pixels), ref(dfps)] and
                         ref(pixels) != ref(dfps) and
                         dt[display]['memory-region-names'] == '"splash", "dfps"', 'splash references')
-                require(dt[display]['reg-names'] == '"mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl"',
-                        'unexpected register order')
+                names = '"mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl"'
+                if kms:
+                    names += ', "lm0", "lm1"'
+                require(dt[display]['reg-names'] == names, 'unexpected register order')
                 require(get(soc+'/clock-controller@af00000', 'reg', base) ==
                         [0, 0xaf00000, 0, 0x20000], 'native DISPCC')
                 regs += [0, 0xaf03000, 0, 0x1000, 0, 0xaf02000, 0, 0x1000]
@@ -197,6 +199,8 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                     require(link == [0, addr, 0, 0x400], 'native DSI mismatch')
                     regs += link
                 regs += [0, 0xae02000, 0, 0x1000]
+                if kms:
+                    regs += [0, 0xae45000, 0, 0x320, 0, 0xae46000, 0, 0x320]
                 print('PASS splash and DFPS reservations, GDSC, branch, dual DSI and CTL windows')
             require(set(dt[display]) == props and
                     dt[display]['compatible'] == '"lenovo,tb-j706f-mdss-handoff"' and

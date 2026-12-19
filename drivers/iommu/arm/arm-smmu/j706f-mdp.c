@@ -198,6 +198,13 @@ static bool mdp_connected(struct device *dev)
 		link->smmu->s2crs[link->slot].group == dev->iommu_group && mdp_intact(link);
 }
 
+#ifdef CONFIG_TB_J706F_KMS_RAM
+bool j706f_mdp_ready(struct platform_device *pdev)
+{
+	return mdp.bound && mdp.match.mask == ROW_MDP_MASK && mdp_connected(&pdev->dev);
+}
+#endif
+
 static int mdss_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -216,6 +223,10 @@ static int mdss_probe(struct platform_device *pdev)
 #endif
 	mdp.bound = true;
 	pr_info(J706F_POWER_TAG "MDP LINKED\n");
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	if (j706f_kms_register(pdev))
+		pr_err(J706F_POWER_TAG "KMS REGISTER-FAIL\n");
+#endif
 	return 0;
 }
 

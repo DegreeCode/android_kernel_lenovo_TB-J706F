@@ -60,6 +60,9 @@ endif
 ifdef CONFIG_TB_J706F_SPLASH_RAM
 j706f-power-tree := j706f-splash
 endif
+ifdef CONFIG_TB_J706F_KMS_RAM
+j706f-power-tree := j706f-kms
+endif
 obj-$(CONFIG_TB_J706F_POWER_RAM)	+= j706f-guard.o j706f-power-trace.o \
 					   $(j706f-power-tree).dtb.o $(j706f-virt-tree).dtb.o
 obj-$(CONFIG_TB_J706F_SCREEN_RAM)	+= j706f-guard.o j706f-screen.dtb.o \

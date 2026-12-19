@@ -27,9 +27,14 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 #if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM) || \
 	defined(CONFIG_TB_J706F_POWER_RAM)
 	BUILD_BUG_ON(IS_ENABLED(CONFIG_TB_J706F_POWER_RAM) &&
-		     (IS_ENABLED(CONFIG_DRM) || IS_ENABLED(CONFIG_FB) ||
-		      IS_ENABLED(CONFIG_INPUT) || IS_ENABLED(CONFIG_I2C) ||
+		     (((IS_ENABLED(CONFIG_DRM) || IS_ENABLED(CONFIG_I2C)) &&
+		       !IS_ENABLED(CONFIG_TB_J706F_KMS_RAM)) ||
+		      IS_ENABLED(CONFIG_INPUT) || IS_ENABLED(CONFIG_FB) ||
+		      IS_ENABLED(CONFIG_I2C_QCOM_GENI) || IS_ENABLED(CONFIG_DRM_MSM) ||
 		      IS_ENABLED(CONFIG_NET) || IS_ENABLED(CONFIG_DEVTMPFS)));
+	BUILD_BUG_ON(IS_ENABLED(CONFIG_TB_J706F_KMS_RAM) &&
+		     (!IS_ENABLED(CONFIG_TB_J706F_SPLASH_RAM) ||
+		      IS_ENABLED(CONFIG_DRM_SIMPLEDRM) || IS_ENABLED(CONFIG_DRM_MIPI_DSI)));
 	BUILD_BUG_ON(IS_ENABLED(CONFIG_BLOCK) || IS_ENABLED(CONFIG_MODULES) ||
 		     IS_ENABLED(CONFIG_SCSI_UFSHCD) || IS_ENABLED(CONFIG_MMC) ||
 		     IS_ENABLED(CONFIG_USB_SUPPORT) || IS_ENABLED(CONFIG_MTD) ||
@@ -75,7 +80,9 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 		memcpy(fdt, row_fdt, fdt_totalsize(row_fdt));
 	memzero_explicit(row_fdt, sizeof(row_fdt));
 	if (!ret) {
-		if (IS_ENABLED(CONFIG_TB_J706F_SPLASH_RAM))
+		if (IS_ENABLED(CONFIG_TB_J706F_KMS_RAM))
+			pr_info("TB-J706F: isolated kms test tree selected\n");
+		else if (IS_ENABLED(CONFIG_TB_J706F_SPLASH_RAM))
 			pr_info("TB-J706F: isolated splash test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_MDP_RAM))
 			pr_info("TB-J706F: isolated mdp test tree selected\n");

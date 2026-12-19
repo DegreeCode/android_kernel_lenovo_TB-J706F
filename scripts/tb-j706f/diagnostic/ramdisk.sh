@@ -8,7 +8,15 @@ cd "$out"
 release=$(cat include/config/kernel.release)
 flags=()
 archive=diag.cpio
-if grep -Fxq CONFIG_TB_J706F_SPLASH_RAM=y .config; then
+if grep -Fxq CONFIG_TB_J706F_KMS_RAM=y .config; then
+    [[ "$release" =~ ^6\.18\.[0-9]+-j706f-kms$ ]]
+    mkdir -p diag/sys
+    printf 'struct timeval { long tv_sec, tv_usec; };\nstruct timespec { long tv_sec, tv_nsec; };\n' >diag/sys/time.h
+    printf '#include <asm/ioctl.h>\n' >diag/sys/ioctl.h
+    printf '#include <linux/types.h>\n' >diag/sys/types.h
+    flags+=(-DDIAG_SMP -DDIAG_POWER -DDIAG_KMS -Idiag)
+    archive=kms.cpio
+elif grep -Fxq CONFIG_TB_J706F_SPLASH_RAM=y .config; then
     [[ "$release" =~ ^6\.18\.[0-9]+-j706f-splash$ ]]
     flags+=(-DDIAG_SMP -DDIAG_POWER -DDIAG_SPLASH)
     archive=splash.cpio
@@ -69,6 +77,12 @@ file /init diag/init 0700 0 0
 EOF
 if [[ $archive == stage.cpio ]]; then
     echo 'dir /binder 0700 0 0' >>diag/spec
+fi
+if [[ $archive == kms.cpio ]]; then
+    cat >>diag/spec <<'EOF'
+dir /dev/dri 0700 0 0
+nod /dev/dri/card0 0600 0 0 c 226 0
+EOF
 fi
 if [[ $archive == screen.cpio ]]; then
     cat >>diag/spec <<'EOF'

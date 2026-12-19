@@ -135,6 +135,15 @@ static inline bool diag_splash_handoff(const void *dt)
 {
 	const char *mdp = "/soc/qcom,mdss_mdp@ae00000";
 
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	if (!MATCH_CELLS(dt, mdp, "qcom,sde-mixer-off", 0x45000, 0x46000,
+			 0x47000, 0x48000, 0, 0) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-mixer-size", 0x320) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-ctl-size", 0x1e0) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-mixer-blend-op-off", 0x20, 0x38, 0x50,
+			 0x68, 0x80, 0x98, 0xb0, 0xc8, 0xe0, 0xf8, 0x110))
+		return false;
+#endif
 	return MATCH_CELLS(dt, "/soc/qcom,dispcc@af00000", "reg", 0xaf00000, 0x20000) &&
 		MATCH_CELLS(dt, "/soc/qcom,gdsc@0f03000", "reg", 0xaf03000, 4) &&
 		MATCH_CELLS(dt, "/soc/qcom,mdss_dsi_ctrl0@ae94000", "reg",

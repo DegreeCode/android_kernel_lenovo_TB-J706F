@@ -15,3 +15,5 @@ obj-$(CONFIG_TINYDRM_ILI9486)		+= ili9486.o
 obj-$(CONFIG_TINYDRM_MI0283QT)		+= mi0283qt.o
 obj-$(CONFIG_TINYDRM_REPAPER)		+= repaper.o
 obj-$(CONFIG_TINYDRM_SHARP_MEMORY)	+= sharp-memory.o
+obj-$(CONFIG_TB_J706F_KMS_RAM) += j706f-kms.o
+obj-$(CONFIG_TB_J706F_KMS_RAM) += j706f-kms.o

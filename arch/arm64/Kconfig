@@ -483,6 +483,20 @@ config TB_J706F_SCREEN_RAM
 	  and an embedded initramfs with a fixed restart deadline.
 	  Keep this off for normal boots and all other diagnostics.
 
+config TB_J706F_KMS_RAM
+	bool "TB-J706F isolated first-frame KMS test"
+	depends on TB_J706F_ROW_HANDOFF && DRM=y && !DRM_MSM && !DRM_FBDEV_EMULATION
+	depends on !INPUT && !FB && !I2C_QCOM_GENI && !I2C_CHARDEV
+	depends on !BLOCK && !MODULES && !NET && !USB_SUPPORT && !SOUND
+	depends on INITRAMFS_FORCE && CMDLINE_FORCE && !DEVTMPFS
+	select DRM_KMS_HELPER
+	select DRM_GEM_SHMEM_HELPER
+	help
+	  Exercise one fixed atomic display mode on the bootloader route.
+	  DRM requires the I2C core. Do not load an I2C controller or input
+	  device. Use only with the retained display RAM profile.
+	  This diagnostic must not be used to boot Android.
+
 config TB_J706F_POWER_RAM
 	bool "TB-J706F isolated power and clock initialization test"
 	depends on TB_J706F_ROW_HANDOFF && NR_CPUS = 8
@@ -490,7 +504,8 @@ config TB_J706F_POWER_RAM
 	depends on !BLOCK && !MODULES && !MTD && !USB_SUPPORT && !PCI
 	depends on !NET && !SOUND && !KVM && !EFI && !HOTPLUG_CPU
 	depends on !CPU_IDLE && !SUSPEND && !CPU_FREQ && !WATCHDOG
-	depends on !I2C && !INPUT && !DRM && !FB && SPMI
+	depends on !INPUT && !FB && SPMI
+	depends on (!I2C && !DRM) || TB_J706F_KMS_RAM
 	select PM_OPP
 	help
 	  Test the clock and power providers independently of the display,
@@ -539,7 +554,8 @@ config TB_J706F_HANDOFF_RAM
 
 config TB_J706F_MDP_RAM
 	bool "TB-J706F isolated display controller stream handoff"
-	depends on TB_J706F_HANDOFF_RAM && OF_IOMMU && !DRM && !FB
+	depends on TB_J706F_HANDOFF_RAM && OF_IOMMU && !FB
+	depends on !DRM || TB_J706F_KMS_RAM
 	help
 	  Connect the ROW MDSS client to its existing translated stream.
 	  Verify the reference transfer without changing hardware routes

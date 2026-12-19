@@ -129,7 +129,11 @@ int main(int argc, char **argv)
 #ifdef CONFIG_TB_J706F_ICC_RAM
 #ifdef CONFIG_TB_J706F_HANDOFF_RAM
 #ifdef CONFIG_TB_J706F_SPLASH_RAM
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-kms"));
+#else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-splash"));
+#endif
 	assert(fdt_path_offset(out, "/reserved-memory/framebuffer@9c000000") > 0);
 	assert(fdt_path_offset(out, "/reserved-memory/dfps@9d700000") > 0);
 #elif defined(CONFIG_TB_J706F_MDP_RAM)
@@ -265,6 +269,20 @@ int main(int argc, char **argv)
 		assert(!fdt_setprop_string(fixture, node, "label", "unsupported"));
 		assert(convert(0x80200000, 0x81000000) < 0);
 		puts("PASS continuous splash handoff and eight rejected inputs");
+	}
+#endif
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	{
+		const char * const keys[] = { "qcom,sde-mixer-off", "qcom,sde-mixer-size",
+				"qcom,sde-ctl-size", "qcom,sde-mixer-blend-op-off" };
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
+			stock(34);
+			node = fdt_path_offset(fixture, "/soc/qcom,mdss_mdp@ae00000");
+			assert(!fdt_delprop(fixture, node, keys[i]));
+			assert(convert(0x80200000, 0x81000000) < 0);
+		}
+		puts("PASS four rejected mixer layouts");
 	}
 #endif
 	stock(35);

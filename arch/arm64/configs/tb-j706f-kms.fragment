@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Fixed-pattern atomic KMS on the existing command-mode display.
+CONFIG_LOCALVERSION="-j706f-kms"
+CONFIG_INITRAMFS_SOURCE="kms.cpio"
+CONFIG_TB_J706F_KMS_RAM=y
+CONFIG_TMPFS=y
+CONFIG_SHMEM=y
+CONFIG_FILE_LOCKING=y
+CONFIG_DRM=y
+CONFIG_DRM_KMS_HELPER=y
+CONFIG_DRM_GEM_SHMEM_HELPER=y
+CONFIG_I2C=y
+# CONFIG_DRM_FBDEV_EMULATION is not set
+# CONFIG_DRM_MSM is not set
+# CONFIG_DRM_SIMPLEDRM is not set
+# CONFIG_DRM_MIPI_DSI is not set
+# CONFIG_I2C_CHARDEV is not set
+# CONFIG_I2C_QCOM_GENI is not set
+# CONFIG_INPUT is not set
+# CONFIG_DEVTMPFS is not set
