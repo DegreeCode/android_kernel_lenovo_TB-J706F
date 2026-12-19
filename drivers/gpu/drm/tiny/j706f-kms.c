@@ -30,6 +30,7 @@
 #define TAG J706F_POWER_TAG "KMS "
 #define CTL_FLUSH	0x018
 #define CTL_START	0x01c
+#define CTL_PREPARE	0x0d0
 #define CTL_WB		0x0ec
 #define CTL_CWB		0x0f0
 #define CTL_INTF	0x0f4
@@ -94,7 +95,35 @@ static int row_route_valid(struct row_kms *k)
 	return row_idle(k);
 }
 
-static int row_latch(struct row_kms *k)
+static int row_wait_frame(struct row_kms *k, const struct j706f_tx *prior, bool restore)
+{
+	struct j706f_tx tx;
+	u32 busy = 0, under = 0, fresh = 0;
+	unsigned int i;
+	int ret;
+
+	/* A latched DONE bit from firmware alone cannot confirm this frame. */
+	for (i = 0; i < 500; i++) {
+		if (k->fixture) {
+			tx = (struct j706f_tx){ .busy = i ? 0 : 3, .done = i ? 3 : 0 };
+		} else {
+			ret = j706f_kms_tx(k->pdev, &tx);
+			if (ret)
+				return ret;
+		}
+		busy |= tx.busy;
+		under |= tx.under;
+		fresh |= tx.done & ~prior->done;
+		if (!tx.busy && ((busy | fresh | (fresh >> 2)) & 3) == 3)
+			break;
+		usleep_range(80, 120);
+	}
+	pr_info(TAG "TX restore=%u busy=%u fresh=%u idle=%u under=%u\n",
+		restore, busy, fresh, !tx.busy, under);
+	return tx.busy ? -ETIMEDOUT : 0;
+}
+
+static int row_latch(struct row_kms *k, const struct j706f_tx *prior, bool restore)
 {
 	u32 bits = BIT(17) | (k->mask << 6);
 
@@ -107,7 +136,9 @@ static int row_latch(struct row_kms *k)
 		writel(0, k->ctl + CTL_START);
 		writel(0, k->ctl + CTL_FLUSH);
 	}
-	return row_idle(k);
+	if (row_idle(k))
+		return -ETIMEDOUT;
+	return row_wait_frame(k, prior, restore);
 }
 
 static int row_plan(struct row_lm *lm, unsigned int width, unsigned int x, const u32 *colors)
@@ -196,13 +227,19 @@ static bool row_matches(struct row_kms *k, bool restore)
 
 static int row_program(struct row_kms *k, bool restore)
 {
+	struct j706f_tx prior = {};
 	unsigned int i, j, n;
 
 	if (row_route_valid(k))
 		return -EAGAIN;
 	if (!restore && !row_matches(k, true))
 		return -EBUSY;
+	if (!k->fixture && (j706f_kms_tx(k->pdev, &prior) || prior.busy))
+		return -EBUSY;
 	k->dirty = true;
+	/* Match the command-mode atomic begin sequence before mixer writes. */
+	writel(1, k->ctl + CTL_PREPARE);
+	pr_info(TAG "PREPARE restore=%u\n", restore);
 	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
 		struct row_lm *lm = &k->lm[i];
 
@@ -218,7 +255,7 @@ static int row_program(struct row_kms *k, bool restore)
 		}
 		writel(lm->op | (restore ? 0 : GENMASK(7 + lm->count, 8)), lm->base + LM_OP);
 	}
-	if (row_latch(k) || !row_matches(k, restore))
+	if (row_latch(k, &prior, restore) || !row_matches(k, restore))
 		return -EIO;
 	k->dirty = !restore;
 	return 0;

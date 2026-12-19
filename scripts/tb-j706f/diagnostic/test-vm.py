@@ -184,7 +184,10 @@ def run(mode, extra, payload=kernel):
         if kms:
             phases = [tag + m for m in (b'SPLASH ADOPTED', b'MDP LINKED', b'KMS REGISTERED',
                       b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK', b'KMS PATTERN-OK', b'KMS GBR-ROWS',
-                      b'KMS SNAPSHOT-OK', b'KMS COMMIT-OK', b'KMS SHOW', b'KMS RESTORED',
+                      b'KMS SNAPSHOT-OK', b'KMS PREPARE restore=0',
+                      b'KMS TX restore=0 busy=3 fresh=3 idle=1 under=0',
+                      b'KMS COMMIT-OK', b'KMS SHOW', b'KMS PREPARE restore=1',
+                      b'KMS TX restore=1 busy=3 fresh=3 idle=1 under=0', b'KMS RESTORED',
                       b'KMS USER-PASS', b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RELEASED')]
             for buf in (text, data[12:12+count]):
                 check(all(buf.count(m) == 1 for m in phases), 'incomplete KMS transaction')

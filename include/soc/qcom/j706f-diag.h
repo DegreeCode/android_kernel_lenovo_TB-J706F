@@ -24,6 +24,10 @@ struct platform_device;
 #ifdef CONFIG_TB_J706F_KMS_RAM
 int j706f_kms_register(struct platform_device *pdev);
 int j706f_kms_streams(struct platform_device *pdev);
+struct j706f_tx {
+	u32 busy, done, under;
+};
+int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx);
 int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned int *mixers);
 bool j706f_mdp_ready(struct platform_device *pdev);
 #endif

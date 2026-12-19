@@ -478,6 +478,35 @@ fail:
 }
 
 #ifdef CONFIG_TB_J706F_KMS_RAM
+/* Read status without acknowledging or altering any interrupt. */
+int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx)
+{
+	struct row_splash *d = platform_get_drvdata(pdev);
+	unsigned int i;
+
+	if (!d || d->fixture || d->first.stage != INHERITED ||
+	    !row_power_on(d) || !running(row_gate(d, AHB)))
+		return -EAGAIN;
+	*tx = (struct j706f_tx){};
+	for (i = 0; i < 2; i++) {
+		u32 status = row_read(d, DSI0 + i, 0x008);
+		u32 fifo = row_read(d, DSI0 + i, 0x00c);
+		u32 irq = row_read(d, DSI0 + i, 0x110);
+
+		if (status == U32_MAX || fifo == U32_MAX || irq == U32_MAX)
+			return -EIO;
+		if (status & BIT(2))
+			tx->busy |= BIT(i);
+		if (fifo & BIT(7))
+			tx->under |= BIT(i);
+		if (irq & BIT(8))
+			tx->done |= BIT(i);
+		if (irq & BIT(10))
+			tx->done |= BIT(i + 2);
+	}
+	return 0;
+}
+
 /* Offsets are relative to the ROW DSI block, including its version word. */
 int j706f_kms_streams(struct platform_device *pdev)
 {
