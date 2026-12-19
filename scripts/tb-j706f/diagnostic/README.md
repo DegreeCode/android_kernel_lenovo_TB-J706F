@@ -870,3 +870,20 @@ dummy supply. A zero command here tests software accounting only. It
 cannot establish the electrical state, transfer a firmware vote or prove
 that a real rail can be switched off. Never authorize hardware access on
 the basis of these simulated acknowledgements.
+
+### v24 ROW hardware result
+
+One temporary boot reached all eleven providers. The unsynchronized
+selectors were CX 6 and MX 4. Both moved to selector 2 on local sync.
+The tables mapped this to level 64 for CX and 192 for MX. The virtual
+fixture had selected index 3 at level 64 for both domains.
+
+The Linux regulator counts went from zero to one, two, one and zero.
+Joining and handing off kept the command count at two. The final
+release brought it to three. All six final ARC requests were zero,
+bringing the cumulative ARC count to 24. Both closure checks passed
+and the local synchronization mask returned to zero.
+
+The providers captured all 27 commands before transport. These values
+describe Linux requests only. The diagnostic reported no kernel
+warnings, and the installed system returned with matching boot hashes.
