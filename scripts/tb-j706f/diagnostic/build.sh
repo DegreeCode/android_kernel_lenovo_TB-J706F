@@ -9,7 +9,7 @@ profile=${2:-single}
 [[ $# -le 2 ]] || exit 2
 case "$profile" in
     single|smp|ack|screen|power|pins|icc|smmu|handoff|mdp|splash|kms) ;;
-    touch-id|touch-power|touch-bias) ;;
+    touch-id|touch-power|touch-bias|touch-owner) ;;
     *) exit 2 ;;
 esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
@@ -22,10 +22,12 @@ if [[ $profile == power ]]; then
         exit 2
     fi
 fi
+if [[ $profile == touch-owner ]]; then marker=CONFIG_TB_J706F_TOUCH_OWNER_RAM=y; fi
 if [[ $profile == touch-bias ]]; then marker=CONFIG_TB_J706F_TOUCH_BIAS_RAM=y; fi
 if [[ $profile == touch-power ]]; then
     marker=CONFIG_TB_J706F_TOUCH_POWER_RAM=y
-    if [[ -f "$out/.config" ]] && grep -Fxq CONFIG_TB_J706F_TOUCH_BIAS_RAM=y "$out/.config"; then
+    if [[ -f "$out/.config" ]] &&
+       grep -Eq '^CONFIG_TB_J706F_TOUCH_(BIAS|OWNER)_RAM=y$' "$out/.config"; then
         exit 2
     fi
 fi
@@ -83,7 +85,7 @@ config="$src/arch/arm64/configs/tb-j706f-diagnostic.config"
 if [[ $profile == screen || $profile == power ]]; then
     config="$src/arch/arm64/configs/tb-j706f-$profile.config"
 fi
-if [[ $profile =~ ^(pins|touch-id|touch-power|touch-bias|icc|smmu|handoff|mdp|splash|kms)$ ]]; then
+if [[ $profile == touch-* || $profile =~ ^(pins|icc|smmu|handoff|mdp|splash|kms)$ ]]; then
     base="$src/arch/arm64/configs"
     fragments=("$base/tb-j706f-power.config" "$base/tb-j706f-pins.fragment")
     if [[ $profile == touch-* ]]; then
@@ -91,8 +93,8 @@ if [[ $profile =~ ^(pins|touch-id|touch-power|touch-bias|icc|smmu|handoff|mdp|sp
         if [[ $profile != touch-id ]]; then
             fragments+=("$base/tb-j706f-touch-power.fragment")
         fi
-        if [[ $profile == touch-bias ]]; then
-            fragments+=("$base/tb-j706f-touch-bias.fragment")
+        if [[ $profile == touch-bias || $profile == touch-owner ]]; then
+            fragments+=("$base/tb-j706f-$profile.fragment")
         fi
     elif [[ $profile != pins ]]; then
         fragments+=("$base/tb-j706f-icc.fragment")

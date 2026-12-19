@@ -5,7 +5,9 @@
 #ifdef CONFIG_TB_J706F_POWER_RAM
 #include <soc/qcom/j706f-diag.h>
 #define DIAG_TAG J706F_POWER_TAG
-#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+void __init j706f_touch_owner_observe(bool fixture, bool providers_ok);
+#elif defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM)
 int __init j706f_bias_fixture(void);
 void __init j706f_touch_bias_observe(bool fixture, bool providers_ok);
 #elif defined(CONFIG_TB_J706F_TOUCH_POWER_RAM)

@@ -18,9 +18,10 @@ BRANCH = 0x14000000
 VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
-    'touch-id': 20, 'touch-power': 21, 'touch-bias': 22,
+    'touch-id': 20, 'touch-power': 21, 'touch-bias': 22, 'touch-owner': 23,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
+TOUCH_NAMES = {tag: name.encode() for name, tag in TAGS.items() if name.startswith('touch-')}
 
 
 def require(ok, message):
@@ -49,7 +50,7 @@ def validate_kernel(raw, profile=None):
     pins = tag == TAGS['pins']
     touch_bias = tag == TAGS['touch-bias']
     touch_power = touch_bias or tag == TAGS['touch-power']
-    touch = touch_power or tag == TAGS['touch-id']
+    touch = tag in TOUCH_NAMES
     icc = tag == TAGS['icc']
     smmu = tag == TAGS['smmu']
     handoff = tag == TAGS['handoff']
@@ -87,7 +88,7 @@ def validate_kernel(raw, profile=None):
         require(b'-j706f-icc' in raw and b'isolated icc test tree selected' in raw,
                 'wrong interconnect test kernel')
     elif touch:
-        name = b'touch-bias' if touch_bias else b'touch-power' if touch_power else b'touch-id'
+        name = TOUCH_NAMES[tag]
         require(b'-j706f-' + name in raw and
                 b'TB-J706F: isolated ' + name + b' test tree selected' in raw,
                 'wrong isolated touch kernel')
@@ -96,7 +97,12 @@ def validate_kernel(raw, profile=None):
         expected = {b'BEGIN', b'PADS flags=%u', b'END', b'ERROR stage=%u code=%d',
                     b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
                     b'VM-PASS', b'VM-FAIL'}
-        if touch_bias:
+        if name == b'touch-owner':
+            expected = {b'BEGIN fixture=%u capture=1', b'ACQUIRE users=%u mv=3000 level=64 rail=%u arc=%u',
+                        b'RELEASE users=%u rail=%u arc=%u cx_max=%u mx_max=%u',
+                        b'CLOSED rail=%u cx=%u submitted=0 transfers=0',
+                        b'ERROR stage=%u code=%d', b'END result=%d'}
+        elif touch_bias:
             expected.update((b'L7C consumer=%u users=%u cache=%u selector=%u target=%u eligible=%u',
                              b'CX attached=%u clients=%u enabled=%u synced=%u level=%u peer=%u owner=%u',
                              b'BIAS p6=%u p7=%u reserved=%u free=%u quiet=%u',

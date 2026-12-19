@@ -7,7 +7,7 @@ from screen_check import parse, require
 
 def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False,
                      mdp=False, splash=False, kms=False, touch=False, touch_power=False,
-                     touch_bias=False):
+                     touch_bias=False, touch_owner=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -91,11 +91,12 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             props.update(('#address-cells', '#size-cells'))
         require(set(dt[dev]) == props, 'unexpected PMIC config')
     require(not touch_bias or touch_power, 'missing touch power profile')
+    require(not touch_owner or (touch_power and not touch_bias), 'invalid touch owner profile')
     require(not touch_power or touch, 'missing base touch profile')
     if touch:
         require(pins and not any((icc, smmu, handoff, mdp, splash, kms)),
                 'touch observation requires the pins tree only')
-        test = 'bias' if touch_bias else 'power' if touch_power else 'identification'
+        test = 'owner' if touch_owner else 'bias' if touch_bias else 'power' if touch_power else 'identification'
         require(dt['']['model'] == f'"TB-J706F isolated touch {test} test"',
                 'wrong touch test model')
         for name, data in dt.items():
@@ -113,7 +114,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             require(mdp, 'missing MDSS base')
             profile = 'kms' if kms else 'splash'
         if touch:
-            profile = 'touch-bias' if touch_bias else 'touch-power' if touch_power else 'touch-id'
+            profile = 'touch-' + (test if touch_power else 'id')
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
@@ -269,7 +270,13 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             node = f'{group}/ldo{number}'
             allowed.add(node)
             same(node, 'regulator-name')
-            require(set(dt[node]) == {'regulator-name'}, 'unexpected power vote')
+            props = {'regulator-name'}
+            if touch_owner and (i, number) == (1, 7):
+                for limit in ('regulator-min-microvolt', 'regulator-max-microvolt'):
+                    props.add(limit)
+                    require(limit in dt[node] and get(node, limit) == [3000000],
+                            'L7C must be fixed at 3 V')
+            require(set(dt[node]) == props, 'unexpected power vote')
     require(set(dt) == allowed, 'unexpected power test nodes '+repr(set(dt) ^ allowed))
     actual = {c for data in dt.values() for c in re.findall(r'"([^"]+)"', data.get('compatible', ''))}
     require(types == actual, 'unexpected devices '+repr(actual ^ types))

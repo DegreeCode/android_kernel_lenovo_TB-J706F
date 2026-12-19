@@ -799,6 +799,11 @@ static const struct of_device_id rpmhpd_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, rpmhpd_match_table);
 
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+static int j706f_owner_capture(struct rpmhpd *pd, int state, const struct tcs_cmd *cmd,
+			       bool sync);
+#endif
+
 static int rpmhpd_send_corner(struct rpmhpd *pd, int state,
 			      unsigned int corner, bool sync)
 {
@@ -807,6 +812,10 @@ static int rpmhpd_send_corner(struct rpmhpd *pd, int state,
 		.data = corner,
 	};
 
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+	/* No path to RPMh in this profile, even outside a trial or during cleanup. */
+	return j706f_owner_capture(pd, state, &cmd, sync);
+#else
 	/*
 	 * Wait for an ack only when we are increasing the
 	 * perf state of the power domain
@@ -815,6 +824,7 @@ static int rpmhpd_send_corner(struct rpmhpd *pd, int state,
 		return rpmh_write(pd->dev, state, &cmd, 1);
 	else
 		return rpmh_write_async(pd->dev, state, &cmd, 1);
+#endif
 }
 
 static void to_active_sleep(struct rpmhpd *pd, unsigned int corner,
@@ -1194,7 +1204,9 @@ int j706f_cx_observe(u32 *levels, u32 *low_svs, u32 *enabled, u32 *synced)
 	if (!levels || !low_svs || !enabled || !synced)
 		return -EINVAL;
 	*levels = *low_svs = *enabled = *synced = 0;
-#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-owner"))
+#elif defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias"))
 #else
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-power"))
@@ -1486,3 +1498,358 @@ int j706f_cx_close(struct j706f_cx_lease *lease, struct j706f_cx_state *after)
 	return ret ?: check;
 }
 #endif /* CONFIG_TB_J706F_TOUCH_BIAS_RAM */
+
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+#include <linux/pm_runtime.h>
+#include <soc/qcom/j706f-owner-cx.h>
+
+/*
+ * One synchronous first-user cycle in the isolated tree. Count only the
+ * commands that the real rpmhpd callbacks would have submitted to RPMh.
+ * Unsolicited requests, including during cleanup, cannot reach the transport.
+ */
+static struct {
+	struct rpmhpd *cx, *mx;
+	struct device *provider, *client;
+	struct task_struct *issuer;
+	struct j706f_owner_cx_status report;
+	u32 cx_corner, mx_corner;
+	bool started, attached, runtime, held, releasing, failed;
+	bool vm_cx, vm_mx;
+} owner_cx;
+
+static int j706f_owner_capture(struct rpmhpd *pd, int state, const struct tcs_cmd *cmd,
+			       bool sync)
+{
+	static const int order[] = {
+		RPMH_ACTIVE_ONLY_STATE, RPMH_WAKE_ONLY_STATE, RPMH_SLEEP_STATE,
+	};
+	u32 n = owner_cx.report.commands;
+	bool parent = n < 3 || n >= 9;
+
+	lockdep_assert_held(&rpmhpd_lock);
+	if (owner_cx.issuer != current || n >= 12 || owner_cx.releasing != (n >= 6) ||
+	    pd != (parent ? owner_cx.mx : owner_cx.cx) || pd->state_synced ||
+	    state != order[n % 3] || sync != (n == 0 || n == 3) ||
+	    cmd->addr != pd->addr || cmd->wait ||
+	    cmd->data != (parent ? owner_cx.report.mx_max : owner_cx.report.cx_max)) {
+		owner_cx.failed = true;
+		return -EPERM;
+	}
+	owner_cx.report.commands++;
+	return 0;
+}
+
+void j706f_owner_cx_status(struct j706f_owner_cx_status *s)
+{
+	guard(mutex)(&rpmhpd_lock);
+	*s = owner_cx.report;
+}
+
+/* No hardware provider is present on this virtual machine. */
+static int j706f_owner_vm_init(void)
+{
+	static struct rpmhpd peers[2] = { { .active_only = true }, { .active_only = true } };
+	static struct rpmhpd domains[2] = {
+		{ .pd.name = "j706f-mx" }, { .pd.name = "j706f-cx" },
+	};
+	static const u32 levels[] = { 0, 0, 48, 64, 128, 192, 256 };
+	unsigned int i;
+	int ret;
+
+	owner_cx.mx = &domains[0];
+	owner_cx.cx = &domains[1];
+	owner_cx.cx->parent = &owner_cx.mx->pd;
+	for (i = 0; i < 2; i++) {
+		struct rpmhpd *p = &domains[i];
+
+		p->peer = &peers[i];
+		p->peer->peer = p;
+		p->addr = p->peer->addr = 0x30000 + i * 4;
+		p->level_count = p->peer->level_count = ARRAY_SIZE(levels);
+		p->enable_corner = p->peer->enable_corner = 2;
+		memcpy(p->level, levels, sizeof(levels));
+		memcpy(p->peer->level, levels, sizeof(levels));
+		p->pd.power_on = rpmhpd_power_on;
+		p->pd.power_off = rpmhpd_power_off;
+		p->pd.set_performance_state = rpmhpd_set_performance_state;
+		ret = pm_genpd_init(&p->pd, NULL, true);
+		if (ret)
+			return ret;
+		if (i)
+			owner_cx.vm_cx = true;
+		else
+			owner_cx.vm_mx = true;
+	}
+	return pm_genpd_add_subdomain(&owner_cx.mx->pd, &owner_cx.cx->pd);
+}
+
+static int j706f_owner_row_init(void)
+{
+	struct device_node *node;
+	struct platform_device *pdev;
+	struct device *dev;
+	u32 levels, low_svs, enabled, synced;
+	int ret;
+
+	node = of_find_node_by_path("/soc@0/rsc@18200000/power-controller");
+	if (!node)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return -ENODEV;
+	owner_cx.provider = dev = &pdev->dev;
+	guard(device)(dev);
+	if (!device_is_bound(dev) || dev->driver != &rpmhpd_driver.driver ||
+	    of_device_get_match_data(dev) != &sm7150_desc)
+		return -ENODEV;
+	ret = j706f_cx_snapshot(dev, &levels, &low_svs, &enabled, &synced);
+	if (ret)
+		return ret;
+	if (!low_svs || enabled || synced || levels != 7)
+		return -EBUSY;
+	owner_cx.cx = &cx_w_mx_parent;
+	owner_cx.mx = &mx;
+	return 0;
+}
+
+/* Mirror the provider's ceiling lookup. MX has its own ARC table. */
+static int j706f_owner_map(struct rpmhpd *p, u32 *maximum, u32 *target)
+{
+	struct device *dev = owner_cx.provider;
+	unsigned int i;
+
+	if (!p->addr || !p->peer || p->active_only || !p->peer->active_only ||
+	    p->peer->peer != p || p->addr != p->peer->addr ||
+	    !p->level_count || p->level_count > RPMH_ARC_MAX_LEVELS ||
+	    p->level_count != p->peer->level_count ||
+	    memcmp(p->level, p->peer->level, sizeof(p->level)) ||
+	    p->pd.flags || p->pd.attach_dev || p->pd.detach_dev || p->pd.get_hwmode_dev ||
+	    p->pd.power_on != rpmhpd_power_on || p->pd.power_off != rpmhpd_power_off ||
+	    p->pd.set_performance_state != rpmhpd_set_performance_state)
+		return -EINVAL;
+	if (dev && (p->dev != dev || p->peer->dev != dev ||
+		    !p->pd.has_provider || p->pd.provider != of_fwnode_handle(dev->of_node) ||
+		    cmd_db_read_addr(p->res_name) != p->addr ||
+		    cmd_db_read_slave_id(p->res_name) != CMD_DB_HW_ARC))
+		return -ENODEV;
+	for (i = 0; i < p->level_count; i++)
+		if (p->level[i] >= RPMH_REGULATOR_LEVEL_LOW_SVS)
+			break;
+	if (i == p->level_count || i < p->enable_corner ||
+	    (p == owner_cx.cx && p->level[i] != RPMH_REGULATOR_LEVEL_LOW_SVS))
+		return -ERANGE;
+	*maximum = p->level_count - 1;
+	*target = i;
+	return 0;
+}
+
+static bool j706f_owner_match(struct rpmhpd *p, bool on, u32 corner, u32 active)
+{
+	return p->pd.status == (on ? GENPD_STATE_ON : GENPD_STATE_OFF) &&
+		p->pd.performance_state == (on ? RPMH_REGULATOR_LEVEL_LOW_SVS : 0) &&
+		!p->pd.prepared_count && !p->pd.stay_on &&
+		p->enabled == on && !p->peer->enabled && !p->peer->corner &&
+		!p->state_synced && !p->peer->state_synced &&
+		p->corner == (on ? corner : 0) &&
+		p->active_corner == active && p->peer->active_corner == active;
+}
+
+/*
+ * Count direct devices separately from active subdomains. pm_runtime_suspend
+ * can succeed even if genpd kept a domain powered, so verify both domains.
+ */
+static int j706f_owner_check(bool on, bool retained)
+{
+	struct rpmhpd *child = owner_cx.cx, *parent = owner_cx.mx;
+	struct generic_pm_domain *pd = &child->pd;
+	struct device *d = owner_cx.client;
+	u32 cx_active = retained ? owner_cx.report.cx_max : 0;
+	u32 mx_active = retained ? owner_cx.report.mx_max : 0;
+	struct gpd_link *link;
+	int ret = -ESTALE;
+
+	mutex_lock(&pd->mlock);
+	mutex_lock_nested(&parent->pd.mlock, SINGLE_DEPTH_NESTING);
+	mutex_lock(&rpmhpd_lock);
+	if (!list_is_singular(&pd->child_links))
+		goto out;
+	link = list_first_entry(&pd->child_links, struct gpd_link, child_node);
+	if (link->parent != &parent->pd || link->performance_state != pd->performance_state ||
+	    parent->pd.device_count || pd->device_count != owner_cx.attached ||
+	    atomic_read(&pd->sd_count) || atomic_read(&parent->pd.sd_count) != on ||
+	    !j706f_owner_match(child, on, owner_cx.cx_corner, cx_active) ||
+	    !j706f_owner_match(parent, on, owner_cx.mx_corner, mx_active))
+		goto out;
+	if (owner_cx.attached &&
+	    (d->pm_domain != &pd->domain || atomic_read(&d->power.usage_count) != on ||
+	     d->power.runtime_error || !pm_runtime_enabled(d) || pm_runtime_active(d) != on ||
+	     pm_runtime_suspended(d) == on ||
+	     dev_gpd_data(d)->performance_state != pd->performance_state ||
+	     dev_gpd_data(d)->rpm_pstate != RPMH_REGULATOR_LEVEL_LOW_SVS))
+		goto out;
+	/*
+	 * An unsynced power-off produces another maximum vote. Only discard
+	 * this synthetic cache after observing that behavior and detaching
+	 * the sole client. No command was ever forwarded to hardware.
+	 */
+	if (retained && !owner_cx.attached && !on && owner_cx.report.commands == 12 &&
+	    !owner_cx.failed) {
+		child->active_corner = 0;
+		child->peer->active_corner = 0;
+		parent->active_corner = 0;
+		parent->peer->active_corner = 0;
+	}
+	ret = 0;
+out:
+	mutex_unlock(&rpmhpd_lock);
+	mutex_unlock(&parent->pd.mlock);
+	mutex_unlock(&pd->mlock);
+	return ret;
+}
+
+static int j706f_owner_attach(bool add)
+{
+	guard(device)(owner_cx.client);
+	if (add)
+		return pm_genpd_add_device(&owner_cx.cx->pd, owner_cx.client);
+	return pm_genpd_remove_device(owner_cx.client);
+}
+
+int j706f_owner_cx_open(bool fixture)
+{
+	int ret;
+
+	if (owner_cx.started)
+		return -EBUSY;
+	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
+				      "lenovo,tb-j706f-touch-owner"))
+		return -ENODEV;
+	owner_cx.started = true;
+	ret = fixture ? j706f_owner_vm_init() : j706f_owner_row_init();
+	if (ret)
+		goto fail;
+	if (owner_cx.cx->parent != &owner_cx.mx->pd || owner_cx.cx->addr == owner_cx.mx->addr) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	ret = j706f_owner_map(owner_cx.cx, &owner_cx.report.cx_max, &owner_cx.cx_corner);
+	if (!ret)
+		ret = j706f_owner_map(owner_cx.mx, &owner_cx.report.mx_max, &owner_cx.mx_corner);
+	if (!ret)
+		ret = j706f_owner_check(false, false);
+	if (ret)
+		goto fail;
+	owner_cx.client = root_device_register("j706f-first-cx");
+	if (IS_ERR(owner_cx.client)) {
+		ret = PTR_ERR(owner_cx.client);
+		owner_cx.client = NULL;
+		goto fail;
+	}
+	ret = j706f_owner_attach(true);
+	if (ret)
+		goto fail;
+	owner_cx.attached = true;
+	pm_runtime_enable(owner_cx.client);
+	owner_cx.runtime = true;
+	ret = dev_pm_genpd_set_performance_state(owner_cx.client, RPMH_REGULATOR_LEVEL_LOW_SVS);
+	if (!ret)
+		ret = j706f_owner_check(false, false);
+	if (!ret)
+		return 0;
+fail:
+	owner_cx.failed = true;
+	j706f_owner_cx_close();
+	return ret;
+}
+
+int j706f_owner_cx_get(void)
+{
+	int ret;
+
+	if (!owner_cx.runtime || owner_cx.held || owner_cx.failed || owner_cx.report.commands)
+		return -EINVAL;
+	owner_cx.issuer = current;
+	ret = pm_runtime_resume_and_get(owner_cx.client);
+	owner_cx.issuer = NULL;
+	if (!ret) {
+		owner_cx.held = true;
+		ret = j706f_owner_check(true, true);
+	}
+	if (ret || owner_cx.failed || owner_cx.report.commands != 6) {
+		owner_cx.failed = true;
+		return ret ?: -EPROTO;
+	}
+	return 0;
+}
+
+int j706f_owner_cx_put(void)
+{
+	int ret;
+
+	if (!owner_cx.held)
+		return owner_cx.failed ? 0 : -EINVAL;
+	owner_cx.releasing = true;
+	owner_cx.issuer = current;
+	ret = pm_runtime_put_sync_suspend(owner_cx.client);
+	owner_cx.issuer = NULL;
+	owner_cx.held = false;
+	if (!ret)
+		ret = j706f_owner_check(false, true);
+	if (ret || owner_cx.failed || owner_cx.report.commands != 12) {
+		owner_cx.failed = true;
+		return ret < 0 ? ret : -EPROTO;
+	}
+	return 0;
+}
+
+int j706f_owner_cx_close(void)
+{
+	int ret = 0, check;
+
+	if (owner_cx.held)
+		ret = j706f_owner_cx_put();
+	if (owner_cx.runtime) {
+		check = dev_pm_genpd_set_performance_state(owner_cx.client, 0);
+		pm_runtime_disable(owner_cx.client);
+		owner_cx.runtime = false;
+		if (check)
+			ret = check;
+	}
+	if (owner_cx.attached) {
+		check = j706f_owner_attach(false);
+		if (check)
+			return check;
+		owner_cx.attached = false;
+	}
+	if (owner_cx.client) {
+		if (!ret && !owner_cx.failed && owner_cx.report.commands == 12) {
+			ret = j706f_owner_check(false, true);
+			if (!ret)
+				ret = j706f_owner_check(false, false);
+		}
+		root_device_unregister(owner_cx.client);
+		owner_cx.client = NULL;
+	}
+	if (owner_cx.vm_cx) {
+		check = pm_genpd_remove(&owner_cx.cx->pd);
+		if (check)
+			ret = check;
+		owner_cx.vm_cx = false;
+	}
+	if (owner_cx.vm_mx) {
+		check = pm_genpd_remove(&owner_cx.mx->pd);
+		if (check)
+			ret = check;
+		owner_cx.vm_mx = false;
+	}
+	if (owner_cx.provider) {
+		put_device(owner_cx.provider);
+		owner_cx.provider = NULL;
+	}
+	if (!ret && !owner_cx.failed && owner_cx.report.commands == 12)
+		owner_cx.report.exact = 1;
+	return ret;
+}
+#endif /* CONFIG_TB_J706F_TOUCH_OWNER_RAM */

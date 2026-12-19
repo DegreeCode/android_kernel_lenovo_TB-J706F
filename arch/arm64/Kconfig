@@ -552,6 +552,16 @@ config TB_J706F_TOUCH_BIAS_RAM
 	  electrical conditions. Do not power-cycle a shared rail or start
 	  the serial engine. The QEMU fixture uses software devices.
 
+config TB_J706F_TOUCH_OWNER_RAM
+	bool "TB-J706F first Linux power consumer with RPMh command capture"
+	depends on TB_J706F_TOUCH_POWER_RAM && PM_GENERIC_DOMAINS && REGULATOR
+	depends on !TB_J706F_TOUCH_BIAS_RAM
+	help
+	  Exercise the first and last L7C and CX users on the isolated tree.
+	  Capture PMIC regulator and ARC commands before the RPMh transport.
+	  Never use these simulated acknowledgements to drive peripherals.
+	  This profile is only suitable for the RAM diagnostic.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

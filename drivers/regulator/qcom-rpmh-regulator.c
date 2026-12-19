@@ -19,10 +19,15 @@
 #ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM
 #include <soc/qcom/j706f-touch-power.h>
 #endif
-#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+#if defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM) || defined(CONFIG_TB_J706F_TOUCH_OWNER_RAM)
 #include <linux/of_platform.h>
 #include <linux/regulator/consumer.h>
+#endif
+#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
 #include <soc/qcom/j706f-touch-rail.h>
+#endif
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+#include <soc/qcom/j706f-owner-rail.h>
 #endif
 #include <soc/qcom/rpmh.h>
 
@@ -161,6 +166,11 @@ struct rpmh_vreg_init_data {
 	const struct rpmh_vreg_hw_data	*hw_data;
 };
 
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+static int j706f_owner_capture(struct rpmh_vreg *vreg, const struct tcs_cmd *cmd,
+			      bool wait_for_ack);
+#endif
+
 /**
  * rpmh_regulator_send_request() - send the request to RPMh
  * @vreg:		Pointer to the RPMh regulator
@@ -173,6 +183,9 @@ struct rpmh_vreg_init_data {
 static int rpmh_regulator_send_request(struct rpmh_vreg *vreg,
 			struct tcs_cmd *cmd, bool wait_for_ack)
 {
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+	return j706f_owner_capture(vreg, cmd, wait_for_ack);
+#else
 	int ret;
 
 	if (wait_for_ack || vreg->always_wait_for_ack)
@@ -182,6 +195,7 @@ static int rpmh_regulator_send_request(struct rpmh_vreg *vreg,
 					1);
 
 	return ret;
+#endif
 }
 
 static int _rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
@@ -1645,7 +1659,9 @@ static int j706f_l7c_capture(struct device *dev, const struct rpmh_vreg *vreg,
 	const char *name;
 	int ret, uv;
 
-# ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+# ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-owner"))
+# elif defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias"))
 # else
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-power"))
@@ -1894,6 +1910,301 @@ static struct platform_driver rpmh_regulator_driver = {
 	.probe = rpmh_regulator_probe,
 };
 module_platform_driver(rpmh_regulator_driver);
+
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+/*
+ * Only this regulator's Linux state changes. The diagnostic build has no
+ * RPMh transport in this driver, even before the test opens its handle.
+ */
+enum owner_phase {
+	OWNER_CLOSED, OWNER_IDLE, OWNER_ENABLING, OWNER_ON, OWNER_DISABLING, OWNER_DONE,
+};
+
+static struct {
+	struct device *provider, *child;
+	struct regulator_dev *rdev;
+	struct rpmh_vreg *vreg;
+	struct regulator *handle;
+	struct task_struct *task;
+	struct j706f_owner_rail_status status;
+	enum owner_phase phase;
+	u32 addr;
+	int selector;
+	bool fixture, held;
+} owner_rail;
+
+static bool owner_rejected;
+
+static int j706f_owner_capture(struct rpmh_vreg *vreg, const struct tcs_cmd *cmd,
+			      bool wait_for_ack)
+{
+	unsigned int n = owner_rail.status.commands;
+
+	/* Independent check of the wire offsets, millivolts and ACK policy. */
+	if (current != READ_ONCE(owner_rail.task) || !vreg || vreg != owner_rail.vreg ||
+	    n >= 3 || owner_rail.phase != (n == 2 ? OWNER_DISABLING : OWNER_ENABLING) ||
+	    vreg->addr != owner_rail.addr || cmd->addr != owner_rail.addr + (n ? 4 : 0) ||
+	    cmd->data != (n ? (n == 1) : 3000) || cmd->wait || vreg->always_wait_for_ack ||
+	    wait_for_ack != (n != 2)) {
+		WRITE_ONCE(owner_rejected, true);
+		return -EPERM;
+	}
+	owner_rail.status.commands++;
+	return 0;
+}
+
+static int owner_fixture_register(void)
+{
+	static struct rpmh_vreg vm;
+	struct regulator_init_data init = {
+		.constraints = {
+			.min_uV = 3000000, .max_uV = 3000000, .apply_uV = true,
+			.valid_ops_mask = REGULATOR_CHANGE_STATUS,
+		},
+	};
+	struct regulator_config config = { .init_data = &init, .driver_data = &vm };
+	struct regulator_dev *rdev;
+
+	config.dev = root_device_register("j706f-owner-ldo7");
+	if (IS_ERR(config.dev))
+		return PTR_ERR(config.dev);
+	owner_rail.provider = config.dev;
+	vm = (struct rpmh_vreg) {
+		.dev = config.dev, .addr = 0xfffffff0, .hw_data = &pmic5_pldo,
+		.enabled = -EINVAL, .voltage_selector = -ENOTRECOVERABLE,
+		.rdesc = {
+			.name = "vreg_l7c", .owner = THIS_MODULE, .type = REGULATOR_VOLTAGE,
+			.ops = pmic5_pldo.ops, .linear_ranges = pmic5_pldo.voltage_ranges,
+			.n_linear_ranges = pmic5_pldo.n_linear_ranges,
+			.n_voltages = pmic5_pldo.n_voltages,
+		},
+	};
+	rdev = regulator_register(config.dev, &vm.rdesc, &config);
+	if (IS_ERR(rdev))
+		return PTR_ERR(rdev);
+	owner_rail.rdev = rdev;
+	owner_rail.vreg = &vm;
+	return 0;
+}
+
+static int owner_row_pin(void)
+{
+	struct device_node *node __free(device_node) =
+		of_find_node_by_path("/soc@0/rsc@18200000/regulators-1/ldo7");
+	struct platform_device *pdev;
+	struct regulator_dev *rdev;
+	struct regulator *dummy;
+	struct rpmh_vreg *vreg;
+	u32 enabled, known, target;
+	bool match;
+
+	if (!node || !of_device_is_available(node) || !of_device_is_available(node->parent) ||
+	    !of_device_is_compatible(node->parent, "qcom,pm6150l-rpmh-regulators") ||
+	    j706f_l7c_observe(&enabled, &known, &target) || enabled || !known || !target)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node->parent);
+	if (!pdev)
+		return -ENODEV;
+	owner_rail.provider = &pdev->dev;
+	device_lock(&pdev->dev);
+	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &rpmh_regulator_driver.driver ||
+	    of_device_get_match_data(&pdev->dev) != pm6150l_vreg_data)
+		return -ENODEV;
+	owner_rail.child = device_find_child(&pdev->dev, node, device_match_of_node);
+	if (!owner_rail.child || !owner_rail.child->class ||
+	    strcmp(owner_rail.child->class->name, "regulator"))
+		return -ENODEV;
+	rdev = dev_get_drvdata(owner_rail.child);
+	if (!rdev || rdev_get_dev(rdev) != owner_rail.child || !rdev->supply_name ||
+	    strcmp(rdev->supply_name, "vdd-l7-l11") || !rdev->supply)
+		return -ENODEV;
+	vreg = rdev_get_drvdata(rdev);
+	if (!vreg || vreg->dev != &pdev->dev || strcmp(vreg->rdesc.name, "ldo7") ||
+	    !vreg->addr || vreg->addr != cmd_db_read_addr("ldoc7") ||
+	    cmd_db_read_slave_id("ldoc7") != CMD_DB_HW_VRM)
+		return -ENODEV;
+
+	/* A first user recursively enables the parent. Reject any physical supply. */
+	dummy = regulator_get_optional(NULL, "regulator-dummy");
+	if (IS_ERR(dummy))
+		return PTR_ERR(dummy);
+	match = regulator_is_equal(dummy, rdev->supply);
+	regulator_put(dummy);
+	if (!match)
+		return -EPERM;
+	owner_rail.rdev = rdev;
+	owner_rail.vreg = vreg;
+	return 0;
+}
+
+static void owner_unpin(void)
+{
+	if (owner_rail.handle && !owner_rail.held)
+		regulator_put(owner_rail.handle);
+	if (owner_rail.fixture) {
+		if (!owner_rail.held) {
+			if (owner_rail.rdev)
+				regulator_unregister(owner_rail.rdev);
+			if (owner_rail.provider)
+				root_device_unregister(owner_rail.provider);
+		}
+	} else if (owner_rail.provider) {
+		put_device(owner_rail.child);
+		device_unlock(owner_rail.provider);
+		put_device(owner_rail.provider);
+	}
+	owner_rail.handle = NULL;
+	owner_rail.rdev = NULL;
+	owner_rail.vreg = NULL;
+	owner_rail.provider = NULL;
+	owner_rail.child = NULL;
+	owner_rail.phase = OWNER_CLOSED;
+	WRITE_ONCE(owner_rail.task, NULL);
+}
+
+static bool owner_check(int enabled, u32 commands)
+{
+	struct regulator_dev *rdev = owner_rail.rdev;
+	struct rpmh_vreg *vreg = owner_rail.vreg;
+
+	owner_rail.status.users = READ_ONCE(rdev->use_count);
+	return !READ_ONCE(owner_rejected) && owner_rail.status.commands == commands &&
+		owner_rail.status.users == (enabled == 1) && READ_ONCE(rdev->open_count) == 1 &&
+		vreg->addr == owner_rail.addr && vreg->mode == REGULATOR_MODE_INVALID &&
+		READ_ONCE(vreg->enabled) == enabled &&
+		READ_ONCE(vreg->voltage_selector) == owner_rail.selector &&
+		regulator_is_enabled(owner_rail.handle) == enabled &&
+		regulator_get_voltage(owner_rail.handle) == 3000000;
+}
+
+int j706f_owner_rail_open(bool fixture)
+{
+	const struct regulation_constraints *c;
+	struct regulator_dev *rdev;
+	struct rpmh_vreg *vreg;
+	struct regulator *handle;
+	int ret;
+
+	if (owner_rail.held || cmpxchg(&owner_rail.task, NULL, current))
+		return -EBUSY;
+	owner_rail.status = (struct j706f_owner_rail_status){};
+	owner_rail.fixture = fixture;
+	ret = -ENODEV;
+	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
+						 "lenovo,tb-j706f-touch-owner"))
+		goto fail;
+	ret = fixture ? owner_fixture_register() : owner_row_pin();
+	if (ret)
+		goto fail;
+	rdev = owner_rail.rdev;
+	vreg = owner_rail.vreg;
+	c = rdev->constraints;
+	ret = -EINVAL;
+	if (!c || !c->apply_uV || c->min_uV != 3000000 || c->max_uV != 3000000 ||
+	    c->boot_on || c->always_on || c->valid_ops_mask != REGULATOR_CHANGE_STATUS ||
+	    strcmp(rdev_get_name(rdev), "vreg_l7c") || rdev->desc != &vreg->rdesc ||
+	    vreg->hw_data != &pmic5_pldo || rdev->desc->ops != pmic5_pldo.ops ||
+	    rdev->coupling_desc.n_coupled != 1 || READ_ONCE(rdev->open_count) ||
+	    READ_ONCE(rdev->use_count) || vreg->enabled != -EINVAL ||
+	    vreg->voltage_selector != 187 || vreg->always_wait_for_ack ||
+	    READ_ONCE(owner_rejected))
+		goto fail;
+	owner_rail.addr = vreg->addr;
+	owner_rail.selector = vreg->voltage_selector;
+	handle = regulator_get_optional(NULL, "vreg_l7c");
+	if (IS_ERR(handle)) {
+		ret = PTR_ERR(handle);
+		goto fail;
+	}
+	owner_rail.handle = handle;
+	if (regulator_get_drvdata(handle) != vreg || !owner_check(-EINVAL, 0))
+		goto fail;
+	owner_rail.phase = OWNER_IDLE;
+	return 0;
+fail:
+	owner_unpin();
+	return ret;
+}
+
+int j706f_owner_rail_get(void)
+{
+	int ret;
+
+	if (owner_rail.task != current || owner_rail.phase != OWNER_IDLE ||
+	    !owner_check(-EINVAL, 0))
+		return -EINVAL;
+	owner_rail.phase = OWNER_ENABLING;
+	ret = regulator_enable(owner_rail.handle);
+	if (ret)
+		return ret;
+	owner_rail.held = true;
+	if (!owner_check(1, 2))
+		return -EIO;
+	owner_rail.phase = OWNER_ON;
+	return 0;
+}
+
+int j706f_owner_rail_put(void)
+{
+	int ret;
+
+	if (owner_rail.task != current || !owner_rail.held || owner_rail.phase != OWNER_ON)
+		return -EINVAL;
+	owner_rail.phase = OWNER_DISABLING;
+	ret = regulator_disable(owner_rail.handle);
+	if (ret)
+		return ret;
+	owner_rail.held = false;
+	if (!owner_check(0, 3))
+		return -EIO;
+	owner_rail.phase = OWNER_DONE;
+	return 0;
+}
+
+int j706f_owner_rail_close(void)
+{
+	struct regulator_dev *rdev = owner_rail.rdev;
+	struct rpmh_vreg *vreg = owner_rail.vreg;
+	int ret = 0;
+
+	if (owner_rail.task != current)
+		return -EINVAL;
+	if (owner_rail.held && owner_rail.phase != OWNER_DISABLING) {
+		owner_rail.phase = OWNER_DISABLING;
+		ret = regulator_disable(owner_rail.handle);
+		owner_rail.held = !!ret;
+		ret = ret ?: -ECANCELED;
+	}
+	if (owner_rail.held || owner_rail.phase != OWNER_DONE || !owner_check(0, 3))
+		ret = ret ?: -EIO;
+	owner_rail.status.users = READ_ONCE(rdev->use_count);
+	if (!owner_rail.held && !owner_rail.status.users && READ_ONCE(rdev->open_count) == 1) {
+		/* Only the capture transport changed these private software fields. */
+		vreg->enabled = -EINVAL;
+		vreg->voltage_selector = owner_rail.selector;
+		if (!owner_check(-EINVAL, 3))
+			ret = ret ?: -ESTALE;
+		regulator_put(owner_rail.handle);
+		owner_rail.handle = NULL;
+		if (READ_ONCE(rdev->open_count) || READ_ONCE(rdev->use_count))
+			ret = ret ?: -ESTALE;
+	} else {
+		ret = ret ?: -ESTALE;
+	}
+	owner_rail.status.exact = !ret;
+	owner_unpin();
+	return ret;
+}
+
+void j706f_owner_rail_status(struct j706f_owner_rail_status *s)
+{
+	if (s) {
+		*s = owner_rail.status;
+		if (READ_ONCE(owner_rejected))
+			s->exact = 0;
+	}
+}
+#endif
 
 #ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
 /* Compare the provider's cached request with the snapshot and optional handle. */

@@ -407,7 +407,9 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(out, "/soc@0/interconnect@18321000") < 0);
 #else
 #ifdef CONFIG_TB_J706F_TOUCH_RAM
-#ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+	assert(diag_string(out, "/", "compatible", "lenovo,tb-j706f-touch-owner"));
+#elif defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM)
 	assert(diag_string(out, "/", "compatible", "lenovo,tb-j706f-touch-bias"));
 #elif defined(CONFIG_TB_J706F_TOUCH_POWER_RAM)
 	assert(diag_string(out, "/", "compatible", "lenovo,tb-j706f-touch-power"));

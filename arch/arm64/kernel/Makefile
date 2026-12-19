@@ -47,7 +47,10 @@ j706f-virt-tree := j706f-power-virt
 ifdef CONFIG_TB_J706F_PINS_RAM
 j706f-power-tree := j706f-pins
 endif
-ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
+ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+j706f-power-tree := j706f-touch-owner
+obj-y					+= j706f-touch-owner.o
+else ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM
 j706f-power-tree := j706f-touch-bias
 obj-y					+= j706f-touch-bias.o j706f-bias-virt.o
 else ifdef CONFIG_TB_J706F_TOUCH_POWER_RAM

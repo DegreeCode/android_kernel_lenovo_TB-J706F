@@ -260,6 +260,69 @@ def check_bias_providers(root):
             'missing Linux ownership guard')
 
 
+def check_touch_owner(out):
+    # Each provider intercepts its normal send function, including calls
+    # before acquisition and during error recovery. Check the compiled
+    # providers separately from the observer, which has no hardware API.
+    root = Path(__file__).resolve().parents[3]
+
+    def references(obj):
+        deps = subprocess.check_output(['llvm-nm', '-u', out/obj], text=True)
+        return {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
+
+    providers = (
+        ('rail', 'drivers/regulator/qcom-rpmh-regulator', 'rpmh_regulator_send_request',
+         'j706f_owner_capture(vreg, cmd, wait_for_ack)'),
+        ('cx', 'drivers/pmdomain/qcom/rpmhpd', 'rpmhpd_send_corner',
+         'j706f_owner_capture(pd, state, &cmd, sync)'),
+    )
+    api = set()
+    for name, path, sender, capture in providers:
+        source = root/(path + '.c')
+        check_mmio(source)
+        code = c_source(source)
+        body = re.search(r'^static int ' + sender + r'\([^;]+?\)\s*\{(.*?)^\}', code, re.M | re.S)
+        require(body and re.search(r'^#ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM\s+return ' +
+                                   re.escape(capture) + r';\s+#else\b', body[1], re.M),
+                'missing unconditional command capture in ' + sender)
+        methods = {f'j706f_owner_{name}_{step}' for step in ('open', 'get', 'put', 'close', 'status')}
+        require(all(re.search(r'^(?:int|void) ' + method + r'\(', code, re.M) for method in methods),
+                'missing owner callbacks in ' + path)
+        api.update(methods)
+        refs = references(path + '.o')
+        required = ({'regulator_get_optional', 'regulator_enable', 'regulator_disable', 'regulator_put'}
+                    if name == 'rail' else
+                    {'pm_genpd_add_device', 'pm_genpd_remove_device', 'dev_pm_genpd_set_performance_state',
+                     '__pm_runtime_resume', '__pm_runtime_suspend'})
+        require(required <= refs, 'missing ' + name + ' operations ' + repr(required - refs))
+        forbidden = {fn for fn in refs if re.search(
+            r'rpmh|mbox_|mailbox|tcs_|rsc_send|submit|write|ioremap|iomap|memremap|regmap_|'
+            r'memcpy_toio|memset_io|gpio|pinctrl|i2c_|geni_|spmi_|icc_|clk_|scm_|dma_|request_irq', fn)}
+        require(not forbidden, 'unexpected ' + name + ' transport dependency ' + repr(forbidden))
+
+    unit = 'arch/arm64/kernel/j706f-touch-owner'
+    check_mmio(root/(unit + '.c'))
+    code = c_source(root/(unit + '.c'))
+    require(re.findall(r'\bj706f_owner_((?:rail|cx)_(?:open|get|put|close))\(', code) ==
+            ['rail_open', 'cx_open', 'rail_get', 'cx_get', 'cx_put', 'rail_put', 'cx_close', 'rail_close'],
+            'unexpected power ownership sequence')
+    require(re.search(r'if \(providers_ok && \(fixture \? of_machine_is_compatible\("linux,dummy-virt"\) :'
+                      r'\s*of_machine_is_compatible\("lenovo,tb-j706f-touch-owner"\)\)\)'
+                      r'\s*ret = owner_cycle\(fixture, &mx_max, &stage\);', code),
+            'missing owner machine check')
+    require(code.count('c.cx_max != 6') == 3 and '(fixture && c.mx_max != 6)' in code and
+            '*mx_max = c.mx_max;' in code and code.count('c.mx_max != mx_max') == 2 and
+            'owner_check(true, *mx_max)' in code and 'owner_check(false, *mx_max)' in code and
+            'r.exact != 1 || c.exact != 1 || r.users' in code,
+            'missing owner snapshots or exact restoration')
+    refs = references(unit + '.o')
+    support = {'_printk', 'of_machine_compatible_match', '__stack_chk_fail', '__stack_chk_guard',
+               'memset', 'memcpy', 'memcmp', 'bcmp'}
+    require(api <= refs <= api | support, 'unexpected owner dependencies ' +
+            repr((api - refs) | (refs - api - support)))
+    print('PASS L7C and CX ownership, command capture in both providers, no RPMh submission')
+
+
 def check_touch_observer(out, touch_power=False, touch_bias=False):
     # The observer borrows provider read methods. It owns no mappings,
     # and only its VM fixture can supply a version packet.
@@ -487,8 +550,9 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
+    touch_owner = profile == 'touch-owner'
     touch_bias = profile == 'touch-bias'
-    touch_power = touch_bias or profile == 'touch-power'
+    touch_power = touch_owner or touch_bias or profile == 'touch-power'
     touch = touch_power or profile == 'touch-id'
     pins = icc or touch or profile == 'pins'
     power = pins or profile == 'power'
@@ -515,6 +579,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-touch-power.fragment'))
     if touch_bias:
         configs.append(wanted.with_name('tb-j706f-touch-bias.fragment'))
+    if touch_owner:
+        configs.append(wanted.with_name('tb-j706f-touch-owner.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -544,6 +610,8 @@ def configuration(out, profile):
             'unexpected touch power profile')
     require(('CONFIG_TB_J706F_TOUCH_BIAS_RAM=y' in lines) == touch_bias,
             'unexpected touch bias profile')
+    require(('CONFIG_TB_J706F_TOUCH_OWNER_RAM=y' in lines) == touch_owner,
+            'unexpected touch ownership profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -675,8 +743,9 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
+    touch_owner = profile == 'touch-owner'
     touch_bias = profile == 'touch-bias'
-    touch_power = touch_bias or profile == 'touch-power'
+    touch_power = touch_owner or touch_bias or profile == 'touch-power'
     touch = touch_power or profile == 'touch-id'
     pins = icc or touch or profile == 'pins'
     power = pins or profile == 'power'
@@ -733,7 +802,7 @@ def check(out, profile):
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
-                             handoff, mdp, splash, kms, touch, touch_power, touch_bias)
+                             handoff, mdp, splash, kms, touch, touch_power, touch_bias, touch_owner)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -758,8 +827,9 @@ def check(out, profile):
             'storage or USB symbols present')
     if power:
         require(('j706f_touch_observe' in symbols) == (touch and not touch_power) and
-                ('j706f_touch_power_observe' in symbols) == (touch_power and not touch_bias) and
-                ('j706f_touch_bias_observe' in symbols) == touch_bias,
+                ('j706f_touch_power_observe' in symbols) == (profile == 'touch-power') and
+                ('j706f_touch_bias_observe' in symbols) == touch_bias and
+                ('j706f_touch_owner_observe' in symbols) == touch_owner,
                 'unexpected touch observer')
         for provider in ('j706f_l7c_observe', 'j706f_cx_observe'):
             require((provider in symbols) == touch_power, 'unexpected provider ' + provider)
@@ -771,7 +841,10 @@ def check(out, profile):
                     'unexpected touch client or bus')
             require(set(re.findall(rb'/dev/[^\0]+', init)) == {b'/dev/kmsg'} and
                     tag + b'TOUCH ' not in init, 'unexpected touch userspace')
-            check_touch_observer(out, touch_power, touch_bias)
+            if touch_owner:
+                check_touch_owner(out)
+            else:
+                check_touch_observer(out, touch_power, touch_bias)
         if pins:
             require({'pmic_gpio_probe', 'sm7150_tlmm_probe', 'msm_pinctrl_probe',
                      'j706f_check_reserved'} <= symbols, 'pin controller or line check missing')
@@ -962,6 +1035,7 @@ if __name__ == '__main__':
     parser.add_argument('out', type=Path)
     parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
-                                            'touch-id', 'touch-power', 'touch-bias'), default='single')
+                                            'touch-id', 'touch-power', 'touch-bias', 'touch-owner'),
+                        default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

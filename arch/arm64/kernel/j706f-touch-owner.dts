@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-touch-power.dts"
+
+/ {
+	model = "TB-J706F isolated touch owner test";
+	compatible = "lenovo,tb-j706f-touch-owner";
+};
+
+/* Stock AVDD target. No boot-on vote or pin changes at registration. */
+&apps_rsc {
+	regulators-1 {
+		ldo7 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+		};
+	};
+};

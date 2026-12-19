@@ -15,6 +15,8 @@
 #define J706F_POWER_TREE __dtb_j706f_smmu_begin
 #elif defined(CONFIG_TB_J706F_ICC_RAM)
 #define J706F_POWER_TREE __dtb_j706f_icc_begin
+#elif defined(CONFIG_TB_J706F_TOUCH_OWNER_RAM)
+#define J706F_POWER_TREE __dtb_j706f_touch_owner_begin
 #elif defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM)
 #define J706F_POWER_TREE __dtb_j706f_touch_bias_begin
 #elif defined(CONFIG_TB_J706F_TOUCH_POWER_RAM)

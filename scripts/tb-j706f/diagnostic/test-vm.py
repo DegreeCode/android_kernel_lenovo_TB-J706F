@@ -13,7 +13,7 @@ import subprocess as sp
 import tempfile
 import time
 
-from row_image import TAGS, image_tag, unwrap, wrap
+from row_image import TAGS, TOUCH_NAMES, image_tag, unwrap, wrap
 
 parser = argparse.ArgumentParser()
 parser.add_argument('kernel', type=Path, help='ROW diagnostic Image-row.gz')
@@ -34,7 +34,8 @@ smmu = handoff or tag == TAGS['smmu']
 icc = smmu or tag == TAGS['icc']
 touch_bias = tag == TAGS['touch-bias']
 touch_power = touch_bias or tag == TAGS['touch-power']
-touch = touch_power or tag == TAGS['touch-id']
+touch_owner = tag == TAGS['touch-owner']
+touch = tag in TOUCH_NAMES
 pins = icc or touch or tag == TAGS['pins']
 power = pins or tag == TAGS['power']
 screen = tag == TAGS['screen']
@@ -53,7 +54,14 @@ if power:
     required[:0] = ['WATCH-BEGIN']
     required.insert(2, 'VIRTUAL providers=0')
 if touch:
-    required.insert(3, 'TOUCH VM-PASS')
+    touch_events = [
+        'TOUCH BEGIN fixture=1 capture=1',
+        'TOUCH ACQUIRE users=1 mv=3000 level=64 rail=2 arc=6',
+        'TOUCH RELEASE users=0 rail=3 arc=12 cx_max=6 mx_max=6',
+        'TOUCH CLOSED rail=1 cx=1 submitted=0 transfers=0',
+        'TOUCH END result=0',
+    ] if touch_owner else ['TOUCH VM-PASS']
+    required[3:3] = touch_events
 markers = [tag + s.encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
         '-accel', 'tcg', '-m', '512M' if ack or screen or power else '128M', '-smp', '8' if smp else '1', '-nodefaults',
@@ -70,11 +78,12 @@ def check_touch(buf):
     # before PID 1, with no physical observations or transfer markers.
     check(set(re.findall(rb'J706F-DIAG-v\d+ ', buf)) == {tag}, 'mixed touch versions')
     events = [line.partition(tag)[2] for line in buf.splitlines() if tag in line]
-    check([event for event in events if event.startswith(b'TOUCH')] == [b'TOUCH VM-PASS'],
+    expected = [event.encode() for event in touch_events]
+    check([event for event in events if event.startswith(b'TOUCH')] == expected,
           'unexpected touch fixture or physical operation')
     check(events.count(b'VIRTUAL providers=0') == 1 and
-          events.index(b'VIRTUAL providers=0') < events.index(b'TOUCH VM-PASS') and
-          buf.index(tag + b'TOUCH VM-PASS') < buf.index(b'Run /init as init process'),
+          events.index(b'VIRTUAL providers=0') < events.index(expected[0]) and
+          buf.index(tag + expected[-1]) < buf.index(b'Run /init as init process'),
           'touch simulation out of order')
 
 
@@ -240,7 +249,9 @@ def run(mode, extra, payload=kernel):
     if touch:
         for buf in (text, data[12:12+count]):
             check_touch(buf)
-        if touch_bias:
+        if touch_owner:
+            print('PASS virtual L7C and CX acquisition, captured requests and release, no submissions')
+        elif touch_bias:
             print('PASS simulated touch bias guards and restoration, no physical touch transaction')
         elif touch_power:
             print('PASS simulated touch power transaction and restoration, no physical touch transaction')
@@ -277,7 +288,7 @@ def run(mode, extra, payload=kernel):
         if mdp:
             profile = b'kms' if kms else b'splash' if splash else b'mdp'
         if touch:
-            profile = b'touch-bias' if touch_bias else b'touch-power' if touch_power else b'touch-id'
+            profile = TOUCH_NAMES[tag]
         check(b'isolated ' + profile + b' test tree selected' in text and
               b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
               'unexpected power tree or memory')

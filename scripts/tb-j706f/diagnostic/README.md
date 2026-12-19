@@ -781,3 +781,42 @@ sleep pull-up pair. The safety checks still apply to both. Exact
 restoration of each pair was checked with synthetic registers. The
 updated build was verified in QEMU only. No physical power cycling,
 bias transition or live GT7386 read is claimed.
+
+## RAM diagnostic v23 for the first L7C and CX consumer
+
+Build `touch-owner` in its own output directory. Run this diagnostic
+only as an attended RAM boot. Do not flash it. The device set matches
+`touch-power`, with a fixed 3,000,000 µV L7C constraint for the stock
+Goodix AVDD request. It has no always-on or boot-on property. GPIOs
+remain reserved. There is no touch bus, display or storage client.
+
+The test uses the regulator framework and runtime PM even if Linux
+starts with zero active users. The two provider drivers compile out
+their RPMh transmit paths in this profile. They validate the commands
+and simulate completion locally. Never interpret a successful request
+here as permission to turn on a clock, drive pins or start a transfer.
+
+* On ROW the test uses the registered PM6150L and SM7150 providers.
+  It requires the L7C parent handle to resolve to the dummy regulator
+  and the CX domain to have its normal MX parent. The virtual machine
+  uses local provider instances and synthetic tables.
+* The first L7C enable generates 3000 mV followed by enable. The last
+  release generates disable. The driver checks the selector, counts,
+  consumer and simulated enable state at each step.
+* The CX consumer requests LOW_SVS (64) while suspended. Resume takes
+  MX before CX. Suspend releases CX before MX. Each transition captures
+  active, wake and sleep requests in order. The driver checks all twelve
+  commands and the domain, peer and client accounting.
+* The RAM profile leaves the domains unsynchronized. The normal RPMh
+  aggregation function therefore selects the maximum index on release
+  too. The test verifies this result before discarding synthetic votes
+  from the driver caches. Indices depend on the board command tables.
+  A Linux reference count of zero cannot reconstruct a firmware vote.
+
+Check BEGIN for the fixture flag and capture mode. ACQUIRE and RELEASE
+report cumulative command counts. CLOSED records the independent cleanup
+checks. A successful END requires exact closure and zero users. On failure,
+ERROR stages 1 to 4 cover board admission, rail open, domain open and
+baseline. Stages 5 to 7 cover enable, resume and acquisition checks.
+Stages 8 to 11 cover suspend, disable, the release check and final closure.
+Only fixture 0 can describe a board run. Neither run measures voltage.
