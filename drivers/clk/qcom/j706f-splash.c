@@ -14,6 +14,7 @@
 #define GDSC_ON		BIT(31)
 #define GDSC_HW		BIT(1)
 #define GDSC_COLLAPSE	BIT(0)
+#define AHB_HWCG	BIT(1)
 #define CBCR_OFF	BIT(31)
 #define CBCR_ENABLE	BIT(0)
 #define DSI_SCRATCH_1	0x1f8
@@ -69,7 +70,7 @@ struct row_clock {
 enum stage { NO_BUS, NO_POWER, NO_CLOCKS, NO_SPLASH, NO_ROUTE, INHERITED };
 
 struct row_state {
-	u32 enabled, running, power, hosts;
+	u32 enabled, running, power, hosts, ahb_hwcg;
 	u32 paths[6], mixers[6];
 	enum stage stage;
 };
@@ -91,6 +92,8 @@ static u32 row_fixture(struct row_splash *d, enum window w, unsigned int off)
 {
 	unsigned int i;
 
+	if (w == GCC && off == gates[GCC_AHB].offset && d->drop == NR_GATES + 3)
+		return CBCR_ENABLE | AHB_HWCG | CBCR_OFF;
 	if (w == GCC || w == BRANCH) {
 		if (w == BRANCH && d->drop == NR_GATES)
 			d->bad_read = true;
@@ -139,10 +142,28 @@ static bool running(u32 v)
 	return (v & (CBCR_OFF | CBCR_ENABLE)) == CBCR_ENABLE;
 }
 
+/*
+ * Stock gcc_disp_ahb_clk uses HWCG bit 1. An enabled idle bus can
+ * wake on access. Do not extend this exception to other branches.
+ */
+static bool row_available(enum gate g, u32 val)
+{
+	if (val == U32_MAX)
+		return false;
+	if (g == GCC_AHB && (val & AHB_HWCG))
+		return val & CBCR_ENABLE;
+	return running(val);
+}
+
+static u32 row_usable(const struct row_state *s)
+{
+	return s->enabled & (s->running | s->ahb_hwcg);
+}
+
 /* Never read through a gated parent, including on the way back to firmware. */
 static bool row_bus_on(struct row_splash *d)
 {
-	return running(row_gate(d, GCC_AHB)) && running(row_gate(d, GCC_XO));
+	return row_available(GCC_AHB, row_gate(d, GCC_AHB)) && running(row_gate(d, GCC_XO));
 }
 
 static bool row_power_on(struct row_splash *d)
@@ -174,6 +195,8 @@ static int row_capture(struct row_splash *d, struct row_state *s)
 		val = row_gate(d, i);
 		if (val == U32_MAX)
 			return -EIO;
+		if (i == GCC_AHB && (val & AHB_HWCG))
+			s->ahb_hwcg = BIT(GCC_AHB);
 		if (val & CBCR_ENABLE)
 			s->enabled |= BIT(i);
 		if (!(val & CBCR_OFF))
@@ -181,7 +204,7 @@ static int row_capture(struct row_splash *d, struct row_state *s)
 	}
 
 	/* SF AXI is optional for the boot plane. Require both command links. */
-	if ((s->enabled & s->running & ~BIT(GCC_SF)) !=
+	if ((row_usable(s) & ~BIT(GCC_SF)) !=
 	    (GENMASK(NR_GATES - 1, 0) & ~BIT(GCC_SF)))
 		return 0;
 
@@ -230,7 +253,7 @@ static int row_prepare(struct clk_hw *hw)
 
 	if (c->gate >= AHB && !row_power_on(c->display))
 		return -EHOSTDOWN;
-	return running(row_gate(c->display, c->gate)) ? 0 : -EAGAIN;
+	return row_available(c->gate, row_gate(c->display, c->gate)) ? 0 : -EAGAIN;
 }
 
 static const struct clk_ops row_ops = {
@@ -251,7 +274,7 @@ static int row_hold(struct device *dev, struct row_splash *d)
 		struct row_clock *c = &d->clocks[i];
 		struct clk *clk;
 
-		if (!(d->first.enabled & d->first.running & BIT(i)))
+		if (!(row_usable(&d->first) & BIT(i)))
 			continue;
 		c->gate = i;
 		c->display = d;
@@ -275,6 +298,14 @@ static void row_release(void *data)
 
 	pr_info(TAG "RECHECK\n");
 	ret = row_capture(d, &last);
+	/* Only the instantaneous busy bit may differ for an enabled HWCG bus. */
+	if (!ret && last.ahb_hwcg && (last.enabled & BIT(GCC_AHB)) &&
+	    last.ahb_hwcg == d->first.ahb_hwcg) {
+		if ((last.running ^ d->first.running) & BIT(GCC_AHB))
+			pr_info(TAG "AHB ACTIVITY\n");
+		last.running = (last.running & ~BIT(GCC_AHB)) |
+			       (d->first.running & BIT(GCC_AHB));
+	}
 	if (ret || d->bad_read || memcmp(&last, &d->first, sizeof(last)))
 		pr_err(TAG "CHANGED\n");
 	else
@@ -342,13 +373,13 @@ static int row_simulate(struct row_splash *d)
 {
 	int i;
 
-	for (i = 0; i <= NR_GATES + 2; i++) {
+	for (i = 0; i <= NR_GATES + 3; i++) {
 		struct row_state test = {};
 		enum stage want = NO_CLOCKS;
 
 		if (i == GCC_AHB || i == GCC_XO)
 			want = NO_BUS;
-		else if (i == GCC_SF)
+		else if (i == GCC_SF || i == NR_GATES + 3)
 			want = INHERITED;
 		else if (i == NR_GATES)
 			want = NO_POWER;
@@ -360,7 +391,13 @@ static int row_simulate(struct row_splash *d)
 		if (row_capture(d, &test) || test.stage != want || d->bad_read)
 			return -EINVAL;
 	}
+	if (row_available(GCC_AHB, AHB_HWCG | CBCR_OFF) ||
+	    row_available(GCC_AHB, CBCR_ENABLE | CBCR_OFF) ||
+	    row_available(GCC_AHB, U32_MAX) ||
+	    row_available(GCC_XO, AHB_HWCG | CBCR_OFF | CBCR_ENABLE))
+		return -EINVAL;
 	d->drop = -1;
+	pr_info(TAG "VM-HWCG\n");
 	return 0;
 }
 
@@ -378,8 +415,9 @@ static void row_report(const struct row_state *s)
 		}
 	}
 
+	pr_info(TAG "AHB hwcg=%u\n", !!s->ahb_hwcg);
 	pr_info(TAG "GCC ahb=%u xo=%u hf=%u sf=%u\n",
-		!!(s->running & s->enabled & BIT(GCC_AHB)),
+		!!(row_usable(s) & BIT(GCC_AHB)),
 		!!(s->running & s->enabled & BIT(GCC_XO)),
 		!!(s->running & s->enabled & BIT(GCC_HF)),
 		!!(s->running & s->enabled & BIT(GCC_SF)));

@@ -169,7 +169,8 @@ def run(mode, extra, payload=kernel):
                       'MDP reference order')
             print('PASS virtual OF IOMMU client, firmware transfer, unbind and restoration')
         if splash:
-            phases = [tag + m for m in (b'MDP CLIENT refs=1', b'SPLASH VM-GUARDS',
+            phases = [tag + m for m in (b'MDP CLIENT refs=1', b'SPLASH VM-HWCG',
+                      b'SPLASH VM-GUARDS',
                       b'SPLASH STATE ACTIVE', b'SPLASH HELD refs=15', b'SPLASH ADOPTED',
                       b'MDP LINKED', b'PASS-RESTART', b'SPLASH RECHECK', b'SPLASH UNCHANGED',
                       b'SPLASH RELEASED', b'MDP FIRMWARE refs=1', b'MDP RESTORED')]
