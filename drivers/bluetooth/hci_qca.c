@@ -1337,6 +1337,7 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
 	struct sk_buff *skb;
+	unsigned long deadline;
 	u8 cmd[] = { 0x01, 0x48, 0xFC, 0x01, 0x00 };
 
 	if (baudrate > QCA_BAUDRATE_3200000)
@@ -1357,10 +1358,13 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	skb_queue_tail(&qca->txq, skb);
 	hci_uart_tx_wakeup(hu);
 
-	/* Wait for the baudrate change request to be sent */
-
-	while (!skb_queue_empty(&qca->txq))
+	/* Let setup flush the queue and power down if the UART stops draining. */
+	deadline = jiffies + HCI_CMD_TIMEOUT;
+	while (!skb_queue_empty(&qca->txq)) {
+		if (time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
 		usleep_range(100, 200);
+	}
 
 	if (hu->serdev)
 		serdev_device_wait_until_sent(hu->serdev,
@@ -1415,9 +1419,10 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	serdev_device_write_flush(hu->serdev);
 	hci_uart_set_flow_control(hu, true);
 	ret = serdev_device_write_buf(hu->serdev, &cmd, sizeof(cmd));
-	if (ret < 0) {
+	if (ret != sizeof(cmd)) {
+		hci_uart_set_flow_control(hu, false);
 		bt_dev_err(hu->hdev, "failed to send power pulse %02x", cmd);
-		return ret;
+		return ret < 0 ? ret : -EIO;
 	}
 
 	serdev_device_wait_until_sent(hu->serdev, timeout);
@@ -1553,8 +1558,8 @@ error:
 			/* Wait for the controller to send the vendor event
 			 * for the baudrate change command.
 			 */
-			if (!wait_for_completion_timeout(&qca->drop_ev_comp,
-						 msecs_to_jiffies(100))) {
+			if (!ret && !wait_for_completion_timeout(&qca->drop_ev_comp,
+								msecs_to_jiffies(100))) {
 				bt_dev_err(hu->hdev,
 					   "Failed to change controller baudrate\n");
 				ret = -ETIMEDOUT;

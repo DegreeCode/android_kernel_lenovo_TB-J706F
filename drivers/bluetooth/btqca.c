@@ -534,6 +534,9 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	if (tlv_resp->result) {
 		bt_dev_err(hdev, "QCA TLV with error stat 0x%x rtype 0x%x (0x%x)",
 			   edl->cresp, edl->rtype, tlv_resp->result);
+		/* Stop before sending NVM or resetting a rejected WCN3990 image. */
+		if (soc_type == QCA_WCN3990)
+			err = -EIO;
 	}
 
 out:
