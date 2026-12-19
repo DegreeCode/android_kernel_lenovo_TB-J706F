@@ -38,6 +38,7 @@ struct cpu_gpu_lock {
  * struct a6xx_info - a6xx specific information from device table
  *
  * @hwcg: hw clock gating register sequence
+ * @gmu_min_fw_version: minimum GMU version for boards requiring HFI v1 replies
  * @protect: CP_PROTECT settings
  * @pwrup_reglist pwrup reglist for preemption
  */
@@ -47,6 +48,7 @@ struct a6xx_info {
 	const struct adreno_reglist_list *pwrup_reglist;
 	const struct adreno_reglist_list *ifpc_reglist;
 	u32 gmu_chipid;
+	u32 gmu_min_fw_version;
 	u32 gmu_cgc_mode;
 	u32 prim_fifo_threshold;
 	const struct a6xx_bcm *bcms;

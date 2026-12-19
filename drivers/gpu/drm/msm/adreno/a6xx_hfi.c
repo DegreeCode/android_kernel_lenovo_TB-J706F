@@ -42,16 +42,9 @@ static int a6xx_hfi_queue_read(struct a6xx_gmu *gmu,
 
 	queue->history[(queue->history_idx++) % HFI_HISTORY_SZ] = index;
 
-	/*
-	 * If we are to assume that the GMU firmware is in fact a rational actor
-	 * and is programmed to not send us a larger response than we expect
-	 * then we can also assume that if the header size is unexpectedly large
-	 * that it is due to memory corruption and/or hardware failure. In this
-	 * case the only reasonable course of action is to BUG() to help harden
-	 * the failure.
-	 */
-
-	BUG_ON(HFI_HEADER_SIZE(hdr) > dwords);
+	/* Let the boot error path stop the GMU on a broken transport. */
+	if (!HFI_HEADER_SIZE(hdr) || HFI_HEADER_SIZE(hdr) > dwords)
+		return -EPROTO;
 
 	for (i = 0; i < HFI_HEADER_SIZE(hdr); i++) {
 		data[i] = queue->data[index];
@@ -146,6 +139,8 @@ static int a6xx_hfi_wait_for_ack(struct a6xx_gmu *gmu, u32 id, u32 seqnum,
 		/* Get the next packet */
 		ret = a6xx_hfi_queue_read(gmu, queue, (u32 *) &resp,
 			sizeof(resp) >> 2);
+		if (ret < 0)
+			return ret;
 
 		/* If the queue is empty, there may have been previous missed
 		 * responses that preceded the response to our packet. Wait
@@ -160,6 +155,9 @@ static int a6xx_hfi_wait_for_ack(struct a6xx_gmu *gmu, u32 id, u32 seqnum,
 			}
 			continue;
 		}
+
+		if (ret < 2)
+			return -EPROTO;
 
 		if (HFI_HEADER_ID(resp.header) == HFI_F2H_MSG_ERROR) {
 			struct a6xx_hfi_msg_error *error =
@@ -177,6 +175,9 @@ static int a6xx_hfi_wait_for_ack(struct a6xx_gmu *gmu, u32 id, u32 seqnum,
 			continue;
 		}
 
+		if (ret < 3)
+			return -EPROTO;
+
 		if (resp.error) {
 			DRM_DEV_ERROR(gmu->dev,
 				"Message %s id %d returned error %d\n",
@@ -184,11 +185,11 @@ static int a6xx_hfi_wait_for_ack(struct a6xx_gmu *gmu, u32 id, u32 seqnum,
 			return -EINVAL;
 		}
 
-		/* All is well, copy over the buffer */
-		if (payload && payload_size)
-			memcpy(payload, resp.payload,
-				min_t(u32, payload_size, sizeof(resp.payload)));
-
+		if (payload && payload_size) {
+			if (payload_size > (ret - 3) * sizeof(u32))
+				return -EPROTO;
+			memcpy(payload, resp.payload, payload_size);
+		}
 		return 0;
 	}
 }
@@ -228,15 +229,26 @@ static int a6xx_hfi_send_gmu_init(struct a6xx_gmu *gmu, int boot_state)
 		NULL, 0);
 }
 
-static int a6xx_hfi_get_fw_version(struct a6xx_gmu *gmu, u32 *version)
+static int a6xx_hfi_get_fw_version(struct a6xx_gmu *gmu, u32 minimum)
 {
 	struct a6xx_hfi_msg_fw_version msg = { 0 };
+	u32 version = 0;
+	int ret;
 
-	/* Currently supporting version 1.10 */
-	msg.supported_version = (1 << 28) | (1 << 19) | (1 << 17);
+	/* Keep the common 1.10 request on targets without a board minimum. */
+	msg.supported_version = minimum ?: (1 << 28) | (10 << 16);
+	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_FW_VERSION, &msg, sizeof(msg),
+				 minimum ? &version : NULL, sizeof(version));
+	if (ret || !minimum)
+		return ret;
 
-	return a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_FW_VERSION, &msg, sizeof(msg),
-		version, sizeof(*version));
+	/* The major version identifies the protocol, the minor the feature set. */
+	if ((version >> 28) != (minimum >> 28) || version < minimum) {
+		DRM_DEV_ERROR(gmu->dev, "GMU firmware %#x incompatible with %#x\n",
+			      version, minimum);
+		return -EPROTO;
+	}
+	return 0;
 }
 
 static int a6xx_hfi_send_perf_table_v1(struct a6xx_gmu *gmu)
@@ -869,21 +881,17 @@ int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu)
 
 static int a6xx_hfi_start_v1(struct a6xx_gmu *gmu, int boot_state)
 {
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+	u32 minimum = a6xx_gpu->base.info->a6xx->gmu_min_fw_version;
 	int ret;
 
 	ret = a6xx_hfi_send_gmu_init(gmu, boot_state);
 	if (ret)
 		return ret;
 
-	ret = a6xx_hfi_get_fw_version(gmu, NULL);
+	ret = a6xx_hfi_get_fw_version(gmu, minimum);
 	if (ret)
 		return ret;
-
-	/*
-	 * We have to get exchange version numbers per the sequence but at this
-	 * point th kernel driver doesn't need to know the exact version of
-	 * the GMU firmware
-	 */
 
 	ret = a6xx_hfi_send_perf_table_v1(gmu);
 	if (ret)
@@ -897,9 +905,8 @@ static int a6xx_hfi_start_v1(struct a6xx_gmu *gmu, int boot_state)
 	 * Let the GMU know that there won't be any more HFI messages until next
 	 * boot
 	 */
-	a6xx_hfi_send_test(gmu);
-
-	return 0;
+	ret = a6xx_hfi_send_test(gmu);
+	return minimum ? ret : 0;
 }
 
 int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
