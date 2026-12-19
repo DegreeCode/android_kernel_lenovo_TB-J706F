@@ -17,6 +17,11 @@ halves of the display updated, the boot logo returned and automatic
 refresh resumed. The test reused the framebuffer set up by the firmware.
 Android userspace and the Android compositor were outside its scope.
 
+The installed 4.14 driver identified the Goodix GT7386. The
+[v20 RAM diagnostic](scripts/tb-j706f/diagnostic/README.md#v20-row-hardware-result)
+found the touch pins and serial clock unprepared at handoff. Touch
+input on the 6.18 port still needs hardware validation.
+
 ## Build the Android 17 kernel
 
 Install the tools in the [device build guide](scripts/tb-j706f/README.md#build).

@@ -651,3 +651,20 @@ does not establish a live performance level. The physical path never
 issues a touch transfer. Observe two matching synthetic packets only
 on QEMU, including negative tests for lost prerequisites and changing
 version bytes. VM-PASS never counts as physical identification.
+
+### v20 ROW hardware result
+
+One temporary boot of the 6.18.68 touch-id profile bound all eleven
+providers. Both sample sets were stable. PADS reported 76. GPIO6 and
+GPIO7 sampled high but neither had the QUP mux selected. GPIO8 did
+not have GPIO output mode selected. GPIO9 was an input and sampled
+low. The PMIC gate did not match the expected active output setup.
+
+The vote and running masks both read 15. The wrapper core and AHB
+branches were running, while the SE1 branch had no AP vote and was
+stopped. The observed DFS and divider fields alone cannot establish
+a working bus clock. Do not infer the L7C voltage from these samples.
+
+The device returned to the installed system without a touch transfer.
+Any future active test needs a verified power and pin sequence, clock
+ownership and cleanup before attempting the first controller read.
