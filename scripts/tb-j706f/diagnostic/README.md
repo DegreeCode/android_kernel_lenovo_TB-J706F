@@ -365,3 +365,34 @@ AHB hwcg marker on subsequent images. The running bitmap preserves the
 instantaneous state. AHB ACTIVITY indicates a change in the idle bit
 while both enable and hardware gating stayed set. Any other gate,
 mode or power change still fails the comparison.
+
+## RAM diagnostic v13 for a first KMS frame
+
+Build the `kms` profile separately. The DRM core selects I2C support.
+The physical tree has no I2C controller or touch device. Only card0
+is added to the v12 initramfs. Keep this isolated from the regular
+Android, MSM, panel and framebuffer drivers.
+
+PID 1 opens the DRM card, enumerates one 2560 by 1600 DSI connector and
+requests a linear XRGB8888 dumb buffer. It draws four vertical bands
+and submits a CRTC configuration via the DRM atomic helpers. A status
+ioctl distinguishes a hardware rejection from a successful ioctl return.
+
+This pipe is restricted to one pattern on the retained boot display.
+It verifies every pixel in the test buffer and converts uniform regions
+into constant-color mixer rectangles. It does not scan out the GEM buffer
+by DMA or access the original splash pixels. It never programs the PLL,
+panel, DSI host, SMMU route, source addresses or brightness.
+
+Require the active command-mode path, matching geometry, idle CTL and
+unused upper blend stages. Preserve the mixer words, trigger one update,
+check completion and hold the pattern for eight seconds. On disable
+restore and recheck the saved state before returning the MDSS reference.
+Do not issue further writes to a busy or changed route. A firmware stall
+can require manual recovery despite the normal restart deadline.
+
+The VM runs the same KMS ioctls using RAM-backed mixer and control
+registers. On hardware, compare the register checkpoints with a human
+observation of the bars and the actual return to the original kernel.
+Do not equate a software event with a physical vblank or visible pixels.
+Use temporary boot only. Never flash this image.
