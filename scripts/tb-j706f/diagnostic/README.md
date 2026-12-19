@@ -820,3 +820,16 @@ ERROR stages 1 to 4 cover board admission, rail open, domain open and
 baseline. Stages 5 to 7 cover enable, resume and acquisition checks.
 Stages 8 to 11 cover suspend, disable, the release check and final closure.
 Only fixture 0 can describe a board run. Neither run measures voltage.
+
+### v23 ROW hardware result
+
+One temporary boot reached all eleven providers. Both Linux consumers
+acquired their first reference and returned to zero. The regulator
+captured three commands. The CX and MX domains captured twelve, using
+maximum indices 6 and 4 respectively, including on release. Both
+providers passed the closing checks. No captured command reached RPMh.
+
+The diagnostic requested restart with no kernel warnings. The installed
+system booted again, with matching boot partition hashes and the same
+installed L7C, CX and CX active-only requests. This leaves physical rail
+control, the inherited firmware votes and touch communication unverified.
