@@ -1098,3 +1098,25 @@ admits only the existing XO request, even with complete synthetic data.
 On the tablet a successful observation requires two consistent samples,
 all five reasons for denial and zero rail submissions. Check both the
 RPMH and TOUCH results separately. QEMU reports zero hardware samples.
+
+### v28 ROW hardware result
+
+The tablet booted the diagnostic once. Both observations agreed. None
+of the 32 idle addresses matched BOB, L7C or L11C before or after the
+single XO transfer. No enabled sleep or wake command matched them.
+The providers identified all three resources and their local defaults.
+None of the nine earlier active fields could be established. The denial
+mask was 31. No VRM request was submitted and no read command was issued.
+The diagnostic recorded no warnings and requested a restart after 1.47 s.
+
+The installed driver requested 3.312 V for L11C, matching the stock
+wireless client's channel 1 requirement. The board's initial request
+is 2.950 V. Replaying that initial setting could lower the request.
+The BOB, L7C and L11C records matched the pre-test sample twice after
+restart. The separate CX level was higher on the first sample and
+returned to its original value on the second. The installed kernel
+reported one previously observed SoundWire suspend warning. All ten
+checked boot partition hashes matched the recovery originals.
+
+The regular development build passed virtual boot and 126 module
+checks. Android 17 with the original vendor remains unverified.
