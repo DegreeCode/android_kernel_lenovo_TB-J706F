@@ -46,6 +46,9 @@ endif
 ifdef CONFIG_TB_J706F_ICC_RAM
 j706f-power-tree := j706f-icc
 endif
+ifdef CONFIG_TB_J706F_SMMU_RAM
+j706f-power-tree := j706f-smmu
+endif
 obj-$(CONFIG_TB_J706F_POWER_RAM)	+= j706f-guard.o j706f-power-trace.o \
 					   $(j706f-power-tree).dtb.o j706f-power-virt.dtb.o
 obj-$(CONFIG_TB_J706F_SCREEN_RAM)	+= j706f-guard.o j706f-screen.dtb.o \

@@ -75,7 +75,9 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 		memcpy(fdt, row_fdt, fdt_totalsize(row_fdt));
 	memzero_explicit(row_fdt, sizeof(row_fdt));
 	if (!ret) {
-		if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
+		if (IS_ENABLED(CONFIG_TB_J706F_SMMU_RAM))
+			pr_info("TB-J706F: isolated smmu test tree selected\n");
+		else if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
 			pr_info("TB-J706F: isolated icc test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_PINS_RAM))
 			pr_info("TB-J706F: isolated pins test tree selected\n");

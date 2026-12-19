@@ -41,6 +41,9 @@ static const struct {
 	{ "qcom,sm7150-dc-noc", "DC" },
 	{ "qcom,sm7150-gem-noc", "GEM" },
 #endif
+#ifdef CONFIG_TB_J706F_SMMU_RAM
+	{ "lenovo,tb-j706f-smmu-monitor", "SMMU" },
+#endif
 };
 
 #ifdef CONFIG_TB_J706F_PINS_RAM

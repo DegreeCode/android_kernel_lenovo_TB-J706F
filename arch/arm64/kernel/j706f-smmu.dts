@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only the first GR0 page. Do not advertise a DMA or IOMMU provider. */
+#include "j706f-icc.dts"
+
+/ {
+	model = "TB-J706F isolated SMMU handoff test";
+	compatible = "lenovo,tb-j706f-smmu";
+};
+
+&{/soc@0} {
+	smmu-monitor@15000000 {
+		compatible = "lenovo,tb-j706f-smmu-monitor";
+		reg = <0 0x15000000 0 0x1000>;
+	};
+};

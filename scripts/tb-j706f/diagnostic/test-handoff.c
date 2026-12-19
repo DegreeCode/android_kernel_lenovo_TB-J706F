@@ -127,7 +127,16 @@ int main(int argc, char **argv)
 #ifdef CONFIG_TB_J706F_POWER_RAM
 #ifdef CONFIG_TB_J706F_PINS_RAM
 #ifdef CONFIG_TB_J706F_ICC_RAM
+#ifdef CONFIG_TB_J706F_SMMU_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-smmu"));
+	assert(diag_cells(out, "/soc@0/smmu-monitor@15000000", "reg",
+			  (unsigned int[]){ 0, 0x15000000, 0, 0x1000 }, 4));
+	assert(fdt_path_offset(out, "/soc@0/iommu@15000000") < 0);
+	assert(fdt_path_offset(out, "/soc@0/iommu@5040000") < 0);
+#else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-icc"));
+	assert(fdt_path_offset(out, "/soc@0/smmu-monitor@15000000") < 0);
+#endif
 	assert(fdt_path_offset(out, "/soc@0/rsc@18200000/bcm-voter") > 0);
 	assert(fdt_path_offset(out, "/soc@0/interconnect@1620000/interconnect-0") > 0);
 	assert(fdt_path_offset(out, "/soc@0/interconnect@18321000") < 0);
@@ -184,6 +193,32 @@ int main(int argc, char **argv)
 	assert(node > 0);
 	assert(!fdt_setprop(fixture, node, "reg", conflict, sizeof(conflict)));
 	assert(convert(0x80080000, 0x81000000) < 0);
+#ifdef CONFIG_TB_J706F_SMMU_RAM
+	{
+		const char *smmu = "/soc/apps-smmu@0x15000000";
+		const char *mdp = "/soc/qcom,mdss_mdp@ae00000";
+		const char *splash = "/reserved-memory/cont_splash_region@9c000000";
+		const char * const keys[] = { "compatible", "reg", "qcom,skip-init",
+					      "#iommu-cells", "phandle" };
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
+			stock(34);
+			node = fdt_path_offset(fixture, smmu);
+			assert(!fdt_setprop_u32(fixture, node, keys[i], 0));
+			assert(convert(0x80200000, 0x81000000) < 0);
+		}
+		stock(34);
+		assert(!fdt_delprop(fixture, fdt_path_offset(fixture, smmu), "qcom,skip-init"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		stock(34);
+		assert(!fdt_delprop(fixture, fdt_path_offset(fixture, mdp), "iommus"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		stock(34);
+		assert(!fdt_delprop(fixture, fdt_path_offset(fixture, splash), "reg"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		puts("PASS ROW SMMU handoff and eight rejected inputs");
+	}
+#endif
 	stock(35);
 	assert(convert(0x80080000, 0x81000000) < 0);
 	for (unsigned int i = 0; i < ARRAY_SIZE(paths); i++) {

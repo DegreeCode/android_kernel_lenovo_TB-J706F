@@ -24,13 +24,14 @@ work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
 image = unwrap(gzip.decompress(kernel.read_bytes()))
-icc = b'J706F-DIAG-v8 ' in image
+smmu = b'J706F-DIAG-v9 ' in image
+icc = smmu or b'J706F-DIAG-v8 ' in image
 pins = icc or b'J706F-DIAG-v7 ' in image
 power = pins or b'J706F-DIAG-v6 ' in image
 screen = b'J706F-DIAG-v5 ' in image
 ack = b'J706F-DIAG-v4 ' in image
 smp = power or screen or ack or b'J706F-DIAG-v3 ' in image
-tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 9)) if t in image)
+tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 10)) if t in image)
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
 if smp:
     required[:0] = ['SMP online=8 mapped=8']
@@ -143,13 +144,14 @@ def run(mode, extra, payload=kernel):
     check(tag + b'CACHE levels=2 leaves=3 mapped=1' in text, 'virt cache map')
     check(b'RAM diagnostic preserving firmware suspend mode' in text, 'PSCI mode policy')
     if power:
-        profile = b'icc' if icc else b'pins' if pins else b'power'
+        profile = b'smmu' if smmu else b'icc' if icc else b'pins' if pins else b'power'
         check(b'isolated ' + profile + b' test tree selected' in text and
               b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
               'unexpected power tree or memory')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
-                     tag + b'ICC ', tag + b'MISSING ', b'accepted ROW handoff into the native'):
+                     tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',
+                     b'accepted ROW handoff into the native'):
             check(item not in text and item not in data, 'hardware path executed in virtual test')
     if screen:
         check(b'isolated screen test tree selected' in text and

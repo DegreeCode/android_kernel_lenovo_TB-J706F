@@ -5,6 +5,8 @@
 
 #ifdef CONFIG_TB_J706F_SCREEN_RAM
 #define DIAG_TREE_SIZE (128 * 1024)
+#elif defined(CONFIG_TB_J706F_SMMU_RAM)
+#define DIAG_TREE_SIZE (16 * 1024)
 #else
 #define DIAG_TREE_SIZE 8192
 #endif
@@ -107,6 +109,27 @@ static inline bool diag_cpu_map(const void *dt, bool row)
 	return true;
 }
 
+#ifdef CONFIG_TB_J706F_SMMU_RAM
+static inline bool diag_smmu_handoff(const void *dt)
+{
+	const char *path = "/soc/apps-smmu@0x15000000";
+	int len, node = fdt_path_offset(dt, path);
+	unsigned int handle;
+
+	if (node < 0 || !fdt_getprop(dt, node, "qcom,skip-init", &len) || len)
+		return false;
+
+	handle = fdt_get_phandle(dt, node);
+	return handle && fdt_node_offset_by_phandle(dt, handle) == node &&
+		diag_string(dt, path, "compatible", "qcom,qsmmu-v500") &&
+		MATCH_CELLS(dt, path, "reg", 0x15000000, 0x100000, 0x15182000, 0x20) &&
+		MATCH_CELLS(dt, path, "#iommu-cells", 2) &&
+		MATCH_CELLS(dt, "/soc/qcom,mdss_mdp@ae00000", "iommus", handle, 0x800, 0x440) &&
+		MATCH_CELLS(dt, "/reserved-memory/cont_splash_region@9c000000",
+			    "reg", 0, 0x9c000000, 0, 0x1700000);
+}
+#endif
+
 static inline bool diag_pearl(const void *dt)
 {
 	return !fdt_node_check_compatible(dt, 0, "qcom,sdmmagpiep-idp") &&
@@ -168,6 +191,10 @@ static inline int DIAG_INIT diag_build_tree(const void *dt, unsigned long size,
 	    fdt_totalsize(dt) != size)
 		return -FDT_ERR_BADMAGIC;
 	if (diag_pearl(dt)) {
+#ifdef CONFIG_TB_J706F_SMMU_RAM
+		if (!diag_smmu_handoff(dt))
+			return -FDT_ERR_BADVALUE;
+#endif
 		template = pearl;
 		base = 0x80000000ULL;
 	} else if (diag_virt(dt)) {

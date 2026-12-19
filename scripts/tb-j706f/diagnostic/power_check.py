@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native, pins=False, icc=False):
+def check_power_tree(path, native, pins=False, icc=False, smmu=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -93,7 +93,8 @@ def check_power_tree(path, native, pins=False, icc=False):
         pmic = spmi + '/pmic@4/gpio@c000'
         allowed.update((tlmm, pmic))
         types.remove('lenovo,tb-j706f-power')
-        model = 'lenovo,tb-j706f-icc' if icc else 'lenovo,tb-j706f-pins'
+        profile = 'smmu' if smmu else 'icc' if icc else 'pins'
+        model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
         require(dt['']['compatible'] == f'"{model}"', 'wrong pin profile')
@@ -141,6 +142,25 @@ def check_power_tree(path, native, pins=False, icc=False):
         require(all('interconnects' not in data and 'interconnect-names' not in data
                     for data in dt.values()), 'unexpected interconnect client')
         print('PASS ten SM7150 RPMh fabrics, one shared BCM voter, no clients')
+    if smmu:
+        require(icc, 'missing ICC base')
+        node = soc + '/smmu-monitor@15000000'
+        monitor = 'lenovo,tb-j706f-smmu-monitor'
+        allowed.add(node)
+        types.add(monitor)
+        require(set(dt[node]) == {'compatible', 'reg'} and
+                dt[node]['compatible'] == f'"{monitor}"' and
+                get(node, 'reg') == [0, 0x15000000, 0, 0x1000], 'wrong GR0 monitor')
+        iommu = soc + '/iommu@15000000'
+        display = soc + '/display-subsystem@ae00000'
+        require(get(iommu, 'reg', base) == [0, 0x15000000, 0, 0x100000] and
+                get(display, 'iommus', base) == get(iommu, 'phandle', base) + [0x800, 0x440],
+                'native SMMU or MDP stream mismatch')
+        for n, data in dt.items():
+            require(not set(data).intersection({'iommus', '#iommu-cells', 'iommu-map',
+                                                'iommu-addresses', 'iommu-map-mask'}),
+                    'unexpected DMA attachment in '+n)
+        print('PASS isolated GR0 page, no IOMMU clients, IRQ or context bank resources')
     for i, numbers in enumerate(((4, 13, 18), (3, 7))):
         group = f'{rsc}/regulators-{i}'
         allowed.add(group)

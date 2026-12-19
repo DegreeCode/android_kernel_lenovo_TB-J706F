@@ -517,6 +517,15 @@ config TB_J706F_ICC_RAM
 	  Leave firmware bandwidth votes and static QoS untouched.
 	  Only enable this for a temporary, consumer-free RAM boot.
 
+config TB_J706F_SMMU_RAM
+	bool "TB-J706F read-only application SMMU initialization"
+	depends on TB_J706F_ICC_RAM && ARM64_4K_PAGES && !IOMMU_SUPPORT
+	help
+	  Discover the firmware's stream configuration using one read-only
+	  page of the application SMMU. Keep the regular IOMMU, its reset
+	  and shutdown paths and all peripheral clients out of the image.
+	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

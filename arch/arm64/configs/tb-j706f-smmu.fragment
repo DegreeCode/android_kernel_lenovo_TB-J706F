@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Read-only apps SMMU discovery on top of the consumer-free ICC test.
+CONFIG_LOCALVERSION="-j706f-smmu"
+CONFIG_INITRAMFS_SOURCE="smmu.cpio"
+CONFIG_TB_J706F_SMMU_RAM=y
+# CONFIG_IOMMU_SUPPORT is not set
+# CONFIG_ARM_SMMU is not set
+# CONFIG_ARM_SMMU_QCOM is not set

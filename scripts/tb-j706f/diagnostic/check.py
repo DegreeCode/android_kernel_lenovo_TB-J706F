@@ -80,7 +80,8 @@ def check_stage_tree(path, virt):
 
 
 def configuration(out, profile):
-    icc = profile == 'icc'
+    smmu = profile == 'smmu'
+    icc = smmu or profile == 'icc'
     pins = icc or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
@@ -99,6 +100,8 @@ def configuration(out, profile):
         configs = [wanted.with_name('tb-j706f-power.config'), wanted.with_name('tb-j706f-pins.fragment')]
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
+    if smmu:
+        configs.append(wanted.with_name('tb-j706f-smmu.fragment'))
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -112,6 +115,7 @@ def configuration(out, profile):
     require(('CONFIG_TB_J706F_POWER_RAM=y' in lines) == power, 'unexpected power profile')
     require(('CONFIG_TB_J706F_PINS_RAM=y' in lines) == pins, 'unexpected pin profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
+    require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     disabled = '''
         BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -188,6 +192,9 @@ def configuration(out, profile):
             require(drivers == {'CONFIG_INTERCONNECT_QCOM' + k for k in
                                 ('', '_BCM_VOTER', '_RPMH_POSSIBLE', '_RPMH', '_SM7150')},
                     'unexpected interconnect drivers')
+        if smmu:
+            disabled += ['IOMMU_SUPPORT', 'IOMMU_API', 'IOMMU_DMA', 'OF_IOMMU', 'ARM_SMMU_QCOM',
+                         'QCOM_IOMMU', 'ARM_SMMU_V3', 'IOMMU_IO_PGTABLE']
         for fragment in configs:
             for line in fragment.read_text().splitlines():
                 if line.startswith('# CONFIG_') and line.endswith(' is not set'):
@@ -213,7 +220,8 @@ def configuration(out, profile):
 
 def check(out, profile):
     config, release, disabled = configuration(out, profile)
-    icc = profile == 'icc'
+    smmu = profile == 'smmu'
+    icc = smmu or profile == 'icc'
     pins = icc or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
@@ -239,7 +247,7 @@ def check(out, profile):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init, ack, screen)
-    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc').index(profile) + 2
+    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu').index(profile) + 2
     tag = f'J706F-DIAG-v{version} '.encode()
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
@@ -267,8 +275,8 @@ def check(out, profile):
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
-        if name in ('power', 'pins', 'icc'):
-            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc)
+        if name in ('power', 'pins', 'icc', 'smmu'):
+            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu)
         if name == 'power-virt':
             check_stage_tree(path, True)
         if name.startswith('screen'):
@@ -313,6 +321,24 @@ def check(out, profile):
             require(not any(re.search(r'rpmh_(write|invalidate)|regmap|ioremap|clk_bulk', s)
                             for s in refs), 'ICC hardware write path present')
             print('PASS ICC command DB and graph, no RPMh transfer or QoS register access')
+        if smmu:
+            require({'j706f_smmu_probe', 'j706f_smmu_recheck', 'j706f_snapshot_gr0'} <= symbols,
+                    'missing SMMU monitor')
+            require(not symbols.intersection({'arm_smmu_device_probe', 'arm_smmu_device_reset',
+                                             'arm_smmu_device_shutdown', 'qcom_smmu_cfg_probe',
+                                             'iommu_device_register', 'iommu_attach_device'}),
+                    'unexpected IOMMU ownership path')
+            for marker in (b'SMMU GR0-RO', b'SMMU ID ', b'SMMU STREAMS ', b'SMMU RECHECK',
+                           b'SMMU UNCHANGED', b'SMMU CHANGED', b'SMMU REJECT '):
+                require(tag + marker in raw, 'missing SMMU trace')
+            monitor = out/'drivers/iommu/arm/arm-smmu/j706f-smmu.o'
+            deps = subprocess.check_output(['llvm-nm', '-u', monitor], text=True)
+            refs = {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
+            require({'__ioremap_prot', 'devm_register_reboot_notifier', 'iounmap'} <= refs,
+                    'missing protected mapping or restart comparison')
+            require(not any(re.search(r'iommu|write|regmap|scm_|clk_|rpmh_|dma_|request_irq', s)
+                            for s in refs), 'SMMU monitor has unexpected hardware dependencies')
+            print('PASS SMMU monitor and restart check, no full IOMMU driver or DMA attachment')
         clocks = out/'drivers/clk/qcom/gcc-sm7150.o'
         nm = subprocess.check_output(['llvm-nm', clocks], text=True)
         registered = {line.split()[-1] for line in nm.splitlines()
@@ -339,6 +365,6 @@ def check(out, profile):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_ICC
+#ifdef DIAG_SMMU
+#define TAG "<3>J706F-DIAG-v9 "
+#elif defined(DIAG_ICC)
 #define TAG "<3>J706F-DIAG-v8 "
 #elif defined(DIAG_PINS)
 #define TAG "<3>J706F-DIAG-v7 "
