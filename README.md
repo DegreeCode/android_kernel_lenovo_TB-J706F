@@ -1,193 +1,54 @@
-# Lenovo TB-J706F Wi-Fi · Android 17 kernel
+# Lenovo Tab P11 Pro Wi-Fi (TB-J706F)
 
-Experimental SM7150 port based on Android Common Kernel 6.18.39. Read
-[the device notes and build instructions](scripts/tb-j706f/README.md)
-before use. The output is for development and requires hardware validation.
-Do not flash it or load the old 4.14 modules. The previous device kernel
-remains on [android12-stable](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/android12-stable).
+The `next` branch is an experimental ARM64 kernel port for the original
+Wi-Fi model with the Qualcomm SM7150. It targets Android 17 userspace
+and follows the [Android Common Kernel 6.18.y branch](https://android.googlesource.com/kernel/common/+/refs/heads/android17-6.18/).
 
----
+**Do not flash the build output.** A full Android 17 boot, access to
+existing encrypted storage and board power management still need
+validation on the tablet. This port has no GKI certification. Use only
+modules built with the matching kernel.
 
-# How do I submit patches to Android Common Kernels
+## What runs on the tablet
 
-1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
-   These patches will be merged automatically in the corresponding common kernels. If the patch is already
-   in upstream Linux, post a backport of the patch that conforms to the patch requirements below.
-   - Do not send patches upstream that contain only symbol exports. To be considered for upstream Linux,
-additions of `EXPORT_SYMBOL_GPL()` require an in-tree modular driver that uses the symbol -- so include
-the new driver or changes to an existing driver in the same patchset as the export.
-   - When sending patches upstream, the commit message must contain a clear case for why the patch
-is needed and beneficial to the community. Enabling out-of-tree drivers or functionality is not
-a persuasive case.
+The separate [v19 RAM diagnostic](scripts/tb-j706f/diagnostic/README.md#v19-row-hardware-result)
+displayed 32 frames over eight seconds on a 6 GiB ROW tablet. Both
+halves of the display updated, the boot logo returned and automatic
+refresh resumed. The test reused the framebuffer set up by the firmware.
+Android userspace and the Android compositor were outside its scope.
 
-2. LESS GOOD: Develop your patches out-of-tree (from an upstream Linux point-of-view). Unless these are
-   fixing an Android-specific bug, these are very unlikely to be accepted unless they have been
-   coordinated with kernel-team@android.com. If you want to proceed, post a patch that conforms to the
-   patch requirements below.
+## Build the Android 17 kernel
 
-# Common Kernel patch requirements
+Install the tools in the [device build guide](scripts/tb-j706f/README.md#build).
+From the repository root, choose a new output directory outside the source tree.
 
-- All patches must conform to the Linux kernel coding standards and pass `scripts/checkpatch.pl`
-- Patches shall not break gki_defconfig or allmodconfig builds for arm, arm64, x86, x86_64 architectures
-(see  https://source.android.com/setup/build/building-kernels)
-- If the patch is not merged from an upstream branch, the subject must be tagged with the type of patch:
-`UPSTREAM:`, `BACKPORT:`, `FROMGIT:`, `FROMLIST:`, or `ANDROID:`.
-- All patches must have a `Change-Id:` tag (see https://gerrit-review.googlesource.com/Documentation/user-changeid.html)
-- If an Android bug has been assigned, there must be a `Bug:` tag.
-- All patches must have a `Signed-off-by:` tag by the author and the submitter
-
-Additional requirements are listed below based on patch type
-
-## Requirements for backports from mainline Linux: `UPSTREAM:`, `BACKPORT:`
-
-- If the patch is a cherry-pick from Linux mainline with no changes at all
-    - tag the patch subject with `UPSTREAM:`.
-    - add upstream commit information with a `(cherry picked from commit ...)` line
-    - if applicable, prefer to cherry-pick the commit from the corresponding LTS branch.
-    - append new signature tags (e.g. `Bug:`, `Change-Id:`, etc.) at the end to keep the
-      chronological order.
-    - Example:
-        - if the upstream commit message is
-```
-        important patch from upstream
-
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-```
->- then Joe Smith would upload the patch for the common kernel as
-```
-        UPSTREAM: important patch from upstream
-
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-
-        Bug: 135791357
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        (cherry picked from commit c31e73121f4c1ec41143423ac6ce3ce6dafdcec1)
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```sh
+out=../out-tb-j706f
+scripts/tb-j706f/build-android17.sh "$out" full
+scripts/tb-j706f/build-android17.sh "$out" verify
 ```
 
-- If the patch requires any changes from the upstream version, tag the patch with `BACKPORT:`
-instead of `UPSTREAM:`.
-    - use the same tags as `UPSTREAM:`
-    - add comments about the changes under the `(cherry picked from commit ...)` line
-    - Example:
-```
-        BACKPORT: important patch from upstream
+The build produces `Image.gz`, the board device tree and kernel modules.
+The verification step checks the configuration, module compatibility and
+board data. Keep the output directory private because it contains a
+generated module signing key.
 
-        This is the detailed description of the important patch
+## Repository guide
 
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
+| Path | Purpose |
+| --- | --- |
+| [Board device tree](arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dts) | Tablet hardware and connections |
+| [Board configuration](arch/arm64/configs/tb-j706f.fragment) | Device settings applied to the ARM64 GKI configuration |
+| [Device guide](scripts/tb-j706f/README.md) | Build requirements, tests, hardware support and source history |
+| [RAM diagnostics](scripts/tb-j706f/diagnostic/README.md) | Separate test profiles, procedures and results |
+| [Linux README](README) | General kernel documentation |
+| [Android Common Kernel contribution guide](Documentation/process/android-common-kernel.md) | Original upstream patch instructions |
 
-        Bug: 135791357
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        (cherry picked from commit c31e73121f4c1ec41143423ac6ce3ce6dafdcec1)
-        [joe: Resolved minor conflict in drivers/foo/bar.c ]
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
+This repository includes the full Linux and Android common source layout.
+Directories such as [GKI](gki/README.md), [Microdroid](microdroid/README.md)
+and [samples](samples/) come from that shared base. The
+[port history](scripts/tb-j706f/README.md#provenance) records the original
+import and device-specific sources.
 
-## Requirements for other backports: `FROMGIT:`, `FROMLIST:`,
-
-- If the patch has been merged into an upstream maintainer tree, but has not yet
-been merged into Linux mainline
-    - tag the patch subject with `FROMGIT:`
-    - add info on where the patch came from as `(cherry picked from commit <sha1> <repo> <branch>)`.
-This must be a branch on a tree which is normally merged into Linus's tree and is not rebased. For
-example, don't use `linux-next` which is rebased and never directly merged into Linus's tree, but
-you *can* use SHAs from `net` *or* `net-next`, which are merged into Linus's tree at various points
-in the release.
-    - if changes were required, use `BACKPORT: FROMGIT:`
-    - Example:
-        - if the commit message in the maintainer tree is
-```
-        important patch from upstream
-
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-```
->- then Joe Smith would upload the patch for the common kernel as
-```
-        FROMGIT: important patch from upstream
-
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-
-        Bug: 135791357
-        (cherry picked from commit 878a2fd9de10b03d11d2f622250285c7e63deace
-         https://git.kernel.org/pub/scm/linux/kernel/git/foo/bar.git test-branch)
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
-
-
-- If the patch has been submitted to LKML, but not accepted into any maintainer tree
-    - tag the patch subject with `FROMLIST:`
-    - add a `Link:` tag with a link to the submittal on lore.kernel.org
-    - add a `Bug:` tag with the Android bug (required for patches not accepted into
-a maintainer tree)
-    - if changes were required, use `BACKPORT: FROMLIST:`
-    - Example:
-```
-        FROMLIST: important patch from upstream
-
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-
-        Bug: 135791357
-        Link: https://lore.kernel.org/lkml/20190619171517.GA17557@someone.com/
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
-
-- If a patch has been submitted to the community, but rejected, do NOT use the
-  `FROMLIST:` tag to try to hide this fact.  Use the `ANDROID:` tag as
-  described below as this must be considered as an Android-specific submission,
-  not an upstream submission as the community will not accept these changes
-  as-is.
-
-## Requirements for Android-specific patches: `ANDROID:`
-
-- If the patch is fixing a bug to Android-specific code
-    - tag the patch subject with `ANDROID:`
-    - add a `Fixes:` tag that cites the patch with the bug
-    - Example:
-```
-        ANDROID: fix android-specific bug in foobar.c
-
-        This is the detailed description of the important fix
-
-        Fixes: 1234abcd2468 ("foobar: add cool feature")
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
-
-- If the patch is a new feature
-    - tag the patch subject with `ANDROID:`
-    - add a `Bug:` tag with the Android bug (required for android-specific features)
-
-## Requirements for revert patches:
-
-- Add a reason for the revert
-- Do not delete or modify the revert information that is generated when using
-`git revert`
-- If modifications have been made after creating the revert, include a list of
-these in the commit message
-- Example:
-```
-        Revert "ANDROID: fix android-specific bug in foobar.c"
-
-        This reverts commit a57a7913f53e34c8a8d905444b126b3316146e69.
-
-        Reason for revert: Breaks a lot of internal tests
-
-        Additional modifications: Resolved merge conflicts
-
-        Bug: 135791357
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
+The earlier Lenovo 4.14 kernel remains available on `android12-stable`.
+The `android10`, `android11` and `android12` branches preserve earlier releases.
