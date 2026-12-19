@@ -163,3 +163,36 @@ QEMU virt uses a separate RAM-only simple framebuffer and no Goodix
 controller. Its VIRTUAL-OUTPUT and VIRTUAL-KMS-PASS markers cannot
 substitute for a physical DSI-READY, PAGE-FLIP-PASS, GOODIX-READY,
 TARGETS-5-PASS and MULTI-PASS sequence. Never flash these images.
+
+## Power and clock isolation
+
+Use the `power` build profile with its own output directory. This mode is
+for a single attended diagnostic on a matching 6 GiB ROW tablet. It has
+no storage or input nodes, display stack, external module loader, USB,
+radio, PMIC GPIO children or userspace shell. The static PID 1 never
+mounts a filesystem. During the test a blank display and no ADB are
+expected. Never flash a RAM diagnostic.
+
+The full board is used only to validate the firmware handoff. The
+separate runtime tree limits Linux to the same low 80 MiB and additional
+256 MiB as the ACK RAM test. It describes the command database, PDC,
+RPMh RSC, clocks and domains, two banks of regulator metadata, the SPMI
+arbiter and the PM6150L revision devices. No client explicitly enables
+a regulator, sets an output voltage, requests a performance level or
+programs a charger. GCC registers only GPLL0, its even output and the
+three CPUSS AHB path clocks. The normal GCC writes to multimedia gates,
+DFS setup and peripheral power switch initialization are omitted.
+
+The `J706F-DIAG-v6` records distinguish binding a provider from merely
+registering its driver. Follow retries through the last event for each
+of CMDDB, PDC, RSC, RPMHCLK, RPMHPD, GCC, REG-A, REG-C and SPMI.
+Check both PMIC READY lines and pair each SPMI BEGIN with DONE. The
+virtual machine uses its own firmware tree and must report zero
+physical providers. A normal CPU timer or restart result alone cannot
+certify the hardware paths. An unfinished interval narrows the area
+of investigation but cannot identify the exact faulting instruction.
+
+A pinned 25-second CPU timer requests a reset on a stalled test. It
+cannot recover failures in firmware, pre-timer setup or interrupt
+delivery. Confirm a change of boot ID and restoration of the original
+kernel and partition hashes separately after power-on.
