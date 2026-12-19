@@ -607,6 +607,15 @@ config HID_LED
 	To compile this driver as a module, choose M here: the
 	module will be called hid-led.
 
+config HID_LENOVO_J706F
+	tristate "Lenovo TB-J706F detachable keyboard"
+	depends on I2C
+	help
+	  The keyboard controller on the Lenovo Tab P11 Pro stays present
+	  even without an accessory. Register keyboard inputs only while
+	  the cover is attached. The controller stays open to receive its
+	  status reports. The module is called hid-tb-j706f.
+
 config HID_LENOVO
 	tristate "Lenovo / Thinkpad devices"
 	select NEW_LEDS

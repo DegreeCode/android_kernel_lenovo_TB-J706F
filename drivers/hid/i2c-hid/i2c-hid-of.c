@@ -38,6 +38,7 @@ struct i2c_hid_of {
 	struct i2c_client *client;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[2];
+	unsigned int num_supplies;
 	int post_power_delay_ms;
 	int post_reset_delay_ms;
 };
@@ -48,8 +49,7 @@ static int i2c_hid_of_power_up(struct i2chid_ops *ops)
 	struct device *dev = &ihid_of->client->dev;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(ihid_of->supplies),
-				    ihid_of->supplies);
+	ret = regulator_bulk_enable(ihid_of->num_supplies, ihid_of->supplies);
 	if (ret) {
 		dev_warn(dev, "Failed to enable supplies: %d\n", ret);
 		return ret;
@@ -70,8 +70,7 @@ static void i2c_hid_of_power_down(struct i2chid_ops *ops)
 	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
 
 	gpiod_set_value_cansleep(ihid_of->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(ihid_of->supplies),
-			       ihid_of->supplies);
+	regulator_bulk_disable(ihid_of->num_supplies, ihid_of->supplies);
 }
 
 static int i2c_hid_of_probe(struct i2c_client *client)
@@ -119,9 +118,11 @@ static int i2c_hid_of_probe(struct i2c_client *client)
 		return PTR_ERR(ihid_of->reset_gpio);
 
 	ihid_of->supplies[0].supply = "vdd";
-	ihid_of->supplies[1].supply = "vddl";
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ihid_of->supplies),
-				      ihid_of->supplies);
+	ihid_of->num_supplies = 1;
+	/* Some controllers have no separately managed logic rail. */
+	if (!dev_of_node(dev) || device_property_present(dev, "vddl-supply"))
+		ihid_of->supplies[ihid_of->num_supplies++].supply = "vddl";
+	ret = devm_regulator_bulk_get(dev, ihid_of->num_supplies, ihid_of->supplies);
 	if (ret)
 		return ret;
 

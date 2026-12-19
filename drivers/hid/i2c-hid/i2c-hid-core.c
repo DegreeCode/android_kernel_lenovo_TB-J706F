@@ -36,6 +36,7 @@
 #include <linux/kernel.h>
 #include <linux/hid.h>
 #include <linux/mutex.h>
+#include <linux/property.h>
 #include <linux/unaligned.h>
 
 #include <drm/drm_panel.h>
@@ -52,6 +53,7 @@
 #define I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND	BIT(5)
 #define I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME BIT(6)
 #define I2C_HID_QUIRK_RE_POWER_ON		BIT(7)
+#define I2C_HID_QUIRK_J706F_RESUME		BIT(8)
 
 /* Command opcodes */
 #define I2C_HID_OPCODE_RESET			0x01
@@ -571,13 +573,27 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 	i2c_hid_dbg(ihid, "input: %*ph\n", ret_size, ihid->inbuf);
 
 	if (test_bit(I2C_HID_STARTED, &ihid->flags)) {
+		unsigned long deadline = jiffies + msecs_to_jiffies(100);
+
 		if (ihid->hid->group != HID_GROUP_RMI)
 			pm_wakeup_event(&ihid->client->dev, 0);
 
-		hid_safe_input_report(ihid->hid, HID_INPUT_REPORT,
-				      ihid->inbuf + sizeof(__le16),
-				      ihid->bufsize - sizeof(__le16),
-				      ret_size - sizeof(__le16), 1);
+		/*
+		 * The J706F cover changes its input devices on hotplug. HID core
+		 * uses a trylock during registration. Retain the current packet
+		 * in this threaded IRQ until the transition completes. Do not
+		 * read another report from the controller on a busy return.
+		 */
+		do {
+			ret = hid_safe_input_report(ihid->hid, HID_INPUT_REPORT,
+						    ihid->inbuf + sizeof(__le16),
+						    ihid->bufsize - sizeof(__le16),
+						    ret_size - sizeof(__le16), 1);
+			if (ret != -EBUSY || !(ihid->quirks & I2C_HID_QUIRK_J706F_RESUME) ||
+			    ihid->client->addr != 0x61 || time_after_eq(jiffies, deadline))
+				break;
+			usleep_range(1000, 2000);
+		} while (test_bit(I2C_HID_STARTED, &ihid->flags));
 	}
 
 	return;
@@ -993,6 +1009,61 @@ static int i2c_hid_core_suspend(struct i2c_hid *ihid, bool force_poweroff)
 	return 0;
 }
 
+static bool i2c_hid_j706f_endpoint(struct i2c_hid *ihid)
+{
+	struct hid_device *hid = ihid->hid;
+	struct i2c_client *client = ihid->client;
+	const char *name;
+
+	if (client->addr == 0x60 && hid->vendor == USB_VENDOR_ID_ELAN &&
+	    hid->product == 0x3164)
+		name = "lenovo,tb-j706f-touchpad";
+	else if (client->addr == 0x61 && hid->vendor == USB_VENDOR_ID_LENOVO &&
+		 hid->product == 0x610b)
+		name = "lenovo,tb-j706f-keyboard";
+	else
+		return false;
+
+	return device_property_match_string(&client->dev, "compatible", name) >= 0;
+}
+
+static int i2c_hid_j706f_command(struct i2c_hid *ihid, u8 opcode)
+{
+	size_t len = sizeof(__le16);
+	int ret;
+
+	lockdep_assert_held(&ihid->cmd_lock);
+	*(__le16 *)ihid->cmdbuf = ihid->hdesc.wCommandRegister;
+	len += i2c_hid_encode_command(ihid->cmdbuf + len, opcode, 0, 0);
+
+	/* GENI reports a temporarily unresponsive target as -ENXIO. */
+	for (int attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			usleep_range(10000, 12000);
+		ret = i2c_hid_xfer(ihid, ihid->cmdbuf, len, NULL, 0);
+		if (ret != -ENXIO)
+			return ret;
+	}
+	return -ENXIO;
+}
+
+static int i2c_hid_j706f_resume(struct i2c_hid *ihid)
+{
+	int ret;
+
+	guard(mutex)(&ihid->reset_lock);
+	guard(mutex)(&ihid->cmd_lock);
+
+	/* Both cover interfaces need settling time, even with no cover. */
+	usleep_range(4000, 5000);
+	ret = i2c_hid_j706f_command(ihid, I2C_HID_OPCODE_SET_POWER);
+	if (ret)
+		return ret;
+	usleep_range(1000, 5000);
+	/* The firmware does not promise a reset-completion IRQ on resume. */
+	return i2c_hid_j706f_command(ihid, I2C_HID_OPCODE_RESET);
+}
+
 static int i2c_hid_core_resume(struct i2c_hid *ihid)
 {
 	struct i2c_client *client = ihid->client;
@@ -1019,7 +1090,11 @@ static int i2c_hid_core_resume(struct i2c_hid *ihid)
 	 * However some ALPS touchpads generate IRQ storm without reset, so
 	 * let's still reset them here.
 	 */
-	if (ihid->quirks & I2C_HID_QUIRK_RESET_ON_RESUME) {
+	if (ihid->quirks & I2C_HID_QUIRK_J706F_RESUME) {
+		ret = i2c_hid_j706f_resume(ihid);
+		if (ret)
+			dev_err(&client->dev, "Cover resume failed: %d\n", ret);
+	} else if (ihid->quirks & I2C_HID_QUIRK_RESET_ON_RESUME) {
 		mutex_lock(&ihid->reset_lock);
 		ret = i2c_hid_start_hwreset(ihid);
 		if (ret == 0)
@@ -1069,6 +1144,8 @@ static int __i2c_hid_core_probe(struct i2c_hid *ihid)
 	strscpy(hid->phys, dev_name(&client->dev), sizeof(hid->phys));
 
 	ihid->quirks = i2c_hid_lookup_quirk(hid->vendor, hid->product);
+	if (i2c_hid_j706f_endpoint(ihid))
+		ihid->quirks |= I2C_HID_QUIRK_J706F_RESUME;
 
 	return 0;
 }

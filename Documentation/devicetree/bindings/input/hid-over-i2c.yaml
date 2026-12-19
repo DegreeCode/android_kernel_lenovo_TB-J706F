@@ -29,6 +29,8 @@ properties:
     oneOf:
       - items:
           - enum:
+              - lenovo,tb-j706f-keyboard
+              - lenovo,tb-j706f-touchpad
               - wacom,w9013
           - const: hid-over-i2c
       - description: Just "hid-over-i2c" alone is allowed, but not recommended.
