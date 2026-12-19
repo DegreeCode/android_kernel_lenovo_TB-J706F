@@ -252,3 +252,30 @@ On hardware check all of the following in the reserved RAM console.
 This test establishes provider registration and topology only. Bandwidth
 requests, transfers under load and suspend transitions remain untested.
 Use a temporary boot only. Never flash this image.
+
+## RAM diagnostic v9 for firmware SMMU handoff
+
+The `smmu` profile adds one read-only application MMU-500 monitor to
+the consumer-free v8 tree. The ROW firmware declares `qcom,skip-init`.
+The normal driver can rewrite stream routes during probing and reset,
+and its shutdown path disables translation. This test leaves those
+paths out, including the regular IOMMU provider and all DMA clients.
+
+Check the original SMMU range, skip-init flag, display reference and
+splash reservation before switching trees. Map just the first 4 KiB
+of GR0 with a read-only device mapping. No GPU SMMU, translation table,
+context bank, fault register or buffer content is inspected.
+
+The monitor checks ID registers, global control, 79 stream match slots
+and routing registers for valid slots. It rejects incompatible layouts.
+Only counts are logged. The MDP count measures translated stream matches
+overlapping the firmware's display ID set. It cannot establish which
+stream is in use or which memory is visible.
+
+Require both matching snapshots, the SMMU binding, all v8 checkpoints
+and a real return to the installed kernel. The second snapshot is read
+on the normal restart notifier before device shutdown. PASS-RESTART
+alone is insufficient. UNCHANGED covers only the sampled registers at
+the two observation points. This test does not transfer SMMU ownership,
+validate DMA or establish that the ordinary driver's reset is safe.
+Use temporary boot only. Do not flash the diagnostic.
