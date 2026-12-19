@@ -130,6 +130,28 @@ static inline bool diag_smmu_handoff(const void *dt)
 }
 #endif
 
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+static inline bool diag_splash_handoff(const void *dt)
+{
+	const char *mdp = "/soc/qcom,mdss_mdp@ae00000";
+
+	return MATCH_CELLS(dt, "/soc/qcom,dispcc@af00000", "reg", 0xaf00000, 0x20000) &&
+		MATCH_CELLS(dt, "/soc/qcom,gdsc@0f03000", "reg", 0xaf03000, 4) &&
+		MATCH_CELLS(dt, "/soc/qcom,mdss_dsi_ctrl0@ae94000", "reg",
+			    0xae94000, 0x400, 0xaf08000, 4) &&
+		MATCH_CELLS(dt, "/soc/qcom,mdss_dsi_ctrl1@ae96000", "reg",
+			    0xae96000, 0x400, 0xaf08000, 4) &&
+		MATCH_CELLS(dt, mdp, "reg", 0xae00000, 0x84208, 0xaeb0000, 0x2008,
+			    0xaeac000, 0x214) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-ctl-off", 0x2000, 0x2200, 0x2400,
+			    0x2600, 0x2800, 0x2a00) &&
+		MATCH_CELLS(dt, "/reserved-memory/dfps_data_region@9d700000",
+			    "reg", 0, 0x9d700000, 0, 0x100000) &&
+		diag_string(dt, "/soc/qcom,dsi-display@24", "label",
+			    "dsi_rm69380_edo_amoled_cmd_display");
+}
+#endif
+
 static inline bool diag_pearl(const void *dt)
 {
 	return !fdt_node_check_compatible(dt, 0, "qcom,sdmmagpiep-idp") &&
@@ -193,6 +215,10 @@ static inline int DIAG_INIT diag_build_tree(const void *dt, unsigned long size,
 	if (diag_pearl(dt)) {
 #if defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 		if (!diag_smmu_handoff(dt))
+			return -FDT_ERR_BADVALUE;
+#endif
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+		if (!diag_splash_handoff(dt))
 			return -FDT_ERR_BADVALUE;
 #endif
 		template = pearl;

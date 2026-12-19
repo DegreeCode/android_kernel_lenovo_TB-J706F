@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Retain firmware state. No panel modeset, DSI commands, input or block devices.
+CONFIG_LOCALVERSION="-j706f-splash"
+CONFIG_INITRAMFS_SOURCE="splash.cpio"
+CONFIG_TB_J706F_SPLASH_RAM=y
+# CONFIG_INPUT is not set
+# CONFIG_I2C is not set
+# CONFIG_DRM is not set
+# CONFIG_FB is not set
+# CONFIG_BACKLIGHT_CLASS_DEVICE is not set
+# CONFIG_SM_DISPCC_7150 is not set

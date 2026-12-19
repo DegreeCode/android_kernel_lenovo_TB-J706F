@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The boot pixels and DFPS metadata must stay outside diagnostic RAM. */
+#include "j706f-mdp.dts"
+
+/ {
+	model = "TB-J706F isolated continuous splash handoff";
+	compatible = "lenovo,tb-j706f-splash";
+
+	reserved-memory {
+		boot_pixels: framebuffer@9c000000 {
+			reg = <0 0x9c000000 0 0x1700000>;
+			no-map;
+		};
+
+		boot_dfps: dfps@9d700000 {
+			reg = <0 0x9d700000 0 0x100000>;
+			no-map;
+		};
+	};
+};
+
+&{/soc@0/display-subsystem@ae00000} {
+	reg = <0 0x0ae00000 0 0x1000>,
+	      <0 0x0af03000 0 0x1000>,
+	      <0 0x0af02000 0 0x1000>,
+	      <0 0x0ae94000 0 0x400>,
+	      <0 0x0ae96000 0 0x400>,
+	      <0 0x0ae02000 0 0x1000>;
+	reg-names = "mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl";
+	memory-region = <&boot_pixels>, <&boot_dfps>;
+	memory-region-names = "splash", "dfps";
+};

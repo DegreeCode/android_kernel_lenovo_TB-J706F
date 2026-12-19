@@ -11,4 +11,3 @@ arm_smmu-objs += arm-smmu-impl.o arm-smmu-nvidia.o
 arm_smmu-$(CONFIG_ARM_SMMU_QCOM) += arm-smmu-qcom.o
 arm_smmu-$(CONFIG_ARM_SMMU_QCOM_DEBUG) += arm-smmu-qcom-debug.o
 endif
-arm_smmu-$(CONFIG_TB_J706F_MDP_RAM) += j706f-mdp.o

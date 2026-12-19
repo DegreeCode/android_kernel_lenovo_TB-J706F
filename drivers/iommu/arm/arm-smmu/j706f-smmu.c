@@ -136,7 +136,8 @@ static int j706f_smmu_probe(struct platform_device *pdev)
 	    !of_property_read_bool(dev->of_node, "qcom,skip-init"))
 		return -ENODEV;
 #ifdef CONFIG_TB_J706F_MDP_RAM
-	if (!of_machine_is_compatible("lenovo,tb-j706f-mdp") ||
+	if (!of_machine_is_compatible(IS_ENABLED(CONFIG_TB_J706F_SPLASH_RAM) ?
+				      "lenovo,tb-j706f-splash" : "lenovo,tb-j706f-mdp") ||
 	    of_property_read_u32(dev->of_node, "#iommu-cells", &cells) || cells != 2)
 		return -ENODEV;
 #else

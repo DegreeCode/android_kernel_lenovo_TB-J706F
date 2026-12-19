@@ -24,7 +24,8 @@ work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
 image = unwrap(gzip.decompress(kernel.read_bytes()))
-mdp = b'J706F-DIAG-v11 ' in image
+splash = b'J706F-DIAG-v12 ' in image
+mdp = splash or b'J706F-DIAG-v11 ' in image
 handoff = mdp or b'J706F-DIAG-v10 ' in image
 smmu = handoff or b'J706F-DIAG-v9 ' in image
 icc = smmu or b'J706F-DIAG-v8 ' in image
@@ -33,7 +34,7 @@ power = pins or b'J706F-DIAG-v6 ' in image
 screen = b'J706F-DIAG-v5 ' in image
 ack = b'J706F-DIAG-v4 ' in image
 smp = power or screen or ack or b'J706F-DIAG-v3 ' in image
-tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 12)) if t in image)
+tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 13)) if t in image)
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
 if smp:
     required[:0] = ['SMP online=8 mapped=8']
@@ -148,7 +149,7 @@ def run(mode, extra, payload=kernel):
     if power:
         profile = b'handoff' if handoff else b'smmu' if smmu else b'icc' if icc else b'pins' if pins else b'power'
         if mdp:
-            profile = b'mdp'
+            profile = b'splash' if splash else b'mdp'
         check(b'isolated ' + profile + b' test tree selected' in text and
               b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
               'unexpected power tree or memory')
@@ -167,6 +168,17 @@ def run(mode, extra, payload=kernel):
                 check([buf.index(m) for m in lifecycle] == sorted(buf.index(m) for m in lifecycle),
                       'MDP reference order')
             print('PASS virtual OF IOMMU client, firmware transfer, unbind and restoration')
+        if splash:
+            phases = [tag + m for m in (b'MDP CLIENT refs=1', b'SPLASH VM-GUARDS',
+                      b'SPLASH STATE ACTIVE', b'SPLASH HELD refs=15', b'SPLASH ADOPTED',
+                      b'MDP LINKED', b'PASS-RESTART', b'SPLASH RECHECK', b'SPLASH UNCHANGED',
+                      b'SPLASH RELEASED', b'MDP FIRMWARE refs=1', b'MDP RESTORED')]
+            for buf in (text, data[12:12+count]):
+                check(all(buf.count(m) == 1 for m in phases) and tag + b'SPLASH READONLY' not in buf,
+                      'splash simulation failure')
+                check([buf.index(m) for m in phases] == sorted(buf.index(m) for m in phases),
+                      'display references released out of sequence')
+            print('PASS virtual splash guards, 15 clock references, adoption and release')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

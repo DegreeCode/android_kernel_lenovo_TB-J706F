@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_MDP
+#ifdef DIAG_SPLASH
+#define TAG "<3>J706F-DIAG-v12 "
+#elif defined(DIAG_MDP)
 #define TAG "<3>J706F-DIAG-v11 "
 #elif defined(DIAG_HANDOFF)
 #define TAG "<3>J706F-DIAG-v10 "

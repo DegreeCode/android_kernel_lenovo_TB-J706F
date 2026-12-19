@@ -7,7 +7,10 @@ src=$(realpath "$here/../../..")
 out=$(realpath -m "${1:?pass a separate diagnostic output directory}")
 profile=${2:-single}
 [[ $# -le 2 ]] || exit 2
-case "$profile" in single|smp|ack|screen|power|pins|icc|smmu|handoff|mdp) ;; *) exit 2 ;; esac
+case "$profile" in
+    single|smp|ack|screen|power|pins|icc|smmu|handoff|mdp|splash) ;;
+    *) exit 2 ;;
+esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
 marker=CONFIG_TB_J706F_RAM_DIAG=y
 if [[ $profile == ack ]]; then marker=CONFIG_TB_J706F_ACK_RAM=y; fi
@@ -38,7 +41,13 @@ if [[ $profile == handoff ]]; then
         exit 2
     fi
 fi
-if [[ $profile == mdp ]]; then marker=CONFIG_TB_J706F_MDP_RAM=y; fi
+if [[ $profile == mdp ]]; then
+    marker=CONFIG_TB_J706F_MDP_RAM=y
+    if [[ -f "$out/.config" ]] && grep -Fxq CONFIG_TB_J706F_SPLASH_RAM=y "$out/.config"; then
+        exit 2
+    fi
+fi
+if [[ $profile == splash ]]; then marker=CONFIG_TB_J706F_SPLASH_RAM=y; fi
 if [[ -f "$out/.config" ]] && ! grep -Fxq "$marker" "$out/.config"; then
     echo "Use a separate output directory for each RAM profile." >&2
     exit 2
@@ -53,15 +62,18 @@ config="$src/arch/arm64/configs/tb-j706f-diagnostic.config"
 if [[ $profile == screen || $profile == power ]]; then
     config="$src/arch/arm64/configs/tb-j706f-$profile.config"
 fi
-if [[ $profile =~ ^(pins|icc|smmu|handoff|mdp)$ ]]; then
+if [[ $profile =~ ^(pins|icc|smmu|handoff|mdp|splash)$ ]]; then
     base="$src/arch/arm64/configs"
     fragments=("$base/tb-j706f-power.config" "$base/tb-j706f-pins.fragment")
     if [[ $profile != pins ]]; then fragments+=("$base/tb-j706f-icc.fragment"); fi
     if [[ $profile == smmu ]]; then fragments+=("$base/tb-j706f-smmu.fragment"); fi
-    if [[ $profile == handoff || $profile == mdp ]]; then
+    if [[ $profile == handoff || $profile == mdp || $profile == splash ]]; then
         fragments+=("$base/tb-j706f-handoff.fragment")
     fi
-    if [[ $profile == mdp ]]; then fragments+=("$base/tb-j706f-mdp.fragment"); fi
+    if [[ $profile == mdp || $profile == splash ]]; then
+        fragments+=("$base/tb-j706f-mdp.fragment")
+    fi
+    if [[ $profile == splash ]]; then fragments+=("$base/tb-j706f-splash.fragment"); fi
     config="$out/$profile.config"
     (cd "$out"; KCONFIG_CONFIG="$config" "$src/scripts/kconfig/merge_config.sh" -m \
         "${fragments[@]}")

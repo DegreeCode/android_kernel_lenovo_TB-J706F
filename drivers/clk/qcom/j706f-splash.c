@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Keep the firmware display intact. No PLL, GDSC, panel or pixel writes. */
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/io.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/slab.h>
+#include <soc/qcom/j706f-diag.h>
+
+#define TAG		J706F_POWER_TAG "SPLASH "
+#define GDSC_ON		BIT(31)
+#define GDSC_HW		BIT(1)
+#define GDSC_COLLAPSE	BIT(0)
+#define CBCR_OFF	BIT(31)
+#define CBCR_ENABLE	BIT(0)
+#define DSI_SCRATCH_1	0x1f8
+#define CTL_INTF_ACTIVE	0xf4
+#define DSI_PORTS	(BIT(1) | BIT(2))
+
+enum window { GCC, GDSC, BRANCH, DSI0, DSI1, CTL, NR_WINDOWS };
+
+static const struct {
+	const char *name;
+	phys_addr_t addr;
+	unsigned int size;
+} windows[] = {
+	[GDSC] = { "gdsc", 0xaf03000, SZ_4K },
+	[BRANCH] = { "branches", 0xaf02000, SZ_4K },
+	[DSI0] = { "dsi0", 0xae94000, SZ_1K },
+	[DSI1] = { "dsi1", 0xae96000, SZ_1K },
+	[CTL] = { "ctl", 0xae02000, SZ_4K },
+};
+
+enum gate {
+	GCC_AHB, GCC_XO, GCC_HF, GCC_SF, AHB, MDP, VSYNC,
+	BYTE0, BYTE0_INTF, PCLK0, ESC0, BYTE1, BYTE1_INTF, PCLK1, ESC1, NR_GATES,
+};
+
+static const struct {
+	const char *name;
+	unsigned int offset;
+} gates[NR_GATES] = {
+	[GCC_AHB] = { "row_gcc_disp_ahb", 0xb00c },
+	[GCC_XO] = { "row_gcc_disp_xo", 0xb030 },
+	[GCC_HF] = { "row_gcc_disp_hf", 0xb024 },
+	[GCC_SF] = { "row_gcc_disp_sf", 0xb070 },
+	[AHB] = { "row_mdss_ahb", 0x080 },
+	[MDP] = { "row_mdss_mdp", 0x00c },
+	[VSYNC] = { "row_mdss_vsync", 0x024 },
+	[BYTE0] = { "row_mdss_byte0", 0x028 },
+	[BYTE0_INTF] = { "row_mdss_byte0_intf", 0x02c },
+	[PCLK0] = { "row_mdss_pclk0", 0x004 },
+	[ESC0] = { "row_mdss_esc0", 0x038 },
+	[BYTE1] = { "row_mdss_byte1", 0x030 },
+	[BYTE1_INTF] = { "row_mdss_byte1_intf", 0x034 },
+	[PCLK1] = { "row_mdss_pclk1", 0x008 },
+	[ESC1] = { "row_mdss_esc1", 0x03c },
+};
+
+struct row_clock {
+	struct clk_hw hw;
+	struct row_splash *display;
+	enum gate gate;
+};
+
+enum stage { NO_BUS, NO_POWER, NO_CLOCKS, NO_SPLASH, NO_ROUTE, INHERITED };
+
+struct row_state {
+	u32 enabled, running, power, hosts;
+	u32 paths[6], mixers[6];
+	enum stage stage;
+};
+
+struct row_splash {
+	struct regmap *gcc;
+	const void __iomem *base[NR_WINDOWS];
+	struct row_state first;
+	struct row_clock clocks[NR_GATES];
+	struct clk_bulk_data refs[NR_GATES];
+	unsigned int held;
+	bool fixture;
+	int drop;
+	bool bad_read;
+};
+
+/* QEMU only. A forbidden downstream access must fail the test. */
+static u32 row_fixture(struct row_splash *d, enum window w, unsigned int off)
+{
+	unsigned int i;
+
+	if (w == GCC || w == BRANCH) {
+		if (w == BRANCH && d->drop == NR_GATES)
+			d->bad_read = true;
+		for (i = 0; i < NR_GATES; i++)
+			if (gates[i].offset == off)
+				return d->drop == i ? CBCR_OFF : CBCR_ENABLE;
+	}
+	if (w == GDSC && !off) {
+		if (d->drop == GCC_AHB || d->drop == GCC_XO)
+			d->bad_read = true;
+		return d->drop == NR_GATES ? GDSC_COLLAPSE : GDSC_ON;
+	}
+	if (d->drop >= 0 && d->drop <= NR_GATES && d->drop != GCC_SF)
+		d->bad_read = true;
+	if ((w == DSI0 || w == DSI1) && off == DSI_SCRATCH_1)
+		return !(d->drop == NR_GATES + 1 && w == DSI1);
+	if (w == CTL) {
+		if (d->drop == NR_GATES + 1)
+			d->bad_read = true;
+		if (off == CTL_INTF_ACTIVE)
+			return d->drop == NR_GATES + 2 ? 0 : DSI_PORTS;
+		return off == 0;
+	}
+	d->bad_read = true;
+	return U32_MAX;
+}
+
+static u32 row_read(struct row_splash *d, enum window w, unsigned int offset)
+{
+	u32 val;
+
+	if (d->fixture)
+		return row_fixture(d, w, offset);
+	if (w == GCC)
+		return regmap_read(d->gcc, offset, &val) ? U32_MAX : val;
+	return readl(d->base[w] + offset);
+}
+
+static u32 row_gate(struct row_splash *d, enum gate g)
+{
+	return row_read(d, g < AHB ? GCC : BRANCH, gates[g].offset);
+}
+
+static bool running(u32 v)
+{
+	return (v & (CBCR_OFF | CBCR_ENABLE)) == CBCR_ENABLE;
+}
+
+/* Never read through a gated parent, including on the way back to firmware. */
+static bool row_bus_on(struct row_splash *d)
+{
+	return running(row_gate(d, GCC_AHB)) && running(row_gate(d, GCC_XO));
+}
+
+static bool row_power_on(struct row_splash *d)
+{
+	return row_bus_on(d) &&
+		(row_read(d, GDSC, 0) & (GDSC_ON | GDSC_HW | GDSC_COLLAPSE)) == GDSC_ON;
+}
+
+static int row_capture(struct row_splash *d, struct row_state *s)
+{
+	unsigned int i, j;
+	u32 val, routes = 0;
+
+	for (i = 0; i < NR_GATES; i++) {
+		if (i == AHB) {
+			if (!row_bus_on(d))
+				return 0;
+			s->stage = NO_POWER;
+			val = row_read(d, GDSC, 0);
+			if (val == U32_MAX)
+				return -EIO;
+			s->power = val & (GDSC_ON | GDSC_HW | GDSC_COLLAPSE);
+			if (s->power != GDSC_ON)
+				return 0;
+			s->stage = NO_CLOCKS;
+		}
+		if (i >= AHB && !row_power_on(d))
+			return -EAGAIN;
+		val = row_gate(d, i);
+		if (val == U32_MAX)
+			return -EIO;
+		if (val & CBCR_ENABLE)
+			s->enabled |= BIT(i);
+		if (!(val & CBCR_OFF))
+			s->running |= BIT(i);
+	}
+
+	/* SF AXI is optional for the boot plane. Require both command links. */
+	if ((s->enabled & s->running & ~BIT(GCC_SF)) !=
+	    (GENMASK(NR_GATES - 1, 0) & ~BIT(GCC_SF)))
+		return 0;
+
+	s->stage = NO_SPLASH;
+	for (i = 0; i < 2; i++) {
+		if (!row_power_on(d) || !running(row_gate(d, AHB)))
+			return -EAGAIN;
+		val = row_read(d, DSI0 + i, DSI_SCRATCH_1);
+		if (val == U32_MAX)
+			return -EIO;
+		if (val == 1)
+			s->hosts |= BIT(i);
+	}
+	if (s->hosts != 3)
+		return 0;
+
+	s->stage = NO_ROUTE;
+	for (i = 0; i < ARRAY_SIZE(s->paths); i++) {
+		if (!row_power_on(d) || !running(row_gate(d, AHB)) || !running(row_gate(d, MDP)))
+			return -EAGAIN;
+		val = row_read(d, CTL, i * 0x200 + CTL_INTF_ACTIVE);
+		if (val == U32_MAX)
+			return -EIO;
+		s->paths[i] = val & DSI_PORTS;
+		if (!s->paths[i])
+			continue;
+		for (j = 0; j < 4; j++) {
+			val = row_read(d, CTL, i * 0x200 + j * 4);
+			if (val == U32_MAX)
+				return -EIO;
+			if (val)
+				s->mixers[i] |= BIT(j);
+		}
+		if (s->mixers[i])
+			routes |= s->paths[i];
+	}
+	if (routes == DSI_PORTS)
+		s->stage = INHERITED;
+	return 0;
+}
+
+/* Firmware owns the gates. Validate an inherited gate instead of retuning it. */
+static int row_prepare(struct clk_hw *hw)
+{
+	struct row_clock *c = container_of(hw, struct row_clock, hw);
+
+	if (c->gate >= AHB && !row_power_on(c->display))
+		return -EHOSTDOWN;
+	return running(row_gate(c->display, c->gate)) ? 0 : -EAGAIN;
+}
+
+static const struct clk_ops row_ops = {
+	.prepare = row_prepare,
+};
+
+static int row_hold(struct device *dev, struct row_splash *d)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < NR_GATES; i++) {
+		struct clk_init_data init = {
+			.name = gates[i].name,
+			.ops = &row_ops,
+			.flags = CLK_IGNORE_UNUSED,
+		};
+		struct row_clock *c = &d->clocks[i];
+		struct clk *clk;
+
+		if (!(d->first.enabled & d->first.running & BIT(i)))
+			continue;
+		c->gate = i;
+		c->display = d;
+		c->hw.init = &init;
+		ret = devm_clk_hw_register(dev, &c->hw);
+		if (ret)
+			return ret;
+		clk = devm_clk_hw_get_clk(dev, &c->hw, NULL);
+		if (IS_ERR(clk))
+			return PTR_ERR(clk);
+		d->refs[d->held++].clk = clk;
+	}
+	return clk_bulk_prepare_enable(d->held, d->refs);
+}
+
+static void row_release(void *data)
+{
+	struct row_splash *d = data;
+	struct row_state last = {};
+	int ret = 0;
+
+	pr_info(TAG "RECHECK\n");
+	ret = row_capture(d, &last);
+	if (ret || d->bad_read || memcmp(&last, &d->first, sizeof(last)))
+		pr_err(TAG "CHANGED\n");
+	else
+		pr_info(TAG "UNCHANGED\n");
+	clk_bulk_disable_unprepare(d->held, d->refs);
+	pr_info(TAG "RELEASED\n");
+}
+
+static void row_unmap(void *addr)
+{
+	iounmap((void __iomem *)addr);
+}
+
+static void row_put_gcc(void *dev)
+{
+	put_device(dev);
+}
+
+static int row_map(struct platform_device *pdev, struct row_splash *d)
+{
+	struct device_node *node;
+	struct platform_device *gcc;
+	struct device *dev = &pdev->dev;
+	pgprot_t prot = pgprot_device(PAGE_KERNEL_RO);
+	int ret, i;
+
+	if (!of_machine_is_compatible("lenovo,tb-j706f-splash") ||
+	    !(pgprot_val(prot) & PTE_RDONLY) || (pgprot_val(prot) & (PTE_WRITE | PTE_USER)))
+		return -EINVAL;
+	node = of_find_compatible_node(NULL, NULL, "qcom,sm7150-gcc");
+	if (!node)
+		return -ENODEV;
+	gcc = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!gcc)
+		return -ENODEV;
+	ret = devm_add_action_or_reset(dev, row_put_gcc, &gcc->dev);
+	if (ret)
+		return ret;
+	d->gcc = dev_get_regmap(&gcc->dev, NULL);
+	if (!d->gcc)
+		return -ENODEV;
+
+	for (i = GDSC; i < NR_WINDOWS; i++) {
+		const struct resource *res;
+		void __iomem *base;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, windows[i].name);
+		if (!res || res->start != windows[i].addr || resource_size(res) != windows[i].size)
+			return -EINVAL;
+		if (!devm_request_mem_region(dev, res->start, windows[i].size, dev_name(dev)))
+			return -EBUSY;
+		base = __ioremap_prot(res->start, windows[i].size, prot);
+		if (!base)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, row_unmap, (__force void *)base);
+		if (ret)
+			return ret;
+		d->base[i] = base;
+	}
+	return 0;
+}
+
+static int row_simulate(struct row_splash *d)
+{
+	int i;
+
+	for (i = 0; i <= NR_GATES + 2; i++) {
+		struct row_state test = {};
+		enum stage want = NO_CLOCKS;
+
+		if (i == GCC_AHB || i == GCC_XO)
+			want = NO_BUS;
+		else if (i == GCC_SF)
+			want = INHERITED;
+		else if (i == NR_GATES)
+			want = NO_POWER;
+		else if (i == NR_GATES + 1)
+			want = NO_SPLASH;
+		else if (i == NR_GATES + 2)
+			want = NO_ROUTE;
+		d->drop = i;
+		if (row_capture(d, &test) || test.stage != want || d->bad_read)
+			return -EINVAL;
+	}
+	d->drop = -1;
+	return 0;
+}
+
+static void row_report(const struct row_state *s)
+{
+	static const char * const stages[] = {
+		"BUS-OFF", "POWER-GUARD", "CLOCKS-OFF", "NO-SPLASH", "NO-ROUTE", "ACTIVE",
+	};
+	unsigned int i, ctl = 0, ports = 0;
+
+	for (i = 0; i < ARRAY_SIZE(s->paths); i++) {
+		if (s->mixers[i]) {
+			ctl++;
+			ports |= s->paths[i];
+		}
+	}
+
+	pr_info(TAG "GCC ahb=%u xo=%u hf=%u sf=%u\n",
+		!!(s->running & s->enabled & BIT(GCC_AHB)),
+		!!(s->running & s->enabled & BIT(GCC_XO)),
+		!!(s->running & s->enabled & BIT(GCC_HF)),
+		!!(s->running & s->enabled & BIT(GCC_SF)));
+	pr_info(TAG "POWER sampled=%u on=%u auto=%u collapse=%u\n",
+		s->stage >= NO_POWER, !!(s->power & GDSC_ON),
+		!!(s->power & GDSC_HW), !!(s->power & GDSC_COLLAPSE));
+	pr_info(TAG "CLOCKS enabled=%u running=%u hosts=%u\n",
+		s->enabled, s->running, s->hosts);
+	pr_info(TAG "ROUTE ctl=%u ports=%u\n", ctl, hweight32(ports));
+	pr_info(TAG "STATE %s\n", stages[s->stage]);
+}
+
+int j706f_splash_acquire(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct row_splash *d;
+	int ret;
+
+	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	d->fixture = of_machine_is_compatible("linux,dummy-virt");
+	if (!d->fixture) {
+		ret = row_map(pdev, d);
+		if (ret)
+			goto fail;
+		pr_info(TAG "READONLY\n");
+	} else {
+		ret = row_simulate(d);
+		if (ret)
+			goto fail;
+		pr_info(TAG "VM-GUARDS\n");
+	}
+
+	ret = row_capture(d, &d->first);
+	if (ret)
+		goto fail;
+	row_report(&d->first);
+	ret = row_hold(dev, d);
+	if (ret)
+		goto fail;
+	ret = devm_add_action_or_reset(dev, row_release, d);
+	if (ret)
+		goto fail;
+	pr_info(TAG "HELD refs=%u\n", d->held);
+	if (d->first.stage == INHERITED)
+		pr_info(TAG "ADOPTED\n");
+	else
+		pr_info(TAG "SKIPPED\n");
+	return 0;
+fail:
+	pr_err(TAG "REJECT code=%d\n", ret);
+	return ret;
+}

@@ -75,7 +75,9 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 		memcpy(fdt, row_fdt, fdt_totalsize(row_fdt));
 	memzero_explicit(row_fdt, sizeof(row_fdt));
 	if (!ret) {
-		if (IS_ENABLED(CONFIG_TB_J706F_MDP_RAM))
+		if (IS_ENABLED(CONFIG_TB_J706F_SPLASH_RAM))
+			pr_info("TB-J706F: isolated splash test tree selected\n");
+		else if (IS_ENABLED(CONFIG_TB_J706F_MDP_RAM))
 			pr_info("TB-J706F: isolated mdp test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_HANDOFF_RAM))
 			pr_info("TB-J706F: isolated handoff test tree selected\n");

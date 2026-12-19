@@ -210,6 +210,10 @@ static int mdss_probe(struct platform_device *pdev)
 	}
 	if (!mdp_connected(dev))
 		return -ENODEV;
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+	if (mdp.match.mask != ROW_MDP_MASK || j706f_splash_acquire(pdev))
+		return -ENODEV;
+#endif
 	mdp.bound = true;
 	pr_info(J706F_POWER_TAG "MDP LINKED\n");
 	return 0;

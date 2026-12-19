@@ -3,7 +3,9 @@
 #define J706F_ROW_H
 
 #ifdef CONFIG_TB_J706F_POWER_RAM
-#ifdef CONFIG_TB_J706F_MDP_RAM
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+#define J706F_POWER_TREE __dtb_j706f_splash_begin
+#elif defined(CONFIG_TB_J706F_MDP_RAM)
 #define J706F_POWER_TREE __dtb_j706f_mdp_begin
 #elif defined(CONFIG_TB_J706F_HANDOFF_RAM)
 #define J706F_POWER_TREE __dtb_j706f_handoff_begin

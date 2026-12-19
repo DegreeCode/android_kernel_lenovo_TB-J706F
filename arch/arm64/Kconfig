@@ -546,6 +546,15 @@ config TB_J706F_MDP_RAM
 	  or issuing DMA. Return the reference to firmware on restart.
 	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
 
+config TB_J706F_SPLASH_RAM
+	bool "TB-J706F continuous splash resource handoff"
+	depends on TB_J706F_MDP_RAM && !SM_DISPCC_7150 && !BACKLIGHT_CLASS_DEVICE
+	help
+	  Retain the bootloader's active display power and clock state.
+	  Check both DSI hosts and the display interface routing without
+	  programming hardware or accessing frame data. Keep touch off.
+	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

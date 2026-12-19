@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False, mdp=False):
+def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False, mdp=False, splash=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -94,6 +94,9 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         allowed.update((tlmm, pmic))
         types.remove('lenovo,tb-j706f-power')
         profile = 'mdp' if mdp else 'handoff' if handoff else 'smmu' if smmu else 'icc' if icc else 'pins'
+        if splash:
+            require(mdp, 'missing MDSS base')
+            profile = 'splash'
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
@@ -168,9 +171,36 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         if mdp:
             allowed.add(display)
             types.add('lenovo,tb-j706f-mdss-handoff')
-            require(set(dt[display]) == {'compatible', 'reg', 'iommus'} and
+            props = {'compatible', 'reg', 'iommus'}
+            regs = get(display, 'reg', base)
+            require(regs == [0, 0xae00000, 0, 0x1000], 'MDSS base')
+            if splash:
+                props.update({'reg-names', 'memory-region', 'memory-region-names'})
+                pixels = reserved + '/framebuffer@9c000000'
+                dfps = reserved + '/dfps@9d700000'
+                allowed.update((pixels, dfps))
+                for area, addr, length in ((pixels, 0x9c000000, 0x1700000),
+                                           (dfps, 0x9d700000, 0x100000)):
+                    require(set(dt[area]) == {'reg', 'no-map', 'phandle'} and
+                            dt[area]['no-map'] == '' and get(area, 'reg') == [0, addr, 0, length],
+                            'invalid splash reservation')
+                require(get(display, 'memory-region') == [ref(pixels), ref(dfps)] and
+                        ref(pixels) != ref(dfps) and
+                        dt[display]['memory-region-names'] == '"splash", "dfps"', 'splash references')
+                require(dt[display]['reg-names'] == '"mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl"',
+                        'unexpected register order')
+                require(get(soc+'/clock-controller@af00000', 'reg', base) ==
+                        [0, 0xaf00000, 0, 0x20000], 'native DISPCC')
+                regs += [0, 0xaf03000, 0, 0x1000, 0, 0xaf02000, 0, 0x1000]
+                for addr in (0xae94000, 0xae96000):
+                    link = get(display+f'/dsi@{addr:x}', 'reg', base)
+                    require(link == [0, addr, 0, 0x400], 'native DSI mismatch')
+                    regs += link
+                regs += [0, 0xae02000, 0, 0x1000]
+                print('PASS splash and DFPS reservations, GDSC, branch, dual DSI and CTL windows')
+            require(set(dt[display]) == props and
                     dt[display]['compatible'] == '"lenovo,tb-j706f-mdss-handoff"' and
-                    get(display, 'reg') == get(display, 'reg', base) == [0, 0xae00000, 0, 0x1000] and
+                    get(display, 'reg') == regs and
                     get(display, 'iommus') == [ref(node), 0x800, 0x440], 'MDSS stream reference')
         for n, data in dt.items():
             props = {'iommus', '#iommu-cells', 'iommu-map', 'iommu-addresses', 'iommu-map-mask'}
@@ -180,7 +210,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                 props.remove('iommus')
             require(not set(data).intersection(props), 'unexpected DMA attachment in '+n)
         if mdp:
-            print('PASS exactly one MDSS link, native SID and mask, no display clocks or children')
+            print('PASS exactly one MDSS link, native SID and mask, no active display children')
         else:
             print('PASS isolated GR0 page, no IOMMU clients, IRQ or context bank resources')
     for i, numbers in enumerate(((4, 13, 18), (3, 7))):

@@ -128,7 +128,11 @@ int main(int argc, char **argv)
 #ifdef CONFIG_TB_J706F_PINS_RAM
 #ifdef CONFIG_TB_J706F_ICC_RAM
 #ifdef CONFIG_TB_J706F_HANDOFF_RAM
-#ifdef CONFIG_TB_J706F_MDP_RAM
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-splash"));
+	assert(fdt_path_offset(out, "/reserved-memory/framebuffer@9c000000") > 0);
+	assert(fdt_path_offset(out, "/reserved-memory/dfps@9d700000") > 0);
+#elif defined(CONFIG_TB_J706F_MDP_RAM)
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-mdp"));
 #else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-handoff"));
@@ -236,6 +240,31 @@ int main(int argc, char **argv)
 		assert(!fdt_delprop(fixture, fdt_path_offset(fixture, splash), "reg"));
 		assert(convert(0x80200000, 0x81000000) < 0);
 		puts("PASS ROW SMMU handoff and eight rejected inputs");
+	}
+#endif
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+	{
+		const char * const resources[] = {
+			"/soc/qcom,dispcc@af00000", "/soc/qcom,gdsc@0f03000",
+			"/soc/qcom,mdss_dsi_ctrl0@ae94000", "/soc/qcom,mdss_dsi_ctrl1@ae96000",
+			"/soc/qcom,mdss_mdp@ae00000", "/reserved-memory/dfps_data_region@9d700000",
+		};
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(resources); i++) {
+			stock(34);
+			node = fdt_path_offset(fixture, resources[i]);
+			assert(node > 0 && !fdt_delprop(fixture, node, "reg"));
+			assert(convert(0x80200000, 0x81000000) < 0);
+		}
+		stock(34);
+		node = fdt_path_offset(fixture, "/soc/qcom,mdss_mdp@ae00000");
+		assert(!fdt_delprop(fixture, node, "qcom,sde-ctl-off"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		stock(34);
+		node = fdt_path_offset(fixture, "/soc/qcom,dsi-display@24");
+		assert(!fdt_setprop_string(fixture, node, "label", "unsupported"));
+		assert(convert(0x80200000, 0x81000000) < 0);
+		puts("PASS continuous splash handoff and eight rejected inputs");
 	}
 #endif
 	stock(35);

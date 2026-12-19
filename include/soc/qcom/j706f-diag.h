@@ -2,7 +2,9 @@
 #ifndef __SOC_QCOM_J706F_DIAG_H
 #define __SOC_QCOM_J706F_DIAG_H
 
-#ifdef CONFIG_TB_J706F_MDP_RAM
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+#define J706F_POWER_TAG "J706F-DIAG-v12 "
+#elif defined(CONFIG_TB_J706F_MDP_RAM)
 #define J706F_POWER_TAG "J706F-DIAG-v11 "
 #elif defined(CONFIG_TB_J706F_HANDOFF_RAM)
 #define J706F_POWER_TAG "J706F-DIAG-v10 "
@@ -15,6 +17,9 @@
 #else
 #define J706F_POWER_TAG "J706F-DIAG-v6 "
 #endif
+
+struct platform_device;
+int j706f_splash_acquire(struct platform_device *pdev);
 
 struct gpio_chip;
 int j706f_check_reserved(const struct gpio_chip *chip, const char *name,
