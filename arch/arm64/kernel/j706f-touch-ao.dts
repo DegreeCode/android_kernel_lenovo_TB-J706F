@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-touch-sync.dts"
+
+/ {
+	model = "TB-J706F isolated touch ao test";
+	compatible = "lenovo,tb-j706f-touch-ao";
+};

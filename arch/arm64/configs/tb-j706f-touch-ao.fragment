@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+CONFIG_LOCALVERSION="-j706f-touch-ao"
+CONFIG_INITRAMFS_SOURCE="touch-ao.cpio"
+CONFIG_TB_J706F_TOUCH_AO_RAM=y

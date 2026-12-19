@@ -15,6 +15,13 @@
 
 #include <dt-bindings/clock/qcom,sm7150-gcc.h>
 
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+#include <linux/clk.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <soc/qcom/j706f-ao-clock.h>
+#endif
+
 #include "clk-alpha-pll.h"
 #include "clk-branch.h"
 #include "clk-rcg.h"
@@ -3052,6 +3059,102 @@ static struct platform_driver gcc_sm7150_driver = {
 		.of_match_table = gcc_sm7150_match_table,
 	},
 };
+
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+/*
+ * Look up each exported ID through the bound provider. The descriptor
+ * alone cannot tell us whether a clock was actually registered.
+ */
+static int j706f_ao_registered(struct device *dev, u32 id, struct clk_hw *hw,
+			      unsigned int min_refs)
+{
+	struct of_phandle_args spec = { .np = dev->of_node, .args_count = 1, .args = { id } };
+	struct clk *clk = of_clk_get_from_provider(&spec);
+	int ret = 0;
+
+	if (IS_ERR_OR_NULL(clk))
+		return clk ? PTR_ERR(clk) : -ENODEV;
+	if (__clk_get_hw(clk) != hw || clk_hw_get_dev(hw) != dev)
+		ret = -ENODEV;
+	else if (__clk_get_enable_count(clk) < min_refs)
+		ret = -ENODATA;
+	clk_put(clk);
+	return ret;
+}
+
+static int j706f_ao_gcc(struct device *dev, u32 *rate, u32 *branches)
+{
+	static const struct {
+		u32 id;
+		struct clk_hw *hw;
+	} gates[] = {
+		{ GCC_CPUSS_AHB_CLK, &gcc_cpuss_ahb_clk.clkr.hw },
+		{ GCC_SYS_NOC_CPUSS_AHB_CLK, &gcc_sys_noc_cpuss_ahb_clk.clkr.hw },
+	};
+	struct clk_hw *src = &gcc_cpuss_ahb_clk_src.clkr.hw;
+	struct clk_hw *xo;
+	unsigned long hz;
+	unsigned int i;
+	u32 mask = 0;
+	int ret;
+
+	/* Keep the provider and its devm-registered clocks bound throughout. */
+	guard(device)(dev);
+	if (!device_is_bound(dev) || dev->driver != &gcc_sm7150_driver.driver ||
+	    !of_device_is_compatible(dev->of_node, "qcom,sm7150-gcc"))
+		return -ENODEV;
+
+	/* Each enabled child holds a reference on the common source. */
+	ret = j706f_ao_registered(dev, GCC_CPUSS_AHB_CLK_SRC, src, ARRAY_SIZE(gates));
+	if (ret)
+		return ret;
+	/* The first source input is the active-only TCXO. */
+	xo = clk_hw_get_parent(src);
+	if (!xo || xo != clk_hw_get_parent_by_index(src, 0))
+		return -ENODATA;
+	hz = clk_hw_get_rate(src);
+	if (hz != 19200000)
+		return -ERANGE;
+
+	for (i = 0; i < ARRAY_SIZE(gates); i++) {
+		struct clk_hw *hw = gates[i].hw;
+
+		ret = j706f_ao_registered(dev, gates[i].id, hw, 1);
+		if (ret)
+			return ret;
+		if (!(clk_hw_get_flags(hw) & CLK_IS_CRITICAL) || clk_hw_get_parent(hw) != src)
+			return -ENODATA;
+		mask |= BIT(i);
+	}
+	*rate = hz;
+	*branches = mask;
+	return 0;
+}
+
+int j706f_ao_clock(u32 *rate, u32 *branches)
+{
+	struct platform_device *pdev;
+	struct device_node *node;
+	int ret;
+
+	if (!rate || !branches || rate == branches)
+		return -EINVAL;
+	*rate = 0;
+	*branches = 0;
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-ao"))
+		return -ENODEV;
+	node = of_find_node_by_path("/soc@0/clock-controller@100000");
+	if (!node)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return -ENODEV;
+	ret = j706f_ao_gcc(&pdev->dev, rate, branches);
+	put_device(&pdev->dev);
+	return ret;
+}
+#endif /* CONFIG_TB_J706F_TOUCH_AO_RAM */
 
 static int __init gcc_sm7150_init(void)
 {

@@ -887,3 +887,39 @@ and the local synchronization mask returned to zero.
 The providers captured all 27 commands before transport. These values
 describe Linux requests only. The diagnostic reported no kernel
 warnings, and the installed system returned with matching boot hashes.
+
+## RAM diagnostic v25 for the CPU bus active-only consumer
+
+Build `touch-ao` in its own output directory. Use an attended RAM boot
+only. Do not flash the image. The same providers and storage exclusions
+as v24 apply. This profile keeps one independent runtime PM reference
+alive after the temporary normal consumer has gone away.
+
+The stock GCC describes both critical CPU bus branches as children of
+the 19.2 MHz CPUSS AHB source. That source requests LOW_SVS on CX_AO.
+Use the SM7150 genpd link to MX_AO and let the two ARC tables translate
+the logical level independently. Check the clock framework's parent,
+cached rate and two enabled critical branches before the first request
+and again after normal cleanup. QEMU uses synthetic clock inputs.
+
+1. Inspect the shared PM6150L L7C and L11C input and the BOB command
+   database resource. Verify that the isolated Linux regulator still
+   has a dummy parent. Repeat the check after the regulator users exit.
+2. Resume the dedicated CPU bus consumer before enabling the normal
+   pair. Verify six initial active-only requests and six more for the
+   normal client. Both paths share the pre-sync maximum clamp.
+3. Recompute the four domains. Keep both clients active during the L7C
+   overlap. Dropping the normal pair must leave active and wake at the
+   CPU bus floor and sleep at zero on both resources. Verify all six
+   requests against the recorded commands and the provider state.
+4. Close the normal client and regulator handles. Wait 250 ms to allow
+   pending idle work to run. Check the retained reference, both domain
+   links, the four sync flags and the clock framework again. On failure
+   unwind the diagnostic consumer after the normal path. On success the
+   active-only reference lasts until the RAM kernel restarts.
+
+The two providers capture 30 domain and three regulator commands. The
+submission count covers those requests only. A successful result does
+not establish electrical voltage or suspend behavior. In particular,
+Linux's shared input name and the presence of BOB in the command DB
+alone do not establish board wiring. No BOB supply is enabled here.

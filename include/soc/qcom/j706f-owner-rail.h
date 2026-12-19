@@ -11,6 +11,10 @@ struct j706f_owner_rail_status {
 };
 
 int j706f_owner_rail_open(bool fixture);
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+/* Shared input in the PMIC catalog and identity of the Linux parent. */
+int j706f_owner_rail_parent(u32 *shared, u32 *dummy);
+#endif
 int j706f_owner_rail_get(void);
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
 int j706f_owner_rail_join(void);

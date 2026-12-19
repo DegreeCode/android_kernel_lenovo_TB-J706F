@@ -9,7 +9,7 @@ profile=${2:-single}
 [[ $# -le 2 ]] || exit 2
 case "$profile" in
     single|smp|ack|screen|power|pins|icc|smmu|handoff|mdp|splash|kms) ;;
-    touch-id|touch-power|touch-bias|touch-owner|touch-sync) ;;
+    touch-id|touch-power|touch-bias|touch-owner|touch-sync|touch-ao) ;;
     *) exit 2 ;;
 esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
@@ -22,7 +22,13 @@ if [[ $profile == power ]]; then
         exit 2
     fi
 fi
-if [[ $profile == touch-sync ]]; then marker=CONFIG_TB_J706F_TOUCH_SYNC_RAM=y; fi
+if [[ $profile == touch-ao ]]; then marker=CONFIG_TB_J706F_TOUCH_AO_RAM=y; fi
+if [[ $profile == touch-sync ]]; then
+    marker=CONFIG_TB_J706F_TOUCH_SYNC_RAM=y
+    if [[ -f "$out/.config" ]] && grep -Fxq CONFIG_TB_J706F_TOUCH_AO_RAM=y "$out/.config"; then
+        exit 2
+    fi
+fi
 if [[ $profile == touch-owner ]]; then
     marker=CONFIG_TB_J706F_TOUCH_OWNER_RAM=y
     if [[ -f "$out/.config" ]] && grep -Fxq CONFIG_TB_J706F_TOUCH_SYNC_RAM=y "$out/.config"; then
@@ -99,8 +105,11 @@ if [[ $profile == touch-* || $profile =~ ^(pins|icc|smmu|handoff|mdp|splash|kms)
         if [[ $profile != touch-id ]]; then
             fragments+=("$base/tb-j706f-touch-power.fragment")
         fi
-        if [[ $profile == touch-sync ]]; then
+        if [[ $profile == touch-sync || $profile == touch-ao ]]; then
             fragments+=("$base/tb-j706f-touch-owner.fragment" "$base/tb-j706f-touch-sync.fragment")
+            if [[ $profile == touch-ao ]]; then
+                fragments+=("$base/tb-j706f-touch-ao.fragment")
+            fi
         elif [[ $profile == touch-bias || $profile == touch-owner ]]; then
             fragments+=("$base/tb-j706f-$profile.fragment")
         fi

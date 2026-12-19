@@ -1664,7 +1664,9 @@ static int j706f_l7c_capture(struct device *dev, const struct rpmh_vreg *vreg,
 	const char *name;
 	int ret, uv;
 
-# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+# ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-ao"))
+# elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-sync"))
 # elif defined(CONFIG_TB_J706F_TOUCH_OWNER_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-owner"))
@@ -2180,7 +2182,11 @@ int j706f_owner_rail_open(bool fixture)
 # ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
 	if (owner_rail.joined || !dummy_regulator_rdev ||
 	    !of_machine_is_compatible(fixture ? "linux,dummy-virt" :
+#  ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+						 "lenovo,tb-j706f-touch-ao"))
+#  else
 						 "lenovo,tb-j706f-touch-sync"))
+#  endif
 		goto fail;
 	owner_rail.parent_users = READ_ONCE(dummy_regulator_rdev->use_count);
 	owner_rail.parent_handles = READ_ONCE(dummy_regulator_rdev->open_count);
@@ -2403,6 +2409,75 @@ void j706f_owner_rail_status(struct j706f_owner_rail_status *s)
 			s->exact = 0;
 	}
 }
+
+# ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+/*
+ * The catalog identifies a common input. The command DB identifies a VRM
+ * resource. Neither establishes a physical connection between the two.
+ * Never instantiate L11C or BOB consumers to test the dependency.
+ */
+static int owner_row_input(void)
+{
+	const struct rpmh_vreg_init_data *entry, *l7 = NULL, *l11 = NULL, *bob = NULL;
+	struct device_node *provider = owner_rail.provider->of_node;
+	const char *id;
+	u32 addr;
+
+	if (!provider || !owner_rail.child ||
+	    of_device_get_match_data(owner_rail.provider) != pm6150l_vreg_data ||
+	    of_property_read_string(provider, "qcom,pmic-id", &id) || strcmp(id, "c") ||
+	    of_property_present(provider, "vdd-l7-l11-supply") ||
+	    of_property_present(provider, "vdd-bob-supply"))
+		return -ENODEV;
+	for_each_child_of_node_scoped(provider, child) {
+		if (of_node_name_eq(child, "ldo11") || of_node_name_eq(child, "bob") ||
+		    of_property_present(child, "vdd-l7-l11-supply"))
+			return -EPERM;
+	}
+	for (entry = pm6150l_vreg_data; entry->name; entry++) {
+		if (!strcmp(entry->name, "ldo7"))
+			l7 = entry;
+		else if (!strcmp(entry->name, "ldo11"))
+			l11 = entry;
+		else if (!strcmp(entry->name, "bob"))
+			bob = entry;
+	}
+	if (!l7 || !l11 || !bob || !l7->supply_name || !l11->supply_name ||
+	    strcmp(l7->supply_name, "vdd-l7-l11") || strcmp(l7->supply_name, l11->supply_name) ||
+	    l7->hw_data != &pmic5_pldo || l11->hw_data != l7->hw_data ||
+	    bob->hw_data != &pmic5_bob || strcmp(l7->resource_name, "ldo%s7") ||
+	    strcmp(l11->resource_name, "ldo%s11") || strcmp(bob->resource_name, "bob%s1"))
+		return -EINVAL;
+	addr = cmd_db_read_addr("bobc1");
+	if (!addr || addr == owner_rail.addr || !IS_ALIGNED(addr, 16) ||
+	    addr >> 16 != CMD_DB_HW_VRM || cmd_db_read_slave_id("bobc1") != CMD_DB_HW_VRM)
+		return -EINVAL;
+	return 0;
+}
+
+int j706f_owner_rail_parent(u32 *shared, u32 *dummy)
+{
+	bool idle = owner_rail.phase == OWNER_IDLE;
+	int ret;
+
+	if (!shared || !dummy || shared == dummy)
+		return -EINVAL;
+	*shared = 0;
+	*dummy = 0;
+	if (owner_rail.task != current || (!idle && owner_rail.phase != OWNER_DONE))
+		return -EINVAL;
+	if (!owner_check(idle ? -EINVAL : 0, idle ? 0 : 3))
+		return -ESTALE;
+	if (!owner_rail.fixture) {
+		ret = owner_row_input();
+		if (ret)
+			return ret;
+		*shared = 1;
+	}
+	*dummy = 1;
+	return 0;
+}
+# endif
 #endif
 
 #ifdef CONFIG_TB_J706F_TOUCH_BIAS_RAM

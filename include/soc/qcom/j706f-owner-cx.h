@@ -12,9 +12,17 @@ struct j706f_owner_cx_status {
 	/* Selected ARC indices, MX performance level and current software sync bits. */
 	u32 cx_target, mx_target, mx_level, synced;
 #endif
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	u32 ao_users, ao_level, retained;
+#endif
 };
 
 int j706f_owner_cx_open(bool fixture);
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+int j706f_owner_ao_get(void);
+bool j706f_owner_ao_safe(void);
+int j706f_owner_ao_abort(void);
+#endif
 int j706f_owner_cx_get(void);
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
 int j706f_owner_cx_sync(void);

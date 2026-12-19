@@ -1204,7 +1204,9 @@ int j706f_cx_observe(u32 *levels, u32 *low_svs, u32 *enabled, u32 *synced)
 	if (!levels || !low_svs || !enabled || !synced)
 		return -EINVAL;
 	*levels = *low_svs = *enabled = *synced = 0;
-#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-ao"))
+#elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-sync"))
 #elif defined(CONFIG_TB_J706F_TOUCH_OWNER_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-owner"))
@@ -1522,9 +1524,22 @@ static struct {
 	bool vm_cx_ao, vm_mx_ao, syncing;
 	u32 release_commands;
 #endif
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	struct device *ao_client;
+	bool ao_attached, ao_runtime, ao_getting, ao_held, ao_dropping;
+	u32 ao_drops, last[2][3];
+#endif
 } owner_cx;
 
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+#define J706F_BOOT_COMMANDS 12
+#define J706F_CYCLE_COMMANDS 30
+#else
+#define J706F_BOOT_COMMANDS 6
+#define J706F_CYCLE_COMMANDS 24
+#endif
+
 /* Order the child before its parent when lowering the boot clamp. */
 static bool j706f_sync_request(struct rpmhpd *pd, const struct tcs_cmd *cmd)
 {
@@ -1534,9 +1549,9 @@ static bool j706f_sync_request(struct rpmhpd *pd, const struct tcs_cmd *cmd)
 	bool parent;
 
 	if (owner_cx.syncing) {
-		if (owner_cx.releasing || n < 6 || n >= 18)
+		if (owner_cx.releasing || n < J706F_BOOT_COMMANDS || n >= J706F_BOOT_COMMANDS + 12)
 			return false;
-		n = (n - 6) / 3;
+		n = (n - J706F_BOOT_COMMANDS) / 3;
 		if (s->synced != GENMASK(n, 0) || !pd->state_synced)
 			return false;
 		parent = n >= 2;
@@ -1544,6 +1559,15 @@ static bool j706f_sync_request(struct rpmhpd *pd, const struct tcs_cmd *cmd)
 		if (n & 1)
 			expected = expected->peer;
 		value = parent ? s->mx_target : s->cx_target;
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	} else if (owner_cx.ao_dropping) {
+		if (owner_cx.ao_drops >= 6 || owner_cx.held ||
+		    pd->state_synced != !!s->synced)
+			return false;
+		parent = owner_cx.ao_drops >= 3;
+		expected = parent ? owner_cx.mx->peer : owner_cx.cx->peer;
+		value = s->synced ? 0 : (parent ? s->mx_max : s->cx_max);
+#endif
 	} else if (owner_cx.releasing) {
 		if (owner_cx.release_commands >= 6 || (s->synced && s->synced != 15) ||
 		    pd->state_synced != !!s->synced)
@@ -1552,11 +1576,21 @@ static bool j706f_sync_request(struct rpmhpd *pd, const struct tcs_cmd *cmd)
 		expected = parent ? owner_cx.mx : owner_cx.cx;
 		/* A rolled-back sync still has the original maximum clamp. */
 		value = s->synced ? 0 : (parent ? s->mx_max : s->cx_max);
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+		if (s->synced && owner_cx.ao_held && owner_cx.release_commands % 3 != 2)
+			value = parent ? s->mx_target : s->cx_target;
+#endif
 	} else {
-		if (n >= 6 || s->synced || pd->state_synced)
+		if (n >= J706F_BOOT_COMMANDS || s->synced || pd->state_synced)
 			return false;
-		parent = n < 3;
+		parent = n % 6 < 3;
 		expected = parent ? owner_cx.mx : owner_cx.cx;
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+		if (owner_cx.ao_getting != (n < 6) || owner_cx.ao_held != (n >= 6))
+			return false;
+		if (owner_cx.ao_getting)
+			expected = expected->peer;
+#endif
 		value = parent ? s->mx_max : s->cx_max;
 	}
 	return pd == expected && cmd->data == value;
@@ -1573,8 +1607,18 @@ static int j706f_owner_capture(struct rpmhpd *pd, int state, const struct tcs_cm
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
 	u32 slot = owner_cx.releasing ? owner_cx.release_commands : n;
 
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (owner_cx.ao_dropping)
+		slot = owner_cx.ao_drops;
+#endif
 	lockdep_assert_held(&rpmhpd_lock);
-	if (owner_cx.issuer != current || n >= 24 || !j706f_sync_request(pd, cmd) ||
+	if (owner_cx.issuer != current ||
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	    n >= 36 ||
+#else
+	    n >= 24 ||
+#endif
+	    !j706f_sync_request(pd, cmd) ||
 	    state != order[slot % 3] || sync != (n == 0 || n == 3) ||
 	    cmd->addr != pd->addr || cmd->wait) {
 #else
@@ -1591,8 +1635,16 @@ static int j706f_owner_capture(struct rpmhpd *pd, int state, const struct tcs_cm
 		return -EPERM;
 	}
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	owner_cx.last[pd == owner_cx.mx || pd == owner_cx.mx->peer][slot % 3] = cmd->data;
+	if (owner_cx.ao_dropping)
+		owner_cx.ao_drops++;
+	else if (owner_cx.releasing)
+		owner_cx.release_commands++;
+#else
 	if (owner_cx.releasing)
 		owner_cx.release_commands++;
+#endif
 #endif
 	owner_cx.report.commands++;
 	return 0;
@@ -1775,20 +1827,66 @@ static int j706f_owner_map(struct rpmhpd *p, u32 *maximum, u32 *target)
 static bool j706f_owner_match(struct rpmhpd *p, bool on, u32 corner, u32 active)
 {
 	bool synced = false;
+	bool peer = false;
 
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
 	synced = owner_cx.report.synced == 15;
 #endif
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	peer = owner_cx.ao_held;
+#endif
 	return p->pd.status == (on ? GENPD_STATE_ON : GENPD_STATE_OFF) &&
 		p->pd.performance_state == (on ? RPMH_REGULATOR_LEVEL_LOW_SVS : 0) &&
 		!p->pd.prepared_count && !p->pd.stay_on &&
-		p->enabled == on && !p->peer->enabled && !p->peer->corner &&
+		p->enabled == on && p->peer->enabled == peer &&
+		p->peer->corner == (peer ? corner : 0) &&
 		p->state_synced == synced && p->peer->state_synced == synced &&
 		p->corner == (on ? corner : 0) &&
 		p->active_corner == active && p->peer->active_corner == active;
 }
 
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+/* The AO client owns its own child domain. The ordinary client must never
+ * contribute to its device count, runtime reference or parent link.
+ */
+static bool j706f_ao_exclusive(struct generic_pm_domain *ao,
+				struct generic_pm_domain *parent)
+{
+	const struct j706f_owner_cx_status *s = &owner_cx.report;
+	struct device *d = owner_cx.ao_client;
+	bool held = owner_cx.ao_held;
+	u32 level = held ? RPMH_REGULATOR_LEVEL_LOW_SVS : 0;
+	int status = held ? GENPD_STATE_ON : GENPD_STATE_OFF;
+
+	if (ao->status != status || parent->status != status || parent->device_count ||
+	    ao->prepared_count || parent->prepared_count || ao->stay_on || parent->stay_on ||
+	    ao->performance_state != level || parent->performance_state != level ||
+	    atomic_read(&ao->sd_count) || atomic_read(&parent->sd_count) != held ||
+	    ao->device_count != owner_cx.ao_attached || !list_empty(&parent->dev_list) ||
+	    s->ao_level != level || s->ao_users != held)
+		return false;
+	if (!owner_cx.ao_attached)
+		return !held && !d && list_empty(&ao->dev_list);
+	return d && owner_cx.ao_runtime && list_is_singular(&ao->dev_list) &&
+		list_first_entry(&ao->dev_list, struct pm_domain_data, list_node)->dev == d &&
+		d->pm_domain == &ao->domain && atomic_read(&d->power.usage_count) == held &&
+		!d->power.runtime_error && pm_runtime_enabled(d) && pm_runtime_active(d) == held &&
+		pm_runtime_suspended(d) != held && dev_gpd_data(d)->performance_state == level &&
+		dev_gpd_data(d)->rpm_pstate == RPMH_REGULATOR_LEVEL_LOW_SVS;
+}
+
+/* Validate the most recent captured ACTIVE, WAKE and SLEEP independently. */
+static bool j706f_ao_sets(bool on, u32 cx, u32 mx)
+{
+	bool awake_only = !on && owner_cx.ao_held && owner_cx.report.synced == 15;
+	u32 (*last)[3] = owner_cx.last;
+
+	return last[0][0] == cx && last[0][1] == cx && last[0][2] == (awake_only ? 0 : cx) &&
+		last[1][0] == mx && last[1][1] == mx && last[1][2] == (awake_only ? 0 : mx);
+}
+#endif
+
 /* All four genpd locks and the provider lock are held in this section. */
 static bool j706f_sync_exclusive(struct rpmhpd *child, struct rpmhpd *parent)
 {
@@ -1804,15 +1902,23 @@ static bool j706f_sync_exclusive(struct rpmhpd *child, struct rpmhpd *parent)
 	    !list_is_singular(&parent->pd.parent_links) || !list_empty(&parent->pd.dev_list) ||
 	    !list_empty(&ao->parent_links) || !list_empty(&mx_ao_pd->child_links) ||
 	    !list_is_singular(&ao->child_links) || !list_is_singular(&mx_ao_pd->parent_links) ||
-	    child->peer->parent != mx_ao_pd || !list_empty(&ao->dev_list) ||
+	    child->peer->parent != mx_ao_pd)
+		return false;
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (!j706f_ao_exclusive(ao, mx_ao_pd))
+		return false;
+#else
+	if (!list_empty(&ao->dev_list) ||
 	    !list_empty(&mx_ao_pd->dev_list) || ao->device_count || mx_ao_pd->device_count ||
 	    ao->status != GENPD_STATE_OFF || mx_ao_pd->status != GENPD_STATE_OFF ||
 	    ao->performance_state || mx_ao_pd->performance_state || ao->prepared_count ||
 	    mx_ao_pd->prepared_count || atomic_read(&ao->sd_count) ||
 	    atomic_read(&mx_ao_pd->sd_count))
 		return false;
+#endif
 	link = list_first_entry(&ao->child_links, struct gpd_link, child_node);
-	if (link->parent != mx_ao_pd || link->child != ao || link->performance_state ||
+	if (link->parent != mx_ao_pd || link->child != ao ||
+	    link->performance_state != ao->performance_state ||
 	    link != list_first_entry(&mx_ao_pd->parent_links, struct gpd_link, parent_node))
 		return false;
 	if (owner_cx.attached) {
@@ -1835,8 +1941,8 @@ static bool j706f_sync_exclusive(struct rpmhpd *child, struct rpmhpd *parent)
 }
 
 /* Mirror the per-domain loop in rpmhpd_sync_state(), without global sync.
- * The AO peers are inactive. Each must still aggregate its normal peer's
- * request for all three sets. Lower CX first while MX retains its maximum.
+ * Each AO peer must aggregate its normal peer's request for all three sets.
+ * Lower CX first while MX retains its maximum.
  */
 static int j706f_sync_locked(struct rpmhpd *child, struct rpmhpd *parent)
 {
@@ -1846,7 +1952,7 @@ static int j706f_sync_locked(struct rpmhpd *child, struct rpmhpd *parent)
 	int ret = 0;
 
 	if (owner_cx.issuer || owner_cx.failed || owner_cx.releasing || owner_cx.syncing ||
-	    s->synced || s->commands != 6)
+	    s->synced || s->commands != J706F_BOOT_COMMANDS)
 		return -ESTALE;
 	owner_cx.syncing = true;
 	owner_cx.issuer = current;
@@ -1858,7 +1964,7 @@ static int j706f_sync_locked(struct rpmhpd *child, struct rpmhpd *parent)
 		p->state_synced = true;
 		s->synced |= BIT(i);
 		ret = rpmhpd_aggregate_corner(p, corner);
-		if (ret || s->commands != 9 + 3 * i || owner_cx.failed ||
+		if (ret || s->commands != J706F_BOOT_COMMANDS + 3 * (i + 1) || owner_cx.failed ||
 		    child->active_corner != s->cx_target ||
 		    child->peer->active_corner != s->cx_target ||
 		    parent->active_corner != mx_expected ||
@@ -1913,9 +2019,18 @@ static int j706f_owner_validate(bool on, bool retained, bool apply)
 	    link != list_first_entry(&parent->pd.parent_links, struct gpd_link, parent_node))
 		goto out;
 	if (owner_cx.report.synced) {
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+		cx_active = (on || owner_cx.ao_held) ? owner_cx.cx_corner : 0;
+		mx_active = (on || owner_cx.ao_held) ? owner_cx.mx_corner : 0;
+#else
 		cx_active = on ? owner_cx.cx_corner : 0;
 		mx_active = on ? owner_cx.mx_corner : 0;
+#endif
 	}
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (retained && !j706f_ao_sets(on, cx_active, mx_active))
+		goto out;
+#endif
 #endif
 	if (link->parent != &parent->pd || link->performance_state != pd->performance_state ||
 	    parent->pd.device_count || pd->device_count != owner_cx.attached ||
@@ -1935,7 +2050,12 @@ static int j706f_owner_validate(bool on, bool retained, bool apply)
 		ret = j706f_sync_locked(child, parent);
 		goto out;
 	}
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (retained && !owner_cx.attached && !on && !owner_cx.ao_attached &&
+	    !owner_cx.ao_held && owner_cx.ao_drops == 6) {
+#else
 	if (retained && !owner_cx.attached && !on && owner_cx.release_commands == 6) {
+#endif
 		/* Drop only the four software flags set during this trial. */
 		child->state_synced = false;
 		child->peer->state_synced = false;
@@ -1992,7 +2112,10 @@ int j706f_owner_cx_open(bool fixture)
 
 	if (owner_cx.started)
 		return -EBUSY;
-#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
+				      "lenovo,tb-j706f-touch-ao"))
+#elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
 				      "lenovo,tb-j706f-touch-sync"))
 #else
@@ -2045,11 +2168,124 @@ fail:
 	return ret;
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+static int j706f_ao_attach(bool add)
+{
+	guard(device)(owner_cx.ao_client);
+	if (add)
+		return pm_genpd_add_device(&owner_cx.cx->peer->pd, owner_cx.ao_client);
+	return pm_genpd_remove_device(owner_cx.ao_client);
+}
+
+/* A software stand-in for the CPU bus consumer. No GCC or remote writes. */
+int j706f_owner_ao_get(void)
+{
+	struct device *d;
+	int ret;
+
+	if (!owner_cx.runtime || owner_cx.failed || owner_cx.held || owner_cx.ao_client ||
+	    owner_cx.report.commands || owner_cx.issuer)
+		return -EINVAL;
+	ret = j706f_owner_check(false, false);
+	if (ret)
+		goto fail;
+	d = root_device_register("j706f-cpuss-ahb");
+	if (IS_ERR(d)) {
+		ret = PTR_ERR(d);
+		goto fail;
+	}
+	owner_cx.ao_client = d;
+	ret = j706f_ao_attach(true);
+	if (ret)
+		goto fail;
+	owner_cx.ao_attached = true;
+	pm_runtime_enable(d);
+	owner_cx.ao_runtime = true;
+	ret = dev_pm_genpd_set_performance_state(d, RPMH_REGULATOR_LEVEL_LOW_SVS);
+	if (!ret)
+		ret = j706f_owner_check(false, false);
+	if (ret)
+		goto fail;
+	owner_cx.ao_getting = true;
+	owner_cx.issuer = current;
+	ret = pm_runtime_resume_and_get(d);
+	owner_cx.issuer = NULL;
+	owner_cx.ao_getting = false;
+	if (ret)
+		goto fail;
+	owner_cx.ao_held = true;
+	owner_cx.report.ao_users = atomic_read(&d->power.usage_count);
+	owner_cx.report.ao_level = dev_gpd_data(d)->performance_state;
+	ret = j706f_owner_check(false, true);
+	if (!ret && owner_cx.report.commands == 6 && !owner_cx.failed)
+		return 0;
+fail:
+	owner_cx.failed = true;
+	return ret ?: -EPROTO;
+}
+
+bool j706f_owner_ao_safe(void)
+{
+	return owner_cx.ao_held && !owner_cx.held && !owner_cx.failed && !owner_cx.issuer &&
+		owner_cx.report.commands == J706F_CYCLE_COMMANDS && owner_cx.report.synced == 15 &&
+		owner_cx.release_commands == 6 && !owner_cx.ao_drops &&
+		!j706f_owner_check(false, true);
+}
+
+/* Error path only. Release the AO reference strictly after the normal one. */
+static int j706f_ao_unwind(void)
+{
+	struct device *d = owner_cx.ao_client;
+	int ret = 0, check;
+
+	owner_cx.report.retained = 0;
+	owner_cx.report.exact = 0;
+	if (owner_cx.ao_held) {
+		owner_cx.ao_dropping = true;
+		owner_cx.issuer = current;
+		ret = pm_runtime_put_sync_suspend(d);
+		owner_cx.issuer = NULL;
+		owner_cx.ao_dropping = false;
+		owner_cx.ao_held = false;
+		owner_cx.report.ao_users = atomic_read(&d->power.usage_count);
+		owner_cx.report.ao_level = dev_gpd_data(d)->performance_state;
+		if (ret || owner_cx.ao_drops != 6 || owner_cx.report.ao_users ||
+		    owner_cx.report.ao_level)
+			ret = ret < 0 ? ret : -EPROTO;
+	}
+	if (owner_cx.ao_runtime) {
+		check = dev_pm_genpd_set_performance_state(d, 0);
+		pm_runtime_disable(d);
+		owner_cx.ao_runtime = false;
+		ret = ret ?: check;
+	}
+	if (owner_cx.ao_attached) {
+		check = j706f_ao_attach(false);
+		if (check)
+			return check;
+		owner_cx.ao_attached = false;
+	}
+	root_device_unregister(d);
+	owner_cx.ao_client = NULL;
+	if (!ret && owner_cx.ao_drops == 6) {
+		ret = j706f_owner_check(false, true);
+		if (!ret)
+			ret = j706f_owner_check(false, false);
+	}
+	return ret;
+}
+#endif
+
 int j706f_owner_cx_get(void)
 {
 	int ret;
 
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (!owner_cx.runtime || owner_cx.held || owner_cx.failed || !owner_cx.ao_held ||
+	    owner_cx.report.commands != 6 || j706f_owner_check(false, true))
+#else
 	if (!owner_cx.runtime || owner_cx.held || owner_cx.failed || owner_cx.report.commands)
+#endif
 		return -EINVAL;
 	owner_cx.issuer = current;
 	ret = pm_runtime_resume_and_get(owner_cx.client);
@@ -2058,7 +2294,11 @@ int j706f_owner_cx_get(void)
 		owner_cx.held = true;
 		ret = j706f_owner_check(true, true);
 	}
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (ret || owner_cx.failed || owner_cx.report.commands != 12) {
+#else
 	if (ret || owner_cx.failed || owner_cx.report.commands != 6) {
+#endif
 		owner_cx.failed = true;
 		return ret ?: -EPROTO;
 	}
@@ -2071,12 +2311,13 @@ int j706f_owner_cx_sync(void)
 	int ret;
 
 	if (!owner_cx.runtime || !owner_cx.held || owner_cx.failed ||
-	    owner_cx.report.commands != 6 || owner_cx.report.synced)
+	    owner_cx.report.commands != J706F_BOOT_COMMANDS || owner_cx.report.synced)
 		return -EINVAL;
 	ret = j706f_owner_validate(true, true, true);
 	if (!ret)
 		ret = j706f_owner_check(true, true);
-	if (ret || owner_cx.report.commands != 18 || owner_cx.report.synced != 15) {
+	if (ret || owner_cx.report.commands != J706F_BOOT_COMMANDS + 12 ||
+	    owner_cx.report.synced != 15) {
 		owner_cx.failed = true;
 		return ret ?: -EPROTO;
 	}
@@ -2098,7 +2339,7 @@ int j706f_owner_cx_put(void)
 	if (!ret)
 		ret = j706f_owner_check(false, true);
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
-	if (ret || owner_cx.failed || owner_cx.report.commands != 24 ||
+	if (ret || owner_cx.failed || owner_cx.report.commands != J706F_CYCLE_COMMANDS ||
 	    owner_cx.report.synced != 15 || owner_cx.release_commands != 6) {
 #else
 	if (ret || owner_cx.failed || owner_cx.report.commands != 12) {
@@ -2106,6 +2347,13 @@ int j706f_owner_cx_put(void)
 		owner_cx.failed = true;
 		return ret < 0 ? ret : -EPROTO;
 	}
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	if (!j706f_owner_ao_safe()) {
+		owner_cx.failed = true;
+		return -ESTALE;
+	}
+	owner_cx.report.retained = 1;
+#endif
 	return 0;
 }
 
@@ -2129,7 +2377,10 @@ int j706f_owner_cx_close(void)
 		owner_cx.attached = false;
 	}
 	if (owner_cx.client) {
-#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+		if (owner_cx.report.retained && !j706f_owner_ao_safe())
+			ret = -ESTALE;
+#elif defined(CONFIG_TB_J706F_TOUCH_SYNC_RAM)
 		if (owner_cx.release_commands == 6) {
 			check = j706f_owner_check(false, true);
 			if (!check)
@@ -2146,6 +2397,24 @@ int j706f_owner_cx_close(void)
 		root_device_unregister(owner_cx.client);
 		owner_cx.client = NULL;
 	}
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+	/* A successful cycle deliberately leaves the isolated AO consumer
+	 * and both parent links alive through the diagnostic restart.
+	 */
+	if (!ret && owner_cx.report.retained && j706f_owner_ao_safe()) {
+		owner_cx.report.exact = 1;
+		return 0;
+	}
+	if (owner_cx.report.retained)
+		ret = ret ?: -ESTALE;
+	owner_cx.failed = true;
+	if (owner_cx.ao_client) {
+		check = j706f_ao_unwind();
+		if (owner_cx.ao_attached)
+			return check;
+		ret = ret ?: check;
+	}
+#endif
 #ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
 	if (owner_cx.vm_cx_ao) {
 		check = pm_genpd_remove(&owner_cx.cx->peer->pd);
@@ -2187,4 +2456,16 @@ int j706f_owner_cx_close(void)
 		owner_cx.report.exact = 1;
 	return ret;
 }
+
+#ifdef CONFIG_TB_J706F_TOUCH_AO_RAM
+int j706f_owner_ao_abort(void)
+{
+	if (!owner_cx.ao_client && !owner_cx.client)
+		return 0;
+	owner_cx.failed = true;
+	owner_cx.report.retained = 0;
+	owner_cx.report.exact = 0;
+	return j706f_owner_cx_close();
+}
+#endif
 #endif /* CONFIG_TB_J706F_TOUCH_OWNER_RAM */

@@ -571,6 +571,15 @@ config TB_J706F_TOUCH_SYNC_RAM
 	  Linux consumers and verify the last release. Both provider drivers
 	  continue to capture requests without sending them to firmware.
 
+config TB_J706F_TOUCH_AO_RAM
+	bool "TB-J706F captured CPU bus active-only power requests"
+	depends on TB_J706F_TOUCH_SYNC_RAM
+	help
+	  Hold the CPU bus active-only domains while a normal runtime user
+	  comes and goes. Verify both parents and the active, wake and sleep
+	  requests with the provider transports disabled. Never drive the
+	  serial engine or switch the physical supply in this diagnostic.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

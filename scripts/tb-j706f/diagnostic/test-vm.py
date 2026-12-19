@@ -36,6 +36,7 @@ touch_bias = tag == TAGS['touch-bias']
 touch_power = touch_bias or tag == TAGS['touch-power']
 touch_owner = tag == TAGS['touch-owner']
 touch_sync = tag == TAGS['touch-sync']
+touch_ao = tag == TAGS['touch-ao']
 touch = tag in TOUCH_NAMES
 pins = icc or touch or tag == TAGS['pins']
 power = pins or tag == TAGS['power']
@@ -54,7 +55,21 @@ if screen:
 if power:
     required[:0] = ['WATCH-BEGIN']
     required.insert(2, 'VIRTUAL providers=0')
-if touch_sync:
+if touch_ao:
+    touch_events = [
+        'TOUCH BEGIN fixture=1 capture=1',
+        'TOUCH SOURCE hz=19200000 branches=3 shared=0 dummy=1',
+        'TOUCH AO users=1 level=64 arc=6',
+        'TOUCH ACQUIRE users=1 rail=2 arc=12 cx_max=6 mx_max=6',
+        'TOUCH SYNC mask=15 cx=3 mx=3 mx_level=64 arc=24',
+        'TOUCH JOIN users=2 rail=2',
+        'TOUCH HANDOFF users=1 rail=2',
+        'TOUCH RELEASE users=0 rail=3 arc=30',
+        'TOUCH FLOOR users=1 active_cx=3 active_mx=3 wake_cx=3 wake_mx=3 sleep=0',
+        'TOUCH CLOSED rail=1 cx=1 mask=15 retained=1 submitted=0 transfers=0',
+        'TOUCH END result=0',
+    ]
+elif touch_sync:
     touch_events = [
         'TOUCH BEGIN fixture=1 capture=1',
         'TOUCH ACQUIRE users=1 rail=2 arc=6 cx_max=6 mx_max=6',
@@ -264,7 +279,9 @@ def run(mode, extra, payload=kernel):
     if touch:
         for buf in (text, data[12:12+count]):
             check_touch(buf)
-        if touch_sync:
+        if touch_ao:
+            print('PASS simulated clock source and active-only requests, no RPMh submissions')
+        elif touch_sync:
             print('PASS virtual CX/MX synchronization, L7C handoff and release, no submissions')
         elif touch_owner:
             print('PASS virtual L7C and CX acquisition, captured requests and release, no submissions')
