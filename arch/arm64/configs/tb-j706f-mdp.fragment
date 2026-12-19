@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# One firmware-backed display client, no display engine or transfer.
+CONFIG_LOCALVERSION="-j706f-mdp"
+CONFIG_INITRAMFS_SOURCE="mdp.cpio"
+CONFIG_TB_J706F_MDP_RAM=y

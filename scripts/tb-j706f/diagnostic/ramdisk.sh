@@ -8,7 +8,11 @@ cd "$out"
 release=$(cat include/config/kernel.release)
 flags=()
 archive=diag.cpio
-if grep -Fxq CONFIG_TB_J706F_HANDOFF_RAM=y .config; then
+if grep -Fxq CONFIG_TB_J706F_MDP_RAM=y .config; then
+    [[ "$release" =~ ^6\.18\.[0-9]+-j706f-mdp$ ]]
+    flags+=(-DDIAG_SMP -DDIAG_POWER -DDIAG_MDP)
+    archive=mdp.cpio
+elif grep -Fxq CONFIG_TB_J706F_HANDOFF_RAM=y .config; then
     [[ "$release" =~ ^6\.18\.[0-9]+-j706f-handoff$ ]]
     flags+=(-DDIAG_SMP -DDIAG_POWER -DDIAG_HANDOFF)
     archive=handoff.cpio

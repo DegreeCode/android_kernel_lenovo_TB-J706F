@@ -24,7 +24,8 @@ work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
 image = unwrap(gzip.decompress(kernel.read_bytes()))
-handoff = b'J706F-DIAG-v10 ' in image
+mdp = b'J706F-DIAG-v11 ' in image
+handoff = mdp or b'J706F-DIAG-v10 ' in image
 smmu = handoff or b'J706F-DIAG-v9 ' in image
 icc = smmu or b'J706F-DIAG-v8 ' in image
 pins = icc or b'J706F-DIAG-v7 ' in image
@@ -32,7 +33,7 @@ power = pins or b'J706F-DIAG-v6 ' in image
 screen = b'J706F-DIAG-v5 ' in image
 ack = b'J706F-DIAG-v4 ' in image
 smp = power or screen or ack or b'J706F-DIAG-v3 ' in image
-tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 11)) if t in image)
+tag = next(t for t in (f'J706F-DIAG-v{v} '.encode() for v in range(2, 12)) if t in image)
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
 if smp:
     required[:0] = ['SMP online=8 mapped=8']
@@ -146,6 +147,8 @@ def run(mode, extra, payload=kernel):
     check(b'RAM diagnostic preserving firmware suspend mode' in text, 'PSCI mode policy')
     if power:
         profile = b'handoff' if handoff else b'smmu' if smmu else b'icc' if icc else b'pins' if pins else b'power'
+        if mdp:
+            profile = b'mdp'
         check(b'isolated ' + profile + b' test tree selected' in text and
               b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
               'unexpected power tree or memory')
@@ -155,6 +158,15 @@ def run(mode, extra, payload=kernel):
                       tag + b'HANDOFF VM-FAIL' not in buf and tag + b'HANDOFF READY' not in buf,
                       'SMMU handoff simulation failure')
             print('PASS simulated firmware import, shared bank, lookup and rejection tests')
+        if mdp:
+            lifecycle = [tag + m for m in (b'MDP MATCH exact', b'MDP HOLD refs=2',
+                          b'MDP CLIENT refs=1', b'MDP LINKED', b'PASS-RESTART',
+                          b'MDP FIRMWARE refs=1', b'MDP RESTORED')]
+            for buf in (text, data[12:12+count]):
+                check(all(buf.count(m) == 1 for m in lifecycle), 'incomplete MDP transaction')
+                check([buf.index(m) for m in lifecycle] == sorted(buf.index(m) for m in lifecycle),
+                      'MDP reference order')
+            print('PASS virtual OF IOMMU client, firmware transfer, unbind and restoration')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

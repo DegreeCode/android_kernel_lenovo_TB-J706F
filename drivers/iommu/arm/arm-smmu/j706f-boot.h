@@ -18,6 +18,12 @@ struct j706f_snapshot {
 #ifdef CONFIG_TB_J706F_HANDOFF_RAM
 struct platform_device;
 
+#ifdef CONFIG_TB_J706F_MDP_RAM
+int j706f_mdp_register(struct arm_smmu_device *smmu);
+int j706f_mdp_fixture(struct arm_smmu_device *smmu);
+int j706f_mdp_xlate(struct device *dev, const struct of_phandle_args *spec);
+#endif
+
 int j706f_handoff_probe(struct platform_device *pdev, struct arm_smmu_device *smmu);
 int j706f_configure(struct arm_smmu_device *smmu);
 int j706f_lookup(struct arm_smmu_device *smmu, u16 id, u16 mask);

@@ -40,6 +40,7 @@ obj-$(CONFIG_TB_J706F_ROW_HANDOFF)	+= j706f-row.o j706f-native.dtb.o
 obj-$(CONFIG_TB_J706F_ACK_RAM)		+= j706f-guard.o j706f-stage.dtb.o \
 					   j706f-stage-virt.dtb.o
 j706f-power-tree := j706f-power
+j706f-virt-tree := j706f-power-virt
 ifdef CONFIG_TB_J706F_PINS_RAM
 j706f-power-tree := j706f-pins
 endif
@@ -52,8 +53,12 @@ endif
 ifdef CONFIG_TB_J706F_HANDOFF_RAM
 j706f-power-tree := j706f-handoff
 endif
+ifdef CONFIG_TB_J706F_MDP_RAM
+j706f-power-tree := j706f-mdp
+j706f-virt-tree := j706f-mdp-virt
+endif
 obj-$(CONFIG_TB_J706F_POWER_RAM)	+= j706f-guard.o j706f-power-trace.o \
-					   $(j706f-power-tree).dtb.o j706f-power-virt.dtb.o
+					   $(j706f-power-tree).dtb.o $(j706f-virt-tree).dtb.o
 obj-$(CONFIG_TB_J706F_SCREEN_RAM)	+= j706f-guard.o j706f-screen.dtb.o \
 					   j706f-screen-virt.dtb.o
 obj-$(CONFIG_TB_J706F_RAM_DIAG)		+= j706f-diag.o j706f-guard.o

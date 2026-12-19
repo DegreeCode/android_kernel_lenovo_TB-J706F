@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only the display controller's firmware IOMMU link. No scanout driver. */
+#include "j706f-handoff.dts"
+
+/ {
+	model = "TB-J706F isolated MDP stream handoff";
+	compatible = "lenovo,tb-j706f-mdp";
+};
+
+&{/soc@0/smmu-handoff@15000000} {
+	#iommu-cells = <2>;
+};
+
+&{/soc@0} {
+	display-subsystem@ae00000 {
+		compatible = "lenovo,tb-j706f-mdss-handoff";
+		reg = <0 0x0ae00000 0 0x1000>;
+		iommus = <&{/soc@0/smmu-handoff@15000000} 0x800 0x440>;
+	};
+};

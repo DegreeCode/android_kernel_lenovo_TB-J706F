@@ -537,6 +537,15 @@ config TB_J706F_HANDOFF_RAM
 	  retain firmware ownership. Do not expose a DMA provider.
 	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
 
+config TB_J706F_MDP_RAM
+	bool "TB-J706F isolated display controller stream handoff"
+	depends on TB_J706F_HANDOFF_RAM && OF_IOMMU && !DRM && !FB
+	help
+	  Connect the ROW MDSS client to its existing translated stream.
+	  Verify the reference transfer without changing hardware routes
+	  or issuing DMA. Return the reference to firmware on restart.
+	  Only for the isolated RAM test on the Wi-Fi ROW tablet.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

@@ -128,12 +128,21 @@ int main(int argc, char **argv)
 #ifdef CONFIG_TB_J706F_PINS_RAM
 #ifdef CONFIG_TB_J706F_ICC_RAM
 #ifdef CONFIG_TB_J706F_HANDOFF_RAM
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-mdp"));
+#else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-handoff"));
+#endif
 	assert(diag_cells(out, "/soc@0/smmu-handoff@15000000", "reg",
 			  (unsigned int[]){ 0, 0x15000000, 0, 0x1000 }, 4));
 	node = fdt_path_offset(out, "/soc@0/smmu-handoff@15000000");
 	assert(node > 0 && fdt_getprop(out, node, "qcom,skip-init", NULL));
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	assert(diag_cells(out, "/soc@0/display-subsystem@ae00000", "iommus",
+			  (unsigned int[]){ fdt_get_phandle(out, node), 0x800, 0x440 }, 3));
+#else
 	assert(!fdt_getprop(out, node, "#iommu-cells", NULL));
+#endif
 	assert(fdt_path_offset(out, "/soc@0/smmu-monitor@15000000") < 0);
 #elif defined(CONFIG_TB_J706F_SMMU_RAM)
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-smmu"));
@@ -164,7 +173,9 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(out, "/soc@0/rsc@18200000/power-controller") > 0);
 	assert(fdt_path_offset(out, "/soc@0/spmi@c440000/pmic@4") > 0);
 	assert(fdt_path_offset(out, "/soc@0/ufshc@1d84000") < 0);
+#ifndef CONFIG_TB_J706F_MDP_RAM
 	assert(fdt_path_offset(out, "/soc@0/display-subsystem@ae00000") < 0);
+#endif
 	assert(fdt_path_offset(out, "/soc@0/geniqup@ac0000") < 0);
 #elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f"));

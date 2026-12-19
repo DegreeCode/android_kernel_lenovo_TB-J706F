@@ -3,7 +3,9 @@
 #define J706F_ROW_H
 
 #ifdef CONFIG_TB_J706F_POWER_RAM
-#ifdef CONFIG_TB_J706F_HANDOFF_RAM
+#ifdef CONFIG_TB_J706F_MDP_RAM
+#define J706F_POWER_TREE __dtb_j706f_mdp_begin
+#elif defined(CONFIG_TB_J706F_HANDOFF_RAM)
 #define J706F_POWER_TREE __dtb_j706f_handoff_begin
 #elif defined(CONFIG_TB_J706F_SMMU_RAM)
 #define J706F_POWER_TREE __dtb_j706f_smmu_begin
@@ -15,7 +17,12 @@
 #define J706F_POWER_TREE __dtb_j706f_power_begin
 #endif
 extern const u8 J706F_POWER_TREE[];
-extern const u8 __dtb_j706f_power_virt_begin[];
+#ifdef CONFIG_TB_J706F_MDP_RAM
+#define J706F_POWER_VIRT __dtb_j706f_mdp_virt_begin
+#else
+#define J706F_POWER_VIRT __dtb_j706f_power_virt_begin
+#endif
+extern const u8 J706F_POWER_VIRT[];
 #elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 extern const u8 __dtb_j706f_screen_begin[];
 extern const u8 __dtb_j706f_screen_virt_begin[];

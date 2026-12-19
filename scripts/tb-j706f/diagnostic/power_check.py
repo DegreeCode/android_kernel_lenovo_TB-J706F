@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False):
+def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False, mdp=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -93,7 +93,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         pmic = spmi + '/pmic@4/gpio@c000'
         allowed.update((tlmm, pmic))
         types.remove('lenovo,tb-j706f-power')
-        profile = 'handoff' if handoff else 'smmu' if smmu else 'icc' if icc else 'pins'
+        profile = 'mdp' if mdp else 'handoff' if handoff else 'smmu' if smmu else 'icc' if icc else 'pins'
         model = 'lenovo,tb-j706f-' + profile
         types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
@@ -154,6 +154,9 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             keys.update({'qcom,skip-init', 'dma-coherent', '#global-interrupts'})
             require(dt[node]['qcom,skip-init'] == dt[node]['dma-coherent'] == '' and
                     get(node, '#global-interrupts') == [1], 'handoff contract')
+        if mdp:
+            require(handoff and get(node, '#iommu-cells') == [2], 'MDSS provider')
+            keys.update({'phandle', '#iommu-cells'})
         require(set(dt[node]) == keys and
                 dt[node]['compatible'] == f'"{monitor}"' and
                 get(node, 'reg') == [0, 0x15000000, 0, 0x1000], 'wrong GR0 monitor')
@@ -162,11 +165,24 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
         require(get(iommu, 'reg', base) == [0, 0x15000000, 0, 0x100000] and
                 get(display, 'iommus', base) == get(iommu, 'phandle', base) + [0x800, 0x440],
                 'native SMMU or MDP stream mismatch')
+        if mdp:
+            allowed.add(display)
+            types.add('lenovo,tb-j706f-mdss-handoff')
+            require(set(dt[display]) == {'compatible', 'reg', 'iommus'} and
+                    dt[display]['compatible'] == '"lenovo,tb-j706f-mdss-handoff"' and
+                    get(display, 'reg') == get(display, 'reg', base) == [0, 0xae00000, 0, 0x1000] and
+                    get(display, 'iommus') == [ref(node), 0x800, 0x440], 'MDSS stream reference')
         for n, data in dt.items():
-            require(not set(data).intersection({'iommus', '#iommu-cells', 'iommu-map',
-                                                'iommu-addresses', 'iommu-map-mask'}),
-                    'unexpected DMA attachment in '+n)
-        print('PASS isolated GR0 page, no IOMMU clients, IRQ or context bank resources')
+            props = {'iommus', '#iommu-cells', 'iommu-map', 'iommu-addresses', 'iommu-map-mask'}
+            if mdp and n == node:
+                props.remove('#iommu-cells')
+            if mdp and n == display:
+                props.remove('iommus')
+            require(not set(data).intersection(props), 'unexpected DMA attachment in '+n)
+        if mdp:
+            print('PASS exactly one MDSS link, native SID and mask, no display clocks or children')
+        else:
+            print('PASS isolated GR0 page, no IOMMU clients, IRQ or context bank resources')
     for i, numbers in enumerate(((4, 13, 18), (3, 7))):
         group = f'{rsc}/regulators-{i}'
         allowed.add(group)

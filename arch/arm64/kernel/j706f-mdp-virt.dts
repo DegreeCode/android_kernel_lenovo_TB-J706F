@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-power-virt.dts"
+
+/ {
+	mock_smmu: smmu-fixture {
+		compatible = "lenovo,j706f-smmu-fixture";
+		#iommu-cells = <2>;
+	};
+
+	mdp-fixture {
+		compatible = "lenovo,j706f-mdp-fixture";
+		iommus = <&mock_smmu 0x800 0x440>;
+	};
+};

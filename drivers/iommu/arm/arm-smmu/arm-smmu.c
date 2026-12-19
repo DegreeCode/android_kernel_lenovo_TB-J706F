@@ -1603,6 +1603,19 @@ static int arm_smmu_of_xlate(struct device *dev,
 	return iommu_fwspec_add_ids(dev, &fwid, 1);
 }
 
+#ifdef CONFIG_TB_J706F_MDP_RAM
+int j706f_mdp_xlate(struct device *dev, const struct of_phandle_args *spec)
+{
+	const char *client = of_machine_is_compatible("linux,dummy-virt") ?
+		"lenovo,j706f-mdp-fixture" : "lenovo,tb-j706f-mdss-handoff";
+
+	if (!of_device_is_compatible(dev->of_node, client) || spec->args_count != 2 ||
+	    spec->args[0] != ROW_MDP_ID || spec->args[1] != ROW_MDP_MASK)
+		return -EINVAL;
+	return arm_smmu_of_xlate(dev, spec);
+}
+#endif
+
 static void arm_smmu_get_resv_regions(struct device *dev,
 				      struct list_head *head)
 {
@@ -1972,6 +1985,9 @@ ARM_SMMU_MATCH_DATA(cavium_smmuv2, ARM_SMMU_V2, CAVIUM_SMMUV2);
 ARM_SMMU_MATCH_DATA(qcom_smmuv2, ARM_SMMU_V2, QCOM_SMMUV2);
 
 static const struct of_device_id arm_smmu_of_match[] = {
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	{ .compatible = "lenovo,j706f-smmu-fixture", .data = &arm_mmu500 },
+#endif
 #ifdef CONFIG_TB_J706F_HANDOFF_RAM
 	{ .compatible = "lenovo,tb-j706f-smmu-handoff", .data = &arm_mmu500 },
 #endif
@@ -2154,6 +2170,10 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	}
 	smmu->dev = dev;
 
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	if (of_device_is_compatible(dev->of_node, "lenovo,j706f-smmu-fixture"))
+		return j706f_mdp_fixture(smmu);
+#endif
 	if (dev->of_node)
 		err = arm_smmu_device_dt_probe(smmu, &global_irqs, &pmu_irqs);
 	else

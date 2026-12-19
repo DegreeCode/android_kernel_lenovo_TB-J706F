@@ -125,15 +125,25 @@ static int j706f_smmu_probe(struct platform_device *pdev)
 	struct resource *res;
 	void __iomem *base;
 	int ret;
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	u32 cells;
+#endif
 
 	BUILD_BUG_ON(PAGE_SIZE != SZ_4K);
 	BUILD_BUG_ON(ARM_SMMU_GR0_S2CR(ROW_GROUPS - 1) + sizeof(u32) > SZ_4K);
 #ifdef CONFIG_TB_J706F_HANDOFF_RAM
+	if (!of_device_is_compatible(dev->of_node, "lenovo,tb-j706f-smmu-handoff") ||
+	    !of_property_read_bool(dev->of_node, "qcom,skip-init"))
+		return -ENODEV;
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-mdp") ||
+	    of_property_read_u32(dev->of_node, "#iommu-cells", &cells) || cells != 2)
+		return -ENODEV;
+#else
 	if (!of_machine_is_compatible("lenovo,tb-j706f-handoff") ||
-	    !of_device_is_compatible(dev->of_node, "lenovo,tb-j706f-smmu-handoff") ||
-	    !of_property_read_bool(dev->of_node, "qcom,skip-init") ||
 	    of_property_present(dev->of_node, "#iommu-cells"))
 		return -ENODEV;
+#endif
 #else
 	BUILD_BUG_ON(IS_ENABLED(CONFIG_IOMMU_SUPPORT) || IS_ENABLED(CONFIG_ARM_SMMU));
 	if (!of_machine_is_compatible("lenovo,tb-j706f-smmu"))
@@ -187,7 +197,12 @@ static int j706f_smmu_probe(struct platform_device *pdev)
 #endif
 
 	m->reboot.notifier_call = j706f_smmu_recheck;
-	return devm_register_reboot_notifier(dev, &m->reboot);
+	ret = devm_register_reboot_notifier(dev, &m->reboot);
+#ifdef CONFIG_TB_J706F_MDP_RAM
+	if (!ret)
+		ret = j706f_mdp_register(smmu);
+#endif
+	return ret;
 }
 
 #ifndef CONFIG_TB_J706F_HANDOFF_RAM

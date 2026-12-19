@@ -51,7 +51,7 @@ def check_cpio(blob, init, ack=False, screen=False):
         offset = (offset + size + 3) & ~3
 
 
-def check_stage_tree(path, virt):
+def check_stage_tree(path, virt, mdp=False):
     def get(node, key):
         vals = subprocess.check_output(['fdtget', '-tx', path, node, key], text=True)
         return [int(v, 16) for v in vals.split()]
@@ -65,6 +65,19 @@ def check_stage_tree(path, virt):
             f'interrupt-controller@{gic:x}', f'memory@{low:x}', f'memory@{extra:x}'}
     if virt:
         root |= {'apb-pclk', 'pl011@9000000'}
+    if mdp:
+        from screen_check import parse
+        root.update({'smmu-fixture', 'mdp-fixture'})
+        dt = parse(path)
+        smmu = dt['/smmu-fixture']
+        display = dt['/mdp-fixture']
+        require(virt and set(smmu) == {'compatible', '#iommu-cells', 'phandle'} and
+                set(display) == {'compatible', 'iommus'} and
+                smmu['compatible'] == '"lenovo,j706f-smmu-fixture"' and
+                display['compatible'] == '"lenovo,j706f-mdp-fixture"' and
+                get('/smmu-fixture', '#iommu-cells') == [2] and
+                get('/mdp-fixture', 'iommus') == get('/smmu-fixture', 'phandle') + [0x800, 0x440] and
+                not children('/smmu-fixture') and not children('/mdp-fixture'), 'bad mock endpoints')
     require(children('/') == root, 'unexpected test tree nodes')
     require(children('/cpus') == {f'cpu@{i if virt else i << 8:x}' for i in range(8)},
             'unexpected CPU layout')
@@ -76,12 +89,15 @@ def check_stage_tree(path, virt):
     tree = subprocess.check_output(['dtc', '-q', '-I', 'dtb', '-O', 'dts', path], text=True)
     allowed = {'arm,armv8', 'arm,psci-1.0', 'arm,gic-v3', 'arm,armv8-timer', 'cache', 'ramoops'}
     allowed |= {'linux,dummy-virt', 'fixed-clock', 'arm,pl011'} if virt else {'lenovo,tb-j706f-ackram'}
+    if mdp:
+        allowed |= {'lenovo,j706f-smmu-fixture', 'lenovo,j706f-mdp-fixture'}
     require(set(re.findall(r'compatible = "([^"]+)"', tree)) == allowed, 'unexpected devices')
 
 
 def configuration(out, profile):
     smmu = profile == 'smmu'
-    handoff = profile == 'handoff'
+    mdp = profile == 'mdp'
+    handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
     pins = icc or profile == 'pins'
     power = pins or profile == 'power'
@@ -105,6 +121,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-smmu.fragment'))
     if handoff:
         configs.append(wanted.with_name('tb-j706f-handoff.fragment'))
+    if mdp:
+        configs.append(wanted.with_name('tb-j706f-mdp.fragment'))
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -120,6 +138,7 @@ def configuration(out, profile):
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
+    require(('CONFIG_TB_J706F_MDP_RAM=y' in lines) == mdp, 'unexpected MDSS profile')
     disabled = '''
         BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -229,7 +248,8 @@ def configuration(out, profile):
 def check(out, profile):
     config, release, disabled = configuration(out, profile)
     smmu = profile == 'smmu'
-    handoff = profile == 'handoff'
+    mdp = profile == 'mdp'
+    handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
     pins = icc or profile == 'pins'
     power = pins or profile == 'power'
@@ -256,7 +276,7 @@ def check(out, profile):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init, ack, screen)
-    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff').index(profile) + 2
+    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp').index(profile) + 2
     tag = f'J706F-DIAG-v{version} '.encode()
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
@@ -273,7 +293,7 @@ def check(out, profile):
                 'screen tree not isolated')
     if power:
         from power_check import check_power_tree
-        names = [profile, 'power-virt', 'native']
+        names = [profile, 'mdp-virt' if mdp else 'power-virt', 'native']
         require(b'isolated ' + profile.encode() + b' test tree selected' in raw and
                 b'accepted ROW handoff into the native board tree' not in raw and
                 b'isolated screen test tree selected' not in raw, 'power tree not isolated')
@@ -284,10 +304,10 @@ def check(out, profile):
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
-        if name in ('power', 'pins', 'icc', 'smmu', 'handoff'):
-            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu, handoff)
-        if name == 'power-virt':
-            check_stage_tree(path, True)
+        if name in ('power', 'pins', 'icc', 'smmu', 'handoff', 'mdp'):
+            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu, handoff, mdp)
+        if name in ('power-virt', 'mdp-virt'):
+            check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
             check_screen_tree(path, name == 'screen-virt')
         if name.startswith('stage'):
@@ -366,7 +386,21 @@ def check(out, profile):
                 require(not any(re.search(r'iommu_device_|iommu_attach|ioremap|request_irq|'
                                           r'arm_smmu_impl|clk_bulk|scm_|regmap|writel', s)
                                 for s in refs), 'unexpected SMMU hardware operation')
-                print('PASS 6.18 ARM SMMU handoff, protected GR0, no reset, registration or DMA clients')
+                if mdp:
+                    require({'mdp_probe_device', 'mdp_attach', 'mdp_release', 'mdp_restart',
+                             'mdss_probe', 'j706f_mdp_xlate', 'j706f_mdp_register'} <= symbols,
+                            'missing MDP client lifecycle')
+                    deps = subprocess.check_output(['llvm-nm', '-u', base/'j706f-mdp.o'], text=True)
+                    refs = {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
+                    require({'iommu_device_register', 'iommu_device_unregister',
+                             'iommu_get_domain_for_dev', 'generic_device_group'} <= refs,
+                            'missing IOMMU core linkage')
+                    require(not any(re.search(r'ioremap|iommu_map|iommu_unmap|dma_|request_irq|'
+                                              r'clk_|regmap|writel|scm_|rpmh_|drm_', s)
+                                    for s in refs), 'unexpected MDSS transfer path')
+                    print('PASS 6.18 ARM SMMU handoff, one firmware-backed MDSS client, no MMIO or DMA submission')
+                else:
+                    print('PASS 6.18 ARM SMMU handoff, protected GR0, no reset, registration or DMA clients')
             else:
                 print('PASS SMMU monitor and restart check, no full IOMMU driver or DMA attachment')
         clocks = out/'drivers/clk/qcom/gcc-sm7150.o'
@@ -395,6 +429,6 @@ def check(out, profile):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)
