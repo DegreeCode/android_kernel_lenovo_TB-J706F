@@ -1166,3 +1166,24 @@ BOB, L7C and L11C. Require two matching observations, zero early
 commands and zero adoption, change or submission. This verifies the
 Linux reference lifecycle and deferral only. A VM must report zero
 hardware samples. Check all earlier groups independently.
+
+### v29 ROW hardware result
+
+The tablet booted the RAM diagnostic once. All three selectors were
+cached at registration. No command was attempted through the regulator
+sender before all three devices had registered. The device-reference
+checks acquired and released all three references. Both sets of
+observations agreed. No regulator command reached the controller.
+Only the existing XO clock transaction completed on the hardware.
+
+None of the prior active requests could be identified. Control of all
+three resources stayed with firmware. No voltage was measured. The
+diagnostic recorded no warnings and requested restart after 1.470 s.
+The installed kernel completed boot. Ten partition hashes and all eight
+sampled Linux power requests matched their pre-test values. The original
+kernel still logged one SoundWire runtime suspend warning.
+
+In two installed-kernel boots, Goodix queued core registration at about
+0.527 s and entered core probe at about 2.560 s. The wireless firmware
+reported ready after 17.5 s in both runs. There were no per-request
+timestamps to establish the relative order of the two LDO requests.
