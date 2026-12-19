@@ -478,6 +478,49 @@ fail:
 }
 
 #ifdef CONFIG_TB_J706F_KMS_RAM
+/* Offsets are relative to the ROW DSI block, including its version word. */
+int j706f_kms_streams(struct platform_device *pdev)
+{
+	struct row_splash *d = platform_get_drvdata(pdev);
+	unsigned int i;
+	int ret = 0;
+
+	if (!d || !j706f_mdp_ready(pdev) || d->first.stage != INHERITED)
+		return -ENODEV;
+
+	for (i = 0; i < 2; i++) {
+		enum window w = DSI0 + i;
+		u32 ctrl, stream, total, fmt, dsc, fifo;
+
+		if (!row_power_on(d) || !running(row_gate(d, AHB)))
+			return -EAGAIN;
+		if (d->fixture) {
+			ctrl = 5;
+			stream = (3841 << 16) | 0x39;
+			total = (1600 << 16) | 1280;
+			fmt = 8;
+			dsc = fifo = 0;
+		} else {
+			ctrl = row_read(d, w, 0x004);
+			fmt = row_read(d, w, 0x040);
+			stream = row_read(d, w, 0x058);
+			total = row_read(d, w, 0x05c);
+			dsc = row_read(d, w, 0x2a8);
+			fifo = row_read(d, w, 0x00c);
+		}
+		pr_info(J706F_POWER_TAG "KMS DSI link=%u w=%u h=%u wc=%u fmt=%u "
+			"mode=%u dsc=%u dt=%u under=%u\n",
+			i, total & 0xffff, total >> 16, stream >> 16, fmt & 15,
+			ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & BIT(7)));
+		/* Only use full-width, uncompressed RGB888, VC0 DCS long writes. */
+		if ((ctrl & 7) != 5 || (fmt & 15) != 8 || (dsc & 1) ||
+		    (stream & 0x33f) != 0x39 || (stream >> 16) != 3841 ||
+		    total != ((1600 << 16) | 1280) || (fifo & BIT(7)))
+			ret = -EINVAL;
+	}
+	return ret;
+}
+
 /* Require the very same command links, clock requests and mixer routing. */
 int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned int *mixers)
 {

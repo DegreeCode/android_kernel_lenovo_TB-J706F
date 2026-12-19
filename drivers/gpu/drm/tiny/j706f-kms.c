@@ -38,7 +38,7 @@
 #define LM_RIGHT	BIT(31)
 #define FILL_ENABLE	BIT(16)
 #define FILL_MODE	(FILL_ENABLE | BIT(8))
-#define BAND_WIDTH	640
+#define BAND_HEIGHT	400
 #define ROW_HEIGHT	1600
 #define DRM_IOCTL_J706F_STATUS DRM_IOR(DRM_COMMAND_BASE, __u32)
 
@@ -57,7 +57,7 @@ struct row_lm {
 	u32 op, size;
 	u32 saved[4][6];
 	u32 programmed[4][6];
-	unsigned int first, count;
+	unsigned int count;
 };
 
 struct row_kms {
@@ -98,6 +98,7 @@ static int row_latch(struct row_kms *k)
 {
 	u32 bits = BIT(17) | (k->mask << 6);
 
+	/* Commit all staged mixer words before the CTL latch and kickoff. */
 	wmb();
 	writel(bits, k->ctl + CTL_FLUSH);
 	writel(1, k->ctl + CTL_START);
@@ -117,24 +118,23 @@ static int row_plan(struct row_lm *lm, unsigned int width, unsigned int x, const
 	    (lm->op & GENMASK(11, 8)) || !!(lm->op & LM_RIGHT) != !!x)
 		return -EINVAL;
 
-	lm->count = width / BAND_WIDTH;
-	lm->first = x / BAND_WIDTH;
-	if ((lm->count != 2 && lm->count != 4) || lm->first + lm->count > 4)
+	if ((width != 2560 && width != 1280) || (x && (width != 1280 || x != 1280)))
 		return -EINVAL;
+	lm->count = ARRAY_SIZE(stages);
 
 	for (i = 0; i < lm->count; i++) {
-		u32 color = colors[lm->first + i];
+		u32 color = colors[i];
 		u32 *p = lm->programmed[i];
 
 		if (lm->saved[i][0] & FILL_ENABLE)
 			return -EBUSY;
-		/* SM7150 constant-color layers use 10-bit components shifted by 2. */
+		/* Mixer components 0, 1 and 2 are green, blue and red respectively. */
 		p[0] = FILL_MODE;
 		p[1] = 0xff << 16;
-		p[2] = (((color >> 16) & 0xff) << 4) | (((color >> 8) & 0xff) << 20);
-		p[3] = ((color & 0xff) << 4) | (0xffU << 20);
-		p[4] = (ROW_HEIGHT << 16) | BAND_WIDTH;
-		p[5] = i * BAND_WIDTH;
+		p[2] = (((color >> 8) & 0xff) << 4) | ((color & 0xff) << 20);
+		p[3] = (((color >> 16) & 0xff) << 4) | (0xffU << 20);
+		p[4] = (BAND_HEIGHT << 16) | width;
+		p[5] = (i * BAND_HEIGHT) << 16;
 	}
 	return 0;
 }
@@ -160,7 +160,7 @@ static int row_snapshot(struct row_kms *k, const u32 *colors)
 		lm->size = readl(lm->base + LM_SIZE);
 		pr_info(TAG "MIXER index=%u width=%u height=%u\n",
 			i, lm->size & 0xffff, lm->size >> 16);
-		for (j = 0; j < width / BAND_WIDTH; j++)
+		for (j = 0; j < ARRAY_SIZE(stages); j++)
 			for (n = 0; n < 6; n++)
 				lm->saved[j][n] = readl(lm->base + stages[j] + 4 * n);
 		if (row_plan(lm, width, x, colors))
@@ -280,12 +280,12 @@ static int row_colors(struct drm_plane_state *plane, u32 *colors)
 		return -EINVAL;
 	data = shadow->data[0].vaddr;
 	for (x = 0; x < 4; x++)
-		colors[x] = data[x * BAND_WIDTH];
+		colors[x] = data[x * BAND_HEIGHT * 2560];
 	if (memcmp(colors, palette, sizeof(palette)))
 		return -EINVAL;
 	for (y = 0; y < ROW_HEIGHT; y++)
 		for (x = 0; x < 2560; x++)
-			if (data[y * 2560 + x] != colors[x / BAND_WIDTH])
+			if (data[y * 2560 + x] != colors[y / BAND_HEIGHT])
 				return -EINVAL;
 	return 0;
 }
@@ -302,6 +302,10 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 	if (ret)
 		goto fail;
 	pr_info(TAG "PATTERN-OK\n");
+	ret = j706f_kms_streams(k->pdev);
+	if (ret)
+		goto fail;
+	pr_info(TAG "GBR-ROWS\n");
 	ret = row_snapshot(k, colors);
 	if (ret)
 		goto fail;
@@ -383,7 +387,9 @@ static int row_resources(struct row_kms *k)
 		return -ENODEV;
 
 	if (k->fixture) {
-		k->ctl = (__force void __iomem *)devm_kzalloc(dev, SZ_4K, GFP_KERNEL);
+		void *mem = devm_kzalloc(dev, SZ_4K, GFP_KERNEL);
+
+		k->ctl = (__force void __iomem *)mem;
 		if (!k->ctl)
 			return -ENOMEM;
 		writel(BIT(1) | BIT(2), k->ctl + CTL_INTF);
@@ -402,7 +408,9 @@ static int row_resources(struct row_kms *k)
 		if (!(k->mask & BIT(i)))
 			continue;
 		if (k->fixture) {
-			k->lm[i].base = (__force void __iomem *)devm_kzalloc(dev, SZ_4K, GFP_KERNEL);
+			void *mem = devm_kzalloc(dev, SZ_4K, GFP_KERNEL);
+
+			k->lm[i].base = (__force void __iomem *)mem;
 			if (!k->lm[i].base)
 				return -ENOMEM;
 			writel((ROW_HEIGHT << 16) | 2560, k->lm[i].base + LM_SIZE);

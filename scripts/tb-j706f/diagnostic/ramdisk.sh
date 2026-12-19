@@ -11,7 +11,8 @@ archive=diag.cpio
 if grep -Fxq CONFIG_TB_J706F_KMS_RAM=y .config; then
     [[ "$release" =~ ^6\.18\.[0-9]+-j706f-kms$ ]]
     mkdir -p diag/sys
-    printf 'struct timeval { long tv_sec, tv_usec; };\nstruct timespec { long tv_sec, tv_nsec; };\n' >diag/sys/time.h
+    printf '%s\n' 'struct timeval { long tv_sec, tv_usec; };' \
+        'struct timespec { long tv_sec, tv_nsec; };' >diag/sys/time.h
     printf '#include <asm/ioctl.h>\n' >diag/sys/ioctl.h
     printf '#include <linux/types.h>\n' >diag/sys/types.h
     flags+=(-DDIAG_SMP -DDIAG_POWER -DDIAG_KMS -Idiag)

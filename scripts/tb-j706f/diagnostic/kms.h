@@ -97,7 +97,7 @@ static int test_frame(void)
 		goto out;
 	for (y = 0; y < HEIGHT; y++)
 		for (x = 0; x < WIDTH; x++)
-			((__u32 *)addr)[y * WIDTH + x] = bars[x / (WIDTH / 4)];
+			((__u32 *)addr)[y * WIDTH + x] = bars[y / (HEIGHT / 4)];
 	__asm__ volatile("dsb st" ::: "memory");
 	if (sys(__NR_munmap, addr, dumb.size, 0, 0))
 		goto out;
