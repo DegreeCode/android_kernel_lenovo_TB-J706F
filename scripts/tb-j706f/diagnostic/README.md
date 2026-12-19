@@ -1120,3 +1120,49 @@ checked boot partition hashes matched the recovery originals.
 
 The regular development build passed virtual boot and 126 module
 checks. Android 17 with the original vendor remains unverified.
+
+## RAM diagnostic v29 for the first shared regulator requests
+
+Build `touch-inherit` in a separate output directory. Only use an attended
+temporary RAM boot. This profile adds an observer to v28. It does not
+introduce any new hardware, regulator command or RPMh read.
+
+In the stock kernel, BOB sends the aggregated defaults after both its
+normal and active-only regulators are registered. Its sleep request uses
+3296 mV and PASS. Wake and active requests use 3296 mV and AUTO. There
+is no enable word in these defaults. The LDO providers cache their
+initial requests until a client acts.
+
+The Goodix I2C driver schedules registration of its core after two
+seconds. Core probe requests L7C at 3000 mV before programming the pins.
+The wireless client requests 3312 mV on L11C before enabling it, replacing
+the cached 2950 mV. A firmware event can release and later reacquire this
+supply. Do not assume a fixed order between the two consumers.
+
+Both stock firmware resource tables put L7C and L11C among 15 direct
+dependents of BOB. There is no further upstream resource in either
+table. The physical source feeding BOB remains unidentified. Supplying
+a guessed battery regulator would invalidate this test.
+
+1. Record registration of BOB, L7C and L11C and the actual selectors
+   cached at that point. Latch any regulator command attempted before
+   all three have registered. All requests remain intercepted.
+2. Require the v28 observations to agree. Compare the provider state,
+   slot addresses, enabled commands and request cache immediately before
+   acquiring device references and again after returning them.
+3. Take device references in parent-first order. Recheck identities,
+   provider state and the count of intercepted commands after each
+   acquisition and each release. Unwind in reverse order on failure.
+   These references pin the Linux devices without enabling a rail.
+4. The in-memory model accepts an entire nine-word group only when the
+   same-boot observations, supply, authority and recovery checks pass.
+   Revalidate the saved words before accepting the handoff. Incomplete
+   evidence defers the entire group. No model output can program a rail.
+
+Only synthetic evidence can exercise adoption in this diagnostic.
+For the tablet, require registration, cached selector, held, released,
+unchanged and deferred masks of 7. Each mask uses bits 0 through 2 for
+BOB, L7C and L11C. Require two matching observations, zero early
+commands and zero adoption, change or submission. This verifies the
+Linux reference lifecycle and deferral only. A VM must report zero
+hardware samples. Check all earlier groups independently.

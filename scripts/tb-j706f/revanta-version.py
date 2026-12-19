@@ -11,9 +11,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGS = ROOT / 'arch/arm64/configs'
 BOARD = CONFIGS / 'tb-j706f.fragment'
-RAM = CONFIGS / 'tb-j706f-touch-votes.fragment'
+RAM = CONFIGS / 'tb-j706f-touch-inherit.fragment'
 MONTH = r'[0-9]{2}\.(?:0[1-9]|1[0-2])'
 RETIRED = '-revanta-26.12.1'
+VOTES = '-revanta-26.12.2'
+HISTORICAL = (RETIRED, VOTES)
 
 
 def single(pattern, text, name):
@@ -67,8 +69,8 @@ def versions(*, advance=False, month=None):
         if advance:
             number = str(int(number) + 1) if month in (None, current) else '1'
         suffix = f'-revanta-{month or current}.{number}'
-        if short == f'"{RETIRED}"' or suffix == RETIRED:
-            raise ValueError('Revanta 26.12.1 is retired and reserved for historical verification')
+        if short[1:-1] in HISTORICAL or suffix in HISTORICAL:
+            raise ValueError('Revanta 26.12.1 and 26.12.2 are reserved for historical verification')
         if len(linux + ack + suffix) > 64:
             raise ValueError('Release exceeds the 64-byte kernel limit')
         if advance:

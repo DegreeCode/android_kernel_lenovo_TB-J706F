@@ -29,7 +29,7 @@ def release_info(out, *, allow_legacy=True):
     release = (out / 'include/config/kernel.release').read_text().removesuffix('\n')
     # Old builds remain verifiable, but cannot substitute for new outputs.
     if allow_legacy:
-        for historical in ('-tb-j706f', naming['RETIRED']):
+        for historical in ('-tb-j706f', *naming['HISTORICAL']):
             if release == '6.18.68-android17-6' + historical:
                 suffix = ack + historical
                 break

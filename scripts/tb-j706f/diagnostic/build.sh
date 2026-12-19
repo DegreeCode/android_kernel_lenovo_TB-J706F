@@ -10,7 +10,7 @@ profile=${2:-single}
 case "$profile" in
     single|smp|ack|screen|power|pins|icc|smmu|handoff|mdp|splash|kms) ;;
     touch-id|touch-power|touch-bias|touch-owner|touch-sync) ;;
-    touch-ao|touch-bob|touch-rpmh|touch-votes) ;;
+    touch-ao|touch-bob|touch-rpmh|touch-votes|touch-inherit) ;;
     *) exit 2 ;;
 esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
@@ -23,7 +23,14 @@ if [[ $profile == power ]]; then
         exit 2
     fi
 fi
-if [[ $profile == touch-votes ]]; then marker=CONFIG_TB_J706F_TOUCH_VOTES_RAM=y; fi
+if [[ $profile == touch-inherit ]]; then marker=CONFIG_TB_J706F_TOUCH_INHERIT_RAM=y; fi
+if [[ $profile == touch-votes ]]; then
+    marker=CONFIG_TB_J706F_TOUCH_VOTES_RAM=y
+    if [[ -f "$out/.config" ]] &&
+       grep -Fxq CONFIG_TB_J706F_TOUCH_INHERIT_RAM=y "$out/.config"; then
+        exit 2
+    fi
+fi
 if [[ $profile == touch-rpmh ]]; then
     marker=CONFIG_TB_J706F_TOUCH_RPMH_RAM=y
     if [[ -f "$out/.config" ]] &&
@@ -126,19 +133,22 @@ if [[ $profile == touch-* || $profile =~ ^(pins|icc|smmu|handoff|mdp|splash|kms)
         if [[ $profile != touch-id ]]; then
             fragments+=("$base/tb-j706f-touch-power.fragment")
         fi
-        if [[ $profile =~ ^touch-(sync|ao|bob|rpmh|votes)$ ]]; then
+        if [[ $profile =~ ^touch-(sync|ao|bob|rpmh|votes|inherit)$ ]]; then
             fragments+=("$base/tb-j706f-touch-owner.fragment" "$base/tb-j706f-touch-sync.fragment")
             if [[ $profile != touch-sync ]]; then
                 fragments+=("$base/tb-j706f-touch-ao.fragment")
             fi
-            if [[ $profile =~ ^touch-(bob|rpmh|votes)$ ]]; then
+            if [[ $profile =~ ^touch-(bob|rpmh|votes|inherit)$ ]]; then
                 fragments+=("$base/tb-j706f-touch-bob.fragment")
             fi
-            if [[ $profile == touch-rpmh || $profile == touch-votes ]]; then
+            if [[ $profile =~ ^touch-(rpmh|votes|inherit)$ ]]; then
                 fragments+=("$base/tb-j706f-touch-rpmh.fragment")
             fi
-            if [[ $profile == touch-votes ]]; then
+            if [[ $profile == touch-votes || $profile == touch-inherit ]]; then
                 fragments+=("$base/tb-j706f-touch-votes.fragment")
+            fi
+            if [[ $profile == touch-inherit ]]; then
+                fragments+=("$base/tb-j706f-touch-inherit.fragment")
             fi
         elif [[ $profile == touch-bias || $profile == touch-owner ]]; then
             fragments+=("$base/tb-j706f-$profile.fragment")

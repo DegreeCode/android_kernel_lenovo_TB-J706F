@@ -6,6 +6,10 @@
 #ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
 #include <soc/qcom/j706f-vote-rails.h>
 #endif
+#ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+#include <soc/qcom/j706f-inherit.h>
+#include <soc/qcom/j706f-vote-cache.h>
+#endif
 
 /* The two fixed votes are exact Lenovo requests, never PMIC readback.
  * Do not change the normal PMIC5 selector tables or round either value.
@@ -595,7 +599,14 @@ static int vote_rail_idle(struct device *dev, struct bob_rail *rails, unsigned i
 	return s->users || s->enabled_known || s->mode_known ? -EBUSY : 0;
 }
 
+# ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+static int inherit_hold(struct device *dev, struct bob_rail *rails,
+			struct j706f_inherit_status *status);
+
+static int vote_rails_visit(struct j706f_vote_rails *s, struct j706f_inherit_status *status)
+# else
 int j706f_vote_rails_observe(struct j706f_vote_rails *s)
+# endif
 {
 	struct device_node *np __free(device_node) = NULL;
 	struct device_node *bob __free(device_node) = NULL;
@@ -658,6 +669,10 @@ int j706f_vote_rails_observe(struct j706f_vote_rails *s)
 	ret = vote_capture_count(&sample.captured);
 	if (!ret && sample.captured != before)
 		ret = -ESTALE;
+# ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+	if (!ret && status)
+		ret = inherit_hold(&pdev->dev, rails, status);
+# endif
 	if (!ret)
 		*s = sample;
 out:
@@ -668,4 +683,145 @@ out:
 	return ret;
 }
 #endif
+
+#ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+int j706f_vote_rails_observe(struct j706f_vote_rails *s)
+{
+	return vote_rails_visit(s, NULL);
+}
+
+/* Revalidate the entire supply chain, including the siblings not touched
+ * by the last reference operation. Keep the original discovery pins until
+ * after the final check so all dereferences remain valid during unwind.
+ */
+static int inherit_idle(struct device *dev, const struct bob_rail *rails,
+			struct j706f_inherit_status *status)
+{
+	struct j706f_vote_rails sample = {};
+	struct bob_rail live[BOB_COUNT];
+	unsigned int i;
+	int ret;
+
+	memcpy(live, rails, sizeof(live));
+	for (i = 0; i < BOB_COUNT; i++) {
+		struct device *child = rails[i].child;
+
+		if (child->class != &regulator_class || child->parent != dev ||
+		    dev_get_drvdata(child) != rails[i].rdev ||
+		    rdev_get_dev(rails[i].rdev) != child ||
+		    rdev_get_drvdata(rails[i].rdev) != rails[i].vreg ||
+		    READ_ONCE(rails[i].rdev->supply) != rails[i].client)
+			return -ESTALE;
+		ret = vote_rail_idle(dev, live, i, &sample);
+		if (ret)
+			return ret;
+		if (live[i].addr != rails[i].addr)
+			return -ESTALE;
+	}
+	ret = vote_capture_count(&sample.captured);
+	if (ret)
+		return ret;
+	if (sample.topology != 7 || sample.defaults != 7 || sample.users ||
+	    sample.enabled_known || sample.mode_known || sample.parent_unknown != 1 ||
+	    sample.captured != 23)
+		return -ESTALE;
+	status->users = sample.users;
+	return 0;
+}
+
+static int inherit_hold(struct device *dev, struct bob_rail *rails,
+			struct j706f_inherit_status *status)
+{
+	struct device *pins[BOB_COUNT] = {};
+	int i, ret, check;
+
+	for (i = 0; i < BOB_COUNT; i++) {
+		rails[i].vreg = rdev_get_drvdata(rails[i].rdev);
+		rails[i].client = READ_ONCE(rails[i].rdev->supply);
+	}
+	ret = inherit_idle(dev, rails, status);
+	if (ret)
+		return ret;
+	for (i = 0; i < BOB_COUNT; i++) {
+		pins[i] = get_device(rails[i].child);
+		if (!pins[i]) {
+			ret = -ENODEV;
+			break;
+		}
+		status->held |= BIT(i);
+		ret = inherit_idle(dev, rails, status);
+		if (ret)
+			break;
+	}
+	for (i = BOB_COUNT - 1; i >= 0; i--) {
+		if (!pins[i])
+			continue;
+		put_device(pins[i]);
+		status->released |= BIT(i);
+		check = inherit_idle(dev, rails, status);
+		ret = ret ?: check;
+	}
+	if (ret)
+		return ret;
+	if (status->held != 7 || status->released != status->held)
+		return -ESTALE;
+	status->unchanged = status->released;
+	return 0;
+}
+
+/* Check the existing XO-only software cache outside the regulator provider
+ * lock. The capture-only regulator driver has no RPMh submission path.
+ */
+static int inherit_cache(void)
+{
+	struct j706f_vote_cache cache;
+	int ret = j706f_vote_cache_observe(&cache);
+
+	if (ret)
+		return ret;
+	if (cache.resources != 7 || cache.sleep || cache.wake || cache.active || cache.readback)
+		return -ESTALE;
+	return 0;
+}
+
+int j706f_inherit_refs(struct j706f_inherit_status *s)
+{
+	static const char * const roots[] = {
+		"lenovo,tb-j706f-touch-inherit", "lenovo,tb-j706f-touch-votes",
+		"lenovo,tb-j706f-touch-rpmh", "lenovo,tb-j706f-touch-bob",
+	};
+	struct j706f_inherit_status status = {};
+	struct j706f_vote_rails sample;
+	unsigned int i;
+	u32 captured;
+	int ret;
+
+	if (!s)
+		return -EINVAL;
+	*s = (struct j706f_inherit_status){};
+	if (!of_root || of_property_count_strings(of_root, "compatible") != ARRAY_SIZE(roots) ||
+	    !dummy_regulator_rdev)
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(roots); i++)
+		if (of_property_match_string(of_root, "compatible", roots[i]) != i)
+			return -ENODEV;
+	ret = vote_capture_count(&captured);
+	if (ret || captured != 23)
+		return ret ?: -ESTALE;
+	ret = inherit_cache();
+	if (ret)
+		return ret;
+	ret = vote_rails_visit(&sample, &status);
+	if (ret)
+		return ret;
+	ret = inherit_cache();
+	if (ret)
+		return ret;
+	ret = vote_capture_count(&captured);
+	if (ret || captured != 23 || sample.captured != captured)
+		return ret ?: -ESTALE;
+	*s = status;
+	return 0;
+}
+#endif /* CONFIG_TB_J706F_TOUCH_INHERIT_RAM */
 #endif /* J706F_BOB_OWNER_H */

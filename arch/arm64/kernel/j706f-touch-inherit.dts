@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-touch-votes.dts"
+
+/ {
+	model = "TB-J706F isolated touch inherit test";
+	compatible = "lenovo,tb-j706f-touch-inherit", "lenovo,tb-j706f-touch-votes",
+		     "lenovo,tb-j706f-touch-rpmh", "lenovo,tb-j706f-touch-bob";
+};

@@ -37,7 +37,8 @@ touch_power = touch_bias or tag == TAGS['touch-power']
 touch_owner = tag == TAGS['touch-owner']
 touch_sync = tag == TAGS['touch-sync']
 touch_ao = tag == TAGS['touch-ao']
-touch_votes = tag == TAGS['touch-votes']
+touch_inherit = tag == TAGS['touch-inherit']
+touch_votes = touch_inherit or tag == TAGS['touch-votes']
 touch_rpmh = touch_votes or tag == TAGS['touch-rpmh']
 touch_bob = touch_rpmh or tag == TAGS['touch-bob']
 touch = tag in TOUCH_NAMES
@@ -80,6 +81,9 @@ if touch_bob:
         if touch_votes:
             touch_events.extend(['VOTES BEGIN fixture=1', 'VOTES VIRTUAL hardware=0',
                                  'VOTES END samples=0 stable=0 result=0'])
+        if touch_inherit:
+            touch_events.extend(['INHERIT BEGIN fixture=1', 'INHERIT VIRTUAL hardware=0',
+                                 'INHERIT END samples=0 stable=0 result=0'])
 elif touch_ao:
     touch_events = [
         'TOUCH BEGIN fixture=1 capture=1',
@@ -139,7 +143,8 @@ def check_touch(buf):
               'unexpected diagnostic release or RPMh source selection')
     events = [line.partition(tag)[2] for line in buf.splitlines() if tag in line]
     expected = [event.encode() for event in touch_events]
-    check([event for event in events if event.startswith((b'TOUCH', b'RPMH ', b'RSC ', b'VOTES '))] == expected,
+    prefixes = (b'TOUCH', b'RPMH ', b'RSC ', b'VOTES ', b'INHERIT ')
+    check([event for event in events if event.startswith(prefixes)] == expected,
           'unexpected touch fixture or physical operation')
     check(events.count(b'VIRTUAL providers=0') == 1 and
           events.index(b'VIRTUAL providers=0') < events.index(expected[0]) and
@@ -309,7 +314,9 @@ def run(mode, extra, payload=kernel):
     if touch:
         for buf in (text, data[12:12+count]):
             check_touch(buf)
-        if touch_votes:
+        if touch_inherit:
+            print('PASS virtual touch, RPMh, vote and inheritance checks, zero hardware samples')
+        elif touch_votes:
             print('PASS virtual provider cycle and vote observation wrapper, zero hardware samples')
         elif touch_rpmh:
             print('PASS simulated BOB cycle bracketed by virtual RPMh checks, zero hardware samples')

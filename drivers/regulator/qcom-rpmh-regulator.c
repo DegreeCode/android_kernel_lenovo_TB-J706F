@@ -174,6 +174,10 @@ struct rpmh_vreg_init_data {
 	const struct rpmh_vreg_hw_data	*hw_data;
 };
 
+#ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+#include "j706f-inherit-probe.h"
+#endif
+
 #ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
 static int j706f_owner_capture(struct rpmh_vreg *vreg, const struct tcs_cmd *cmd,
 			      bool wait_for_ack);
@@ -191,6 +195,9 @@ static int j706f_owner_capture(struct rpmh_vreg *vreg, const struct tcs_cmd *cmd
 static int rpmh_regulator_send_request(struct rpmh_vreg *vreg,
 			struct tcs_cmd *cmd, bool wait_for_ack)
 {
+#ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+	j706f_early_request();
+#endif
 #ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
 	return j706f_owner_capture(vreg, cmd, wait_for_ack);
 #else
@@ -585,6 +592,11 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 		return ret;
 	}
 
+#ifdef CONFIG_TB_J706F_TOUCH_INHERIT_RAM
+	if (pmic_rpmh_data == pm6150l_vreg_data && !strcmp(pmic_id, "c") &&
+	    of_machine_is_compatible("lenovo,tb-j706f-touch-inherit"))
+		j706f_registered(vreg, rpmh_resource_name);
+#endif
 	dev_dbg(dev, "%pOFn regulator registered for RPMh resource %s @ 0x%05X\n",
 		node, rpmh_resource_name, vreg->addr);
 

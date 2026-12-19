@@ -607,6 +607,15 @@ config TB_J706F_TOUCH_VOTES_RAM
 	  No new RPMh read or regulator commands reach the controller.
 	  Use only for RAM diagnostics on the isolated board tree.
 
+config TB_J706F_TOUCH_INHERIT_RAM
+	bool "TB-J706F initial regulator requests and firmware handoff"
+	depends on TB_J706F_TOUCH_VOTES_RAM
+	help
+	  Check the first cached voltage for each shared regulator, hold
+	  and return provider references and defer control when existing
+	  requests are unknown. No regulator request leaves the driver.
+	  Use only for RAM diagnostics on the isolated board tree.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

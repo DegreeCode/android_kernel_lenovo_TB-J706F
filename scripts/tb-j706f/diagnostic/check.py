@@ -575,7 +575,76 @@ def check_vote_sources(root):
             'unexpected vote observer operation ' + fn)
 
 
-def check_rpmh_observer(out, votes=False):
+def check_inherit_sources(root):
+    arch = root/'arch/arm64/kernel'
+    reg = root/'drivers/regulator'
+    source = arch/'j706f-inherit.c'
+    policy = arch/'j706f-inherit-policy.h'
+    probe = reg/'j706f-inherit-probe.h'
+    for path in (source, policy, probe):
+        check_mmio(path)
+    code = c_source(source)
+    plan = c_source(policy)
+    require(re.search(r'ret = j706f_votes_test\(fixture, providers_ok\);\s*pr_info\([^;]+;\s*'
+                      r'if \(ret\)\s*goto out;\s*ret = -ENODEV;\s*if \(!providers_ok\)\s*goto out;\s*'
+                      r'if \(fixture\) \{\s*if \(of_machine_is_compatible\("linux,dummy-virt"\)\) '
+                      r'\{[^{}]*\}\s*goto out;\s*\}', code) and
+            re.findall(r'!of_machine_is_compatible\("lenovo,tb-j706f-touch-(\w+)"\)', code) ==
+            ['inherit', 'votes', 'rpmh', 'bob'] and
+            re.findall(r'\b(?:inherit_sample|inherit_evidence|j706f_inherit_\w+)\(&[^()]+\);', code) ==
+            ['j706f_inherit_probe(&s->probe);', 'inherit_sample(&before);', 'inherit_evidence(&before);',
+             'j706f_inherit_plan(&evidence);', 'j706f_inherit_refs(&refs);', 'inherit_sample(&after);',
+             'inherit_evidence(&after);', 'j706f_inherit_finish(&state, &evidence);'],
+            'unexpected inheritance dispatch or sample order')
+    require('p->registered != VOTE_RAILS || p->cached != VOTE_RAILS || p->early' in code and
+            'c->resources != VOTE_RAILS || c->sleep || c->wake || c->active || c->readback' in code and
+            'r->topology != VOTE_RAILS || r->defaults != VOTE_RAILS || r->enabled_known' in code and
+            'r->mode_known || r->users || r->parent_unknown != 1 || r->captured != 23' in code and
+            't->before || t->after || t->overwritten || t->sleep || t->wake' in code and
+            't->stable != 1 || t->submitted' in code and
+            re.search(r'return \(struct vote_evidence\)\{\s*\.readable = s->cache.readback,\s*'
+                      r'\.parent_known = !s->rails.parent_unknown,\s*\};', code) and
+            'refs.held != VOTE_RAILS || refs.released != refs.held' in code and
+            'refs.unchanged != refs.held || refs.users || refs.submitted' in code and
+            'memcmp(&before, &after, sizeof(before))' in code and
+            'state.known || state.adopted || state.deferred != VOTE_RAILS || state.changed' in code and
+            'if (j706f_vote_denials(v))' in plan and 'memcmp(s, &next, sizeof(next))' in plan,
+            'incomplete inheritance evidence or deferral')
+    # Preserve the original driver registration evidence. The selector
+    # alone cannot establish that the firmware supplied any ACTIVE vote.
+    driver = touch_blocks(reg/'qcom-rpmh-regulator.c', 'INHERIT')
+    log = c_source(probe)
+    require('j706f_early_request();' in driver and 'j706f_registered(vreg, rpmh_resource_name);' in driver and
+            'pmic_rpmh_data == pm6150l_vreg_data && !strcmp(pmic_id, "c")' in driver and
+            'of_machine_is_compatible("lenovo,tb-j706f-touch-inherit")' in driver and
+            'READ_ONCE(boot_rails.registered) != 7' in log and 'WRITE_ONCE(boot_rails.early, 1)' in log and
+            '{ "bobc1", 0 }, { "ldoc7", 187 }, { "ldoc11", 0 }' in log and
+            'boot_rails.registered != BIT(i) - 1' in log and 'v->enabled != -EINVAL' in log and
+            'v->voltage_selector == expected[i].selector' in log and
+            'boot_conflict || s->early || s->registered != 7 || s->cached != 7' in log,
+            'missing regulator registration checks')
+    owner = reg/'j706f-bob-owner.h'
+    rail = touch_blocks(owner, 'INHERIT')
+    require('ret = inherit_hold(&pdev->dev, rails, status);' in c_source(owner) and
+            re.findall(r'\b(?:get_device|put_device|inherit_idle)\(([^()]+)\);', rail) ==
+            ['dev, rails, status', 'rails[i].child', 'dev, rails, status', 'pins[i]', 'dev, rails, status'] and
+            'for (i = BOB_COUNT - 1; i >= 0; i--)' in rail and
+            'status->held |= BIT(i);' in rail and 'status->released |= BIT(i);' in rail and
+            'status->held != 7 || status->released != status->held' in rail and
+            'status->unchanged = status->released;' in rail and
+            rail.count('ret = inherit_cache();') == 2 and rail.count('captured != 23') == 3 and
+            'ret = vote_rails_visit(&sample, &status);' in rail and
+            'of_property_match_string(of_root, "compatible", roots[i]) != i' in rail,
+            'unbalanced or unverified regulator device references')
+    for fn in re.findall(r'\b(\w+)\s*\(', '\n'.join((driver, log, rail, code, plan))):
+        require(not MMIO_WRITE.search(fn) and not re.search(
+            r'ioread|reads?[bwlq]|memcpy_fromio|ioremap|memremap|write_tcs|rpmh_|rsc_send|'
+            r'set_trigger|mbox_|regulator_|regmap_|'
+            r'i2c_|geni_|gpio|spmi_|clk_|request_irq|pm_runtime|pm_genpd_|dma_', fn),
+            'unexpected inheritance operation ' + fn)
+
+
+def check_rpmh_observer(out, votes=False, inherit=False):
     # The clock's original XO request runs before this test. Only the
     # provider observation functions can inspect the client and controller.
     root = Path(__file__).resolve().parents[3]
@@ -597,7 +666,8 @@ def check_rpmh_observer(out, votes=False):
     require(reads <= calls <= reads | support,
             'unexpected RPMh observer references ' + repr((reads - calls) | (calls - reads - support)))
     dispatch = refs(arch/'j706f-power-trace.c')
-    entry = 'j706f_votes_test' if votes else 'j706f_rpmh_test'
+    require(not inherit or votes, 'missing vote observer')
+    entry = 'j706f_inherit_test' if inherit else 'j706f_votes_test' if votes else 'j706f_rpmh_test'
     require({fn for fn in dispatch if fn.startswith('j706f_')} == {entry},
             'wrong RPMh dispatch')
     if votes:
@@ -607,6 +677,15 @@ def check_rpmh_observer(out, votes=False):
         calls = refs(arch/'j706f-votes.c')
         require(providers <= calls <= providers | support, 'unexpected vote observer references ' +
                 repr((providers - calls) | (calls - providers - support)))
+    if inherit:
+        check_inherit_sources(root)
+        providers = {'j706f_votes_test', 'j706f_inherit_probe', 'j706f_inherit_refs',
+                     'j706f_vote_cache_observe', 'j706f_vote_rails_observe', 'j706f_rsc_rails_observe'}
+        calls = refs(arch/'j706f-inherit.c')
+        require(providers <= calls <= providers | support, 'unexpected inheritance references ' +
+                repr((providers - calls) | (calls - providers - support)))
+        require({'get_device', 'put_device', 'j706f_vote_cache_observe'} <=
+                refs(root/'drivers/regulator/qcom-rpmh-regulator.c'), 'missing device or cache references')
     require(re.findall(r'\b(?:j706f_touch_bob_observe|observe)\((true, true|false, true|&before|&after)\)',
                        code) == ['true, true', '&before', 'false, true', '&after'] and
             re.search(r'if \(fixture\)\s*\{\s*if \(!of_machine_is_compatible\("linux,dummy-virt"\)\)'
@@ -883,7 +962,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_votes = profile == 'touch-votes'
+    touch_inherit = profile == 'touch-inherit'
+    touch_votes = touch_inherit or profile == 'touch-votes'
     touch_rpmh = touch_votes or profile == 'touch-rpmh'
     touch_bob = touch_rpmh or profile == 'touch-bob'
     touch_ao = touch_bob or profile == 'touch-ao'
@@ -934,6 +1014,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-touch-rpmh.fragment'))
     if touch_votes:
         configs.append(wanted.with_name('tb-j706f-touch-votes.fragment'))
+    if touch_inherit:
+        configs.append(wanted.with_name('tb-j706f-touch-inherit.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -978,6 +1060,8 @@ def configuration(out, profile):
             'unexpected RPMh profile')
     require(('CONFIG_TB_J706F_TOUCH_VOTES_RAM=y' in lines) == touch_votes,
             'unexpected vote observation profile')
+    require(('CONFIG_TB_J706F_TOUCH_INHERIT_RAM=y' in lines) == touch_inherit,
+            'unexpected inheritance profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -1109,7 +1193,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_votes = profile == 'touch-votes'
+    touch_inherit = profile == 'touch-inherit'
+    touch_votes = touch_inherit or profile == 'touch-votes'
     touch_rpmh = touch_votes or profile == 'touch-rpmh'
     touch_bob = touch_rpmh or profile == 'touch-bob'
     touch_ao = touch_bob or profile == 'touch-ao'
@@ -1178,7 +1263,8 @@ def check(out, profile):
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
                              handoff, mdp, splash, kms, touch, touch_power, touch_bias,
-                             touch_owner, touch_sync, touch_ao, touch_bob, touch_rpmh, touch_votes)
+                             touch_owner, touch_sync, touch_ao, touch_bob, touch_rpmh, touch_votes,
+                             touch_inherit)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -1208,13 +1294,16 @@ def check(out, profile):
         for helper in ('j706f_votes_test', 'j706f_vote_rails_observe', 'j706f_vote_cache_observe',
                        'j706f_rsc_rails_observe'):
             require((helper in symbols) == touch_votes, 'unexpected vote observer ' + helper)
+        for helper in ('j706f_inherit_test', 'j706f_inherit_refs', 'j706f_inherit_probe'):
+            require((helper in symbols) == touch_inherit, 'unexpected inheritance observer ' + helper)
         if touch_rpmh:
             require(('__dtb_j706f_touch_rpmh_begin' in symbols) == (not touch_votes) and
-                    ('__dtb_j706f_touch_votes_begin' in symbols) == touch_votes and
+                    ('__dtb_j706f_touch_votes_begin' in symbols) == (profile == 'touch-votes') and
+                    ('__dtb_j706f_touch_inherit_begin' in symbols) == touch_inherit and
                     '__dtb_j706f_touch_bob_begin' not in symbols and
                     tag + b'RSC DENIED stage=%u\n' in raw,
                     'incorrect RPMh tree or missing RSC denial marker')
-            check_rpmh_observer(out, votes=touch_votes)
+            check_rpmh_observer(out, votes=touch_votes, inherit=touch_inherit)
         require(('j706f_touch_observe' in symbols) == (touch and not touch_power) and
                 ('j706f_touch_power_observe' in symbols) == (profile == 'touch-power') and
                 ('j706f_touch_bias_observe' in symbols) == touch_bias and
@@ -1440,7 +1529,7 @@ if __name__ == '__main__':
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
                                             'touch-id', 'touch-power', 'touch-bias', 'touch-owner',
                                             'touch-sync', 'touch-ao', 'touch-bob', 'touch-rpmh',
-                                            'touch-votes'),
+                                            'touch-votes', 'touch-inherit'),
                         default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

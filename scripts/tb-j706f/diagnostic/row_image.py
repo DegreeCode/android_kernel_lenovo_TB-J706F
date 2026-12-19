@@ -20,7 +20,7 @@ VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
     'touch-id': 20, 'touch-power': 21, 'touch-bias': 22, 'touch-owner': 23, 'touch-sync': 24,
-    'touch-ao': 25, 'touch-bob': 26, 'touch-rpmh': 27, 'touch-votes': 28,
+    'touch-ao': 25, 'touch-bob': 26, 'touch-rpmh': 27, 'touch-votes': 28, 'touch-inherit': 29,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 TOUCH_NAMES = {tag: name.encode() for name, tag in TAGS.items() if name.startswith('touch-')}
@@ -40,13 +40,13 @@ def image_tag(raw):
 
 
 def rpmh_release(profile='touch-rpmh'):
-    require(profile in ('touch-rpmh', 'touch-votes'), 'unknown RPMh release profile')
+    require(profile in ('touch-rpmh', 'touch-votes', 'touch-inherit'), 'unknown RPMh release profile')
     root = Path(__file__).resolve().parents[3]
     naming = runpy.run_path(str(root/'scripts/tb-j706f/revanta-version.py'))
-    if profile == 'touch-rpmh':
-        # Verify the archived image independently of the current board build.
-        fragment = root/'arch/arm64/configs/tb-j706f-touch-rpmh.fragment'
-        suffix = naming['RETIRED']
+    if profile != 'touch-inherit':
+        # Each archived image retains its own revision as the board advances.
+        fragment = root/f'arch/arm64/configs/tb-j706f-{profile}.fragment'
+        suffix = naming['RETIRED' if profile == 'touch-rpmh' else 'VOTES']
         require(re.findall(r'^CONFIG_LOCALVERSION=(.*)$', fragment.read_text(), re.M) ==
                 [f'"{suffix}"'], 'unexpected archived RPMh diagnostic release')
         return '6.18.68' + suffix
@@ -108,12 +108,14 @@ def validate_kernel(raw, profile=None):
         name = TOUCH_NAMES[tag]
         marker = b'TB-J706F: isolated ' + name + b' test tree selected'
         require(marker in raw, 'wrong isolated touch kernel')
-        if name in (b'touch-rpmh', b'touch-votes'):
+        if name in (b'touch-rpmh', b'touch-votes', b'touch-inherit'):
             # The short release alone cannot identify this profile. Require
             # the isolated diagnostic tree and its observation markers too.
             compatible = b'lenovo,tb-j706f-touch-rpmh\0lenovo,tb-j706f-touch-bob\0'
-            if name == b'touch-votes':
+            if name in (b'touch-votes', b'touch-inherit'):
                 compatible = b'lenovo,tb-j706f-touch-votes\0' + compatible
+            if name == b'touch-inherit':
+                compatible = b'lenovo,tb-j706f-touch-inherit\0' + compatible
             release = rpmh_release(name.decode()).encode()
             require(set(re.findall(rb'Linux version ([^ \0\n]+) ', raw)) == {release},
                     'wrong RPMh kernel version')
@@ -130,7 +132,7 @@ def validate_kernel(raw, profile=None):
                     tag + b'RSC DENIED stage=%u\n' in raw,
                     'incomplete or unexpected RPMh observation markers')
             votes = set()
-            if name == b'touch-votes':
+            if name in (b'touch-votes', b'touch-inherit'):
                 votes = {
                     b'BEGIN fixture=%u', b'VIRTUAL hardware=0',
                     b'RSC before=%u after=%u overwritten=%u sleep=%u wake=%u stable=%u',
@@ -141,6 +143,17 @@ def validate_kernel(raw, profile=None):
                 }
             require(set(re.findall(tag + rb'VOTES ([^\0\n]*)\n', raw)) == votes,
                     'incomplete or unexpected vote observation markers')
+            inherit = set()
+            if name == b'touch-inherit':
+                inherit = {
+                    b'BEGIN fixture=%u', b'VIRTUAL hardware=0',
+                    b'PROBE registered=%u cached=%u early=%u',
+                    b'REFS held=%u released=%u unchanged=%u users=%u submitted=%u',
+                    b'STATE known=%u adopted=%u deferred=%u changed=%u',
+                    b'END samples=%u stable=%u result=%d',
+                }
+            require(set(re.findall(tag + rb'INHERIT ([^\0\n]*)\n', raw)) == inherit,
+                    'incomplete or unexpected inheritance markers')
         else:
             require(b'-j706f-' + name in raw, 'wrong isolated touch release')
         # Keep both VM outcomes and the complete physical trace in the
@@ -148,7 +161,7 @@ def validate_kernel(raw, profile=None):
         expected = {b'BEGIN', b'PADS flags=%u', b'END', b'ERROR stage=%u code=%d',
                     b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
                     b'VM-PASS', b'VM-FAIL'}
-        if name in (b'touch-bob', b'touch-rpmh', b'touch-votes'):
+        if name in (b'touch-bob', b'touch-rpmh', b'touch-votes', b'touch-inherit'):
             expected = {b'BEGIN fixture=%u capture=1',
                         b'SOURCE hz=%u branches=%u', b'AO users=%u level=%u arc=%u',
                         b'DEFAULT mv=%u sleep=%u wake=%u active=%u words=%u',

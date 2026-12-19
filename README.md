@@ -47,17 +47,17 @@ The verification step checks the configuration, module compatibility and
 board data. Keep the output directory private because it contains a
 generated module signing key.
 
-The regular development build is `6.18.68-android17-6-revanta-26.12.2`.
+The regular development build is `6.18.68-android17-6-revanta-26.12.3`.
 Android reads the KMI version `6.18-android17-6` from this name. The
-Revanta suffix records the year, month and build number. The v28 RAM
-diagnostic uses the short name `6.18.68-revanta-26.12.2` and has no
+Revanta suffix records the year, month and build number. The v29 RAM
+diagnostic uses the short name `6.18.68-revanta-26.12.3` and has no
 loadable modules.
 
 Development stays on `next`. RAM diagnostics receive no release tags.
 Release tags are reserved for builds whose basic features work in
 everyday use on the tablet. Minor issues and gaps in optional features
-can be documented in the release notes. Version `26.12.1` is retired
-and remains available for historical verification only.
+can be documented in the release notes. Versions `26.12.1` and
+`26.12.2` remain available for historical verification only.
 
 ## Repository guide
 

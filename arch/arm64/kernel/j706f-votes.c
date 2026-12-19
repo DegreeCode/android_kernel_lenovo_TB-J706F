@@ -78,7 +78,7 @@ static int __init vote_report(const struct vote_sample *s)
 		0 : -EPERM;
 }
 
-void __init j706f_votes_test(bool fixture, bool providers_ok)
+int __init j706f_votes_test(bool fixture, bool providers_ok)
 {
 	struct vote_sample before = {}, after = {};
 	u32 samples = 0, stable = 0;
@@ -121,4 +121,5 @@ void __init j706f_votes_test(bool fixture, bool providers_ok)
 	stable = !ret;
 out:
 	pr_info(VOTES "END samples=%u stable=%u result=%d\n", samples, stable, ret);
+	return ret;
 }
