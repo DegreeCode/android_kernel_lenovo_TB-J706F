@@ -1036,3 +1036,27 @@ matching checks. The TOUCH result must pass independently. The added
 request count must be zero. No reading in this test
 identifies earlier applied firmware votes, measures voltage or exercises
 physical system suspend.
+
+### v27 ROW hardware result
+
+The first build rejected the controller before submission. Its revision
+guard admitted only major versions 2 and 3. The corrected profile also
+accepts 1.1 on the validated legacy layout and rechecks the full hardware
+ID and configuration words. It rejects other 1.x revisions.
+
+The tablet reported APPS DRV2 revision 1.1, eight regular TCS slots and
+16 commands per slot. The original clock request populated one wake
+cache entry and triggered one active transfer. The matching completion
+interrupt carried both issued and completed status bits. No additional
+command was submitted. Both active slots were idle at the two checks
+around the regulator workload.
+
+No sleep or wake command was enabled in the firmware snapshots. This
+board run therefore verifies empty slots remaining empty. Preservation
+of populated entries and rejection of changes were exercised using
+simulated registers. The tablet returned to the installed kernel with
+the original boot partition hashes and sampled regulator requests.
+
+The signed tag `6.18.68-revanta-26.12.1` identifies the tested source.
+The regular build passed ARM64 virtual boot and module checks. Android
+17 userspace with the original ROW vendor is still unverified.
