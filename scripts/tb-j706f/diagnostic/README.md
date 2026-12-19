@@ -223,3 +223,32 @@ On the tablet, look for these `J706F-DIAG-v7` messages in the RAM console.
 
 The same 25-second fallback timer, block-free configuration and temporary
 boot restrictions as the power profile apply. Do not flash this image.
+
+## RAM diagnostic v8 for RPMh interconnect initialization
+
+The `icc` profile extends the pin test with the ten SM7150 RPMh
+interconnect providers and one shared BCM voter. The camera virtual
+fabric is a child of the system NoC. Camera devices, display, SMMU,
+UFS, other clients and the separate OSM L3 controller remain absent.
+
+Adding nodes and synchronizing providers would normally submit boot
+and idle bandwidth requests. This isolated kernel leaves the existing
+firmware votes in place. It neither queues BCM votes nor sends RPMh
+batches or invalidates the request cache from the interconnect driver.
+It rejects hardware QoS descriptors. The image checker requires the
+real command database and ICC registration calls and rejects hardware
+transfer and QoS access from the relevant driver objects.
+
+On hardware check all of the following in the reserved RAM console.
+
+* Look for the v8 tag, VOTES-OFF and 24 distinct ICC BCM names.
+* Check for all 22 platform bindings, including the original eleven.
+* Expect 127 nodes added, 127 synchronized, 190 resolved links and
+  zero graph errors. Only the final sync traverses links with resolved
+  destination providers.
+* Verify pin reservations, all CPU timers, the actual restart and
+  return to the original system as in v7.
+
+This test establishes provider registration and topology only. Bandwidth
+requests, transfers under load and suspend transitions remain untested.
+Use a temporary boot only. Never flash this image.
