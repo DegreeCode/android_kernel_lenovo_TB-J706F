@@ -13,6 +13,7 @@ mode=${2:-full}
     { echo 'Choose an output directory outside the source tree without whitespace or colons.' >&2; exit 2; }
 case "$mode" in config|dtbs|full|verify|vm) ;; *) echo 'Unknown build mode' >&2; exit 2;; esac
 export ARCH=arm64 LLVM=1 LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+export KBUILD_GENDWARFKSYMS_STABLE=1
 export LOCALVERSION= KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP='2026-12-19 00:00:00 UTC'
 export TMPDIR="${TMPDIR:-$out/tmp}"
@@ -25,16 +26,24 @@ if [[ "$mode" == verify || "$mode" == vm ]]; then
         bash "$here/tests/vm.sh" "$out"
     else
         board="$out/arch/arm64/boot/dts/qcom/sm7150-lenovo-tb-j706f.dtb"
+        python3 -B "$here/tests/module-abi.py" "$out"
         python3 -B "$here/tests/board-negative.py" "$board" "$out/tests"
+        python3 -B "$here/tests/usb-c.py" "$out/tests" \
+            --object "$out/drivers/usb/typec/qcom-pm6150-cc.o"
         python3 -B "$here/tests/qusb2.py" "$board" "$out/tests"
         python3 -B "$here/tests/pm6150.py" "$out/tests" \
             --object "$out/drivers/power/supply/qcom_pm6150_usbin.o"
+        python3 -B "$here/tests/ac108.py" "$out/tests" \
+            --object "$out/sound/soc/codecs/tb-j706f-ac108.o"
+        python3 -B "$here/tests/qmp-ufs.py" \
+            "$out/drivers/phy/qualcomm/phy-qcom-qmp-ufs.o" --host "$out/drivers/ufs/host/ufs-qcom.o"
         python3 -B "$here/tests/qmp-combo.py" \
             --object "$out/drivers/phy/qualcomm/phy-qcom-qmp-combo.o"
     fi
     exit 0
 fi
-if [[ -s "$out/.config" ]] && ! grep -Fxq 'CONFIG_LOCALVERSION="-tb-j706f"' "$out/.config"; then
+if [[ -s "$out/.config" ]] && ! grep -Fxq -e 'CONFIG_LOCALVERSION="-tb-j706f"' \
+        -e 'CONFIG_LOCALVERSION="-android17-6-tb-j706f"' "$out/.config"; then
     echo 'Use an output directory dedicated to the TB-J706F Android 17 kernel.' >&2
     exit 1
 fi

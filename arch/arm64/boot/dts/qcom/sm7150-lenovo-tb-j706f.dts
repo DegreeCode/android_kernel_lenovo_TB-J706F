@@ -3,6 +3,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/phy/phy-qcom-qusb2.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm7150.dtsi"
 #include "pm6150.dtsi"
@@ -25,6 +26,8 @@
 
 	gpio-keys {
 		compatible = "gpio-keys";
+		pinctrl-0 = <&volume_up_default &hall_default>;
+		pinctrl-names = "default";
 
 		key-volume-up {
 			label = "Volume Up";
@@ -45,6 +48,12 @@
 };
 
 &reserved_memory {
+	/* Only 0x25800000..0xdfffffff belongs to the non-secure video context. */
+	venus_protected_iova: video-iova {
+		iommu-addresses = <&venus 0 0 0 0x25800000>,
+				  <&venus 0 0xe0000000 0 0x20000000>;
+	};
+
 	/* Keep the rest of Lenovo's XBL/AOP reservation after cmd-db. */
 	aop-tail@85f40000 {
 		reg = <0 0x85f40000 0 0x000bf000>;
@@ -74,6 +83,23 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* WCN3990 rails stay off until both radio paths are validated. */
+		vreg_l9a: ldo9 {
+			regulator-name = "vreg_l9a";
+			regulator-min-microvolt = <640000>;
+			regulator-max-microvolt = <640000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			status = "disabled";
+		};
+
+		vreg_l10a: ldo10 {
+			regulator-name = "vreg_l10a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			status = "disabled";
 		};
 
 		vreg_l11a: ldo11 {
@@ -130,6 +156,22 @@
 		compatible = "qcom,pm6150l-rpmh-regulators";
 		qcom,pmic-id = "c";
 
+		vreg_l1c: ldo1 {
+			regulator-name = "vreg_l1c";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			status = "disabled";
+		};
+
+		vreg_l2c: ldo2 {
+			regulator-name = "vreg_l2c";
+			regulator-min-microvolt = <1304000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			status = "disabled";
+		};
+
 		vreg_l3c: ldo3 {
 			regulator-name = "vreg_l3c";
 			regulator-min-microvolt = <1200000>;
@@ -166,6 +208,22 @@
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
+
+		vreg_l10c: ldo10 {
+			regulator-name = "vreg_l10c";
+			regulator-min-microvolt = <3312000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			status = "disabled";
+		};
+
+		vreg_l11c: ldo11 {
+			regulator-name = "vreg_l11c";
+			regulator-min-microvolt = <3312000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			status = "disabled";
+		};
 	};
 };
 
@@ -198,6 +256,22 @@
 
 /* The GPU, GMU and dedicated SMMU must be brought up together. */
 &adreno_smmu {
+	/* Both global and all eight context fault signals are level-sensitive. */
+	interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 231 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 364 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 365 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 366 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 367 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 368 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 369 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 370 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 371 IRQ_TYPE_LEVEL_HIGH>;
+	status = "disabled";
+};
+
+/* No active consumer needs the GPU PLL during initial bring-up. */
+&gpucc {
 	status = "disabled";
 };
 
@@ -232,6 +306,8 @@
 		vddio-supply = <&vreg_l13a>;
 		avdd-supply = <&vreg_l18a>;
 		reset-gpios = <&pm6150l_gpios 9 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&panel_reset_default>;
+		pinctrl-names = "default";
 
 		ports {
 			#address-cells = <1>;
@@ -293,7 +369,7 @@
 };
 
 &pm6150_lsid0 {
-	usb-input@1300 {
+	pm6150_input: usb-input@1300 {
 		compatible = "qcom,pm6150-usbin";
 		reg = <0x1300>, <0x1100>;
 		reg-names = "usbin", "dcdc";
@@ -301,6 +377,46 @@
 			     <0 0x13 6 IRQ_TYPE_EDGE_RISING>,
 			     <0 0x13 7 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "plugin", "source-change", "icl-change";
+	};
+};
+
+/* No PD PHY or VBUS source. Keep routing off during USB2 bring-up. */
+&pm6150_typec {
+	compatible = "qcom,pm6150-cc-monitor";
+	reg = <0x1500>;
+	interrupts = <0 0x15 2 IRQ_TYPE_EDGE_RISING>,
+		     <0 0x15 4 IRQ_TYPE_EDGE_RISING>,
+		     <0 0x15 5 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "cc-state-change", "vbus-change", "attach-detach";
+	status = "disabled";
+
+	connector {
+		compatible = "usb-c-connector";
+		power-role = "sink";
+		data-role = "device";
+		typec-power-opmode = "default";
+		pd-disable;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				typec_hs: endpoint {
+					remote-endpoint = <&usb_1_dwc3_hs>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				typec_ss: endpoint {
+					remote-endpoint = <&nb7_out>;
+				};
+			};
+		};
 	};
 };
 
@@ -316,6 +432,32 @@
 		reg = <ADC5_AMUX_THM2>;
 		label = "smb_therm";
 		qcom,hw-settle-time = <200>;
+	};
+};
+
+&pm6150l_gpios {
+	panel_reset_default: panel-reset-state {
+		pins = "gpio9";
+		function = PMIC_GPIO_FUNC_FUNC1;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+		power-source = <1>;
+		bias-disable;
+		output-low;
+	};
+
+	touch_enable_default: touch-enable-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <1>;
+		input-disable;
+	};
+
+	volume_up_default: volume-up-state {
+		pins = "gpio2";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		input-enable;
+		bias-pull-up;
+		power-source = <0>;
 	};
 };
 
@@ -341,19 +483,122 @@
 	status = "okay";
 };
 
+/*
+ * These devices share the SE1 bus. Keep the bus and each endpoint off
+ * until DSP transport, amplifier protection and board rails are verified.
+ */
+&i2c1 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&qup_i2c1_default &amp_irqs &amp_reset>;
+	pinctrl-1 = <&audio_bus_sleep>;
+	pinctrl-names = "default", "sleep";
+	status = "disabled";
+
+	audio-codec@35 {
+		compatible = "lenovo,tb-j706f-ac108";
+		reg = <0x35>;
+		dvcc-supply = <&vreg_l10a>;
+		/* Original driver requests L16A, not the touchscreen's L7C. */
+		avcc-supply = <&vreg_l16a>;
+		status = "disabled";
+	};
+
+	amp1: amplifier@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK1";
+		VA-supply = <&vreg_l10a>;
+		reset-gpios = <&tlmm 37 GPIO_ACTIVE_LOW>;
+		cirrus,shared-reset;
+		interrupts-extended = <&tlmm 26 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,subsystem-id = "tb-j706f";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-output-enable;
+		cirrus,gpio2-src-select = <4>;
+		status = "disabled";
+	};
+
+	amp2: amplifier@41 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK2";
+		VA-supply = <&vreg_l10a>;
+		reset-gpios = <&tlmm 37 GPIO_ACTIVE_LOW>;
+		cirrus,shared-reset;
+		interrupts-extended = <&tlmm 68 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,subsystem-id = "tb-j706f";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-output-enable;
+		cirrus,gpio2-src-select = <4>;
+		status = "disabled";
+	};
+
+	amp3: amplifier@42 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x42>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK3";
+		VA-supply = <&vreg_l10a>;
+		reset-gpios = <&tlmm 37 GPIO_ACTIVE_LOW>;
+		cirrus,shared-reset;
+		interrupts-extended = <&tlmm 24 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,subsystem-id = "tb-j706f";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-output-enable;
+		cirrus,gpio2-src-select = <4>;
+		status = "disabled";
+	};
+
+	amp4: amplifier@43 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK4";
+		VA-supply = <&vreg_l10a>;
+		reset-gpios = <&tlmm 37 GPIO_ACTIVE_LOW>;
+		cirrus,shared-reset;
+		interrupts-extended = <&tlmm 30 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,subsystem-id = "tb-j706f";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-output-enable;
+		cirrus,gpio2-src-select = <4>;
+		status = "disabled";
+	};
+};
+
 &i2c2 {
 	clock-frequency = <400000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&touchpad_bus_sleep>;
 	status = "okay";
 
-	/* The optional keyboard cover reports through the pogo controller. */
+	/* The integrated controller exposes the ELAN touchpad on SE2. */
 	hid@60 {
-		compatible = "hid-over-i2c";
+		compatible = "lenovo,tb-j706f-touchpad", "hid-over-i2c";
 		reg = <0x60>;
 		interrupts-extended = <&tlmm 4 IRQ_TYPE_EDGE_FALLING>;
 		hid-descr-addr = <1>;
 		vdd-supply = <&vreg_l16a>;
 		post-power-on-delay-ms = <100>;
-		status = "disabled";
+		wakeup-source;
 	};
 };
 
@@ -369,6 +614,8 @@
 		reset-gpios = <&tlmm 8 GPIO_ACTIVE_LOW>;
 		enable-gpios = <&pm6150l_gpios 7 GPIO_ACTIVE_HIGH>;
 		avdd-supply = <&vreg_l7c>;
+		pinctrl-0 = <&touch_default &touch_enable_default>;
+		pinctrl-names = "default";
 		panel = <&display_panel>;
 		wakeup-source;
 		touchscreen-size-x = <2561>;
@@ -382,17 +629,96 @@
 	pinctrl-1 = <&gauge_bus_sleep>;
 	status = "okay";
 
+	/* No GPIO or software-controlled supply on the Lenovo wiring. */
+	redriver@19 {
+		compatible = "onnn,nb7vpq904m";
+		reg = <0x19>;
+		orientation-switch;
+		retimer-switch;
+		onnn,usb-equalization = /bits/ 8 <7 4 4 7>;
+		onnn,power-down-in-safe-mode;
+		status = "disabled";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				nb7_out: endpoint {
+					remote-endpoint = <&typec_ss>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				nb7_in: endpoint {
+					remote-endpoint = <&qmp_usb_out>;
+					data-lanes = <0 1 2 3>;
+				};
+			};
+		};
+	};
+
 	/* The pack has a separate gauge. Preserve its factory calibration. */
 	fuel-gauge@55 {
 		compatible = "ti,bq27541";
 		reg = <0x55>;
+		power-supplies = <&pm6150_input>;
 	};
+
+	/* Keyboard and touchpad share a supply, but not an I2C engine. */
+	hid@61 {
+		compatible = "lenovo,tb-j706f-keyboard", "hid-over-i2c";
+		reg = <0x61>;
+		interrupts-extended = <&tlmm 5 IRQ_TYPE_EDGE_FALLING>;
+		hid-descr-addr = <1>;
+		vdd-supply = <&vreg_l16a>;
+		post-power-on-delay-ms = <100>;
+		wakeup-source;
+	};
+};
+
+&qup_i2c1_default {
+	drive-strength = <2>;
+	bias-disable;
+	output-disable;
+};
+
+&qup_i2c2_default {
+	drive-strength = <2>;
+	bias-disable;
+	output-disable;
 };
 
 &qup_i2c9_default {
 	drive-strength = <2>;
 	bias-disable;
 	output-disable;
+};
+
+&qup_uart3_cts {
+	drive-strength = <2>;
+	bias-disable;
+	output-disable;
+};
+
+&qup_uart3_rts {
+	drive-strength = <2>;
+	bias-pull-down;
+};
+
+&qup_uart3_rx {
+	drive-strength = <2>;
+	bias-disable;
+	output-disable;
+};
+
+&qup_uart3_tx {
+	drive-strength = <2>;
+	bias-pull-up;
 };
 
 /* Keep the PAS processors off until their platform services are ready. */
@@ -402,12 +728,87 @@
 };
 
 &remoteproc_cdsp {
+	reg = <0 0x08300000 0 0x100000>;
+	interrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_EDGE_RISING>,
+			      <&smp2p_cdsp_in 0 IRQ_TYPE_EDGE_RISING>,
+			      <&smp2p_cdsp_in 1 IRQ_TYPE_EDGE_RISING>,
+			      <&smp2p_cdsp_in 2 IRQ_TYPE_EDGE_RISING>,
+			      <&smp2p_cdsp_in 3 IRQ_TYPE_EDGE_RISING>;
 	firmware-name = "qcom/sm7150/lenovo/tb-j706f/cdsp.mdt";
 	status = "disabled";
 };
 
 &remoteproc_mpss {
+	reg = <0 0x04080000 0 0x100>;
 	firmware-name = "qcom/sm7150/lenovo/tb-j706f/modem.mdt";
+	status = "disabled";
+};
+
+&soc {
+	/* Only the SM7150 video variant bit is a consumer of this word. */
+	efuse@786018 {
+		compatible = "qcom,sm7150-qfprom", "qcom,qfprom";
+		reg = <0 0x00786018 0 0x4>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		read-only;
+		status = "disabled";
+
+		video_sku: video-sku@1 {
+			reg = <0x1 0x1>;
+			bits = <2 1>;
+		};
+	};
+
+	/* Keep video and CVP power off until the secure firmware path is tested. */
+	venus: video-codec@aa00000 {
+		compatible = "qcom,sm7150-venus";
+		reg = <0 0x0aa00000 0 0x100000>;
+		interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&videocc VIDEOCC_MVSC_CORE_CLK>,
+			 <&videocc VIDEOCC_VENUS_AHB_CLK>,
+			 <&videocc VIDEOCC_MVSC_CTL_AXI_CLK>,
+			 <&videocc VIDEOCC_MVS0_CORE_CLK>,
+			 <&videocc VIDEOCC_MVS0_AXI_CLK>;
+		clock-names = "core", "iface", "bus", "vcodec0_core", "vcodec0_bus";
+		power-domains = <&videocc VENUS_GDSC>,
+				<&videocc VCODEC0_GDSC>,
+				<&rpmhpd RPMHPD_CX>;
+		power-domain-names = "venus", "vcodec0", "cx";
+		interconnects = <&mmss_noc MASTER_VIDEO_P0 0 &mc_virt SLAVE_EBI_CH0 0>,
+				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_VENUS_CFG 0>;
+		interconnect-names = "video-mem", "cpu-cfg";
+		firmware-name = "qcom/sm7150/lenovo/tb-j706f/venus.mdt";
+		memory-region = <&venus_mem>, <&venus_protected_iova>;
+		memory-region-names = "firmware", "protected";
+		iommus = <&apps_smmu 0x1080 0x60>;
+		nvmem-cells = <&video_sku>;
+		nvmem-cell-names = "video-sku";
+		operating-points-v2 = <&venus_opp_table>;
+		status = "disabled";
+
+		venus_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-200000000 {
+				opp-hz = /bits/ 64 <200000000>;
+				required-opps = <&rpmhpd_opp_low_svs>;
+			};
+		};
+
+		video-decoder {
+			compatible = "venus-decoder";
+		};
+
+		video-encoder {
+			compatible = "venus-encoder";
+		};
+	};
+};
+
+&videocc {
+	nvmem-cells = <&video_sku>;
+	nvmem-cell-names = "video-sku";
 	status = "disabled";
 };
 
@@ -427,11 +828,41 @@
 };
 
 &tlmm {
+	amp_irqs: amp-irqs-state {
+		pins = "gpio26", "gpio68", "gpio24", "gpio30";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-disable;
+	};
+
+	amp_reset: amp-reset-state {
+		pins = "gpio37";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	audio_bus_sleep: audio-bus-sleep-state {
+		pins = "gpio0", "gpio1";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-disable;
+	};
+
 	gauge_bus_sleep: gauge-bus-sleep-state {
 		pins = "gpio46", "gpio47";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
+		output-disable;
+	};
+
+	hall_default: hall-default-state {
+		pins = "gpio93";
+		function = "gpio";
+		bias-disable;
 		output-disable;
 	};
 
@@ -477,9 +908,55 @@
 			drive-strength = <2>;
 		};
 	};
+
+	touch_default: touch-default-state {
+		reset-pins {
+			pins = "gpio8";
+			function = "gpio";
+			drive-strength = <8>;
+			bias-pull-up;
+		};
+
+		irq-pins {
+			pins = "gpio9";
+			function = "gpio";
+			drive-strength = <8>;
+			bias-pull-up;
+			output-disable;
+		};
+	};
+
+	touchpad_bus_sleep: touchpad-bus-sleep-state {
+		pins = "gpio34", "gpio35";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-disable;
+	};
+};
+
+/* Bluetooth uses SE3. SE8 is the separate firmware console. */
+&uart3 {
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 604 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 41 IRQ_TYPE_EDGE_FALLING>;
+	pinctrl-1 = <&qup_uart3_default>;
+	pinctrl-names = "default", "sleep";
+	status = "disabled";
+
+	bluetooth {
+		compatible = "qcom,wcn3990-bt";
+		vddio-supply = <&vreg_l10a>;
+		vddxo-supply = <&vreg_l1c>;
+		vddrf-supply = <&vreg_l2c>;
+		vddch0-supply = <&vreg_l10c>;
+		max-speed = <3000000>;
+	};
 };
 
 &ufs_mem_hc {
+	compatible = "lenovo,tb-j706f-ufshc", "qcom,sm7150-ufshc", "qcom,ufshc",
+		     "jedec,ufs-2.0";
 	reset-gpios = <&tlmm 119 GPIO_ACTIVE_LOW>;
 	vcc-supply = <&vreg_l19a>;
 	vcc-max-microamp = <600000>;
@@ -494,12 +971,13 @@
 };
 
 &ufs_mem_phy {
+	compatible = "lenovo,tb-j706f-qmp-ufs-phy", "qcom,sm7150-qmp-ufs-phy";
 	vdda-phy-supply = <&vreg_l4a>;
 	vdda-pll-supply = <&vreg_l3c>;
 	status = "okay";
 };
 
-/* Only the UTMI path is wired up until Type-C orientation is supported. */
+/* Only the UTMI path is active pending electrical tests. */
 &usb_1 {
 	qcom,select-utmi-as-pipe-clk;
 	status = "okay";
@@ -508,6 +986,14 @@
 &usb_1_dwc3 {
 	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&typec_hs>;
+};
+
+&usb_1_dwc3_ss {
+	remote-endpoint = <&qmp_usb_in>;
 };
 
 &usb_1_hsphy {
@@ -525,9 +1011,40 @@
 	status = "okay";
 };
 
-/* The SuperSpeed path needs the external redriver and CC orientation. */
 &usb_1_qmpphy {
 	vdda-phy-supply = <&vreg_l3c>;
 	vdda-pll-supply = <&vreg_l4a>;
+	orientation-switch;
+	status = "disabled";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			qmp_usb_out: endpoint {
+				remote-endpoint = <&nb7_in>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			qmp_usb_in: endpoint {
+				remote-endpoint = <&usb_1_dwc3_ss>;
+			};
+		};
+	};
+};
+
+/* The CX/MX input on this board is 640 mV. Keep the strict SMMU domain. */
+&wifi {
+	vdd-0.8-cx-mx-supply = <&vreg_l9a>;
+	vdd-1.8-xo-supply = <&vreg_l1c>;
+	vdd-1.3-rfa-supply = <&vreg_l2c>;
+	vdd-3.3-ch0-supply = <&vreg_l10c>;
+	vdd-3.3-ch1-supply = <&vreg_l11c>;
 	status = "disabled";
 };

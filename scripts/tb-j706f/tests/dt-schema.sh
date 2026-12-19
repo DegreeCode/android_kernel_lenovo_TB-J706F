@@ -19,7 +19,12 @@ cd "$src"
 bindings=Documentation/devicetree/bindings
 dt-doc-validate "$bindings/arm/qcom.yaml" \
     "$bindings/input/touchscreen/goodix,gt7386.yaml" \
-    "$bindings/display/panel/raydium,rm69380.yaml"
+    "$bindings/display/panel/raydium,rm69380.yaml" \
+    "$bindings/usb/onnn,nb7vpq904m.yaml" \
+    "$bindings/usb/qcom,pm6150-cc-monitor.yaml" \
+    "$bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml" \
+    "$bindings/ufs/qcom,ufs.yaml" \
+    "$bindings/power/supply/qcom,pm6150-usbin.yaml"
 dt-mk-schema -j -o "$tmp/all.json" "$bindings"
 dt-validate -m -s "$tmp/all.json" --cache-dir "$tmp/cache" \
     --json-output "$tmp/issues.json" "$tmp/board.dtb"
