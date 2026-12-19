@@ -64,5 +64,7 @@ and [samples](samples/) come from that shared base. The
 [port history](scripts/tb-j706f/README.md#provenance) records the original
 import and device-specific sources.
 
-The earlier Lenovo 4.14 kernel remains available on `android12-stable`.
-The `android10`, `android11` and `android12` branches preserve earlier releases.
+The stable Lenovo 4.14 kernel is on `android12` at `00332e9062a5`.
+The earlier ZUI port is on `android12-rc1` at `8bb87b82be5d`.
+The `android10` and `android11` branches preserve the earlier baselines.
+Continue development on `next`.

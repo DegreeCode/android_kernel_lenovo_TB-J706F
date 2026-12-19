@@ -291,7 +291,7 @@ quirks, reset, fault registration or publishing an IOMMU provider.
 Power management and shutdown paths that would rewrite device state
 are excluded. Other kernel profiles retain their own probe behavior.
 
-Following the original driver in `android12-stable`, retain a firmware
+Following the original driver in `android12`, retain a firmware
 reference to each active translated stream and reserve its context.
 Check every entry before publishing any. Keep each route's ID, mask,
 privilege configuration, context index and reference count. A shared
