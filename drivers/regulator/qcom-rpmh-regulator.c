@@ -33,6 +33,11 @@
 
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 
+#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+#include "dummy.h"
+#include "internal.h"
+#endif
+
 /**
  * enum rpmh_regulator_type - supported RPMh accelerator types
  * @VRM:	RPMh VRM accelerator which supports voting on enable, voltage,
@@ -1659,7 +1664,9 @@ static int j706f_l7c_capture(struct device *dev, const struct rpmh_vreg *vreg,
 	const char *name;
 	int ret, uv;
 
-# ifdef CONFIG_TB_J706F_TOUCH_OWNER_RAM
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-sync"))
+# elif defined(CONFIG_TB_J706F_TOUCH_OWNER_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-owner"))
 # elif defined(CONFIG_TB_J706F_TOUCH_BIAS_RAM)
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-bias"))
@@ -1918,6 +1925,9 @@ module_platform_driver(rpmh_regulator_driver);
  */
 enum owner_phase {
 	OWNER_CLOSED, OWNER_IDLE, OWNER_ENABLING, OWNER_ON, OWNER_DISABLING, OWNER_DONE,
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	OWNER_JOINING, OWNER_SHARED, OWNER_HANDING_OFF, OWNER_TRANSFERRED,
+# endif
 };
 
 static struct {
@@ -1931,6 +1941,11 @@ static struct {
 	u32 addr;
 	int selector;
 	bool fixture, held;
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	struct regulator *second;
+	bool joined;
+	u32 parent_users, parent_handles;
+# endif
 } owner_rail;
 
 static bool owner_rejected;
@@ -1974,6 +1989,9 @@ static int owner_fixture_register(void)
 		.enabled = -EINVAL, .voltage_selector = -ENOTRECOVERABLE,
 		.rdesc = {
 			.name = "vreg_l7c", .owner = THIS_MODULE, .type = REGULATOR_VOLTAGE,
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+			.supply_name = "regulator-dummy",
+# endif
 			.ops = pmic5_pldo.ops, .linear_ranges = pmic5_pldo.voltage_ranges,
 			.n_linear_ranges = pmic5_pldo.n_linear_ranges,
 			.n_voltages = pmic5_pldo.n_voltages,
@@ -2039,10 +2057,22 @@ static int owner_row_pin(void)
 
 static void owner_unpin(void)
 {
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	bool pinned = owner_rail.held || owner_rail.joined;
+
+	if (owner_rail.rdev && owner_rail.rdev->supply &&
+	    READ_ONCE(owner_rail.rdev->supply->enable_count))
+		pinned = true;
+	owner_rail.second = NULL;
+# endif
 	if (owner_rail.handle && !owner_rail.held)
 		regulator_put(owner_rail.handle);
 	if (owner_rail.fixture) {
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+		if (!pinned) {
+# else
 		if (!owner_rail.held) {
+# endif
 			if (owner_rail.rdev)
 				regulator_unregister(owner_rail.rdev);
 			if (owner_rail.provider)
@@ -2059,17 +2089,74 @@ static void owner_unpin(void)
 	owner_rail.provider = NULL;
 	owner_rail.child = NULL;
 	owner_rail.phase = OWNER_CLOSED;
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (owner_rail.status.exact &&
+	    (!dummy_regulator_rdev ||
+	     READ_ONCE(dummy_regulator_rdev->use_count) != owner_rail.parent_users ||
+	     READ_ONCE(dummy_regulator_rdev->open_count) != owner_rail.parent_handles))
+		owner_rail.status.exact = 0;
+# endif
 	WRITE_ONCE(owner_rail.task, NULL);
 }
+
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+/*
+ * A first user recursively enables the software parent. The handoff must
+ * preserve that single reference until the last user releases L7C.
+ */
+static bool owner_parent_matches(bool active)
+{
+	struct regulator *supply = owner_rail.rdev->supply;
+	struct regulator_dev *dummy = dummy_regulator_rdev;
+
+	return dummy && supply && supply->rdev == dummy &&
+		READ_ONCE(supply->enable_count) == active &&
+		READ_ONCE(dummy->use_count) == owner_rail.parent_users + active &&
+		READ_ONCE(dummy->open_count) == owner_rail.parent_handles + owner_rail.fixture;
+}
+
+static int owner_release_client(struct regulator *client, bool *held)
+{
+	struct regulator *supply = owner_rail.rdev->supply;
+	int ret;
+
+	if (!supply || !dummy_regulator_rdev || supply->rdev != dummy_regulator_rdev ||
+	    !*held || READ_ONCE(client->enable_count) != 1)
+		return -ESTALE;
+	ret = regulator_disable(client);
+	/* A parent error can be reported after the child count has dropped. */
+	*held = READ_ONCE(client->enable_count) != 0;
+	return ret ?: (*held ? -EIO : 0);
+}
+# endif
 
 static bool owner_check(int enabled, u32 commands)
 {
 	struct regulator_dev *rdev = owner_rail.rdev;
 	struct rpmh_vreg *vreg = owner_rail.vreg;
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	u32 users = owner_rail.held + owner_rail.joined;
+	u32 handles = 1;
+# endif
 
 	owner_rail.status.users = READ_ONCE(rdev->use_count);
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (!!users != (enabled == 1) || !owner_parent_matches(enabled == 1) ||
+	    READ_ONCE(owner_rail.handle->enable_count) != owner_rail.held)
+		return false;
+	if (owner_rail.second) {
+		if (READ_ONCE(owner_rail.second->enable_count) != owner_rail.joined ||
+		    regulator_is_enabled(owner_rail.second) != enabled ||
+		    regulator_get_voltage(owner_rail.second) != 3000000)
+			return false;
+		handles++;
+	}
+	return !READ_ONCE(owner_rejected) && owner_rail.status.commands == commands &&
+		owner_rail.status.users == users && READ_ONCE(rdev->open_count) == handles &&
+# else
 	return !READ_ONCE(owner_rejected) && owner_rail.status.commands == commands &&
 		owner_rail.status.users == (enabled == 1) && READ_ONCE(rdev->open_count) == 1 &&
+# endif
 		vreg->addr == owner_rail.addr && vreg->mode == REGULATOR_MODE_INVALID &&
 		READ_ONCE(vreg->enabled) == enabled &&
 		READ_ONCE(vreg->voltage_selector) == owner_rail.selector &&
@@ -2090,9 +2177,21 @@ int j706f_owner_rail_open(bool fixture)
 	owner_rail.status = (struct j706f_owner_rail_status){};
 	owner_rail.fixture = fixture;
 	ret = -ENODEV;
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (owner_rail.joined || !dummy_regulator_rdev ||
+	    !of_machine_is_compatible(fixture ? "linux,dummy-virt" :
+						 "lenovo,tb-j706f-touch-sync"))
+		goto fail;
+	owner_rail.parent_users = READ_ONCE(dummy_regulator_rdev->use_count);
+	owner_rail.parent_handles = READ_ONCE(dummy_regulator_rdev->open_count);
+	if (!owner_rail.parent_users || owner_rail.parent_users == U32_MAX ||
+	    owner_rail.parent_handles == U32_MAX)
+		goto fail;
+# else
 	if (!of_machine_is_compatible(fixture ? "linux,dummy-virt" :
 						 "lenovo,tb-j706f-touch-owner"))
 		goto fail;
+# endif
 	ret = fixture ? owner_fixture_register() : owner_row_pin();
 	if (ret)
 		goto fail;
@@ -2111,6 +2210,10 @@ int j706f_owner_rail_open(bool fixture)
 		goto fail;
 	owner_rail.addr = vreg->addr;
 	owner_rail.selector = vreg->voltage_selector;
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (!owner_parent_matches(false))
+		goto fail;
+# endif
 	handle = regulator_get_optional(NULL, "vreg_l7c");
 	if (IS_ERR(handle)) {
 		ret = PTR_ERR(handle);
@@ -2144,10 +2247,77 @@ int j706f_owner_rail_get(void)
 	return 0;
 }
 
-int j706f_owner_rail_put(void)
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+int j706f_owner_rail_join(void)
+{
+	struct regulator *second;
+	int ret;
+
+	if (owner_rail.task != current || owner_rail.phase != OWNER_ON ||
+	    !owner_rail.held || !owner_check(1, 2))
+		return -EINVAL;
+	owner_rail.phase = OWNER_JOINING;
+	second = regulator_get_optional(NULL, "vreg_l7c");
+	if (IS_ERR(second))
+		return PTR_ERR(second);
+	if (second == owner_rail.handle)
+		return -EINVAL;
+	owner_rail.second = second;
+	if (!regulator_is_equal(second, owner_rail.handle) ||
+	    regulator_get_drvdata(second) != owner_rail.vreg || !owner_check(1, 2))
+		return -ESTALE;
+	ret = regulator_enable(second);
+	if (ret)
+		return ret;
+	owner_rail.joined = true;
+	if (!owner_check(1, 2))
+		return -EIO;
+	owner_rail.phase = OWNER_SHARED;
+	return 0;
+}
+
+int j706f_owner_rail_handoff(void)
 {
 	int ret;
 
+	if (owner_rail.task != current || owner_rail.phase != OWNER_SHARED ||
+	    !owner_rail.held || !owner_rail.joined || !owner_check(1, 2))
+		return -EINVAL;
+	owner_rail.phase = OWNER_HANDING_OFF;
+	ret = owner_release_client(owner_rail.handle, &owner_rail.held);
+	if (ret)
+		return ret;
+	if (!owner_check(1, 2))
+		return -EIO;
+	owner_rail.phase = OWNER_TRANSFERRED;
+	return 0;
+}
+# endif
+
+int j706f_owner_rail_put(void)
+{
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	struct regulator *last = owner_rail.handle;
+	bool *held = &owner_rail.held;
+# endif
+	int ret;
+
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (owner_rail.task != current)
+		return -EINVAL;
+	if (owner_rail.phase == OWNER_TRANSFERRED) {
+		last = owner_rail.second;
+		held = &owner_rail.joined;
+	} else if (owner_rail.phase != OWNER_ON) {
+		return -EINVAL;
+	}
+	if (!*held || !owner_check(1, 2))
+		return -EINVAL;
+	owner_rail.phase = OWNER_DISABLING;
+	ret = owner_release_client(last, held);
+	if (ret)
+		return ret;
+# else
 	if (owner_rail.task != current || !owner_rail.held || owner_rail.phase != OWNER_ON)
 		return -EINVAL;
 	owner_rail.phase = OWNER_DISABLING;
@@ -2155,6 +2325,7 @@ int j706f_owner_rail_put(void)
 	if (ret)
 		return ret;
 	owner_rail.held = false;
+# endif
 	if (!owner_check(0, 3))
 		return -EIO;
 	owner_rail.phase = OWNER_DONE;
@@ -2169,12 +2340,36 @@ int j706f_owner_rail_close(void)
 
 	if (owner_rail.task != current)
 		return -EINVAL;
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	/*
+	 * Unwind a partial join in reverse order. Only the final disable can
+	 * emit the captured off request. Never put an enabled handle.
+	 */
+	if (owner_rail.joined) {
+		if (!owner_rail.held)
+			owner_rail.phase = OWNER_DISABLING;
+		ret = owner_release_client(owner_rail.second, &owner_rail.joined);
+		ret = ret ?: -ECANCELED;
+	}
+	if (owner_rail.second && !owner_rail.joined) {
+		regulator_put(owner_rail.second);
+		owner_rail.second = NULL;
+	}
+	if (owner_rail.held) {
+		int drop;
+
+		owner_rail.phase = OWNER_DISABLING;
+		drop = owner_release_client(owner_rail.handle, &owner_rail.held);
+		ret = ret ?: drop ?: -ECANCELED;
+	}
+# else
 	if (owner_rail.held && owner_rail.phase != OWNER_DISABLING) {
 		owner_rail.phase = OWNER_DISABLING;
 		ret = regulator_disable(owner_rail.handle);
 		owner_rail.held = !!ret;
 		ret = ret ?: -ECANCELED;
 	}
+# endif
 	if (owner_rail.held || owner_rail.phase != OWNER_DONE || !owner_check(0, 3))
 		ret = ret ?: -EIO;
 	owner_rail.status.users = READ_ONCE(rdev->use_count);
@@ -2193,6 +2388,10 @@ int j706f_owner_rail_close(void)
 	}
 	owner_rail.status.exact = !ret;
 	owner_unpin();
+# ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	if (!ret && !owner_rail.status.exact)
+		return -ESTALE;
+# endif
 	return ret;
 }
 

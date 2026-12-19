@@ -7,7 +7,7 @@ from screen_check import parse, require
 
 def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=False,
                      mdp=False, splash=False, kms=False, touch=False, touch_power=False,
-                     touch_bias=False, touch_owner=False):
+                     touch_bias=False, touch_owner=False, touch_sync=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -91,12 +91,17 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
             props.update(('#address-cells', '#size-cells'))
         require(set(dt[dev]) == props, 'unexpected PMIC config')
     require(not touch_bias or touch_power, 'missing touch power profile')
+    require(not touch_sync or touch_owner, 'missing touch owner profile')
     require(not touch_owner or (touch_power and not touch_bias), 'invalid touch owner profile')
     require(not touch_power or touch, 'missing base touch profile')
     if touch:
         require(pins and not any((icc, smmu, handoff, mdp, splash, kms)),
                 'touch observation requires the pins tree only')
-        test = 'owner' if touch_owner else 'bias' if touch_bias else 'power' if touch_power else 'identification'
+        test = 'power' if touch_power else 'identification'
+        if touch_bias:
+            test = 'bias'
+        if touch_owner:
+            test = 'sync' if touch_sync else 'owner'
         require(dt['']['model'] == f'"TB-J706F isolated touch {test} test"',
                 'wrong touch test model')
         for name, data in dt.items():

@@ -8,10 +8,17 @@
 /* Maximum unsynced selectors and captured requests, never live rail levels. */
 struct j706f_owner_cx_status {
 	u32 cx_max, mx_max, commands, exact;
+#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+	/* Selected ARC indices, MX performance level and current software sync bits. */
+	u32 cx_target, mx_target, mx_level, synced;
+#endif
 };
 
 int j706f_owner_cx_open(bool fixture);
 int j706f_owner_cx_get(void);
+#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+int j706f_owner_cx_sync(void);
+#endif
 int j706f_owner_cx_put(void);
 int j706f_owner_cx_close(void);
 void j706f_owner_cx_status(struct j706f_owner_cx_status *s);

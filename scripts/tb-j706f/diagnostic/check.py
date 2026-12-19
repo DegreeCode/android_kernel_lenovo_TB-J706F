@@ -260,7 +260,35 @@ def check_bias_providers(root):
             'missing Linux ownership guard')
 
 
-def check_touch_owner(out):
+def check_sync_cycle(code):
+    # Follow transfer() at its call site, between opening the providers
+    # and closing them in reverse order.
+    transfer = re.search(r'^static int __init transfer\([^;]+?\)\s*\{(.*?)^\}', code, re.M | re.S)
+    require(transfer and code.count('transfer(t, fixture)') == 1,
+            'missing synchronized power transfer')
+    path = code.replace(transfer[0], '').replace('transfer(t, fixture)', transfer[1])
+    require(re.search(r'if \(providers_ok && \(fixture \? of_machine_is_compatible\("linux,dummy-virt"\) :'
+                      r'\s*of_machine_is_compatible\("lenovo,tb-j706f-touch-sync"\)\)\)'
+                      r'\s*ret = sync_run\(&t, fixture\);', path),
+            'missing touch sync machine check')
+    # Each tuple is users, regulator commands, ARC commands, sync mask and
+    # exact restoration. Joining and passing the handle add no commands.
+    samples = re.findall(r'!matches\(&?t, ([\d, ]+)\)', path)
+    require([tuple(map(int, values.split(','))) for values in samples] == [
+        (0, 0, 0, 0, 0), (1, 2, 6, 0, 0), (1, 2, 18, 15, 0),
+        (2, 2, 18, 15, 0), (1, 2, 18, 15, 0), (0, 3, 24, 15, 0), (0, 3, 24, 0, 1),
+    ] and len(re.findall(r'\bsample\(&?t\);', path)) == 7,
+            'unexpected synchronization or handoff snapshot')
+    require('c->cx_max != 6 || c->mx_max != (fixture ? 6 : 4)' in path and
+            'c->cx_target != 3 || c->mx_target != 3 || c->mx_level != 64' in path and
+            'c->synced == synced && c->exact == exact' in path and
+            all(f'c->{key} == base->{key}' in path for key in
+                ('cx_max', 'mx_max', 'cx_target', 'mx_target', 'mx_level')),
+            'missing synchronization or selector stability checks')
+    return path
+
+
+def check_touch_owner(out, sync=False):
     # Each provider intercepts its normal send function, including calls
     # before acquisition and during error recovery. Check the compiled
     # providers separately from the observer, which has no hardware API.
@@ -286,6 +314,11 @@ def check_touch_owner(out):
                                    re.escape(capture) + r';\s+#else\b', body[1], re.M),
                 'missing unconditional command capture in ' + sender)
         methods = {f'j706f_owner_{name}_{step}' for step in ('open', 'get', 'put', 'close', 'status')}
+        if sync:
+            if name == 'rail':
+                methods.update(('j706f_owner_rail_join', 'j706f_owner_rail_handoff'))
+            else:
+                methods.add('j706f_owner_cx_sync')
         require(all(re.search(r'^(?:int|void) ' + method + r'\(', code, re.M) for method in methods),
                 'missing owner callbacks in ' + path)
         api.update(methods)
@@ -300,21 +333,26 @@ def check_touch_owner(out):
             r'memcpy_toio|memset_io|gpio|pinctrl|i2c_|geni_|spmi_|icc_|clk_|scm_|dma_|request_irq', fn)}
         require(not forbidden, 'unexpected ' + name + ' transport dependency ' + repr(forbidden))
 
-    unit = 'arch/arm64/kernel/j706f-touch-owner'
+    unit = 'arch/arm64/kernel/j706f-touch-' + ('sync' if sync else 'owner')
     check_mmio(root/(unit + '.c'))
     code = c_source(root/(unit + '.c'))
-    require(re.findall(r'\bj706f_owner_((?:rail|cx)_(?:open|get|put|close))\(', code) ==
-            ['rail_open', 'cx_open', 'rail_get', 'cx_get', 'cx_put', 'rail_put', 'cx_close', 'rail_close'],
+    steps = ['rail_open', 'cx_open', 'rail_get', 'cx_get']
+    if sync:
+        code = check_sync_cycle(code)
+        steps.extend(('cx_sync', 'rail_join', 'rail_handoff'))
+    steps.extend(('cx_put', 'rail_put', 'cx_close', 'rail_close'))
+    require(re.findall(r'\bj706f_owner_((?:rail|cx)_(?:open|get|put|close|sync|join|handoff))\(', code) == steps,
             'unexpected power ownership sequence')
-    require(re.search(r'if \(providers_ok && \(fixture \? of_machine_is_compatible\("linux,dummy-virt"\) :'
-                      r'\s*of_machine_is_compatible\("lenovo,tb-j706f-touch-owner"\)\)\)'
-                      r'\s*ret = owner_cycle\(fixture, &mx_max, &stage\);', code),
-            'missing owner machine check')
-    require(code.count('c.cx_max != 6') == 3 and '(fixture && c.mx_max != 6)' in code and
-            '*mx_max = c.mx_max;' in code and code.count('c.mx_max != mx_max') == 2 and
-            'owner_check(true, *mx_max)' in code and 'owner_check(false, *mx_max)' in code and
-            'r.exact != 1 || c.exact != 1 || r.users' in code,
-            'missing owner snapshots or exact restoration')
+    if not sync:
+        require(re.search(r'if \(providers_ok && \(fixture \? of_machine_is_compatible\("linux,dummy-virt"\) :'
+                          r'\s*of_machine_is_compatible\("lenovo,tb-j706f-touch-owner"\)\)\)'
+                          r'\s*ret = owner_cycle\(fixture, &mx_max, &stage\);', code),
+                'missing owner machine check')
+        require(code.count('c.cx_max != 6') == 3 and '(fixture && c.mx_max != 6)' in code and
+                '*mx_max = c.mx_max;' in code and code.count('c.mx_max != mx_max') == 2 and
+                'owner_check(true, *mx_max)' in code and 'owner_check(false, *mx_max)' in code and
+                'r.exact != 1 || c.exact != 1 || r.users' in code,
+                'missing owner snapshots or exact restoration')
     refs = references(unit + '.o')
     support = {'_printk', 'of_machine_compatible_match', '__stack_chk_fail', '__stack_chk_guard',
                'memset', 'memcpy', 'memcmp', 'bcmp'}
@@ -550,7 +588,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_owner = profile == 'touch-owner'
+    touch_sync = profile == 'touch-sync'
+    touch_owner = touch_sync or profile == 'touch-owner'
     touch_bias = profile == 'touch-bias'
     touch_power = touch_owner or touch_bias or profile == 'touch-power'
     touch = touch_power or profile == 'touch-id'
@@ -581,6 +620,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-touch-bias.fragment'))
     if touch_owner:
         configs.append(wanted.with_name('tb-j706f-touch-owner.fragment'))
+    if touch_sync:
+        configs.append(wanted.with_name('tb-j706f-touch-sync.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -612,6 +653,8 @@ def configuration(out, profile):
             'unexpected touch bias profile')
     require(('CONFIG_TB_J706F_TOUCH_OWNER_RAM=y' in lines) == touch_owner,
             'unexpected touch ownership profile')
+    require(('CONFIG_TB_J706F_TOUCH_SYNC_RAM=y' in lines) == touch_sync,
+            'unexpected touch sync profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -743,7 +786,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_owner = profile == 'touch-owner'
+    touch_sync = profile == 'touch-sync'
+    touch_owner = touch_sync or profile == 'touch-owner'
     touch_bias = profile == 'touch-bias'
     touch_power = touch_owner or touch_bias or profile == 'touch-power'
     touch = touch_power or profile == 'touch-id'
@@ -802,7 +846,8 @@ def check(out, profile):
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
-                             handoff, mdp, splash, kms, touch, touch_power, touch_bias, touch_owner)
+                             handoff, mdp, splash, kms, touch, touch_power, touch_bias,
+                             touch_owner, touch_sync)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -829,8 +874,11 @@ def check(out, profile):
         require(('j706f_touch_observe' in symbols) == (touch and not touch_power) and
                 ('j706f_touch_power_observe' in symbols) == (profile == 'touch-power') and
                 ('j706f_touch_bias_observe' in symbols) == touch_bias and
-                ('j706f_touch_owner_observe' in symbols) == touch_owner,
+                ('j706f_touch_owner_observe' in symbols) == (profile == 'touch-owner') and
+                ('j706f_touch_sync_observe' in symbols) == touch_sync,
                 'unexpected touch observer')
+        for helper in ('j706f_owner_cx_sync', 'j706f_owner_rail_join', 'j706f_owner_rail_handoff'):
+            require((helper in symbols) == touch_sync, 'unexpected touch sync helper ' + helper)
         for provider in ('j706f_l7c_observe', 'j706f_cx_observe'):
             require((provider in symbols) == touch_power, 'unexpected provider ' + provider)
         for helper in ('j706f_bias_fixture', 'j706f_touch_bias_probe', 'j706f_touch_bias'):
@@ -842,7 +890,7 @@ def check(out, profile):
             require(set(re.findall(rb'/dev/[^\0]+', init)) == {b'/dev/kmsg'} and
                     tag + b'TOUCH ' not in init, 'unexpected touch userspace')
             if touch_owner:
-                check_touch_owner(out)
+                check_touch_owner(out, sync=touch_sync)
             else:
                 check_touch_observer(out, touch_power, touch_bias)
         if pins:
@@ -1035,7 +1083,8 @@ if __name__ == '__main__':
     parser.add_argument('out', type=Path)
     parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
-                                            'touch-id', 'touch-power', 'touch-bias', 'touch-owner'),
+                                            'touch-id', 'touch-power', 'touch-bias', 'touch-owner',
+                                            'touch-sync'),
                         default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

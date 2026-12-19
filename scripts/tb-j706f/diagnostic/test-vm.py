@@ -35,6 +35,7 @@ icc = smmu or tag == TAGS['icc']
 touch_bias = tag == TAGS['touch-bias']
 touch_power = touch_bias or tag == TAGS['touch-power']
 touch_owner = tag == TAGS['touch-owner']
+touch_sync = tag == TAGS['touch-sync']
 touch = tag in TOUCH_NAMES
 pins = icc or touch or tag == TAGS['pins']
 power = pins or tag == TAGS['power']
@@ -53,14 +54,28 @@ if screen:
 if power:
     required[:0] = ['WATCH-BEGIN']
     required.insert(2, 'VIRTUAL providers=0')
-if touch:
+if touch_sync:
+    touch_events = [
+        'TOUCH BEGIN fixture=1 capture=1',
+        'TOUCH ACQUIRE users=1 rail=2 arc=6 cx_max=6 mx_max=6',
+        'TOUCH SYNC mask=15 cx=3 mx=3 mx_level=64 arc=18',
+        'TOUCH JOIN users=2 rail=2',
+        'TOUCH HANDOFF users=1 rail=2',
+        'TOUCH RELEASE users=0 rail=3 arc=24 zero=1',
+        'TOUCH CLOSED rail=1 cx=1 mask=0 submitted=0 transfers=0',
+        'TOUCH END result=0',
+    ]
+elif touch_owner:
     touch_events = [
         'TOUCH BEGIN fixture=1 capture=1',
         'TOUCH ACQUIRE users=1 mv=3000 level=64 rail=2 arc=6',
         'TOUCH RELEASE users=0 rail=3 arc=12 cx_max=6 mx_max=6',
         'TOUCH CLOSED rail=1 cx=1 submitted=0 transfers=0',
         'TOUCH END result=0',
-    ] if touch_owner else ['TOUCH VM-PASS']
+    ]
+elif touch:
+    touch_events = ['TOUCH VM-PASS']
+if touch:
     required[3:3] = touch_events
 markers = [tag + s.encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
@@ -249,7 +264,9 @@ def run(mode, extra, payload=kernel):
     if touch:
         for buf in (text, data[12:12+count]):
             check_touch(buf)
-        if touch_owner:
+        if touch_sync:
+            print('PASS virtual CX/MX synchronization, L7C handoff and release, no submissions')
+        elif touch_owner:
             print('PASS virtual L7C and CX acquisition, captured requests and release, no submissions')
         elif touch_bias:
             print('PASS simulated touch bias guards and restoration, no physical touch transaction')

@@ -12,6 +12,10 @@ struct j706f_owner_rail_status {
 
 int j706f_owner_rail_open(bool fixture);
 int j706f_owner_rail_get(void);
+#ifdef CONFIG_TB_J706F_TOUCH_SYNC_RAM
+int j706f_owner_rail_join(void);
+int j706f_owner_rail_handoff(void);
+#endif
 int j706f_owner_rail_put(void);
 int j706f_owner_rail_close(void);
 void j706f_owner_rail_status(struct j706f_owner_rail_status *s);

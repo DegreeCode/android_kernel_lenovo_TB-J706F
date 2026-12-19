@@ -562,6 +562,15 @@ config TB_J706F_TOUCH_OWNER_RAM
 	  Never use these simulated acknowledgements to drive peripherals.
 	  This profile is only suitable for the RAM diagnostic.
 
+config TB_J706F_TOUCH_SYNC_RAM
+	bool "TB-J706F captured CX and MX sync and shared L7C handoff"
+	depends on TB_J706F_TOUCH_OWNER_RAM
+	help
+	  Recompute active, wake and sleep votes for CX and its MX parent
+	  while the first runtime user is active. Transfer L7C between two
+	  Linux consumers and verify the last release. Both provider drivers
+	  continue to capture requests without sending them to firmware.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

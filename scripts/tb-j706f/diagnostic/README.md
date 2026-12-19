@@ -833,3 +833,40 @@ The diagnostic requested restart with no kernel warnings. The installed
 system booted again, with matching boot partition hashes and the same
 installed L7C, CX and CX active-only requests. This leaves physical rail
 control, the inherited firmware votes and touch communication unverified.
+
+## RAM diagnostic v24 for CX and MX synchronization and L7C handoff
+
+Build `touch-sync` in its own output directory. Use an attended RAM
+boot only. Do not flash the image. The board device set and L7C
+constraint match v23. Storage, touch and display clients remain absent.
+Both provider drivers still intercept the power commands locally.
+
+The runtime client requests LOW_SVS. After the initial unsynchronized
+maximum, recheck both ARC tables, both parent links, all four domains
+and any other Linux ownership. Reject unexpected owners before changing
+the software flags. Recompute CX, CX active-only, MX and MX active-only
+in that order so MX retains its higher request while CX is reduced.
+The diagnostic uses the real aggregation function, without calling
+the global provider synchronization routine.
+
+* ACQUIRE checks the two regulator commands and six initial ARC requests.
+  The maximum CX and MX selector indices are 6 and 4 on the tested board.
+  The virtual fixture uses 6 for both.
+* SYNC reports all four local sync bits, the first supported selectors
+  at or above 64, the selected MX level and 18 cumulative ARC requests.
+  The CX level must equal 64. Selector indices are table-specific.
+* JOIN and HANDOFF overlap two independent L7C consumers. The second
+  handle takes an enable reference before the first releases its own.
+  Verify the individual counts, one parent reference and the 3 V target.
+  Neither step may produce a regulator command.
+* RELEASE checks six zero requests for CX and MX before releasing the
+  last regulator user. CLOSED verifies that both providers were released
+  and the original sync flags restored. Failures unwind the domain
+  before the supply and report the first failed step.
+
+The isolated boot has no Linux vote representing the critical CPU bus
+clocks on the active-only domain. The regulator parent resolves to the
+dummy supply. A zero command here tests software accounting only. It
+cannot establish the electrical state, transfer a firmware vote or prove
+that a real rail can be switched off. Never authorize hardware access on
+the basis of these simulated acknowledgements.
