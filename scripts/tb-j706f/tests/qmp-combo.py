@@ -48,8 +48,10 @@ def check_object(path, layout, expected):
         require(offset + length <= size, 'table outside section')
         return obj[base + offset:base + offset + length]
 
-    offsets = struct.unpack('<13H', data('qmp_combo_offsets_v3'))
-    require(offsets[:8] == (0, 0x1200, 0x1400, 0x1600, 0x1800, 0x1000, 0x1a00, 0x1c00),
+    # The v3 layout leaves the newer usb3_pcs_aon field unset.
+    offsets = struct.unpack('<14H', data('qmp_combo_offsets_v3'))
+    require(offsets == (0, 0x1200, 0x1400, 0x1600, 0x1800, 0x1000, 0x1a00,
+                        0x1c00, 0, 0x1f00, 0x2000, 0x2200, 0x2600, 0x2a00),
             'unexpected v3 layout')
     programmed = []
     for table, lanes in layout:

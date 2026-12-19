@@ -83,6 +83,15 @@ The host test requires an original merged ROW DTB and libfdt. It models bootload
 
 ## Provenance
 
-The upstream base is [android17-6.18 at 1be461761da4](https://android.googlesource.com/kernel/common/+/1be461761da457d16820699659fafe732a29d549), version 6.18.39, Git tree `1016c0df801c520cb0d176d66c5bf6107a7ad542`. Two upstream self-test key fixtures in tools/testing/selftests (sgx/sign_key.pem and net/ovpn/data64.key) are excluded from the published import. The unrelated SGX and OpenVPN tests require their original fixtures.
+The original import used [android17-6.18 at 1be461761da4](https://android.googlesource.com/kernel/common/+/1be461761da457d16820699659fafe732a29d549), version 6.18.39, Git tree `1016c0df801c520cb0d176d66c5bf6107a7ad542`. Two upstream self-test key fixtures in tools/testing/selftests (sgx/sign_key.pem and net/ovpn/data64.key) are excluded from the published import. The unrelated SGX and OpenVPN tests require their original fixtures.
+
+The 6.18.68 update combines [Android 17 LTS at 32ad3c73f569](https://android.googlesource.com/kernel/common/+/32ad3c73f56946fe24e5d5c8a52c197b171d0692)
+with [Android 17 common at af886cd3b23b](https://android.googlesource.com/kernel/common/+/af886cd3b23be3b19c732d788e40124fb196c29d).
+Their common ancestor is `2a63a1e253280a01723b43cf53c0a982dd1b8dce`.
+The merge preserves the common branch's KMI generation and the tablet changes.
+Rebuild all modules with the updated kernel. The board configuration explicitly
+keeps kernel TLS disabled. The source also carries the stable
+[CVE-2026-145930 fix](https://git.kernel.org/stable/c/77c9d3270972304ee0b961fd1f83a99b53999b2c).
+This source update alone does not establish an Android security patch level.
 
 The SM7150 additions are adapted from the [SM7150 upstreaming series](https://lists.infradead.org/pipermail/linux-phy/2025-April/021732.html) and [SM7150 Linux 6.18](https://github.com/sm7150-mainline/linux/tree/118ba47d5ce714f3ce37d3f3857f4ba28f86cc1f). The SM7150 compatibility entries are based on the binding changes in that series. The UFS selector also covers SM7150 and the IPA state entries explicitly describe two-cell specifiers. The SoC description is based on commit `1246f14197de06973bf10846a31f7b43a5cdeb1d`. The board port uses the manufacturer's SDMMAGPIEP IDP sources in the preserved [Android 12 tree](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/00332e9062a5e18049705e169a0a7d6d7620ae027c8d645c992a777452e46879/arch/arm64/boot/dts/qcom), specifically the display, pinctrl, regulator and USB definitions. The stock firmware was used for comparison. No binary firmware is included.

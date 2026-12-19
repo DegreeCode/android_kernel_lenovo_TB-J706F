@@ -280,7 +280,10 @@ def configuration(out, profile):
     ack = profile == 'ack'
     release = (out/'include/config/kernel.release').read_text().strip()
     suffix = profile if power or screen else 'ackram' if ack else 'ramdiag'
-    require(re.fullmatch(r'6\.18\.\d+-j706f-' + suffix, release), 'release mismatch')
+    makefile = (Path(__file__).resolve().parents[3] / 'Makefile').read_text()
+    sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
+    require(sublevel and release == f'6.18.{sublevel[1]}-j706f-{suffix}',
+            f'Diagnostic release mismatch: {release}')
     config = (out/'.config').read_bytes()
     lines = config.decode().splitlines()
     wanted = Path(__file__).resolve().parents[3]/'arch/arm64/configs/tb-j706f-diagnostic.config'

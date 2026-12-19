@@ -125,7 +125,10 @@ def image(out, config):
     generation = re.search(r'^KMI_GENERATION=(\d+)$', constants, re.M)
     require(branch and generation, 'Missing ACK branch or KMI generation')
     suffix = f'-{branch[1]}-{generation[1]}-tb-j706f'
-    require(re.fullmatch(re.escape(branch[2]) + r'\.\d+' + re.escape(suffix), release), release)
+    makefile = (ROOT / 'Makefile').read_text()
+    sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
+    require(sublevel and release == f'{branch[2]}.{sublevel[1]}{suffix}',
+            f'Build does not match the checked out kernel release: {release}')
     require(b'Linux version ' + release.encode() + b' ' in raw, 'Kernel version mismatch')
     needle = b'IKCFG_ST\x1f\x8b'
     require(raw.count(needle) == 1, 'Missing or duplicate IKCONFIG')
