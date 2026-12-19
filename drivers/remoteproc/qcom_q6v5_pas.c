@@ -76,6 +76,7 @@ struct qcom_pas {
 	struct device *proxy_pds[3];
 
 	int proxy_pd_count;
+	bool proxy_active;
 
 	const char *dtb_firmware_name;
 	int pas_id;
@@ -157,7 +158,10 @@ static int qcom_pas_pds_enable(struct qcom_pas *pas, struct device **pds,
 	int i;
 
 	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
+		ret = dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
+		if (ret < 0)
+			goto unroll_pd_votes;
+
 		ret = pm_runtime_get_sync(pds[i]);
 		if (ret < 0) {
 			pm_runtime_put_noidle(pds[i]);
@@ -175,7 +179,7 @@ unroll_pd_votes:
 	}
 
 	return ret;
-};
+}
 
 static void qcom_pas_pds_disable(struct qcom_pas *pas, struct device **pds,
 				 size_t pd_count)
@@ -263,6 +267,28 @@ release_dtb_firmware:
 	return ret;
 }
 
+static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
+{
+	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
+
+	/*
+	 * Ignore stale IRQs before the current image can take over. The
+	 * threaded IRQ is serialized with itself and unprepare drains it
+	 * before the stop or error path checks the same flag.
+	 */
+	if (!smp_load_acquire(&pas->proxy_active))
+		return;
+	WRITE_ONCE(pas->proxy_active, false);
+
+	if (pas->px_supply)
+		regulator_disable(pas->px_supply);
+	if (pas->cx_supply)
+		regulator_disable(pas->cx_supply);
+	clk_disable_unprepare(pas->aggre2_clk);
+	clk_disable_unprepare(pas->xo);
+	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+}
+
 static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
@@ -270,7 +296,7 @@ static int qcom_pas_start(struct rproc *rproc)
 
 	ret = qcom_q6v5_prepare(&pas->q6v5);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
 	if (ret < 0)
@@ -313,11 +339,15 @@ static int qcom_pas_start(struct rproc *rproc)
 	ret = qcom_mdt_load_no_init(pas->dev, pas->firmware, rproc->firmware,
 				    pas->mem_region, pas->mem_phys, pas->mem_size,
 				    &pas->mem_reloc);
-	if (ret)
-		goto release_pas_metadata;
+	if (ret) {
+		qcom_pas_unprepare(rproc);
+		goto disable_px_supply;
+	}
 
 	qcom_pil_info_store(pas->info_name, pas->mem_phys, pas->mem_size);
 
+	/* Firmware can signal handover before it signals readiness. */
+	smp_store_release(&pas->proxy_active, true);
 	ret = qcom_scm_pas_auth_and_reset(pas->pas_id);
 	if (ret) {
 		dev_err(pas->dev,
@@ -332,19 +362,15 @@ static int qcom_pas_start(struct rproc *rproc)
 		goto release_pas_metadata;
 	}
 
-	qcom_scm_pas_metadata_release(&pas->pas_metadata);
-	if (pas->dtb_pas_id)
-		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
-
-	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
-	pas->firmware = NULL;
-
-	return 0;
+	qcom_pas_unprepare(rproc);
+	goto out;
 
 release_pas_metadata:
-	qcom_scm_pas_metadata_release(&pas->pas_metadata);
-	if (pas->dtb_pas_id)
-		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
+	qcom_pas_unprepare(rproc);
+	qcom_q6v5_unprepare(&pas->q6v5);
+	qcom_pas_handover(&pas->q6v5);
+	goto out;
+
 disable_px_supply:
 	if (pas->px_supply)
 		regulator_disable(pas->px_supply);
@@ -359,35 +385,21 @@ disable_proxy_pds:
 	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 disable_irqs:
 	qcom_q6v5_unprepare(&pas->q6v5);
-
-	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
+out:
+	/* The firmware reference is borrowed only for this start attempt. */
 	pas->firmware = NULL;
 
 	return ret;
 }
 
-static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
-{
-	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
-
-	if (pas->px_supply)
-		regulator_disable(pas->px_supply);
-	if (pas->cx_supply)
-		regulator_disable(pas->cx_supply);
-	clk_disable_unprepare(pas->aggre2_clk);
-	clk_disable_unprepare(pas->xo);
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
-}
-
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
-	int handover;
 	int ret;
 
 	ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
-	if (ret == -ETIMEDOUT)
-		dev_err(pas->dev, "timed out on wait\n");
+	if (ret)
+		dev_err(pas->dev, "Graceful stop failed: %d\n", ret);
 
 	ret = qcom_scm_pas_shutdown(pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
@@ -402,9 +414,8 @@ static int qcom_pas_stop(struct rproc *rproc)
 			dev_err(pas->dev, "failed to shutdown dtb: %d\n", ret);
 	}
 
-	handover = qcom_q6v5_unprepare(&pas->q6v5);
-	if (handover)
-		qcom_pas_handover(&pas->q6v5);
+	qcom_q6v5_unprepare(&pas->q6v5);
+	qcom_pas_handover(&pas->q6v5);
 
 	if (pas->smem_host_id)
 		ret = qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
