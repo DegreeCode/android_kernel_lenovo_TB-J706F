@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include <soc/qcom/j706f-diag.h>
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
 
@@ -247,7 +248,8 @@ EXPORT_SYMBOL_GPL(of_bcm_voter_get);
  */
 void qcom_icc_bcm_voter_add(struct bcm_voter *voter, struct qcom_icc_bcm *bcm)
 {
-	if (!voter)
+	/* The RAM diagnostic must not queue even implicit boot-time votes. */
+	if (!voter || IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
 		return;
 
 	mutex_lock(&voter->lock);
@@ -281,7 +283,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	struct tcs_cmd cmds[MAX_BCMS];
 	int ret = 0;
 
-	if (!voter)
+	/* Preserve the firmware's active, wake and sleep votes and RPMh cache. */
+	if (!voter || IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
 		return 0;
 
 	mutex_lock(&voter->lock);
@@ -389,6 +392,9 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	mutex_lock(&bcm_voter_lock);
 	list_add_tail(&voter->voter_node, &bcm_voters);
 	mutex_unlock(&bcm_voter_lock);
+
+	if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
+		pr_info(J706F_POWER_TAG "ICC VOTES-OFF\n");
 
 	return 0;
 }

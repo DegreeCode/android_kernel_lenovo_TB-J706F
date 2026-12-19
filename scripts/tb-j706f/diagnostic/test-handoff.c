@@ -126,7 +126,15 @@ int main(int argc, char **argv)
 	assert(!fdt_check_full(out, fdt_totalsize(out)));
 #ifdef CONFIG_TB_J706F_POWER_RAM
 #ifdef CONFIG_TB_J706F_PINS_RAM
+#ifdef CONFIG_TB_J706F_ICC_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-icc"));
+	assert(fdt_path_offset(out, "/soc@0/rsc@18200000/bcm-voter") > 0);
+	assert(fdt_path_offset(out, "/soc@0/interconnect@1620000/interconnect-0") > 0);
+	assert(fdt_path_offset(out, "/soc@0/interconnect@18321000") < 0);
+#else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-pins"));
+	assert(fdt_path_offset(out, "/soc@0/interconnect@1620000") < 0);
+#endif
 	assert(fdt_path_offset(out, "/soc@0/pinctrl@3500000") > 0);
 	assert(fdt_path_offset(out, "/soc@0/spmi@c440000/pmic@4/gpio@c000") > 0);
 #else

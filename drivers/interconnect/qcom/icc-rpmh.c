@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/slab.h>
+#include <soc/qcom/j706f-diag.h>
 
 #include "bcm-voter.h"
 #include "icc-common.h"
@@ -111,6 +112,47 @@ int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 }
 EXPORT_SYMBOL_GPL(qcom_icc_aggregate);
 
+#ifdef CONFIG_TB_J706F_ICC_RAM
+/* The test tree has no clients. Only node addition and sync_state call set. */
+static unsigned int nodes_added, nodes_synced, links_checked, graph_errors;
+
+static void j706f_check_icc_node(struct icc_node *node)
+{
+	const struct qcom_icc_node *qn = node->data;
+	size_t i;
+
+	if (node->init_avg || node->init_peak) {
+		nodes_added++;
+		return;
+	}
+
+	nodes_synced++;
+	if (node->provider->users || node->num_links != qn->num_links ||
+	    node->avg_bw || node->peak_bw || node->id != qn->id) {
+		graph_errors++;
+		return;
+	}
+
+	for (i = 0; i < node->num_links; i++) {
+		const struct icc_node *target = node->links[i];
+
+		if (!target || !target->provider || target->id != qn->links[i])
+			graph_errors++;
+		else
+			links_checked++;
+	}
+}
+
+static int __init j706f_icc_report(void)
+{
+	if (!of_machine_is_compatible("linux,dummy-virt"))
+		pr_info(J706F_POWER_TAG "ICC GRAPH added=%u synced=%u links=%u errors=%u\n",
+			nodes_added, nodes_synced, links_checked, graph_errors);
+	return 0;
+}
+late_initcall_sync(j706f_icc_report);
+#endif
+
 /**
  * qcom_icc_set - set the constraints based on path
  * @src: source node for the path to set constraints on
@@ -130,6 +172,9 @@ int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 
 	qp = to_qcom_provider(node->provider);
 
+#ifdef CONFIG_TB_J706F_ICC_RAM
+	j706f_check_icc_node(node);
+#endif
 	qcom_icc_bcm_voter_commit(qp->voter);
 
 	return 0;
@@ -167,7 +212,7 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 			bcm->name, PTR_ERR(data));
 		return PTR_ERR(data);
 	}
-	if (!data_count) {
+	if (!data_count || (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM) && data_count < sizeof(*data))) {
 		dev_err(dev, "%s command db missing or partial aux data\n",
 			bcm->name);
 		return -EINVAL;
@@ -189,6 +234,9 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 		qn->bcms[qn->num_bcms] = bcm;
 		qn->num_bcms++;
 	}
+
+	if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM))
+		pr_info(J706F_POWER_TAG "ICC BCM %s\n", bcm->name);
 
 	return 0;
 }
@@ -239,6 +287,8 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	desc = of_device_get_match_data(dev);
 	if (!desc)
 		return -EINVAL;
+	if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM) && (desc->config || desc->alloc_dyn_id))
+		return -EINVAL;
 
 	qnodes = desc->nodes;
 	num_nodes = desc->num_nodes;
@@ -272,8 +322,14 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	if (IS_ERR(qp->voter))
 		return PTR_ERR(qp->voter);
 
-	for (i = 0; i < qp->num_bcms; i++)
-		qcom_icc_bcm_init(qp->bcms[i], dev);
+	for (i = 0; i < qp->num_bcms; i++) {
+		ret = qcom_icc_bcm_init(qp->bcms[i], dev);
+		if (IS_ENABLED(CONFIG_TB_J706F_ICC_RAM) && ret) {
+			/* Do not let a shared BCM look ready after a failed lookup. */
+			qp->bcms[i]->addr = 0;
+			return ret;
+		}
+	}
 
 	for (i = 0; i < num_nodes; i++) {
 		qn = qnodes[i];
@@ -312,7 +368,7 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 		data->nodes[i] = node;
 	}
 
-	if (desc->config) {
+	if (!IS_ENABLED(CONFIG_TB_J706F_ICC_RAM) && desc->config) {
 		struct resource *res;
 		void __iomem *base;
 

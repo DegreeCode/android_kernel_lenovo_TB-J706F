@@ -5,7 +5,7 @@ import re
 from screen_check import parse, require
 
 
-def check_power_tree(path, native, pins=False):
+def check_power_tree(path, native, pins=False, icc=False):
     dt, base = parse(path), parse(native)
     soc = '/soc@0'
     gcc = soc + '/clock-controller@100000'
@@ -93,9 +93,10 @@ def check_power_tree(path, native, pins=False):
         pmic = spmi + '/pmic@4/gpio@c000'
         allowed.update((tlmm, pmic))
         types.remove('lenovo,tb-j706f-power')
-        types.update(('lenovo,tb-j706f-pins', 'qcom,sm7150-tlmm',
+        model = 'lenovo,tb-j706f-icc' if icc else 'lenovo,tb-j706f-pins'
+        types.update((model, 'qcom,sm7150-tlmm',
                       'qcom,pm6150l-gpio', 'qcom,spmi-gpio'))
-        require(dt['']['compatible'] == '"lenovo,tb-j706f-pins"', 'wrong pin profile')
+        require(dt['']['compatible'] == f'"{model}"', 'wrong pin profile')
         for node, count in ((pmic, 12), (tlmm, 120)):
             same(node, 'compatible', 'reg', 'gpio-controller', 'interrupt-controller',
                  '#gpio-cells', '#interrupt-cells')
@@ -111,6 +112,35 @@ def check_power_tree(path, native, pins=False):
                             ('gpio-hog', 'gpios', 'output-low', 'output-high', 'function', 'pins')
                             for k in data), 'pin consumer or state in '+name)
         print('PASS PM6150L and SM7150 controllers, 132 lines reserved, no pin consumers')
+    if icc:
+        require(pins, 'missing base pin profile')
+        voter = rsc + '/bcm-voter'
+        allowed.add(voter)
+        types.add('qcom,bcm-voter')
+        same(voter, 'compatible')
+        require(set(dt[voter]) == {'compatible', 'phandle'}, 'unexpected voter properties')
+        fabrics = {
+            '1380000': 'mc-virt', '1500000': 'config-noc', '1620000': 'system-noc',
+            '1620000/interconnect-0': 'camnoc-virt', '16e0000': 'aggre1-noc',
+            '1700000': 'aggre2-noc', '1740000': 'mmss-noc', '80a8000': 'compute-noc',
+            '9160000': 'dc-noc', '9680000': 'gem-noc',
+        }
+        for addr, name in fabrics.items():
+            node = soc + '/interconnect@' + addr
+            compat = 'qcom,sm7150-' + name
+            allowed.add(node)
+            types.add(compat)
+            same(node, 'compatible', '#interconnect-cells')
+            props = {'compatible', '#interconnect-cells', 'qcom,bcm-voters'}
+            if name != 'camnoc-virt':
+                props.add('reg')
+                same(node, 'reg')
+            require(dt[node]['compatible'] == f'"{compat}"' and set(dt[node]) == props and
+                    get(node, '#interconnect-cells') == [2] and
+                    get(node, 'qcom,bcm-voters') == [ref(voter)], 'ICC wiring '+node)
+        require(all('interconnects' not in data and 'interconnect-names' not in data
+                    for data in dt.values()), 'unexpected interconnect client')
+        print('PASS ten SM7150 RPMh fabrics, one shared BCM voter, no clients')
     for i, numbers in enumerate(((4, 13, 18), (3, 7))):
         group = f'{rsc}/regulators-{i}'
         allowed.add(group)

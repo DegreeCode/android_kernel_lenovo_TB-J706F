@@ -80,7 +80,8 @@ def check_stage_tree(path, virt):
 
 
 def configuration(out, profile):
-    pins = profile == 'pins'
+    icc = profile == 'icc'
+    pins = icc or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
@@ -96,6 +97,8 @@ def configuration(out, profile):
         configs = [wanted.with_name(f'tb-j706f-{profile}.config')]
     if pins:
         configs = [wanted.with_name('tb-j706f-power.config'), wanted.with_name('tb-j706f-pins.fragment')]
+    if icc:
+        configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -108,6 +111,7 @@ def configuration(out, profile):
     require(('CONFIG_TB_J706F_SCREEN_RAM=y' in lines) == screen, 'unexpected screen profile')
     require(('CONFIG_TB_J706F_POWER_RAM=y' in lines) == power, 'unexpected power profile')
     require(('CONFIG_TB_J706F_PINS_RAM=y' in lines) == pins, 'unexpected pin profile')
+    require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     disabled = '''
         BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -177,6 +181,13 @@ def configuration(out, profile):
             for option in ('PINCTRL_SM7150', 'PINCTRL_QCOM_SPMI_PMIC', 'QCOM_SCM'):
                 disabled.remove(option)
             disabled += ['GPIO_SYSFS', 'GPIO_SIM', 'GPIO_MOCKUP', 'GPIO_AGGREGATOR']
+        if icc:
+            disabled.remove('INTERCONNECT_QCOM')
+            drivers = {line.split('=')[0] for line in lines if line.startswith('CONFIG_INTERCONNECT_QCOM')
+                       and line.endswith('=y')}
+            require(drivers == {'CONFIG_INTERCONNECT_QCOM' + k for k in
+                                ('', '_BCM_VOTER', '_RPMH_POSSIBLE', '_RPMH', '_SM7150')},
+                    'unexpected interconnect drivers')
         for fragment in configs:
             for line in fragment.read_text().splitlines():
                 if line.startswith('# CONFIG_') and line.endswith(' is not set'):
@@ -202,7 +213,8 @@ def configuration(out, profile):
 
 def check(out, profile):
     config, release, disabled = configuration(out, profile)
-    pins = profile == 'pins'
+    icc = profile == 'icc'
+    pins = icc or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
@@ -227,7 +239,8 @@ def check(out, profile):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init, ack, screen)
-    tag = b'J706F-DIAG-v7 ' if pins else b'J706F-DIAG-v6 ' if power else b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+    version = ('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc').index(profile) + 2
+    tag = f'J706F-DIAG-v{version} '.encode()
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
     require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
     suffix = '-smp' if smp else ''
@@ -254,8 +267,8 @@ def check(out, profile):
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
-        if name in ('power', 'pins'):
-            check_power_tree(path, path.with_name('j706f-native.dtb'), pins)
+        if name in ('power', 'pins', 'icc'):
+            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc)
         if name == 'power-virt':
             check_stage_tree(path, True)
         if name.startswith('screen'):
@@ -286,6 +299,20 @@ def check(out, profile):
                     'unexpected pin controller reset handler')
             for marker in (b'TLMM MAPPED', b'PMIC-GPIO READ', b'%s RESERVED lines='):
                 require(tag + marker in raw, 'missing pin trace')
+        if icc:
+            require({'qcom_icc_bcm_voter_probe', 'qcom_icc_rpmh_probe', 'icc_sync_state',
+                     'j706f_icc_report', 'qcom_icc_bcm_init'} <= symbols, 'missing ICC paths')
+            for marker in (b'ICC BCM ', b'ICC VOTES-OFF', b'ICC GRAPH added='):
+                require(tag + marker in raw, 'missing interconnect trace')
+            iccdir = out/'drivers/interconnect/qcom'
+            deps = subprocess.check_output(['llvm-nm', '-u', iccdir/'bcm-voter.o',
+                                            iccdir/'icc-rpmh.o', iccdir/'sm7150.o'], text=True)
+            refs = {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
+            require({'cmd_db_read_addr', 'cmd_db_read_aux_data', 'icc_link_create',
+                     'icc_provider_register', 'icc_sync_state'} <= refs, 'missing ICC dependencies')
+            require(not any(re.search(r'rpmh_(write|invalidate)|regmap|ioremap|clk_bulk', s)
+                            for s in refs), 'ICC hardware write path present')
+            print('PASS ICC command DB and graph, no RPMh transfer or QoS register access')
         clocks = out/'drivers/clk/qcom/gcc-sm7150.o'
         nm = subprocess.check_output(['llvm-nm', clocks], text=True)
         registered = {line.split()[-1] for line in nm.splitlines()
@@ -312,6 +339,6 @@ def check(out, profile):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

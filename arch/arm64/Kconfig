@@ -508,6 +508,15 @@ config TB_J706F_PINS_RAM
 	  Trace the PMIC pad discovery and both controller registrations.
 	  Use the dedicated pins profile only for a temporary RAM boot.
 
+config TB_J706F_ICC_RAM
+	bool "TB-J706F isolated interconnect registration test"
+	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y
+	help
+	  Add the SM7150 RPMh interconnect providers to the pin test.
+	  Inspect the command database and register the full graph.
+	  Leave firmware bandwidth votes and static QoS untouched.
+	  Only enable this for a temporary, consumer-free RAM boot.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

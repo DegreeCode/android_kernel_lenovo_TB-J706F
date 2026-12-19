@@ -39,7 +39,13 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
 obj-$(CONFIG_TB_J706F_ROW_HANDOFF)	+= j706f-row.o j706f-native.dtb.o
 obj-$(CONFIG_TB_J706F_ACK_RAM)		+= j706f-guard.o j706f-stage.dtb.o \
 					   j706f-stage-virt.dtb.o
-j706f-power-tree := $(if $(CONFIG_TB_J706F_PINS_RAM),j706f-pins,j706f-power)
+j706f-power-tree := j706f-power
+ifdef CONFIG_TB_J706F_PINS_RAM
+j706f-power-tree := j706f-pins
+endif
+ifdef CONFIG_TB_J706F_ICC_RAM
+j706f-power-tree := j706f-icc
+endif
 obj-$(CONFIG_TB_J706F_POWER_RAM)	+= j706f-guard.o j706f-power-trace.o \
 					   $(j706f-power-tree).dtb.o j706f-power-virt.dtb.o
 obj-$(CONFIG_TB_J706F_SCREEN_RAM)	+= j706f-guard.o j706f-screen.dtb.o \

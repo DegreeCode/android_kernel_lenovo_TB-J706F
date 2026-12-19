@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only the network providers and their shared voter. No clients. */
+#include "j706f-pins.dts"
+
+/ {
+	model = "TB-J706F isolated interconnect test";
+	compatible = "lenovo,tb-j706f-icc";
+};
+
+&apps_rsc {
+	apps_bcm_voter: bcm-voter {
+		compatible = "qcom,bcm-voter";
+	};
+};
+
+&{/soc@0} {
+	interconnect@1380000 {
+		compatible = "qcom,sm7150-mc-virt";
+		reg = <0x0 0x01380000 0x0 0x40000>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@1500000 {
+		compatible = "qcom,sm7150-config-noc";
+		reg = <0x0 0x01500000 0x0 0x28000>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@1620000 {
+		compatible = "qcom,sm7150-system-noc";
+		reg = <0x0 0x01620000 0x0 0x40000>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+
+		interconnect-0 {
+			compatible = "qcom,sm7150-camnoc-virt";
+
+			qcom,bcm-voters = <&apps_bcm_voter>;
+
+			#interconnect-cells = <2>;
+		};
+	};
+
+	interconnect@16e0000 {
+		compatible = "qcom,sm7150-aggre1-noc";
+		reg = <0x0 0x016e0000 0x0 0x11080>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@1700000 {
+		compatible = "qcom,sm7150-aggre2-noc";
+		reg = <0x0 0x01700000 0x0 0x1f080>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@1740000 {
+		compatible = "qcom,sm7150-mmss-noc";
+		reg = <0x0 0x01740000 0x0 0x1c100>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@80a8000 {
+		compatible = "qcom,sm7150-compute-noc";
+		reg = <0x0 0x080a8000 0x0 0x1400>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@9160000 {
+		compatible = "qcom,sm7150-dc-noc";
+		reg = <0x0 0x09160000 0x0 0x3200>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+
+	interconnect@9680000 {
+		compatible = "qcom,sm7150-gem-noc";
+		reg = <0x0 0x09680000 0x0 0x3e200>;
+
+		qcom,bcm-voters = <&apps_bcm_voter>;
+
+		#interconnect-cells = <2>;
+	};
+};

@@ -7,7 +7,7 @@ src=$(realpath "$here/../../..")
 out=$(realpath -m "${1:?pass a separate diagnostic output directory}")
 profile=${2:-single}
 [[ $# -le 2 ]] || exit 2
-case "$profile" in single|smp|ack|screen|power|pins) ;; *) exit 2 ;; esac
+case "$profile" in single|smp|ack|screen|power|pins|icc) ;; *) exit 2 ;; esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
 marker=CONFIG_TB_J706F_RAM_DIAG=y
 if [[ $profile == ack ]]; then marker=CONFIG_TB_J706F_ACK_RAM=y; fi
@@ -18,7 +18,13 @@ if [[ $profile == power ]]; then
         exit 2
     fi
 fi
-if [[ $profile == pins ]]; then marker=CONFIG_TB_J706F_PINS_RAM=y; fi
+if [[ $profile == pins ]]; then
+    marker=CONFIG_TB_J706F_PINS_RAM=y
+    if [[ -f "$out/.config" ]] && grep -Fxq CONFIG_TB_J706F_ICC_RAM=y "$out/.config"; then
+        exit 2
+    fi
+fi
+if [[ $profile == icc ]]; then marker=CONFIG_TB_J706F_ICC_RAM=y; fi
 if [[ -f "$out/.config" ]] && ! grep -Fxq "$marker" "$out/.config"; then
     echo "Use a separate output directory for each RAM profile." >&2
     exit 2
@@ -33,11 +39,13 @@ config="$src/arch/arm64/configs/tb-j706f-diagnostic.config"
 if [[ $profile == screen || $profile == power ]]; then
     config="$src/arch/arm64/configs/tb-j706f-$profile.config"
 fi
-if [[ $profile == pins ]]; then
+if [[ $profile == pins || $profile == icc ]]; then
     base="$src/arch/arm64/configs"
-    (cd "$out"; KCONFIG_CONFIG="$out/pins.config" "$src/scripts/kconfig/merge_config.sh" -m \
-        "$base/tb-j706f-power.config" "$base/tb-j706f-pins.fragment")
-    config="$out/pins.config"
+    fragments=("$base/tb-j706f-power.config" "$base/tb-j706f-pins.fragment")
+    if [[ $profile == icc ]]; then fragments+=("$base/tb-j706f-icc.fragment"); fi
+    config="$out/$profile.config"
+    (cd "$out"; KCONFIG_CONFIG="$config" "$src/scripts/kconfig/merge_config.sh" -m \
+        "${fragments[@]}")
 fi
 if [[ $profile == smp ]]; then
     (cd "$out"; KCONFIG_CONFIG="$out/smp.config" "$src/scripts/kconfig/merge_config.sh" -m \
@@ -54,7 +62,7 @@ if [[ $profile == ack ]]; then
 else
     "${kmake[@]}" KCONFIG_ALLCONFIG="$config" allnoconfig
 fi
-if [[ $profile == ack || $profile == screen || $profile == power || $profile == pins ]]; then
+if [[ $profile != single && $profile != smp ]]; then
     targets+=(qcom/sm7150-lenovo-tb-j706f.dtb)
 fi
 grep -Fxq "$marker" "$out/.config"

@@ -28,6 +28,19 @@ static const struct {
 	{ "qcom,pm6150l-gpio", "PMIC-GPIO" },
 	{ "qcom,sm7150-tlmm", "TLMM" },
 #endif
+#ifdef CONFIG_TB_J706F_ICC_RAM
+	{ "qcom,bcm-voter", "BCM" },
+	{ "qcom,sm7150-mc-virt", "MC" },
+	{ "qcom,sm7150-config-noc", "CONFIG" },
+	{ "qcom,sm7150-system-noc", "SYSTEM" },
+	{ "qcom,sm7150-camnoc-virt", "CAMNOC" },
+	{ "qcom,sm7150-aggre1-noc", "AGGRE-A" },
+	{ "qcom,sm7150-aggre2-noc", "AGGRE-B" },
+	{ "qcom,sm7150-mmss-noc", "MMSS" },
+	{ "qcom,sm7150-compute-noc", "COMPUTE" },
+	{ "qcom,sm7150-dc-noc", "DC" },
+	{ "qcom,sm7150-gem-noc", "GEM" },
+#endif
 };
 
 #ifdef CONFIG_TB_J706F_PINS_RAM
