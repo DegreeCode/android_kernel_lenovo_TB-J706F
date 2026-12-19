@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/qcom,pm6150-cc-monitor.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm PM6150 firmware-managed USB Type-C sink
+
+maintainers:
+  - Linux USB <linux-usb@vger.kernel.org>
+
+description: |
+  The boot firmware retains ownership of the PM6150 Type-C power and PD
+  settings. The application processor reads cable state and orientation
+  through the Type-C status registers to route an external USB redriver.
+  This interface excludes the PD PHY and has no VBUS regulator.
+
+properties:
+  compatible:
+    const: qcom,pm6150-cc-monitor
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    items:
+      - description: Contact state change
+      - description: VBUS status change
+      - description: Cable attachment or detachment
+
+  interrupt-names:
+    items:
+      - const: cc-state-change
+      - const: vbus-change
+      - const: attach-detach
+
+  connector:
+    type: object
+    $ref: /schemas/connector/usb-connector.yaml#
+    properties:
+      compatible:
+        const: usb-c-connector
+      power-role:
+        const: sink
+      data-role:
+        const: device
+      typec-power-opmode:
+        const: default
+      vbus-supply: false
+      source-pdos: false
+      sink-pdos: false
+    required:
+      - power-role
+      - data-role
+      - pd-disable
+      - typec-power-opmode
+      - ports
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - connector
+
+additionalProperties: false
+...

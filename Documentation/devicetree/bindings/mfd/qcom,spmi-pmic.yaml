@@ -186,7 +186,9 @@ patternProperties:
 
   "^typec@[0-9a-f]+$":
     type: object
-    $ref: /schemas/usb/qcom,pmic-typec.yaml#
+    oneOf:
+      - $ref: /schemas/usb/qcom,pmic-typec.yaml#
+      - $ref: /schemas/usb/qcom,pm6150-cc-monitor.yaml#
 
   "^usb-input@[0-9a-f]+$":
     $ref: /schemas/power/supply/qcom,pm6150-usbin.yaml#

@@ -46,6 +46,15 @@ menuconfig TYPEC
 
 if TYPEC
 
+config TYPEC_QCOM_PM6150_CC
+	tristate "Qualcomm PM6150 USB sink orientation monitor"
+	depends on MFD_SPMI_PMIC && OF
+	help
+	  Observe a firmware-managed Type-C sink and use the stable cable
+	  orientation to route SuperSpeed data. This driver has no power
+	  role, charging current, VBUS or PD controls. If built as a module
+	  it is called qcom-pm6150-cc.
+
 source "drivers/usb/typec/tcpm/Kconfig"
 
 source "drivers/usb/typec/ucsi/Kconfig"

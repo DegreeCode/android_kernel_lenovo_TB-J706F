@@ -11,6 +11,7 @@
 #include <linux/regmap.h>
 #include <linux/bitfield.h>
 #include <linux/of_graph.h>
+#include <linux/property.h>
 #include <drm/bridge/aux-bridge.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
@@ -68,6 +69,9 @@ struct nb7vpq904m {
 	struct typec_retimer *retimer;
 
 	bool swap_data_lanes;
+	bool sleep_in_safe_mode;
+	bool configured;
+	u8 usb_eq[4];
 	struct typec_switch *typec_switch;
 	struct typec_mux *typec_mux;
 
@@ -78,9 +82,10 @@ struct nb7vpq904m {
 	unsigned int svid;
 };
 
-static void nb7vpq904m_set_channel(struct nb7vpq904m *nb7, unsigned int channel, bool dp)
+static int nb7vpq904m_set_channel(struct nb7vpq904m *nb7, unsigned int channel, bool dp)
 {
 	u8 eq, out_comp, flat_gain, loss_match;
+	int ret;
 
 	if (dp) {
 		eq = NB7_IS_CHAN_AD(channel) ? 0x6 : 0x4;
@@ -88,166 +93,127 @@ static void nb7vpq904m_set_channel(struct nb7vpq904m *nb7, unsigned int channel,
 		flat_gain = NB7_IS_CHAN_AD(channel) ? 0x2 : 0x1;
 		loss_match = 0x3;
 	} else {
-		eq = 0x4;
+		eq = nb7->usb_eq[channel];
 		out_comp = 0x3;
 		flat_gain = NB7_IS_CHAN_AD(channel) ? 0x3 : 0x1;
 		loss_match = NB7_IS_CHAN_AD(channel) ? 0x1 : 0x3;
 	}
 
-	regmap_update_bits(nb7->regmap, EQ_SETTING_REG(channel),
-			   EQ_SETTING_MASK, FIELD_PREP(EQ_SETTING_MASK, eq));
-	regmap_update_bits(nb7->regmap, OUTPUT_COMPRESSION_AND_POL_REG(channel),
-			   OUTPUT_COMPRESSION_MASK, FIELD_PREP(OUTPUT_COMPRESSION_MASK, out_comp));
-	regmap_update_bits(nb7->regmap, FLAT_GAIN_REG(channel),
-			   FLAT_GAIN_MASK, FIELD_PREP(FLAT_GAIN_MASK, flat_gain));
-	regmap_update_bits(nb7->regmap, LOSS_MATCH_REG(channel),
-			   LOSS_MATCH_MASK, FIELD_PREP(LOSS_MATCH_MASK, loss_match));
+	ret = regmap_update_bits(nb7->regmap, EQ_SETTING_REG(channel),
+				 EQ_SETTING_MASK, FIELD_PREP(EQ_SETTING_MASK, eq));
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(nb7->regmap, OUTPUT_COMPRESSION_AND_POL_REG(channel),
+				 OUTPUT_COMPRESSION_MASK,
+				 FIELD_PREP(OUTPUT_COMPRESSION_MASK, out_comp));
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(nb7->regmap, FLAT_GAIN_REG(channel),
+				 FLAT_GAIN_MASK, FIELD_PREP(FLAT_GAIN_MASK, flat_gain));
+	if (ret)
+		return ret;
+	return regmap_update_bits(nb7->regmap, LOSS_MATCH_REG(channel),
+				  LOSS_MATCH_MASK, FIELD_PREP(LOSS_MATCH_MASK, loss_match));
 }
 
-static int nb7vpq904m_set(struct nb7vpq904m *nb7)
+#define NB7_PAIR_AB	(GEN_DEV_SET_CHNA_EN | GEN_DEV_SET_CHNB_EN)
+#define NB7_PAIR_CD	(GEN_DEV_SET_CHNC_EN | GEN_DEV_SET_CHND_EN)
+#define NB7_ALL		(NB7_PAIR_AB | NB7_PAIR_CD)
+
+static int nb7vpq904m_standby(struct nb7vpq904m *nb7)
 {
-	bool reverse = (nb7->orientation == TYPEC_ORIENTATION_REVERSE);
+	/* USB routing with CHIP_EN cleared, as used on the J706F. */
+	return regmap_write(nb7->regmap, GEN_DEV_SET_REG,
+			    NB7_ALL | FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK,
+						 GEN_DEV_SET_OP_MODE_USB));
+}
 
-	switch (nb7->mode) {
+static int nb7vpq904m_program(struct nb7vpq904m *nb7, enum typec_orientation orientation,
+			      unsigned long mode, unsigned int svid)
+{
+	bool reverse = orientation == TYPEC_ORIENTATION_REVERSE;
+	bool swapped = reverse ^ nb7->swap_data_lanes;
+	u8 active = NB7_ALL, dp = 0, op;
+	unsigned int channel;
+	int ret;
+
+	switch (mode) {
 	case TYPEC_STATE_SAFE:
-		regmap_write(nb7->regmap, GEN_DEV_SET_REG,
-			     GEN_DEV_SET_CHIP_EN |
-			     GEN_DEV_SET_CHNA_EN |
-			     GEN_DEV_SET_CHNB_EN |
-			     GEN_DEV_SET_CHNC_EN |
-			     GEN_DEV_SET_CHND_EN |
-			     FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK,
-					GEN_DEV_SET_OP_MODE_USB));
-		nb7vpq904m_set_channel(nb7, NB7_CHNA, false);
-		nb7vpq904m_set_channel(nb7, NB7_CHNB, false);
-		nb7vpq904m_set_channel(nb7, NB7_CHNC, false);
-		nb7vpq904m_set_channel(nb7, NB7_CHND, false);
-		regmap_write(nb7->regmap, AUX_CC_REG, 0x2);
-
-		return 0;
-
+		op = GEN_DEV_SET_OP_MODE_USB;
+		break;
 	case TYPEC_STATE_USB:
-		/*
-		 * Normal Orientation (CC1)
-		 * A -> USB RX
-		 * B -> USB TX
-		 * C -> X
-		 * D -> X
-		 * Flipped Orientation (CC2)
-		 * A -> X
-		 * B -> X
-		 * C -> USB TX
-		 * D -> USB RX
-		 *
-		 * Reversed if data lanes are swapped
-		 */
-		if (reverse ^ nb7->swap_data_lanes) {
-			regmap_write(nb7->regmap, GEN_DEV_SET_REG,
-				     GEN_DEV_SET_CHIP_EN |
-				     GEN_DEV_SET_CHNA_EN |
-				     GEN_DEV_SET_CHNB_EN |
-				     FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK,
-						GEN_DEV_SET_OP_MODE_USB));
-			nb7vpq904m_set_channel(nb7, NB7_CHNA, false);
-			nb7vpq904m_set_channel(nb7, NB7_CHNB, false);
-		} else {
-			regmap_write(nb7->regmap, GEN_DEV_SET_REG,
-				     GEN_DEV_SET_CHIP_EN |
-				     GEN_DEV_SET_CHNC_EN |
-				     GEN_DEV_SET_CHND_EN |
-				     FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK,
-						GEN_DEV_SET_OP_MODE_USB));
-			nb7vpq904m_set_channel(nb7, NB7_CHNC, false);
-			nb7vpq904m_set_channel(nb7, NB7_CHND, false);
+		/* In the default mapping C/D carry USB on CC1 and A/B on CC2. */
+		active = swapped ? NB7_PAIR_AB : NB7_PAIR_CD;
+		op = GEN_DEV_SET_OP_MODE_USB;
+		break;
+	default:
+		if (svid != USB_TYPEC_DP_SID)
+			return -EINVAL;
+		switch (mode) {
+		case TYPEC_DP_STATE_C:
+		case TYPEC_DP_STATE_E:
+			op = GEN_DEV_SET_OP_MODE_DP_4LANE;
+			dp = NB7_ALL;
+			break;
+		case TYPEC_DP_STATE_D:
+		case TYPEC_DP_STATE_F:
+			op = swapped ? GEN_DEV_SET_OP_MODE_DP_CC2 :
+				       GEN_DEV_SET_OP_MODE_DP_CC1;
+			dp = swapped ? NB7_PAIR_AB : NB7_PAIR_CD;
+			break;
+		default:
+			return -EOPNOTSUPP;
 		}
-		regmap_write(nb7->regmap, AUX_CC_REG, 0x2);
+	}
 
+	if (nb7->sleep_in_safe_mode &&
+	    (mode == TYPEC_STATE_SAFE || orientation == TYPEC_ORIENTATION_NONE))
+		return nb7vpq904m_standby(nb7);
+
+	if (dp) {
+		ret = regmap_write(nb7->regmap, AUX_CC_REG, reverse ? 1 : 0);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_write(nb7->regmap, GEN_DEV_SET_REG,
+			   GEN_DEV_SET_CHIP_EN | active | FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK, op));
+	if (ret)
+		return ret;
+	for (channel = NB7_CHNA; channel <= NB7_CHND; channel++) {
+		u8 bit = GEN_DEV_SET_CHNA_EN << channel;
+
+		if (!(active & bit))
+			continue;
+		ret = nb7vpq904m_set_channel(nb7, channel, dp & bit);
+		if (ret)
+			return ret;
+	}
+
+	return dp ? 0 : regmap_write(nb7->regmap, AUX_CC_REG, 2);
+}
+
+/* Never cache a partial transfer. Retry even if the request is unchanged. */
+static int nb7vpq904m_configure(struct nb7vpq904m *nb7, enum typec_orientation orientation,
+				unsigned long mode, unsigned int svid)
+{
+	int ret;
+
+	if (nb7->configured && nb7->orientation == orientation &&
+	    nb7->mode == mode && nb7->svid == svid)
 		return 0;
 
-	default:
-		if (nb7->svid != USB_TYPEC_DP_SID)
-			return -EINVAL;
-
-		break;
+	ret = nb7vpq904m_program(nb7, orientation, mode, svid);
+	if (ret) {
+		nb7->configured = false;
+		if (nb7->sleep_in_safe_mode)
+			nb7vpq904m_standby(nb7);
+		return ret;
 	}
 
-	/* DP Altmode Setup */
-
-	regmap_write(nb7->regmap, AUX_CC_REG, reverse ? 0x1 : 0x0);
-
-	switch (nb7->mode) {
-	case TYPEC_DP_STATE_C:
-	case TYPEC_DP_STATE_E:
-		/*
-		 * Normal Orientation (CC1)
-		 * A -> DP3
-		 * B -> DP2
-		 * C -> DP1
-		 * D -> DP0
-		 * Flipped Orientation (CC2)
-		 * A -> DP0
-		 * B -> DP1
-		 * C -> DP2
-		 * D -> DP3
-		 */
-		regmap_write(nb7->regmap, GEN_DEV_SET_REG,
-			     GEN_DEV_SET_CHIP_EN |
-			     GEN_DEV_SET_CHNA_EN |
-			     GEN_DEV_SET_CHNB_EN |
-			     GEN_DEV_SET_CHNC_EN |
-			     GEN_DEV_SET_CHND_EN |
-			     FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK,
-					GEN_DEV_SET_OP_MODE_DP_4LANE));
-		nb7vpq904m_set_channel(nb7, NB7_CHNA, true);
-		nb7vpq904m_set_channel(nb7, NB7_CHNB, true);
-		nb7vpq904m_set_channel(nb7, NB7_CHNC, true);
-		nb7vpq904m_set_channel(nb7, NB7_CHND, true);
-		break;
-
-	case TYPEC_DP_STATE_D:
-	case TYPEC_DP_STATE_F:
-		regmap_write(nb7->regmap, GEN_DEV_SET_REG,
-			     GEN_DEV_SET_CHIP_EN |
-			     GEN_DEV_SET_CHNA_EN |
-			     GEN_DEV_SET_CHNB_EN |
-			     GEN_DEV_SET_CHNC_EN |
-			     GEN_DEV_SET_CHND_EN |
-			     FIELD_PREP(GEN_DEV_SET_OP_MODE_MASK,
-					reverse ^ nb7->swap_data_lanes ?
-						GEN_DEV_SET_OP_MODE_DP_CC2
-						: GEN_DEV_SET_OP_MODE_DP_CC1));
-
-		/*
-		 * Normal Orientation (CC1)
-		 * A -> USB RX
-		 * B -> USB TX
-		 * C -> DP1
-		 * D -> DP0
-		 * Flipped Orientation (CC2)
-		 * A -> DP0
-		 * B -> DP1
-		 * C -> USB TX
-		 * D -> USB RX
-		 *
-		 * Reversed if data lanes are swapped
-		 */
-		if (nb7->swap_data_lanes) {
-			nb7vpq904m_set_channel(nb7, NB7_CHNA, !reverse);
-			nb7vpq904m_set_channel(nb7, NB7_CHNB, !reverse);
-			nb7vpq904m_set_channel(nb7, NB7_CHNC, reverse);
-			nb7vpq904m_set_channel(nb7, NB7_CHND, reverse);
-		} else {
-			nb7vpq904m_set_channel(nb7, NB7_CHNA, reverse);
-			nb7vpq904m_set_channel(nb7, NB7_CHNB, reverse);
-			nb7vpq904m_set_channel(nb7, NB7_CHNC, !reverse);
-			nb7vpq904m_set_channel(nb7, NB7_CHND, !reverse);
-		}
-		break;
-
-	default:
-		return -EOPNOTSUPP;
-	}
-
+	nb7->orientation = orientation;
+	nb7->mode = mode;
+	nb7->svid = svid;
+	nb7->configured = true;
 	return 0;
 }
 
@@ -260,48 +226,51 @@ static int nb7vpq904m_sw_set(struct typec_switch_dev *sw, enum typec_orientation
 	if (ret)
 		return ret;
 
-	mutex_lock(&nb7->lock);
-
-	if (nb7->orientation != orientation) {
-		nb7->orientation = orientation;
-
-		ret = nb7vpq904m_set(nb7);
-	}
-
-	mutex_unlock(&nb7->lock);
-
-	return ret;
+	guard(mutex)(&nb7->lock);
+	return nb7vpq904m_configure(nb7, orientation, nb7->mode, nb7->svid);
 }
 
 static int nb7vpq904m_retimer_set(struct typec_retimer *retimer, struct typec_retimer_state *state)
 {
 	struct nb7vpq904m *nb7 = typec_retimer_get_drvdata(retimer);
-	struct typec_mux_state mux_state;
-	int ret = 0;
+	unsigned int svid = state->alt ? state->alt->svid : 0;
+	struct typec_mux_state mux_state = {
+		.alt = state->alt,
+		.data = state->data,
+		.mode = state->mode,
+	};
+	int ret;
 
 	mutex_lock(&nb7->lock);
-
-	if (nb7->mode != state->mode) {
-		nb7->mode = state->mode;
-
-		if (state->alt)
-			nb7->svid = state->alt->svid;
-		else
-			nb7->svid = 0; // No SVID
-
-		ret = nb7vpq904m_set(nb7);
-	}
-
+	ret = nb7vpq904m_configure(nb7, nb7->orientation, state->mode, svid);
 	mutex_unlock(&nb7->lock);
-
 	if (ret)
 		return ret;
 
-	mux_state.alt = state->alt;
-	mux_state.data = state->data;
-	mux_state.mode = state->mode;
-
 	return typec_mux_set(nb7->typec_mux, &mux_state);
+}
+
+static int nb7vpq904m_read_tuning(struct nb7vpq904m *nb7)
+{
+	struct device *dev = &nb7->client->dev;
+	const char *prop = "onnn,usb-equalization";
+	unsigned int i;
+	int ret;
+
+	nb7->sleep_in_safe_mode = device_property_read_bool(dev, "onnn,power-down-in-safe-mode");
+	if (!device_property_present(dev, prop)) {
+		memset(nb7->usb_eq, 4, sizeof(nb7->usb_eq));
+		return 0;
+	}
+	if (device_property_count_u8(dev, prop) != ARRAY_SIZE(nb7->usb_eq))
+		return -EINVAL;
+	ret = device_property_read_u8_array(dev, prop, nb7->usb_eq, ARRAY_SIZE(nb7->usb_eq));
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(nb7->usb_eq); i++)
+		if (!FIELD_FIT(EQ_SETTING_MASK, nb7->usb_eq[i]))
+			return -EINVAL;
+	return 0;
 }
 
 static const struct regmap_config nb7_regmap = {
@@ -407,6 +376,9 @@ static int nb7vpq904m_probe(struct i2c_client *client)
 	nb7->orientation = TYPEC_ORIENTATION_NONE;
 
 	mutex_init(&nb7->lock);
+	ret = nb7vpq904m_read_tuning(nb7);
+	if (ret)
+		return dev_err_probe(dev, ret, "Invalid USB equalization codes\n");
 
 	nb7->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(nb7->enable_gpio))
@@ -414,8 +386,13 @@ static int nb7vpq904m_probe(struct i2c_client *client)
 				     "unable to acquire enable gpio\n");
 
 	nb7->vcc_supply = devm_regulator_get_optional(dev, "vcc");
-	if (IS_ERR(nb7->vcc_supply))
-		return PTR_ERR(nb7->vcc_supply);
+	if (IS_ERR(nb7->vcc_supply)) {
+		if (PTR_ERR(nb7->vcc_supply) != -ENODEV ||
+		    device_property_present(dev, "vcc-supply"))
+			return dev_err_probe(dev, PTR_ERR(nb7->vcc_supply),
+					     "Cannot get VCC\n");
+		nb7->vcc_supply = NULL;
+	}
 
 	nb7->typec_switch = fwnode_typec_switch_get(dev->fwnode);
 	if (IS_ERR(nb7->typec_switch))
@@ -433,11 +410,17 @@ static int nb7vpq904m_probe(struct i2c_client *client)
 	if (ret)
 		goto err_mux_put;
 
-	ret = regulator_enable(nb7->vcc_supply);
-	if (ret)
-		dev_warn(dev, "Failed to enable vcc: %d\n", ret);
-
-	gpiod_set_value(nb7->enable_gpio, 1);
+	if (nb7->vcc_supply) {
+		ret = regulator_enable(nb7->vcc_supply);
+		if (ret)
+			goto err_mux_put;
+	}
+	gpiod_set_value_cansleep(nb7->enable_gpio, 1);
+	if (nb7->sleep_in_safe_mode) {
+		ret = nb7vpq904m_standby(nb7);
+		if (ret)
+			goto err_disable_gpio;
+	}
 
 	ret = drm_aux_bridge_register(dev);
 	if (ret)
@@ -471,8 +454,9 @@ err_switch_unregister:
 	typec_switch_unregister(nb7->sw);
 
 err_disable_gpio:
-	gpiod_set_value(nb7->enable_gpio, 0);
-	regulator_disable(nb7->vcc_supply);
+	gpiod_set_value_cansleep(nb7->enable_gpio, 0);
+	if (nb7->vcc_supply)
+		regulator_disable(nb7->vcc_supply);
 
 err_mux_put:
 	typec_mux_put(nb7->typec_mux);
@@ -489,10 +473,12 @@ static void nb7vpq904m_remove(struct i2c_client *client)
 
 	typec_retimer_unregister(nb7->retimer);
 	typec_switch_unregister(nb7->sw);
+	if (nb7->sleep_in_safe_mode)
+		nb7vpq904m_standby(nb7);
+	gpiod_set_value_cansleep(nb7->enable_gpio, 0);
 
-	gpiod_set_value(nb7->enable_gpio, 0);
-
-	regulator_disable(nb7->vcc_supply);
+	if (nb7->vcc_supply)
+		regulator_disable(nb7->vcc_supply);
 
 	typec_mux_put(nb7->typec_mux);
 	typec_switch_put(nb7->typec_switch);
