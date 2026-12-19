@@ -6,7 +6,11 @@
 	compatible = "lenovo,tb-j706f-kms";
 };
 
-/* Keep the v12 resource indices. Only the first two primary mixers are eligible. */
+/*
+ * Preserve the splash and mixer indices. Expose only the DSI interfaces
+ * and their primary ping-pongs, bounded by the ROW register lengths.
+ * The LLCC monitor gets no IRQ, driver, or interconnect client.
+ */
 &{/soc@0/display-subsystem@ae00000} {
 	reg = <0 0x0ae00000 0 0x1000>,
 	      <0 0x0af03000 0 0x1000>,
@@ -15,6 +19,12 @@
 	      <0 0x0ae96000 0 0x400>,
 	      <0 0x0ae02000 0 0x1000>,
 	      <0 0x0ae45000 0 0x320>,
-	      <0 0x0ae46000 0 0x320>;
-	reg-names = "mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl", "lm0", "lm1";
+	      <0 0x0ae46000 0 0x320>,
+	      <0 0x0ae6b800 0 0x2b8>,
+	      <0 0x0ae6c000 0 0x2b8>,
+	      <0 0x0ae71000 0 0xd4>,
+	      <0 0x0ae71800 0 0xd4>,
+	      <0 0x090cd000 0 0x1000>;
+	reg-names = "mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl", "lm0", "lm1",
+		    "intf1", "intf2", "pp0", "pp1", "llcc-bwmon";
 };

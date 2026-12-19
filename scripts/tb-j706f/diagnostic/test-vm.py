@@ -61,42 +61,79 @@ def check(ok, message):
 
 
 def check_kms(buf):
+    # Only the sampling times and hence number of simulated transitions vary.
+    check(set(re.findall(rb'J706F-DIAG-v\d+ ', buf)) == {tag}, 'mixed KMS versions')
+    window = re.search(tag + rb'KMS WINDOW samples=(\d+) us=(\d+) max_gap_us=(\d+)', buf)
+    period = re.search(tag + rb'KMS PERIOD link=0 .*? min_us=(\d+) max_us=(\d+)', buf)
+    check(window and period, 'missing dual DSI timing')
+    samples, elapsed, gap = map(int, window.groups())
+    shortest, longest = map(int, period.groups())
+    # The first sample at or beyond 200 ms ends the observation. Require
+    # at least two rising edges in the fixture to exercise period reporting.
+    check(9 <= samples <= 1024 and 200_000 <= elapsed <= 250_000 and
+          200 * (samples - 2) + gap <= elapsed <= gap * (samples - 1) and
+          elapsed - gap < 200_000, 'invalid dual DSI sampling window')
+    busy = [int(i % 6 >= 2) for i in range(samples)]
+    rises = sum(a < b for a, b in zip(busy, busy[1:]))
+    falls = sum(a > b for a, b in zip(busy, busy[1:]))
+    # Each rise-to-rise interval spans six sample gaps. Both extrema must
+    # fit, including time outside the first and last observed rising edges.
+    periods = rises - 1
+    outside = samples - 1 - 6 * periods
+    check(6 * 200 <= shortest <= longest <= 6 * gap and
+          (periods > 1 or shortest == longest) and
+          outside * 200 + (periods - 1) * shortest + longest <= elapsed <=
+          outside * gap + (periods - 1) * longest + shortest, 'invalid DSI busy recurrence')
+
     # Compare complete lines so extra writes, errors or duplicate samples fail.
     phases = [
         b'SPLASH ADOPTED', b'MDP LINKED', b'KMS ROUTE ctl=0 mixers=1', b'KMS REGISTERED',
-        b'START', b'CPU-TIMERS-8-PASS', b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK',
-        b'KMS PATTERN-OK',
+        b'START', b'CONSOLE-PASS', b'PID1-ARM64-RAM', b'CPU-TIMERS-8-PASS',
+        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK', b'KMS PATTERN-OK',
         b'KMS DSI link=0 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS DSI link=1 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
-        b'KMS GBR-ROWS', b'KMS MIXER index=0 width=2560 height=1600', b'KMS SNAPSHOT-OK',
-        b'KMS WAIT restore=0 samples=3 first=3 seen=3 last=0',
-        b'KMS PREPARE restore=0', b'KMS TX restore=0 busy=3 fresh=0 idle=1 under=0',
-        b'KMS COMMIT-OK', b'KMS SHOW',
-        b'KMS WAIT restore=1 samples=3 first=3 seen=3 last=0',
-        b'KMS PREPARE restore=1', b'KMS TX restore=1 busy=3 fresh=0 idle=1 under=0',
-        b'KMS RESTORED', b'KMS USER-PASS', b'TIMER-PASS',
-        b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH RELEASED',
+        b'KMS READONLY', b'KMS MIXER index=0 width=2560 height=1600', b'KMS SNAPSHOT-OK',
     ]
-    actual = []
-    shown = None
-    for line in buf.splitlines():
-        prefix, _, event = line.partition(tag)
-        if event == b'KMS SHOW' or event.startswith(b'KMS WAIT '):
-            stamp = re.search(rb'\[\s*(\d+)\.(\d{6})\]\s*$', prefix)
-            check(stamp, 'missing KMS timestamp')
-            now = int(stamp[1]) * 1_000_000 + int(stamp[2])
-            if event == b'KMS SHOW':
-                shown = now
-            else:
-                event, sep, elapsed = event.rpartition(b' us=')
-                check(sep and elapsed.isdigit() and 0 < int(elapsed) < 200_000,
-                      'invalid dual DSI idle wait')
-                if event.startswith(b'KMS WAIT restore=1 '):
-                    check(shown is not None and now - int(elapsed) - shown >= 8_000_000,
-                          'restore began before the 8-second hold completed')
-        if event.startswith(b'KMS ') or event in phases:
-            actual.append(event)
-    check(actual == phases, 'unexpected KMS transaction ' + repr(actual))
+    for p in (0, 1):
+        phases += [
+            f'KMS CLOCKS phase={p} enabled=32767 running=32767 hwcg=0'.encode(),
+            f'KMS MDPCLK phase={p} src=1 hid=3'.encode(),
+        ]
+        for link in (0, 1):
+            phases.append((f'KMS DSICLK phase={p} link={link} bsrc={link+1} bhid=1 intf=1 '
+                           f'psrc={link+1} phid=1 mode=0 m=0 nreg=0').encode())
+        for index in (1, 2):
+            phases.append((f'KMS INTF phase={p} index={index} mux=0 timing=0 ext=1 auto=1 '
+                           f'period=1 frame={p} rd=0 wr=0').encode())
+        phases += [
+            f'KMS PP phase={p} index=0 dsc=0 swap=0'.encode(),
+            f'KMS DDR phase={p} enabled=0 ticks=0 z0=0 z1=0 z2=0 z3=0'.encode(),
+        ]
+        if p == 0:
+            phases.append(f'KMS WINDOW samples={samples} us={elapsed} max_gap_us={gap}'.encode())
+            for link in (0, 1):
+                phases += [
+                    f'KMS FIFO link={link} first=0 seen=0 last=0 under=0 done=1'.encode(),
+                    (f'KMS PERIOD link={link} first=0 last={busy[-1]} busy={sum(busy)} '
+                     f'rises={rises} falls={falls} min_us={shortest} max_us={longest}').encode(),
+                ]
+    phases += [
+        b'KMS OBSERVE', b'KMS OBSERVED', b'KMS DISABLED', b'KMS USER-PASS', b'TIMER-PASS',
+        b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH UNCHANGED',
+        b'SPLASH RELEASED', b'MDP FIRMWARE refs=1', b'MDP RESTORED',
+    ]
+    events = (line.partition(tag)[2] for line in buf.splitlines() if tag in line)
+    actual = [event for event in events if event.startswith(b'KMS') or event in phases]
+    check(actual == phases, 'unexpected read-only KMS sequence ' + repr(actual))
+
+    def timestamp(event):
+        match = re.search(rb'\[\s*(\d+)\.(\d{6})\]\s*' + tag + event, buf)
+        check(match, 'missing KMS timestamp')
+        return int(match[1]) * 1_000_000 + int(match[2])
+
+    check(elapsed <= timestamp(b'KMS DISABLED') - timestamp(b'KMS SNAPSHOT-OK') < 8_000_000,
+          'KMS observation timing or unexpected hold')
+    return actual
 
 
 def run(mode, extra, payload=kernel):
@@ -222,9 +259,9 @@ def run(mode, extra, payload=kernel):
                       'display references released out of sequence')
             print('PASS virtual splash guards, 15 clock references, adoption and release')
         if kms:
-            for buf in (text, data[12:12+count]):
-                check_kms(buf)
-            print('PASS DRM dual DSI idle waits, 8-second bars, mixer restore and device removal')
+            check(check_kms(text) == check_kms(data[12:12+count]), 'serial and RAM KMS logs differ')
+            print('PASS DRM RAM pattern, read-only dual DSI, clocks, PP, INTF and DDR observation, '
+                  'disable and device removal')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

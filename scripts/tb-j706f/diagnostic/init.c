@@ -8,7 +8,7 @@
 #include <linux/utsname.h>
 
 #ifdef DIAG_KMS
-#define TAG "<3>J706F-DIAG-v15 "
+#define TAG "<3>J706F-DIAG-v16 "
 #elif defined(DIAG_SPLASH)
 #define TAG "<3>J706F-DIAG-v12 "
 #elif defined(DIAG_MDP)

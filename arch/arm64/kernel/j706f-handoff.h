@@ -136,6 +136,26 @@ static inline bool diag_splash_handoff(const void *dt)
 	const char *mdp = "/soc/qcom,mdss_mdp@ae00000";
 
 #ifdef CONFIG_TB_J706F_KMS_RAM
+	static const char intf_types[] = "dp\0dsi\0dsi\0dp";
+	const char *bwmon = "/soc/qcom,cpu-llcc-ddr-bwmon@90cd000";
+	int len;
+	const char *types = fdt_getprop(dt, fdt_path_offset(dt, mdp), "qcom,sde-intf-type", &len);
+
+	if (!types || len != sizeof(intf_types) || memcmp(types, intf_types, len) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-off", 0x1000) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-intf-off", 0x6b000, 0x6b800, 0x6c000, 0x6c800) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-intf-size", 0x2b8) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-pp-off", 0x71000, 0x71800, 0x72000, 0x72800) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-pp-size", 0xd4) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-pp-slave", 0, 0, 0, 0) ||
+	    !MATCH_CELLS(dt, mdp, "qcom,sde-pp-merge-3d-id", 0, 0, 1, 1))
+		return false;
+	if (!diag_string(dt, bwmon, "compatible", "qcom,bimc-bwmon5") ||
+	    !diag_string(dt, bwmon, "reg-names", "base") ||
+	    !MATCH_CELLS(dt, bwmon, "reg", 0x90cd000, 0x1000) ||
+	    !MATCH_CELLS(dt, bwmon, "qcom,hw-timer-hz", 19200000) ||
+	    !MATCH_CELLS(dt, bwmon, "qcom,count-unit", 65536))
+		return false;
 	if (!MATCH_CELLS(dt, mdp, "qcom,sde-mixer-off", 0x45000, 0x46000,
 			 0x47000, 0x48000, 0, 0) ||
 	    !MATCH_CELLS(dt, mdp, "qcom,sde-mixer-size", 0x320) ||

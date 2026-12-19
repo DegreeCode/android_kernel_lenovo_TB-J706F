@@ -188,9 +188,6 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                         ref(pixels) != ref(dfps) and
                         dt[display]['memory-region-names'] == '"splash", "dfps"', 'splash references')
                 names = '"mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl"'
-                if kms:
-                    names += ', "lm0", "lm1"'
-                require(dt[display]['reg-names'] == names, 'unexpected register order')
                 require(get(soc+'/clock-controller@af00000', 'reg', base) ==
                         [0, 0xaf00000, 0, 0x20000], 'native DISPCC')
                 regs += [0, 0xaf03000, 0, 0x1000, 0, 0xaf02000, 0, 0x1000]
@@ -200,12 +197,28 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                     regs += link
                 regs += [0, 0xae02000, 0, 0x1000]
                 if kms:
-                    regs += [0, 0xae45000, 0, 0x320, 0, 0xae46000, 0, 0x320]
-                print('PASS splash and DFPS reservations, GDSC, branch, dual DSI and CTL windows')
+                    # SM7150 catalog offsets are relative to MDP, ROW offsets to MDSS.
+                    mdp_reg = get(display+'/display-controller@ae01000', 'reg', base)
+                    require(mdp_reg[:4] == [0, 0xae01000, 0, 0x8f000], 'native MDP aperture')
+                    for name, offset, length in (
+                            ('lm0', 0x44000, 0x320), ('lm1', 0x45000, 0x320),
+                            ('intf1', 0x6a800, 0x2b8), ('intf2', 0x6b000, 0x2b8),
+                            ('pp0', 0x70000, 0xd4), ('pp1', 0x70800, 0xd4)):
+                        names += f', "{name}"'
+                        regs += [0, mdp_reg[1] + offset, 0, length]
+                    bwmon = get(soc+'/pmu@90cd000', 'reg', base)
+                    require(bwmon == [0, 0x90cd000, 0, 0x1000], 'native LLCC bandwidth monitor')
+                    names += ', "llcc-bwmon"'
+                    regs += bwmon
+                require(dt[display]['reg-names'] == names, 'unexpected register order')
+            require(get(display, 'reg') == regs, 'unexpected display register window')
             require(set(dt[display]) == props and
                     dt[display]['compatible'] == '"lenovo,tb-j706f-mdss-handoff"' and
-                    get(display, 'reg') == regs and
                     get(display, 'iommus') == [ref(node), 0x800, 0x440], 'MDSS stream reference')
+            if splash:
+                print('PASS splash and DFPS reservations, GDSC, branch, dual DSI and CTL windows')
+                if kms:
+                    print('PASS LM0/1, DSI INTF1/2, PP0/1 and LLCC bandwidth monitor windows')
         for n, data in dt.items():
             props = {'iommus', '#iommu-cells', 'iommu-map', 'iommu-addresses', 'iommu-map-mask'}
             if mdp and n == node:

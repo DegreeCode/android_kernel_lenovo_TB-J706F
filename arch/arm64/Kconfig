@@ -484,7 +484,7 @@ config TB_J706F_SCREEN_RAM
 	  Keep this off for normal boots and all other diagnostics.
 
 config TB_J706F_KMS_RAM
-	bool "TB-J706F guarded KMS color test"
+	bool "TB-J706F passive KMS and transfer diagnostics"
 	depends on TB_J706F_ROW_HANDOFF && DRM=y && !DRM_MSM && !DRM_FBDEV_EMULATION
 	depends on !INPUT && !FB && !I2C_QCOM_GENI && !I2C_CHARDEV
 	depends on !BLOCK && !MODULES && !NET && !USB_SUPPORT && !SOUND
@@ -492,10 +492,10 @@ config TB_J706F_KMS_RAM
 	select DRM_KMS_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	help
-	  Exercise a fixed pattern on the retained boot display. Wait
-	  for both command links to be idle and verify the display route
-	  before updating or restoring the mixer. Keep the DSI hosts
-	  read-only. Do not enable an I2C controller or input device.
+	  Observe the retained boot display, DPU and DSI status, clocks
+	  and an existing memory bandwidth monitor through read-only
+	  mappings. Keep the pattern in RAM. Do not trigger an update,
+	  start counters or enable an I2C controller or input device.
 	  This diagnostic must not be used to boot Android.
 
 config TB_J706F_POWER_RAM

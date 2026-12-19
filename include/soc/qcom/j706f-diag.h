@@ -3,7 +3,7 @@
 #define __SOC_QCOM_J706F_DIAG_H
 
 #ifdef CONFIG_TB_J706F_KMS_RAM
-#define J706F_POWER_TAG "J706F-DIAG-v15 "
+#define J706F_POWER_TAG "J706F-DIAG-v16 "
 #elif defined(CONFIG_TB_J706F_SPLASH_RAM)
 #define J706F_POWER_TAG "J706F-DIAG-v12 "
 #elif defined(CONFIG_TB_J706F_MDP_RAM)
@@ -25,8 +25,11 @@ struct platform_device;
 int j706f_kms_register(struct platform_device *pdev);
 int j706f_kms_streams(struct platform_device *pdev);
 int j706f_kms_streams_valid(struct platform_device *pdev);
+int j706f_kms_clocks(struct platform_device *pdev, unsigned int phase);
+bool j706f_kms_mdp_ready(struct platform_device *pdev);
 struct j706f_tx {
 	u32 busy, done, under;
+	u32 fifo[2];
 };
 int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx, unsigned int sample);
 int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned int *mixers);

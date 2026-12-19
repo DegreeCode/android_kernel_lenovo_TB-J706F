@@ -52,6 +52,58 @@ static void stock(unsigned int id)
 	assert(!fdt_add_mem_rsv(fixture, 0x84f00000, 0x10000));
 }
 
+#ifdef CONFIG_TB_J706F_SPLASH_RAM
+static void check_splash_windows(const void *dt)
+{
+	static const struct {
+		const char *name;
+		unsigned int addr, size;
+	} windows[] = {
+		{ "mdss", 0xae00000, 0x1000 }, { "gdsc", 0xaf03000, 0x1000 },
+		{ "branches", 0xaf02000, 0x1000 }, { "dsi0", 0xae94000, 0x400 },
+		{ "dsi1", 0xae96000, 0x400 }, { "ctl", 0xae02000, 0x1000 },
+#ifdef CONFIG_TB_J706F_KMS_RAM
+		{ "lm0", 0xae45000, 0x320 }, { "lm1", 0xae46000, 0x320 },
+		{ "intf1", 0xae6b800, 0x2b8 }, { "intf2", 0xae6c000, 0x2b8 },
+		{ "pp0", 0xae71000, 0xd4 }, { "pp1", 0xae71800, 0xd4 },
+		{ "llcc-bwmon", 0x90cd000, 0x1000 },
+#endif
+	};
+	const char *path = "/soc@0/display-subsystem@ae00000";
+	int node = fdt_path_offset(dt, path);
+	unsigned int regs[ARRAY_SIZE(windows) * 4] = {};
+
+	assert(fdt_stringlist_count(dt, node, "reg-names") == ARRAY_SIZE(windows));
+	for (unsigned int i = 0; i < ARRAY_SIZE(windows); i++) {
+		assert(fdt_stringlist_search(dt, node, "reg-names", windows[i].name) == i);
+		regs[4 * i + 1] = windows[i].addr;
+		regs[4 * i + 3] = windows[i].size;
+	}
+	assert(diag_cells(dt, path, "reg", regs, ARRAY_SIZE(regs)));
+}
+#endif
+
+#ifdef CONFIG_TB_J706F_KMS_RAM
+static void reject_kms_property(const char *path, const char *key)
+{
+	int node, len;
+	unsigned char *p;
+
+	stock(34);
+	node = fdt_path_offset(fixture, path);
+	p = fdt_getprop_w(fixture, node, key, &len);
+	assert(p && len > 0);
+	/* Exercise same-length changes, including each string terminator. */
+	for (int i = 0; i < len; i++) {
+		p[i] ^= 1;
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+		p[i] ^= 1;
+	}
+	assert(!fdt_delprop(fixture, node, key));
+	assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+}
+#endif
+
 static int check_caches(const void *dt, int node, int last)
 {
 	int len;
@@ -134,6 +186,7 @@ int main(int argc, char **argv)
 #else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-splash"));
 #endif
+	check_splash_windows(out);
 	assert(fdt_path_offset(out, "/reserved-memory/framebuffer@9c000000") > 0);
 	assert(fdt_path_offset(out, "/reserved-memory/dfps@9d700000") > 0);
 #elif defined(CONFIG_TB_J706F_MDP_RAM)
@@ -273,16 +326,29 @@ int main(int argc, char **argv)
 #endif
 #ifdef CONFIG_TB_J706F_KMS_RAM
 	{
-		const char * const keys[] = { "qcom,sde-mixer-off", "qcom,sde-mixer-size",
-				"qcom,sde-ctl-size", "qcom,sde-mixer-blend-op-off" };
+		const char *mdp = "/soc/qcom,mdss_mdp@ae00000";
+		const char *bwmon = "/soc/qcom,cpu-llcc-ddr-bwmon@90cd000";
+		const char * const mixer_keys[] = {
+			"qcom,sde-mixer-off", "qcom,sde-mixer-size", "qcom,sde-ctl-size",
+			"qcom,sde-mixer-blend-op-off",
+		};
+		const char * const dpu_keys[] = {
+			"qcom,sde-off", "qcom,sde-intf-off", "qcom,sde-intf-size",
+			"qcom,sde-intf-type", "qcom,sde-pp-off", "qcom,sde-pp-size",
+			"qcom,sde-pp-slave", "qcom,sde-pp-merge-3d-id",
+		};
+		const char * const bwmon_keys[] = {
+			"compatible", "reg", "reg-names", "qcom,hw-timer-hz", "qcom,count-unit",
+		};
 
-		for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
-			stock(34);
-			node = fdt_path_offset(fixture, "/soc/qcom,mdss_mdp@ae00000");
-			assert(!fdt_delprop(fixture, node, keys[i]));
-			assert(convert(0x80200000, 0x81000000) < 0);
-		}
+		for (unsigned int i = 0; i < ARRAY_SIZE(mixer_keys); i++)
+			reject_kms_property(mdp, mixer_keys[i]);
 		puts("PASS four rejected mixer layouts");
+		for (unsigned int i = 0; i < ARRAY_SIZE(dpu_keys); i++)
+			reject_kms_property(mdp, dpu_keys[i]);
+		for (unsigned int i = 0; i < ARRAY_SIZE(bwmon_keys); i++)
+			reject_kms_property(bwmon, bwmon_keys[i]);
+		puts("PASS missing and altered ROW INTF, PP and LLCC properties rejected");
 	}
 #endif
 	stock(35);

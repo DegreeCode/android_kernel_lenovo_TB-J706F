@@ -172,10 +172,10 @@ static bool row_power_on(struct row_splash *d)
 		(row_read(d, GDSC, 0) & (GDSC_ON | GDSC_HW | GDSC_COLLAPSE)) == GDSC_ON;
 }
 
-static int row_capture(struct row_splash *d, struct row_state *s)
+static int row_capture_gates(struct row_splash *d, struct row_state *s)
 {
-	unsigned int i, j;
-	u32 val, routes = 0;
+	unsigned int i;
+	u32 val;
 
 	for (i = 0; i < NR_GATES; i++) {
 		if (i == AHB) {
@@ -209,6 +209,19 @@ static int row_capture(struct row_splash *d, struct row_state *s)
 		return 0;
 
 	s->stage = NO_SPLASH;
+	return 0;
+}
+
+static int row_capture(struct row_splash *d, struct row_state *s)
+{
+	unsigned int i, j;
+	u32 val, routes = 0;
+	int ret;
+
+	ret = row_capture_gates(d, s);
+	if (ret || s->stage != NO_SPLASH)
+		return ret;
+
 	for (i = 0; i < 2; i++) {
 		if (!row_power_on(d) || !running(row_gate(d, AHB)))
 			return -EAGAIN;
@@ -480,6 +493,10 @@ fail:
 #ifdef CONFIG_TB_J706F_KMS_RAM
 #define KMS_TAG J706F_POWER_TAG "KMS "
 
+/* 4.14 dsi_ctrl_hw_cmn.c: command MDP/DMA underflow and four HS lane pairs. */
+#define DSI_FIFO_MDP_UNDER	BIT(7)
+#define DSI_FIFO_ERRORS		(DSI_FIFO_MDP_UNDER | BIT(10) | 0xcccc0000U)
+
 enum row_dsi_reg {
 	ROW_CTRL, ROW_FMT, ROW_STREAM, ROW_TOTAL, ROW_DSC, ROW_FIFO, ROW_STATUS, ROW_IRQ,
 };
@@ -500,23 +517,42 @@ static const struct {
 	[ROW_IRQ] = { "irq", 0x110, 0 },
 };
 
+static const char *row_mdp_guard(struct platform_device *pdev, struct row_splash *d)
+{
+	if (!d || d->first.stage != INHERITED || !j706f_mdp_ready(pdev))
+		return "state";
+	if (!row_power_on(d))
+		return "power";
+	if (!running(row_gate(d, AHB)))
+		return "ahb";
+	if (!running(row_gate(d, GCC_HF)) || !running(row_gate(d, MDP)) ||
+	    !running(row_gate(d, VSYNC)))
+		return "clock";
+	return NULL;
+}
+
+bool j706f_kms_mdp_ready(struct platform_device *pdev)
+{
+	return !row_mdp_guard(pdev, platform_get_drvdata(pdev));
+}
+
+static bool row_link_on(struct row_splash *d, unsigned int link)
+{
+	enum gate byte = link ? BYTE1 : BYTE0;
+
+	return running(row_gate(d, byte)) && running(row_gate(d, byte + 1)) &&
+		running(row_gate(d, byte + 2)) && running(row_gate(d, byte + 3));
+}
+
 static int row_dsi_read(struct platform_device *pdev, unsigned int sample, unsigned int link,
 			enum row_dsi_reg reg, u32 *value)
 {
 	struct row_splash *d = platform_get_drvdata(pdev);
-	enum gate byte = link ? BYTE1 : BYTE0;
-	const char *reason = NULL;
+	const char *reason = row_mdp_guard(pdev, d);
 	u32 v;
 
 	/* Stop before accessing a gated host, including between status reads. */
-	if (!d || d->first.stage != INHERITED || !j706f_mdp_ready(pdev))
-		reason = "state";
-	else if (!row_power_on(d))
-		reason = "power";
-	else if (!running(row_gate(d, AHB)))
-		reason = "ahb";
-	else if (!running(row_gate(d, byte)) || !running(row_gate(d, byte + 1)) ||
-		 !running(row_gate(d, byte + 2)) || !running(row_gate(d, byte + 3)))
+	if (!reason && !row_link_on(d, link))
 		reason = "clock";
 	if (reason) {
 		pr_err(KMS_TAG "GUARD sample=%u link=%u reason=%s\n", sample, link, reason);
@@ -525,7 +561,7 @@ static int row_dsi_read(struct platform_device *pdev, unsigned int sample, unsig
 
 	if (d->fixture) {
 		v = dsi_regs[reg].fixture;
-		if (sample && reg == ROW_STATUS)
+		if (reg == ROW_STATUS && sample % 6 < 2)
 			v = 0;
 		if (sample && reg == ROW_IRQ)
 			v = BIT(8);
@@ -557,11 +593,9 @@ int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx, unsigned int
 		ret = row_dsi_read(pdev, sample, i, ROW_FIFO, &fifo);
 		if (ret)
 			return ret;
-		if (fifo & BIT(7)) {
+		tx->fifo[i] = fifo & DSI_FIFO_ERRORS;
+		if (fifo & DSI_FIFO_MDP_UNDER)
 			tx->under |= BIT(i);
-			pr_err(KMS_TAG "UNDERFLOW sample=%u link=%u\n", sample, i);
-			return -EIO;
-		}
 		ret = row_dsi_read(pdev, sample, i, ROW_IRQ, &irq);
 		if (ret)
 			return ret;
@@ -598,17 +632,18 @@ static int row_dsi_streams(struct platform_device *pdev, bool report)
 		ret = row_dsi_read(pdev, 0, i, ROW_DSC, &dsc);
 		if (ret)
 			return ret;
-		ret = row_dsi_read(pdev, 0, i, ROW_FIFO, &fifo);
-		if (ret)
-			return ret;
-		if (report)
+		if (report) {
+			ret = row_dsi_read(pdev, 0, i, ROW_FIFO, &fifo);
+			if (ret)
+				return ret;
 			pr_info(KMS_TAG "DSI link=%u w=%u h=%u wc=%u fmt=%u mode=%u dsc=%u dt=%u under=%u\n",
 				i, total & 0xffff, total >> 16, stream >> 16, fmt & 15,
-				ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & BIT(7)));
+				ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & DSI_FIFO_MDP_UNDER));
+		}
 		/* Only accept full-width, uncompressed RGB888, VC0 DCS long writes. */
 		if ((ctrl & 7) != 5 || (fmt & 15) != 8 || (dsc & 1) ||
 		    (stream & 0x33f) != 0x39 || (stream >> 16) != 3841 ||
-		    total != ((1600 << 16) | 1280) || (fifo & BIT(7)))
+		    total != ((1600 << 16) | 1280))
 			return -EINVAL;
 	}
 	return 0;
@@ -619,10 +654,91 @@ int j706f_kms_streams(struct platform_device *pdev)
 	return row_dsi_streams(pdev, true);
 }
 
-/* Keep console I/O outside the final idle and route checks. */
+/* A latched FIFO error is independent of the inherited stream configuration. */
 int j706f_kms_streams_valid(struct platform_device *pdev)
 {
 	return row_dsi_streams(pdev, false);
+}
+
+static bool row_same_gates(const struct row_state *s, const struct row_state *first)
+{
+	return s->power == first->power && s->ahb_hwcg == first->ahb_hwcg &&
+		s->enabled == first->enabled && row_usable(s) == row_usable(first);
+}
+
+struct row_clk_reg {
+	unsigned int offset;
+	u32 fixture;
+};
+
+static int row_clk_read(struct platform_device *pdev, const struct row_clk_reg *reg,
+			u32 *value)
+{
+	struct row_splash *d = platform_get_drvdata(pdev);
+
+	if (row_mdp_guard(pdev, d) || !row_link_on(d, 0) || !row_link_on(d, 1))
+		return -EAGAIN;
+	*value = d->fixture ? reg->fixture : row_read(d, BRANCH, reg->offset);
+	return *value == U32_MAX ? -EIO : 0;
+}
+
+/*
+ * 4.14 dispcc-sdmmagpie.c and clk-rcg2.c. Offsets are relative to
+ * DISP_CC + 0x2000. Read CFG, pixel M/N and byte interface dividers
+ * only. Report the register encodings, since PLL rates are unknown.
+ */
+int j706f_kms_clocks(struct platform_device *pdev, unsigned int phase)
+{
+	enum { BYTE_CFG, INTF_DIV, PIXEL_CFG, PIXEL_M, PIXEL_N, NR_LINK_REGS };
+	static const struct row_clk_reg mdp_cfg = { 0x0cc, 0x103 };
+	static const struct row_clk_reg link_regs[2][NR_LINK_REGS] = {
+		{
+			[BYTE_CFG] = { 0x114, 0x101 }, [INTF_DIV] = { 0x128, 1 },
+			[PIXEL_CFG] = { 0x09c, 0x101 }, [PIXEL_M] = { 0x0a0, 0 },
+			[PIXEL_N] = { 0x0a4, 0 },
+		}, {
+			[BYTE_CFG] = { 0x130, 0x201 }, [INTF_DIV] = { 0x144, 1 },
+			[PIXEL_CFG] = { 0x0b4, 0x201 }, [PIXEL_M] = { 0x0b8, 0 },
+			[PIXEL_N] = { 0x0bc, 0 },
+		},
+	};
+	struct row_splash *d = platform_get_drvdata(pdev);
+	struct row_state s = {};
+	u32 mdp, link[2][NR_LINK_REGS];
+	unsigned int i, j;
+	int ret;
+
+	if (!j706f_kms_mdp_ready(pdev))
+		return -EAGAIN;
+	ret = row_capture_gates(d, &s);
+	if (ret)
+		return ret;
+	if (s.stage != NO_SPLASH || !row_same_gates(&s, &d->first))
+		return -EAGAIN;
+	ret = row_clk_read(pdev, &mdp_cfg, &mdp);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(link_regs); i++) {
+		for (j = 0; j < NR_LINK_REGS; j++) {
+			ret = row_clk_read(pdev, &link_regs[i][j], &link[i][j]);
+			if (ret)
+				return ret;
+		}
+	}
+
+	pr_info(KMS_TAG "CLOCKS phase=%u enabled=%u running=%u hwcg=%u\n",
+		phase, s.enabled, s.running, !!s.ahb_hwcg);
+	pr_info(KMS_TAG "MDPCLK phase=%u src=%u hid=%u\n",
+		phase, (mdp >> 8) & 7, mdp & 31);
+	for (i = 0; i < ARRAY_SIZE(link_regs); i++) {
+		u32 byte = link[i][BYTE_CFG], pixel = link[i][PIXEL_CFG];
+
+		pr_info(KMS_TAG "DSICLK phase=%u link=%u bsrc=%u bhid=%u intf=%u psrc=%u phid=%u mode=%u m=%u nreg=%u\n",
+			phase, i, (byte >> 8) & 7, byte & 31, link[i][INTF_DIV] & 3,
+			(pixel >> 8) & 7, pixel & 31, (pixel >> 12) & 3,
+			link[i][PIXEL_M] & 255, link[i][PIXEL_N] & 255);
+	}
+	return 0;
 }
 
 /* Require the very same command links, clock requests and mixer routing. */
@@ -633,9 +749,7 @@ int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned in
 	unsigned int i, found = 0;
 
 	if (!d || !j706f_mdp_ready(pdev) || d->first.stage != INHERITED ||
-	    row_capture(d, &s) || s.stage != INHERITED || s.power != d->first.power ||
-	    s.ahb_hwcg != d->first.ahb_hwcg || s.enabled != d->first.enabled ||
-	    row_usable(&s) != row_usable(&d->first) ||
+	    row_capture(d, &s) || s.stage != INHERITED || !row_same_gates(&s, &d->first) ||
 	    memcmp(s.paths, d->first.paths, sizeof(s.paths)) ||
 	    memcmp(s.mixers, d->first.mixers, sizeof(s.mixers)))
 		return -EAGAIN;

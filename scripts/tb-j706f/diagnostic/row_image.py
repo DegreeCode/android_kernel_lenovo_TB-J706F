@@ -14,10 +14,10 @@ MAGIC = b'ARMd'
 HEADER = struct.Struct('<II6Q4sI')
 NOP = 0xd503201f
 BRANCH = 0x14000000
-# Never wrap a stale v13 (single sample) or v14 (observer) KMS image.
+# The kms profile only accepts the v16 read-only monitor.
 VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
-    'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 15,
+    'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 16,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 
@@ -56,12 +56,14 @@ def validate_kernel(raw, profile=None):
         require(b'-j706f-kms' in raw and b'isolated kms test tree selected' in raw,
                 'wrong isolated KMS kernel')
         # Kernel markers must survive the VM-only stalled PID 1 substitution.
-        for op in (b'GBR-ROWS', b'WAIT restore=', b'PREPARE restore=', b'TX restore=',
-                   b'COMMIT-OK', b'RESTORED'):
-            require(tag + b'KMS ' + op in raw, 'missing KMS transaction marker ' + repr(op))
+        for op in (b'READONLY', b'CLOCKS phase=', b'MDPCLK phase=', b'DSICLK phase=',
+                   b'INTF phase=', b'PP phase=', b'DDR phase=', b'WINDOW samples=',
+                   b'FIFO link=', b'PERIOD link=', b'OBSERVE\n', b'DISABLED'):
+            require(tag + b'KMS ' + op in raw, 'missing KMS monitor marker ' + repr(op))
         require(not any(tag + b'KMS ' + op in raw for op in
-                        (b'READONLY', b'LINK sample=', b'OBSERVE', b'DISABLED')),
-                'stale KMS observation marker')
+                        (b'GBR-ROWS', b'WAIT ', b'PREPARE', b'TX ', b'COMMIT', b'SHOW', b'RESTORE',
+                         b'READBACK', b'TIMEOUT', b'LINK sample=', b'OBSERVE samples=')),
+                'display programming or stale observation marker in KMS image')
     elif splash:
         require(b'-j706f-splash' in raw and b'isolated splash test tree selected' in raw,
                 'wrong continuous splash kernel')
