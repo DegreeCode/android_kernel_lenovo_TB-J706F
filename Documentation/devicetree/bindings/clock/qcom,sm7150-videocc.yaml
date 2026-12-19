@@ -26,10 +26,21 @@ properties:
       - description: Board XO source
       - description: Board Always On XO source
 
+  nvmem-cells:
+    maxItems: 1
+    description: Single-pipeline selection bit from the read-only video configuration.
+
+  nvmem-cell-names:
+    const: video-sku
+
   power-domains:
     maxItems: 1
     description:
       CX power domain.
+
+dependencies:
+  nvmem-cells: [nvmem-cell-names]
+  nvmem-cell-names: [nvmem-cells]
 
 required:
   - compatible

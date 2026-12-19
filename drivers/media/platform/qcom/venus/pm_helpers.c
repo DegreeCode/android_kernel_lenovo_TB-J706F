@@ -16,6 +16,7 @@
 #include <media/v4l2-mem2mem.h>
 
 #include "core.h"
+#include "sm7150.h"
 #include "hfi_parser.h"
 #include "hfi_venus_io.h"
 #include "pm_helpers.h"
@@ -222,10 +223,18 @@ static int load_scale_bw(struct venus_core *core)
 {
 	struct venus_inst *inst = NULL;
 	u32 mbs_per_sec, avg, peak, total_avg = 0, total_peak = 0;
+	u32 video_load = 0;
 
 	list_for_each_entry(inst, &core->instances, list) {
 		mbs_per_sec = load_per_instance(inst);
+		if (IS_IRIS1(core)) {
+			if (mbs_per_sec > SM7150_VIDEO_LOAD - video_load)
+				return -ERANGE;
+			video_load += mbs_per_sec;
+		}
 		mbs_to_bw(inst, mbs_per_sec, &avg, &peak);
+		if (IS_IRIS1(core) && avg > SM7150_VIDEO_MAX_KBPS - total_avg)
+			return -ERANGE;
 		total_avg += avg;
 		total_peak += peak;
 	}
@@ -1042,9 +1051,21 @@ static int core_power_v4(struct venus_core *core, int on)
 			return ret;
 		}
 
+		if (IS_IRIS1(core)) {
+			ret = dev_pm_opp_set_rate(dev, SM7150_VIDEO_HZ);
+			if (ret) {
+				if (pmctrl)
+					pm_runtime_put_sync(pmctrl);
+				return ret;
+			}
+		}
 		ret = core_clks_enable(core);
-		if (ret < 0 && pmctrl)
-			pm_runtime_put_sync(pmctrl);
+		if (ret < 0) {
+			if (IS_IRIS1(core))
+				dev_pm_opp_set_rate(dev, 0);
+			if (pmctrl)
+				pm_runtime_put_sync(pmctrl);
+		}
 	} else {
 		/* Drop the performance state vote */
 		if (core->opp_pmdomain)

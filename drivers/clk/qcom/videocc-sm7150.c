@@ -7,6 +7,8 @@
 #include <linux/clk-provider.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -92,6 +94,12 @@ static const struct freq_tbl ftbl_videocc_iris_clk_src[] = {
 	F(365000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(444000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(533000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
+	{ }
+};
+
+/* The single-pipe variant has its own PLL setup and only one valid rate. */
+static const struct freq_tbl ftbl_sm7150_single_pipe[] = {
+	F(200000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	{ }
 };
 
@@ -328,15 +336,45 @@ static const struct of_device_id videocc_sm7150_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, videocc_sm7150_match_table);
 
+static int videocc_sm7150_variant(struct device *dev, struct alpha_pll_config *config,
+				  const struct freq_tbl **rates)
+{
+	bool tablet = of_machine_is_compatible("lenovo,tb-j706f");
+	u32 sku;
+	int ret;
+
+	if (!tablet && !device_property_present(dev, "nvmem-cells"))
+		return 0;
+
+	ret = nvmem_cell_read_variable_le_u32(dev, "video-sku", &sku);
+	if (ret)
+		return ret;
+	if (sku > 1 || (tablet && !sku))
+		return -ENODEV;
+	if (sku) {
+		config->l = 0x14;
+		*rates = ftbl_sm7150_single_pipe;
+	}
+	return 0;
+}
+
 static int videocc_sm7150_probe(struct platform_device *pdev)
 {
+	const struct freq_tbl *rates = ftbl_videocc_iris_clk_src;
+	struct alpha_pll_config config = videocc_pll0_config;
 	struct regmap *regmap;
+	int ret;
+
+	ret = videocc_sm7150_variant(&pdev->dev, &config, &rates);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Unsupported video clock variant\n");
 
 	regmap = qcom_cc_map(pdev, &videocc_sm7150_desc);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
-	clk_fabia_pll_configure(&videocc_pll0, regmap, &videocc_pll0_config);
+	videocc_iris_clk_src.freq_tbl = rates;
+	clk_fabia_pll_configure(&videocc_pll0, regmap, &config);
 
 	/* Keep some clocks always-on */
 	qcom_branch_set_clk_en(regmap, 0x984); /* VIDEOCC_XO_CLK */

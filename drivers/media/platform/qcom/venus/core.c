@@ -6,6 +6,8 @@
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/ioctl.h>
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
@@ -24,6 +26,7 @@
 #include <media/v4l2-ioctl.h>
 
 #include "core.h"
+#include "sm7150.h"
 #include "firmware.h"
 #include "pm_helpers.h"
 #include "hfi_venus_io.h"
@@ -291,7 +294,7 @@ static irqreturn_t venus_isr_thread(int irq, void *dev_id)
 	return ret;
 }
 
-#if defined(CONFIG_OF_DYNAMIC)
+#if defined(CONFIG_VIDEO_QCOM_VENUS_DYNAMIC_NODES)
 static int venus_add_video_core(struct venus_core *core, const char *node_name,
 				const char *compat)
 {
@@ -374,6 +377,39 @@ static int venus_add_dynamic_nodes(struct venus_core *core)
 static void venus_remove_dynamic_nodes(struct venus_core *core) {}
 #endif
 
+/* The normal context must never allocate from the firmware/secure ranges. */
+static int sm7150_check_video(struct device *dev)
+{
+	struct iommu_domain *domain;
+	struct iommu_resv_region *r;
+	bool low = false, high = false;
+	LIST_HEAD(reserved);
+	u32 sku;
+	int ret;
+
+	ret = nvmem_cell_read_variable_le_u32(dev, "video-sku", &sku);
+	if (ret)
+		return ret;
+	if (sku != 1)
+		return -ENODEV;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || domain->type != IOMMU_DOMAIN_DMA)
+		return -ENODEV;
+
+	iommu_get_resv_regions(dev, &reserved);
+	list_for_each_entry(r, &reserved, list) {
+		if (r->type != IOMMU_RESV_RESERVED)
+			continue;
+		if (r->start == 0 && r->length == SM7150_VIDEO_START)
+			low = true;
+		if (r->start == SM7150_VIDEO_END && r->length == SZ_512M)
+			high = true;
+	}
+	iommu_put_resv_regions(dev, &reserved);
+	return low && high ? 0 : -EINVAL;
+}
+
 static int venus_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -385,6 +421,12 @@ static int venus_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	core->dev = dev;
+
+	if (of_device_is_compatible(dev->of_node, "qcom,sm7150-venus")) {
+		ret = sm7150_check_video(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "Video variant or IOVA reservation\n");
+	}
 
 	core->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(core->base))
@@ -949,6 +991,57 @@ static const struct venus_resources sc7180_res = {
 	.enc_nodename = "video-encoder",
 };
 
+static const struct freq_tbl sm7150_freq_table[] = {
+	{ 0, SM7150_VIDEO_HZ },
+};
+
+/*
+ * Single-pipeline DDR votes derived from Lenovo's msm-vidc-ddr governor.
+ * Round up within each load band, including the 2560x1600@60 case.
+ */
+static const struct bw_tbl sm7150_bw_table_enc[] = {
+	{ 1036800, 2411000, 0, 3102000, 0 },
+	{  972000, 2293000, 0, 2931000, 0 },
+	{  489600, 1157000, 0, 1485000, 0 },
+	{  244800,  587000, 0,  751000, 0 },
+	{  108000,  254000, 0,  327000, 0 },
+};
+
+static const struct bw_tbl sm7150_bw_table_dec[] = {
+	{ 1036800, 2900000, 0, 3762000, 0 },
+	{  972000, 2753000, 0, 3551000, 0 },
+	{  489600, 1398000, 0, 1804000, 0 },
+	{  244800,  709000, 0,  911000, 0 },
+	{  108000,  307000, 0,  397000, 0 },
+};
+
+static const struct venus_resources sm7150_res = {
+	.freq_tbl = sm7150_freq_table,
+	.freq_tbl_size = ARRAY_SIZE(sm7150_freq_table),
+	.bw_tbl_enc = sm7150_bw_table_enc,
+	.bw_tbl_enc_size = ARRAY_SIZE(sm7150_bw_table_enc),
+	.bw_tbl_dec = sm7150_bw_table_dec,
+	.bw_tbl_dec_size = ARRAY_SIZE(sm7150_bw_table_dec),
+	.clks = { "core", "iface", "bus" },
+	.clks_num = 3,
+	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
+	.vcodec_clks_num = 2,
+	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
+	.vcodec_pmdomains_num = 2,
+	.opp_pmdomain = (const char *[]) { "cx" },
+	.vcodec_num = 1,
+	.hfi_version = HFI_VERSION_4XX,
+	.vpu_version = VPU_VERSION_IRIS1,
+	.num_vpp_pipes = 1,
+	.max_load = SM7150_VIDEO_LOAD,
+	.vmem_id = VIDC_RESOURCE_NONE,
+	.dma_mask = SM7150_VIDEO_END - 1,
+	.cp_size = SM7150_VIDEO_START,
+	.cp_nonpixel_start = SM7150_VIDEO_NONPIXEL,
+	.cp_nonpixel_size = SM7150_VIDEO_START - SM7150_VIDEO_NONPIXEL,
+	.fwname = "qcom/sm7150/venus.mdt",
+};
+
 static const struct freq_tbl sm8250_freq_table[] = {
 	{ 0, 444000000 },
 	{ 0, 366000000 },
@@ -1129,6 +1222,7 @@ static const struct of_device_id venus_dt_match[] = {
 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
 	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
 	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
+	{ .compatible = "qcom,sm7150-venus", .data = &sm7150_res, },
 	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },
 	{ }
 };

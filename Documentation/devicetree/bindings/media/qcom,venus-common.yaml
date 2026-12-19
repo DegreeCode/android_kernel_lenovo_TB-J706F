@@ -37,7 +37,8 @@ properties:
     maxItems: 20
 
   memory-region:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
 
   power-domains:
     minItems: 1
@@ -61,6 +62,23 @@ properties:
 
     required:
       - iommus
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sm7150-venus
+      required:
+        - compatible
+    then:
+      properties:
+        memory-region:
+          minItems: 2
+    else:
+      properties:
+        memory-region:
+          maxItems: 1
 
 required:
   - reg

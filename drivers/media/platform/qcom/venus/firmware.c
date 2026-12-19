@@ -323,6 +323,10 @@ int venus_firmware_init(struct venus_core *core)
 		core->use_tz = true;
 		return 0;
 	}
+	if (IS_IRIS1(core)) {
+		of_node_put(np);
+		return -EINVAL;
+	}
 
 	memset(&info, 0, sizeof(info));
 	info.fwnode = &np->fwnode;

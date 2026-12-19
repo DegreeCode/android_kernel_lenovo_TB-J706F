@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/qcom,sm7150-venus.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM7150 single-pipeline Venus video codec
+
+maintainers:
+  - Linux Media <linux-media@vger.kernel.org>
+
+description: |
+  The single-pipeline hardware uses a VPU5 wrapper and the HFI 4.x protocol.
+  The application processor owns the non-secure stream only. The second
+  memory-region is an IOVA reservation without a physical backing store.
+
+allOf:
+  - $ref: qcom,venus-common.yaml#
+
+properties:
+  compatible:
+    const: qcom,sm7150-venus
+
+  clocks:
+    maxItems: 5
+
+  clock-names:
+    items:
+      - const: core
+      - const: iface
+      - const: bus
+      - const: vcodec0_core
+      - const: vcodec0_bus
+
+  iommus:
+    maxItems: 1
+
+  interconnects:
+    maxItems: 2
+
+  interconnect-names:
+    items:
+      - const: video-mem
+      - const: cpu-cfg
+
+  memory-region:
+    items:
+      - description: Firmware region dedicated to the secure loader.
+      - description: Reserved IOVA ranges outside the non-secure pool.
+
+  memory-region-names:
+    items:
+      - const: firmware
+      - const: protected
+
+  nvmem-cells:
+    maxItems: 1
+
+  nvmem-cell-names:
+    const: video-sku
+
+  power-domains:
+    maxItems: 3
+
+  power-domain-names:
+    items:
+      - const: venus
+      - const: vcodec0
+      - const: cx
+
+  operating-points-v2: true
+  opp-table:
+    type: object
+
+  video-firmware: false
+
+  video-decoder:
+    type: object
+    properties:
+      compatible:
+        const: venus-decoder
+    required:
+      - compatible
+    additionalProperties: false
+
+  video-encoder:
+    type: object
+    properties:
+      compatible:
+        const: venus-encoder
+    required:
+      - compatible
+    additionalProperties: false
+
+required:
+  - compatible
+  - firmware-name
+  - power-domain-names
+  - iommus
+  - interconnects
+  - interconnect-names
+  - memory-region-names
+  - nvmem-cells
+  - nvmem-cell-names
+  - operating-points-v2
+  - video-encoder
+  - video-decoder
+
+unevaluatedProperties: false
+...

@@ -3,7 +3,6 @@ config VIDEO_QCOM_VENUS
 	depends on V4L_MEM2MEM_DRIVERS
 	depends on VIDEO_DEV && QCOM_SMEM
 	depends on (ARCH_QCOM && ARM64 && IOMMU_API) || COMPILE_TEST
-	select OF_DYNAMIC if ARCH_QCOM
 	select QCOM_MDT_LOADER
 	select QCOM_SCM
 	select VIDEOBUF2_DMA_CONTIG
@@ -13,3 +12,13 @@ config VIDEO_QCOM_VENUS
 	  hardware. It accelerates encoding and decoding operations
 	  on various Qualcomm SoCs.
 	  To compile this driver as a module choose m here.
+
+config VIDEO_QCOM_VENUS_DYNAMIC_NODES
+	bool "Create missing Venus codec nodes at runtime"
+	depends on VIDEO_QCOM_VENUS && ARCH_QCOM
+	default y
+	select OF_DYNAMIC
+	help
+	  Enable runtime creation of decoder and encoder child nodes for
+	  platforms whose device tree omits them. Boards providing both
+	  nodes statically can leave this disabled.

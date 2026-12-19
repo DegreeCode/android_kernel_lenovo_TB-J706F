@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 
 #include "core.h"
+#include "sm7150.h"
 #include "hfi_cmds.h"
 #include "hfi_msgs.h"
 #include "hfi_venus.h"
@@ -473,7 +474,10 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 	void __iomem *wrapper_base = hdev->core->wrapper_base;
 	int ret = 0;
 
-	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core)) {
+	if (IS_IRIS1(hdev->core)) {
+		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
+		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK | WRAPPER_INTR_MASK_A2HCPU_MASK);
+	} else if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core)) {
 		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
 		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK_V6 |
 			      WRAPPER_INTR_MASK_A2HCPU_MASK);
@@ -486,6 +490,15 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 		writel(1, cpu_cs_base + CPU_CS_SCIACMDARG3);
 
 	writel(BIT(VIDC_CTRL_INIT_CTRL_SHIFT), cpu_cs_base + VIDC_CTRL_INIT);
+	if (IS_IRIS1(hdev->core)) {
+		ret = readl_poll_timeout(cpu_cs_base + CPU_CS_SCIACMDARG0, ctrl_status,
+					 ctrl_status & CPU_CS_SCIACMDARG0_MASK, 50, 100000);
+		if (ret)
+			return ret;
+		if (ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK)
+			return -EIO;
+		return 0;
+	}
 	while (!ctrl_status && count < max_tries) {
 		ctrl_status = readl(cpu_cs_base + CPU_CS_SCIACMDARG0);
 		if ((ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK) == 4) {
@@ -540,6 +553,14 @@ static int venus_run(struct venus_hfi_device *hdev)
 	 * Re-program all of the registers that get reset as a result of
 	 * regulator_disable() and _enable()
 	 */
+	if (IS_IRIS1(hdev->core)) {
+		if (!sm7150_video_range(hdev->ifaceq_table.da, SHARED_QSIZE) ||
+		    (hdev->sfr.da && !sm7150_video_range(hdev->sfr.da, ALIGNED_SFR_SIZE)))
+			return -ERANGE;
+		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CGC_DIS);
+		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
+	}
+
 	venus_set_registers(hdev);
 
 	writel(hdev->ifaceq_table.da, cpu_cs_base + UC_REGION_ADDR);
@@ -548,6 +569,13 @@ static int venus_run(struct venus_hfi_device *hdev)
 	writel(0x01, cpu_cs_base + CPU_CS_SCIACMDARG1);
 	if (hdev->sfr.da)
 		writel(hdev->sfr.da, cpu_cs_base + SFR_ADDR);
+
+	if (IS_IRIS1(hdev->core)) {
+		/* Without a CVP client VPU5 uses the application CPU queue table. */
+		writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_DSP_QTBL_ADDR);
+		writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_DSP_UC_REGION_ADDR);
+		writel(SHARED_QSIZE, cpu_cs_base + CPU_CS_DSP_UC_REGION_SIZE);
+	}
 
 	ret = venus_boot_core(hdev);
 	if (ret) {
@@ -799,7 +827,7 @@ static int venus_interface_queues_init(struct venus_hfi_device *hdev)
 	unsigned int i;
 	int ret;
 
-	ret = venus_alloc(hdev, &desc, ALIGNED_QUEUE_SIZE);
+	ret = venus_alloc(hdev, &desc, IS_IRIS1(hdev->core) ? SHARED_QSIZE : ALIGNED_QUEUE_SIZE);
 	if (ret)
 		return ret;
 
