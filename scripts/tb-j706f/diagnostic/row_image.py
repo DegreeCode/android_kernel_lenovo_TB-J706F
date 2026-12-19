@@ -18,6 +18,7 @@ BRANCH = 0x14000000
 VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
+    'touch-id': 20,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 
@@ -46,6 +47,7 @@ def validate_kernel(raw, profile=None):
     screen = tag == TAGS['screen']
     power = tag == TAGS['power']
     pins = tag == TAGS['pins']
+    touch = tag == TAGS['touch-id']
     icc = tag == TAGS['icc']
     smmu = tag == TAGS['smmu']
     handoff = tag == TAGS['handoff']
@@ -82,6 +84,18 @@ def validate_kernel(raw, profile=None):
     elif icc:
         require(b'-j706f-icc' in raw and b'isolated icc test tree selected' in raw,
                 'wrong interconnect test kernel')
+    elif touch:
+        require(b'-j706f-touch-id' in raw and
+                b'TB-J706F: isolated touch-id test tree selected' in raw,
+                'wrong passive touch kernel')
+        # The VM handshake is distinct from every physical observation.
+        for op in (b'BEGIN', b'PADS flags=%u',
+                   b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
+                   b'UNAVAILABLE rail=0 cx=0 transfers=0', b'END', b'ERROR stage=%u code=%d',
+                   b'VM-PASS', b'VM-FAIL'):
+            require(tag + b'TOUCH ' + op + b'\n' in raw, 'missing touch marker ' + repr(op))
+        for op in (b'KMS ', b'GOODIX-READY', b'TOUCH ID-OK', b'TOUCH TRANSFER'):
+            require(tag + op not in raw, 'active hardware path in passive profile')
     elif pins:
         require(b'-j706f-pins' in raw and b'isolated pins test tree selected' in raw,
                 'wrong pin test kernel')
@@ -96,7 +110,7 @@ def validate_kernel(raw, profile=None):
                 'wrong ACK test kernel')
     else:
         require(b'-j706f-ramdiag' in raw, 'wrong diagnostic build')
-    limit = 80 if ack or screen or power or pins or icc or smmu or handoff or mdp or splash or kms else 16
+    limit = 80 if ack or screen or power or pins or touch or icc or smmu or handoff or mdp or splash or kms else 16
     require(len(raw) <= span and ROW_OFFSET + PAD + span <= limit * 1024 * 1024,
             'image footprint too large for this diagnostic profile')
     return span

@@ -16,6 +16,9 @@
 #include <linux/spmi.h>
 #include <linux/string_choices.h>
 #include <soc/qcom/j706f-diag.h>
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+#include <soc/qcom/j706f-touch-providers.h>
+#endif
 #include <linux/types.h>
 
 #include <linux/pinctrl/pinconf-generic.h>
@@ -742,6 +745,44 @@ static int pmic_gpio_direction_output(struct gpio_chip *chip,
 
 	return pmic_gpio_config_set(state->ctrl, pin, &config, 1);
 }
+
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+/* Read the live GPIO7 output configuration. */
+int j706f_touch_pmic(struct platform_device *pdev, struct j706f_touch_pads *pads)
+{
+	struct pmic_gpio_state *state = platform_get_drvdata(pdev);
+	const struct pmic_gpio_pad *pad;
+	unsigned int pin = 7 - PMIC_GPIO_PHYSICAL_OFFSET;
+	const struct {
+		u8 offset;
+		u32 *value;
+	} regs[] = {
+		{ PMIC_GPIO_REG_MODE_CTL, &pads->mode },
+		{ PMIC_GPIO_REG_DIG_VIN_CTL, &pads->vin },
+		{ PMIC_GPIO_REG_LV_MV_DIG_OUT_SOURCE_CTL, &pads->source },
+		{ PMIC_GPIO_REG_DIG_OUT_CTL, &pads->output },
+		{ PMIC_GPIO_REG_EN_CTL, &pads->enable },
+	};
+	unsigned int i;
+	int ret;
+
+	if (!state || state->dev != &pdev->dev || state->usid != 4 ||
+	    state->pid_base != 0xc0 || state->chip.ngpio != 12 ||
+	    gpiochip_line_is_valid(&state->chip, pin))
+		return -ENODEV;
+	pad = state->ctrl->desc->pins[pin].drv_data;
+	if (!pad || !pad->lv_mv_type || pad->base != 0xc600)
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(state->map, pad->base + regs[i].offset, regs[i].value);
+		if (ret)
+			return ret;
+		if (*regs[i].value >= U8_MAX)
+			return -EIO;
+	}
+	return 0;
+}
+#endif
 
 static int pmic_gpio_get(struct gpio_chip *chip, unsigned pin)
 {

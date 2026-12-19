@@ -614,3 +614,40 @@ This trial exercises paced copies into the existing scanout buffer.
 It does not test direct scanout of new GEM allocations, page flips at
 panel refresh rate, physical synchronization within a frame, display
 power cycling or the Android compositor.
+
+## RAM diagnostic v20 for touch prerequisites
+
+Select `touch-id` as the second argument to `build.sh` with a fresh output
+directory. The profile uses `touch-id.cpio`, a separate v20 log tag and
+the v7 power tree with reserved pins. The ROW handoff accepts the
+Goodix device at 0x5d on SE7 only after checking the provider links,
+supply, pin routing and disabled alternatives. A valid firmware
+description alone cannot identify the physical part.
+
+The installed 4.14 driver on the test tablet returned product ID 7386
+twice with matching version and sensor fields. The 6.18 profile checks
+the following prerequisites independently.
+
+* Read the existing TLMM6–9 and PM6150L GPIO7 configurations twice.
+  Keep the 120 TLMM and 12 PMIC lines reserved.
+* Observe the five QUP1 branches, AP votes, hardware clock gating and
+  the SE1 clock selection through the existing GCC provider. Reject
+  inconsistent snapshots.
+* Leave the shared L7C supply, CX domain, enable pin, reset, IRQ
+  and serial engine untouched. There is no I2C, input or DRM client
+  and no block storage or user data mount.
+
+The PADS flag bits in ascending order are the two QUP mux matches,
+the two sampled input levels, reset output mode, reset driven and
+sampled high, IRQ input mode, IRQ high, gate output mode and gate
+commanded high. CLOCK masks use core 2x, core, master AHB, slave AHB
+and SE1 in ascending order. The rate bit indicates a recognized XO
+configuration. It does not measure the I2C bus.
+
+Expect BEGIN, PADS, CLOCK, UNAVAILABLE and END after all 11 providers
+bind. A zero in the rail or CX evidence fields means unverified.
+GPIO state cannot establish supply voltage, and the command database
+does not establish a live performance level. The physical path never
+issues a touch transfer. Observe two matching synthetic packets only
+on QEMU, including negative tests for lost prerequisites and changing
+version bytes. VM-PASS never counts as physical identification.

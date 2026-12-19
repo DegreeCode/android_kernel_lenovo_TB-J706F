@@ -52,6 +52,124 @@ static void stock(unsigned int id)
 	assert(!fdt_add_mem_rsv(fixture, 0x84f00000, 0x10000));
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+#define ROW_TEST_GPIO "/soc/qcom,spmi@c440000/qcom,pm6150l@4/pinctrl@c000"
+
+static void reject_touch_property(const char *path, const char *key)
+{
+	unsigned char *p;
+	int node, len;
+
+	stock(34);
+	node = fdt_path_offset(fixture, path);
+	p = fdt_getprop_w(fixture, node, key, &len);
+	assert(p && len >= 0);
+	if (!len) {
+		assert(!fdt_setprop_u32(fixture, node, key, 1));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	}
+	/* Change each cell, including the last byte of each string list. */
+	for (int i = len - 1; i >= 0; i -= 4) {
+		p[i] ^= 1;
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+		p[i] ^= 1;
+	}
+	assert(!fdt_delprop(fixture, node, key));
+	assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+}
+
+static void check_touch_handoff(void)
+{
+	const char *se = "/soc/i2c@0xa84000";
+	const char *gt = "/soc/i2c@0xa84000/goodix-gt738x@5d";
+	const char *tlmm = "/soc/pinctrl@3400000";
+	const char *gpio = ROW_TEST_GPIO;
+	const char *gate = ROW_TEST_GPIO "/tp_avdden/gpio7_avdden_out_default";
+	const char *supply = "/soc/rpmh-regulator-ldoc7/regulator-pm6150l-l7";
+	const char *mic = "/soc/i2c@0x884000/ac108@35";
+	const char * const se_keys[] = {
+		"compatible", "reg", "#address-cells", "#size-cells", "interrupts",
+		"qcom,wrapper-core", "clock-names", "clocks", "pinctrl-0", "qcom,i2c-touch-active",
+	};
+	const char * const gt_keys[] = {
+		"compatible", "reg", "goodix,reset-gpio", "goodix,irq-gpio", "goodix,irq-flags",
+		"goodix,avdd-en-gpio", "goodix,avdd-name", "avdd-supply", "pinctrl-0",
+		"goodix,panel-max-x", "goodix,panel-max-y",
+	};
+	const char * const rail_keys[] = {
+		"regulator-name", "regulator-min-microvolt", "regulator-max-microvolt",
+		"qcom,init-voltage", "phandle",
+	};
+	const char * const active[] = {
+		se, gt, tlmm, gpio, gate, supply, mic, "/soc/qcom,gcc@100000",
+		"/soc/qcom,qupv3_1_geni_se@0xac0000", "/soc/rpmh-regulator-ldoc7",
+	};
+	const char * const alternatives[] = {
+		"/soc/i2c@0xa84000/st_fts@49", "/soc/i2c@0xa84000/synaptics_dsx@20",
+	};
+	const char * const overrides[] = { "qcom,clk-cfg", "qcom,clk-freq-out" };
+	int node;
+
+	/* Both enabled spellings and the stock omitted Goodix status are valid. */
+	for (unsigned int i = 0; i < 2; i++) {
+		stock(34);
+		node = fdt_path_offset(fixture, gt);
+		assert(!fdt_setprop_string(fixture, node, "status", i ? "ok" : "okay"));
+		assert(!convert(0x80200000, 0x81000000));
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(active); i++) {
+		stock(34);
+		node = fdt_path_offset(fixture, active[i]);
+		assert(!fdt_setprop_string(fixture, node, "status", "disabled"));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(alternatives); i++) {
+		reject_touch_property(alternatives[i], "status");
+		stock(34);
+		node = fdt_path_offset(fixture, alternatives[i]);
+		assert(!fdt_setprop_string(fixture, node, "status", "okay"));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	}
+	stock(34);
+	node = fdt_add_subnode(fixture, fdt_path_offset(fixture, se), "second@5d");
+	assert(node > 0 && !fdt_setprop_u32(fixture, node, "reg", 0x5d));
+	assert(!fdt_setprop_string(fixture, node, "compatible", "goodix,gt738x"));
+	assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	stock(34);
+	node = fdt_path_offset(fixture, gt);
+	assert(!fdt_setprop_u32(fixture, node, "phandle",
+				fdt_get_phandle(fixture, fdt_path_offset(fixture, tlmm))));
+	assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	for (unsigned int i = 0; i < ARRAY_SIZE(overrides); i++) {
+		stock(34);
+		node = fdt_path_offset(fixture, se);
+		assert(!fdt_setprop_u32(fixture, node, overrides[i], 400000));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(se_keys); i++)
+		reject_touch_property(se, se_keys[i]);
+	for (unsigned int i = 0; i < ARRAY_SIZE(gt_keys); i++)
+		reject_touch_property(gt, gt_keys[i]);
+	for (unsigned int i = 0; i < ARRAY_SIZE(rail_keys); i++)
+		reject_touch_property(supply, rail_keys[i]);
+	reject_touch_property("/soc/qcom,gcc@100000", "phandle");
+	reject_touch_property("/soc/qcom,qupv3_1_geni_se@0xac0000", "reg");
+	reject_touch_property(tlmm, "reg");
+	reject_touch_property(gpio, "reg");
+	reject_touch_property(gate, "pins");
+	reject_touch_property(gate, "function");
+	reject_touch_property(gate, "power-source");
+	reject_touch_property(gate, "input-disable");
+	reject_touch_property("/soc/pinctrl@3400000/qupv3_se7_i2c_pins/qupv3_se7_i2c_active/mux",
+			      "function");
+	reject_touch_property("/soc/pinctrl@3400000/pmx_ts_active/ts_active/mux", "pins");
+	reject_touch_property("/soc/rpmh-regulator-ldoc7", "qcom,resource-name");
+	reject_touch_property(mic, "ac108_avcc_vccio_3v3-supply");
+	puts("PASS ROW Goodix selection, SE7 clocks, pin routing and shared L7C checks");
+}
+#undef ROW_TEST_GPIO
+#endif
+
 #ifdef CONFIG_TB_J706F_SPLASH_RAM
 static void check_splash_windows(const void *dt)
 {
@@ -288,7 +406,13 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(out, "/soc@0/interconnect@1620000/interconnect-0") > 0);
 	assert(fdt_path_offset(out, "/soc@0/interconnect@18321000") < 0);
 #else
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+	assert(diag_string(out, "/", "compatible", "lenovo,tb-j706f-touch-id"));
+	assert(fdt_path_offset(out, "/soc@0/i2c@0xa84000") < 0);
+	assert(fdt_path_offset(out, "/soc@0/geniqup@ac0000") < 0);
+#else
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-pins"));
+#endif
 	assert(fdt_path_offset(out, "/soc@0/interconnect@1620000") < 0);
 #endif
 	assert(fdt_path_offset(out, "/soc@0/pinctrl@3500000") > 0);
@@ -421,6 +545,9 @@ int main(int argc, char **argv)
 		check_kms_sources(mdp);
 		check_kms_reservations();
 	}
+#endif
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+	check_touch_handoff();
 #endif
 	stock(35);
 	assert(convert(0x80080000, 0x81000000) < 0);

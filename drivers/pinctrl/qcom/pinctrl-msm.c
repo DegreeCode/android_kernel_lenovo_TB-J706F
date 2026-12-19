@@ -21,6 +21,9 @@
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
 #include <soc/qcom/j706f-diag.h>
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+#include <soc/qcom/j706f-touch-providers.h>
+#endif
 
 #include <linux/pinctrl/machine.h>
 #include <linux/pinctrl/pinconf-generic.h>
@@ -100,6 +103,37 @@ MSM_ACCESSOR(io)
 MSM_ACCESSOR(intr_cfg)
 MSM_ACCESSOR(intr_status)
 MSM_ACCESSOR(intr_target)
+
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+/* Called with the bound SM7150 provider locked. Never request a line. */
+int j706f_touch_tlmm(struct platform_device *pdev, struct j706f_touch_pads *pads)
+{
+	struct msm_pinctrl *pctrl = platform_get_drvdata(pdev);
+	const struct resource *res;
+	unsigned int i;
+
+	if (!pctrl || pctrl->dev != &pdev->dev || pctrl->chip.ngpio != 120 ||
+	    pctrl->soc->ngroups < 10 || pctrl->soc->ntiles != 3 ||
+	    strcmp(pctrl->soc->tiles[0], "north") || !pctrl->regs[0])
+		return -ENODEV;
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "north");
+	if (!res || res->start != 0x03900000 || resource_size(res) != 0x300000)
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(pads->ctl); i++) {
+		unsigned int pin = 6 + i;
+		const struct msm_pingroup *g = &pctrl->soc->groups[pin];
+
+		if (gpiochip_line_is_valid(&pctrl->chip, pin) || g->tile ||
+		    g->ctl_reg != 0x1000 * pin || g->io_reg != g->ctl_reg + 4)
+			return -EINVAL;
+		pads->ctl[i] = msm_readl_ctl(pctrl, g);
+		pads->io[i] = msm_readl_io(pctrl, g);
+		if (pads->ctl[i] == U32_MAX || pads->io[i] == U32_MAX)
+			return -EIO;
+	}
+	return 0;
+}
+#endif
 
 static void msm_ack_intr_status(struct msm_pinctrl *pctrl,
 				const struct msm_pingroup *g)

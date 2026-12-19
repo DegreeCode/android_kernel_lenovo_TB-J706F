@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Passive touch prerequisites on the v7 power and reserved pin tree.
+CONFIG_LOCALVERSION="-j706f-touch-id"
+CONFIG_INITRAMFS_SOURCE="touch-id.cpio"
+CONFIG_TB_J706F_TOUCH_RAM=y

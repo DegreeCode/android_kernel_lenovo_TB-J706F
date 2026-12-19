@@ -8,7 +8,7 @@ out=$(realpath -m "${1:?pass a separate diagnostic output directory}")
 profile=${2:-single}
 [[ $# -le 2 ]] || exit 2
 case "$profile" in
-    single|smp|ack|screen|power|pins|icc|smmu|handoff|mdp|splash|kms) ;;
+    single|smp|ack|screen|power|pins|touch-id|icc|smmu|handoff|mdp|splash|kms) ;;
     *) exit 2 ;;
 esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
@@ -21,9 +21,11 @@ if [[ $profile == power ]]; then
         exit 2
     fi
 fi
+if [[ $profile == touch-id ]]; then marker=CONFIG_TB_J706F_TOUCH_RAM=y; fi
 if [[ $profile == pins ]]; then
     marker=CONFIG_TB_J706F_PINS_RAM=y
-    if [[ -f "$out/.config" ]] && grep -Fxq CONFIG_TB_J706F_ICC_RAM=y "$out/.config"; then
+    if [[ -f "$out/.config" ]] && grep -Fxq -e CONFIG_TB_J706F_ICC_RAM=y \
+            -e CONFIG_TB_J706F_TOUCH_RAM=y "$out/.config"; then
         exit 2
     fi
 fi
@@ -68,10 +70,14 @@ config="$src/arch/arm64/configs/tb-j706f-diagnostic.config"
 if [[ $profile == screen || $profile == power ]]; then
     config="$src/arch/arm64/configs/tb-j706f-$profile.config"
 fi
-if [[ $profile =~ ^(pins|icc|smmu|handoff|mdp|splash|kms)$ ]]; then
+if [[ $profile =~ ^(pins|touch-id|icc|smmu|handoff|mdp|splash|kms)$ ]]; then
     base="$src/arch/arm64/configs"
     fragments=("$base/tb-j706f-power.config" "$base/tb-j706f-pins.fragment")
-    if [[ $profile != pins ]]; then fragments+=("$base/tb-j706f-icc.fragment"); fi
+    if [[ $profile == touch-id ]]; then
+        fragments+=("$base/tb-j706f-touch-id.fragment")
+    elif [[ $profile != pins ]]; then
+        fragments+=("$base/tb-j706f-icc.fragment")
+    fi
     if [[ $profile == smmu ]]; then fragments+=("$base/tb-j706f-smmu.fragment"); fi
     if [[ $profile =~ ^(handoff|mdp|splash|kms)$ ]]; then
         fragments+=("$base/tb-j706f-handoff.fragment")

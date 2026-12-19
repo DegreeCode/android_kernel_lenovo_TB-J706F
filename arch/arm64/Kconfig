@@ -525,6 +525,15 @@ config TB_J706F_PINS_RAM
 	  Trace the PMIC pad discovery and both controller registrations.
 	  Use the dedicated pins profile only for a temporary RAM boot.
 
+config TB_J706F_TOUCH_RAM
+	bool "TB-J706F passive touch identification prerequisites"
+	depends on TB_J706F_PINS_RAM && !INTERCONNECT_QCOM && !I2C && !INPUT
+	help
+	  Check the inherited pad and clock state before any attempt to
+	  identify the GT7386. Keep all GPIOs reserved. No touch bus
+	  transactions, reset, power votes or input registration.
+	  Only the virtual machine exercises synthetic chip ID reads.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

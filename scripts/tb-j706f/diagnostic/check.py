@@ -186,6 +186,53 @@ def check_refresh_mmio(source):
     check_mmio(source, allowed=(mapping, stores, '(!k->fixture && !k->master)'))
 
 
+def check_touch_observer(out):
+    # The observer borrows provider read methods. It owns no mappings,
+    # and only its VM fixture can supply a version packet.
+    root = Path(__file__).resolve().parents[3]
+    arch = root/'arch/arm64/kernel'
+    sources = {name: c_source(arch/name) for name in
+               ('j706f-touch.c', 'j706f-touch-clock.h', 'j706f-touch-pads.h', 'j706f-touch-id.h')}
+    # Restrict checks in the shared drivers to the new entry points.
+    pins = root/'drivers/pinctrl/qcom'
+    for fn, file in (('tlmm', 'pinctrl-msm.c'), ('pmic', 'pinctrl-spmi-gpio.c')):
+        body = re.findall(r'^int j706f_touch_' + fn + r'\(.*?^\}', c_source(pins/file), re.M | re.S)
+        require(len(body) == 1, 'missing reserved pin reader ' + fn)
+        sources[file] = body[0]
+    for name, code in sources.items():
+        calls = re.findall(r'\b(\w+)\s*\(', code)
+        for fn in calls:
+            require(not MMIO_WRITE.search(fn) and
+                    not re.search(r'ioremap|memremap|iomap|i2c_|geni_|clk_|regulator_|rpmh_|'
+                                  r'spmi_|gpiod_|gpio_set|gpio_request|pinctrl_|request_irq|'
+                                  r'dma_|input_|drm_|reset_control|pm_runtime|^(__raw_)?read[bwlq]', fn),
+                    'active touch operation in ' + name + ': ' + fn)
+        require(not re.search(r'\b(__iomem|__asm__|asm)\b', code), 'direct device access in ' + name)
+    code = '\n'.join(sources.values())
+    observer = sources['j706f-touch.c']
+    fixture, physical = observer.split('void __init j706f_touch_observe(', 1)
+    require(re.findall(r'\.read_version\s*=\s*(\w+)', code) == ['fixture_read'] and
+            'j706f_touch_identify(' in fixture and 'j706f_touch_identify(' not in physical and
+            physical.count('touch_fixture_check()') == 1 and
+            re.search(r'if \(fixture\)\s*\{\s*if \(providers_ok && '
+                      r'of_machine_is_compatible\("linux,dummy-virt"\) &&\s*touch_fixture_check\(\)\)',
+                      physical) and 'out->cx_proven = 0;' in sources['j706f-touch-clock.h'],
+            'touch version reads must stay inside the virtual fixture')
+    require(sorted(re.findall(r'\b(regmap_\w+)\s*\(', code)) ==
+            ['regmap_get_max_register', 'regmap_read', 'regmap_read', 'regmap_read'],
+            'unexpected touch register access')
+    deps = subprocess.check_output(['llvm-nm', '-u', out/'arch/arm64/kernel/j706f-touch.o'], text=True)
+    refs = {line.split()[-1] for line in deps.splitlines() if ' U ' in line}
+    reads = {'dev_get_regmap', 'regmap_get_max_register', 'regmap_read',
+             'j706f_touch_pmic', 'j706f_touch_tlmm'}
+    require(reads <= refs, 'missing touch provider references ' + repr(reads - refs))
+    require(not any(re.search(r'ioremap|iomap|memremap|regmap|write|memcpy_toio|memset_io|'
+                              r'gpio|pinctrl|clk_|regulator|rpmh|spmi|dma_|request_irq|reset_control|'
+                              r'pm_runtime|i2c_|geni_|input_|drm_', ref) for ref in refs - reads),
+            'unexpected touch hardware dependency')
+    print('PASS passive touch prerequisites, provider reads only, no I2C, input or MMIO writes')
+
+
 def check_cpio(blob, init, ack=False, screen=False, kms=False):
     expected = {
         b'dev': (0o40755, 0, 0, b''),
@@ -274,7 +321,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    pins = icc or profile == 'pins'
+    touch = profile == 'touch-id'
+    pins = icc or touch or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
@@ -293,6 +341,8 @@ def configuration(out, profile):
         configs = [wanted.with_name(f'tb-j706f-{profile}.config')]
     if pins:
         configs = [wanted.with_name('tb-j706f-power.config'), wanted.with_name('tb-j706f-pins.fragment')]
+    if touch:
+        configs.append(wanted.with_name('tb-j706f-touch-id.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -317,6 +367,7 @@ def configuration(out, profile):
     require(('CONFIG_TB_J706F_SCREEN_RAM=y' in lines) == screen, 'unexpected screen profile')
     require(('CONFIG_TB_J706F_POWER_RAM=y' in lines) == power, 'unexpected power profile')
     require(('CONFIG_TB_J706F_PINS_RAM=y' in lines) == pins, 'unexpected pin profile')
+    require(('CONFIG_TB_J706F_TOUCH_RAM=y' in lines) == touch, 'unexpected touch profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -392,6 +443,9 @@ def configuration(out, profile):
             for option in ('PINCTRL_SM7150', 'PINCTRL_QCOM_SPMI_PMIC', 'QCOM_SCM'):
                 disabled.remove(option)
             disabled += ['GPIO_SYSFS', 'GPIO_SIM', 'GPIO_MOCKUP', 'GPIO_AGGREGATOR']
+        if touch:
+            disabled += ['I2C_CHARDEV', 'TOUCHSCREEN_GOODIX_GT7386', 'IOMMU_SUPPORT',
+                         'IOMMU_API', 'IOMMU_DMA', 'OF_IOMMU']
         if icc:
             disabled.remove('INTERCONNECT_QCOM')
             drivers = {line.split('=')[0] for line in lines if line.startswith('CONFIG_INTERCONNECT_QCOM')
@@ -445,7 +499,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    pins = icc or profile == 'pins'
+    touch = profile == 'touch-id'
+    pins = icc or touch or profile == 'pins'
     power = pins or profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
@@ -498,8 +553,9 @@ def check(out, profile):
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
-        if name in ('power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms'):
-            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu, handoff, mdp, splash, kms)
+        if power and name == profile:
+            check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
+                             handoff, mdp, splash, kms, touch)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -523,6 +579,14 @@ def check(out, profile):
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
     if power:
+        require(('j706f_touch_observe' in symbols) == touch, 'unexpected touch observer')
+        if touch:
+            require(not symbols.intersection({'i2c_transfer', 'i2c_register_driver',
+                                              'input_register_device', 'geni_se_init'}),
+                    'unexpected touch client or bus')
+            require(set(re.findall(rb'/dev/[^\0]+', init)) == {b'/dev/kmsg'} and
+                    tag + b'TOUCH ' not in init, 'unexpected passive touch userspace')
+            check_touch_observer(out)
         if pins:
             require({'pmic_gpio_probe', 'sm7150_tlmm_probe', 'msm_pinctrl_probe',
                      'j706f_check_reserved'} <= symbols, 'pin controller or line check missing')
@@ -711,6 +775,8 @@ def check(out, profile):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins', 'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
+                                            'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
+                                            'touch-id'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

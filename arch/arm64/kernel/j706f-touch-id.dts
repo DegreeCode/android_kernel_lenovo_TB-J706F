@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Keep the pin-only device set. No I2C engine or touchscreen consumer. */
+#include "j706f-pins.dts"
+
+/ {
+	model = "TB-J706F isolated touch identification test";
+	compatible = "lenovo,tb-j706f-touch-id";
+};

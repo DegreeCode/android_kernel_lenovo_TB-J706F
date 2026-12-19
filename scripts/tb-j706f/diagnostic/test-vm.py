@@ -32,7 +32,8 @@ mdp = splash or tag == TAGS['mdp']
 handoff = mdp or tag == TAGS['handoff']
 smmu = handoff or tag == TAGS['smmu']
 icc = smmu or tag == TAGS['icc']
-pins = icc or tag == TAGS['pins']
+touch = tag == TAGS['touch-id']
+pins = icc or touch or tag == TAGS['pins']
 power = pins or tag == TAGS['power']
 screen = tag == TAGS['screen']
 ack = tag == TAGS['ack']
@@ -49,6 +50,8 @@ if screen:
 if power:
     required[:0] = ['WATCH-BEGIN']
     required.insert(2, 'VIRTUAL providers=0')
+if touch:
+    required.insert(3, 'TOUCH VM-PASS')
 markers = [tag + s.encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
         '-accel', 'tcg', '-m', '512M' if ack or screen or power else '128M', '-smp', '8' if smp else '1', '-nodefaults',
@@ -58,6 +61,19 @@ base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
 def check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def check_touch(buf):
+    # Also run this on the stalled-init image. The fixture must finish
+    # before PID 1, with no physical observations or transfer markers.
+    check(set(re.findall(rb'J706F-DIAG-v\d+ ', buf)) == {tag}, 'mixed touch versions')
+    events = [line.partition(tag)[2] for line in buf.splitlines() if tag in line]
+    check([event for event in events if event.startswith(b'TOUCH')] == [b'TOUCH VM-PASS'],
+          'unexpected touch fixture or physical operation')
+    check(events.count(b'VIRTUAL providers=0') == 1 and
+          events.index(b'VIRTUAL providers=0') < events.index(b'TOUCH VM-PASS') and
+          buf.index(tag + b'TOUCH VM-PASS') < buf.index(b'Run /init as init process'),
+          'touch simulation out of order')
 
 
 def check_kms(buf):
@@ -219,6 +235,10 @@ def run(mode, extra, payload=kernel):
     check(len(data) == 0x40000, 'unexpected ramoops size')
     sig, cursor, count = struct.unpack_from('<III', data)
     check(sig == 0x43474244 and 0 < count == cursor < len(data)-12, 'ramoops header')
+    if touch:
+        for buf in (text, data[12:12+count]):
+            check_touch(buf)
+        print('PASS simulated GT7386 identification before PID 1, no physical touch transaction')
     if mode == 'deadline':
         # In interrupt context the asynchronous UART can still have pending
         # bytes when PSCI resets the CPUs. The tablet only has the RAM log.
@@ -249,6 +269,8 @@ def run(mode, extra, payload=kernel):
         profile = b'handoff' if handoff else b'smmu' if smmu else b'icc' if icc else b'pins' if pins else b'power'
         if mdp:
             profile = b'kms' if kms else b'splash' if splash else b'mdp'
+        if touch:
+            profile = b'touch-id'
         check(b'isolated ' + profile + b' test tree selected' in text and
               b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
               'unexpected power tree or memory')

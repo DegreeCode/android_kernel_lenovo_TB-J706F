@@ -130,6 +130,178 @@ static inline bool diag_cpu_map(const void *dt, bool row)
 	return true;
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+#define ROW_SE7		"/soc/i2c@0xa84000"
+#define ROW_TLMM	"/soc/pinctrl@3400000"
+#define ROW_SE7_PINS	ROW_TLMM "/qupv3_se7_i2c_pins/qupv3_se7_i2c_active"
+#define ROW_TS_PINS	ROW_TLMM "/pmx_ts_active/ts_active"
+#define ROW_SPMI	"/soc/qcom,spmi@c440000"
+#define ROW_PMIC	ROW_SPMI "/qcom,pm6150l@4"
+#define ROW_GPIO	ROW_PMIC "/pinctrl@c000"
+#define ROW_GATE	ROW_GPIO "/tp_avdden/gpio7_avdden_out_default"
+#define ROW_L7C		"/soc/rpmh-regulator-ldoc7"
+
+static inline bool diag_touch_enabled(const void *dt, const char *path)
+{
+	int len, node = fdt_path_offset(dt, path);
+	const char *s;
+
+	if (node < 0)
+		return false;
+	s = fdt_getprop(dt, node, "status", &len);
+	if (!s)
+		return len == -FDT_ERR_NOTFOUND;
+	return (len == 3 && !memcmp(s, "ok", 3)) || (len == 5 && !memcmp(s, "okay", 5));
+}
+
+static inline bool diag_touch_prop(const void *dt, const char *path, const char *key,
+				   const char *expected, int size)
+{
+	int len;
+	const char *p = fdt_getprop(dt, fdt_path_offset(dt, path), key, &len);
+
+	if (!expected)
+		return !p && len == -FDT_ERR_NOTFOUND;
+	return p && len == size && !memcmp(p, expected, size);
+}
+
+#define TOUCH_STRINGS(path, key, value) diag_touch_prop(dt, path, key, value, sizeof(value))
+
+static inline bool diag_touch_pins(const void *dt)
+{
+	return TOUCH_STRINGS(ROW_SE7_PINS "/mux", "pins", "gpio6\0gpio7") &&
+		diag_string(dt, ROW_SE7_PINS "/mux", "function", "qup11") &&
+		TOUCH_STRINGS(ROW_SE7_PINS "/config", "pins", "gpio6\0gpio7") &&
+		MATCH_CELLS(dt, ROW_SE7_PINS "/config", "drive-strength", 2) &&
+		diag_touch_prop(dt, ROW_SE7_PINS "/config", "bias-disable", "", 0) &&
+		TOUCH_STRINGS(ROW_TS_PINS "/mux", "pins", "gpio8\0gpio9") &&
+		diag_string(dt, ROW_TS_PINS "/mux", "function", "gpio") &&
+		TOUCH_STRINGS(ROW_TS_PINS "/config", "pins", "gpio8\0gpio9") &&
+		MATCH_CELLS(dt, ROW_TS_PINS "/config", "drive-strength", 8) &&
+		diag_touch_prop(dt, ROW_TS_PINS "/config", "bias-pull-up", "", 0) &&
+		diag_string(dt, ROW_GATE, "pins", "gpio7") &&
+		diag_string(dt, ROW_GATE, "function", "normal") &&
+		MATCH_CELLS(dt, ROW_GATE, "power-source", 1) &&
+		diag_touch_prop(dt, ROW_GATE, "input-disable", "", 0);
+}
+
+/* ROW retains an obsolete parent selector. Only the Goodix child is active. */
+static inline bool diag_touch_children(const void *dt)
+{
+	const char *st = ROW_SE7 "/st_fts@49";
+	const char *syn = ROW_SE7 "/synaptics_dsx@20";
+	int child, count = 0;
+
+	fdt_for_each_subnode(child, dt, fdt_path_offset(dt, ROW_SE7))
+		count++;
+	return child == -FDT_ERR_NOTFOUND && count == 3 &&
+		diag_string(dt, ROW_SE7, "qcom,i2c-touch-active", "st,fts") &&
+		diag_string(dt, st, "status", "disabled") &&
+		diag_string(dt, syn, "status", "disabled") &&
+		diag_touch_enabled(dt, ROW_SE7 "/goodix-gt738x@5d");
+}
+
+/* Resolve the ROW providers once. A phandle must have exactly one owner. */
+static inline bool diag_touch_handoff(const void *dt)
+{
+	enum { GCC, WRAPPER, TLMM, GPIO, BUS_PINS, TS_PINS, GATE, AVDD, NR_REFS };
+	static const char * const paths[NR_REFS] = {
+		[GCC] = "/soc/qcom,gcc@100000",
+		[WRAPPER] = "/soc/qcom,qupv3_1_geni_se@0xac0000",
+		[TLMM] = ROW_TLMM, [GPIO] = ROW_GPIO, [BUS_PINS] = ROW_SE7_PINS,
+		[TS_PINS] = ROW_TS_PINS, [GATE] = ROW_GATE,
+		[AVDD] = ROW_L7C "/regulator-pm6150l-l7",
+	};
+	const char *gt = ROW_SE7 "/goodix-gt738x@5d";
+	const char *mic = "/soc/i2c@0x884000/ac108@35";
+	unsigned int ref[NR_REFS];
+	int i, node, owner[NR_REFS];
+
+	if (!diag_touch_enabled(dt, ROW_SE7) || !diag_touch_children(dt))
+		return false;
+	for (i = 0; i < NR_REFS; i++) {
+		if (!diag_touch_enabled(dt, paths[i]))
+			return false;
+		owner[i] = fdt_path_offset(dt, paths[i]);
+		ref[i] = fdt_get_phandle(dt, owner[i]);
+		if (!ref[i] || ref[i] == ~0U)
+			return false;
+	}
+	for (node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+		unsigned int handle = fdt_get_phandle(dt, node);
+
+		for (i = 0; i < NR_REFS; i++)
+			if (handle == ref[i] && node != owner[i])
+				return false;
+	}
+	if (node != -FDT_ERR_NOTFOUND ||
+	    !diag_string(dt, ROW_SE7, "compatible", "qcom,i2c-geni") ||
+	    !MATCH_CELLS(dt, ROW_SE7, "reg", 0xa84000, 0x4000) ||
+	    !MATCH_CELLS(dt, ROW_SE7, "#address-cells", 1) ||
+	    !MATCH_CELLS(dt, ROW_SE7, "#size-cells", 0) ||
+	    !MATCH_CELLS(dt, ROW_SE7, "interrupts", 0, 354, 0) ||
+	    !diag_string(dt, paths[WRAPPER], "compatible", "qcom,qupv3-geni-se") ||
+	    !MATCH_CELLS(dt, paths[WRAPPER], "reg", 0xac0000, 0x2000) ||
+	    !MATCH_CELLS(dt, ROW_SE7, "qcom,wrapper-core", ref[WRAPPER]) ||
+	    !TOUCH_STRINGS(paths[GCC], "compatible", "qcom,gcc-sdmmagpie\0syscon") ||
+	    !MATCH_CELLS(dt, paths[GCC], "reg", 0x100000, 0x1f0000) ||
+	    !MATCH_CELLS(dt, paths[GCC], "#clock-cells", 1) ||
+	    !TOUCH_STRINGS(ROW_SE7, "clock-names", "se-clk\0m-ahb\0s-ahb") ||
+	    !MATCH_CELLS(dt, ROW_SE7, "clocks", ref[GCC], 0x59, ref[GCC], 0x69, ref[GCC], 0x6a) ||
+	    !diag_touch_prop(dt, ROW_SE7, "qcom,clk-cfg", NULL, 0) ||
+	    !diag_touch_prop(dt, ROW_SE7, "qcom,clk-freq-out", NULL, 0))
+		return false;
+
+	if (!diag_string(dt, ROW_TLMM, "compatible", "qcom,sdmmagpie-pinctrl") ||
+	    !MATCH_CELLS(dt, ROW_TLMM, "reg", 0x3400000, 0xdc2000, 0x17c000f0, 0x60) ||
+	    !MATCH_CELLS(dt, ROW_TLMM, "#gpio-cells", 2) ||
+	    !diag_touch_enabled(dt, ROW_SPMI) || !MATCH_CELLS(dt, ROW_SPMI, "qcom,ee", 0) ||
+	    !diag_touch_enabled(dt, ROW_PMIC) || !MATCH_CELLS(dt, ROW_PMIC, "reg", 4, 0) ||
+	    !diag_string(dt, ROW_GPIO, "compatible", "qcom,spmi-gpio") ||
+	    !MATCH_CELLS(dt, ROW_GPIO, "reg", 0xc000, 0xc00) ||
+	    !MATCH_CELLS(dt, ROW_GPIO, "#gpio-cells", 2) ||
+	    !MATCH_CELLS(dt, ROW_SE7, "pinctrl-0", ref[BUS_PINS]) ||
+	    !MATCH_CELLS(dt, gt, "pinctrl-0", ref[TS_PINS], ref[GATE]) ||
+	    !diag_touch_pins(dt))
+		return false;
+
+	/* Wiring and configured votes cannot establish live power or gate state. */
+	return diag_string(dt, gt, "compatible", "goodix,gt738x") &&
+		MATCH_CELLS(dt, gt, "reg", 0x5d) &&
+		MATCH_CELLS(dt, gt, "goodix,reset-gpio", ref[TLMM], 8, 0) &&
+		MATCH_CELLS(dt, gt, "goodix,irq-gpio", ref[TLMM], 9, 0x2008) &&
+		MATCH_CELLS(dt, gt, "goodix,irq-flags", 2) &&
+		MATCH_CELLS(dt, gt, "goodix,panel-max-x", 2560) &&
+		MATCH_CELLS(dt, gt, "goodix,panel-max-y", 1600) &&
+		MATCH_CELLS(dt, gt, "goodix,avdd-en-gpio", ref[GPIO], 7, 0) &&
+		diag_string(dt, gt, "goodix,avdd-name", "avdd") &&
+		MATCH_CELLS(dt, gt, "avdd-supply", ref[AVDD]) &&
+		diag_touch_enabled(dt, ROW_L7C) &&
+		diag_string(dt, ROW_L7C, "compatible", "qcom,rpmh-vrm-regulator") &&
+		diag_string(dt, ROW_L7C, "qcom,resource-name", "ldoc7") &&
+		diag_string(dt, ROW_L7C, "qcom,regulator-type", "pmic5-ldo") &&
+		diag_string(dt, paths[AVDD], "regulator-name", "pm6150l_l7") &&
+		MATCH_CELLS(dt, paths[AVDD], "regulator-min-microvolt", 3000000) &&
+		MATCH_CELLS(dt, paths[AVDD], "regulator-max-microvolt", 3312000) &&
+		MATCH_CELLS(dt, paths[AVDD], "qcom,init-voltage", 3000000) &&
+		diag_touch_enabled(dt, "/soc/i2c@0x884000") && diag_touch_enabled(dt, mic) &&
+		diag_string(dt, mic, "compatible", "MicArray_0") &&
+		MATCH_CELLS(dt, mic, "reg", 0x35) &&
+		MATCH_CELLS(dt, mic, "ac108_avcc_vccio_3v3-supply", ref[AVDD]);
+}
+
+#undef TOUCH_STRINGS
+#undef ROW_L7C
+#undef ROW_GATE
+#undef ROW_GPIO
+#undef ROW_PMIC
+#undef ROW_SPMI
+#undef ROW_TS_PINS
+#undef ROW_SE7_PINS
+#undef ROW_TLMM
+#undef ROW_SE7
+#endif
+
 #if defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 static inline bool diag_smmu_handoff(const void *dt)
 {
@@ -294,6 +466,10 @@ static inline int DIAG_INIT diag_build_tree(const void *dt, unsigned long size,
 	    fdt_totalsize(dt) != size)
 		return -FDT_ERR_BADMAGIC;
 	if (diag_pearl(dt)) {
+#ifdef CONFIG_TB_J706F_TOUCH_RAM
+		if (!diag_touch_handoff(dt))
+			return -FDT_ERR_BADVALUE;
+#endif
 #if defined(CONFIG_TB_J706F_SMMU_RAM) || defined(CONFIG_TB_J706F_HANDOFF_RAM)
 		if (!diag_smmu_handoff(dt))
 			return -FDT_ERR_BADVALUE;
