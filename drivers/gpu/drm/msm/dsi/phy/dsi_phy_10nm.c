@@ -787,6 +787,36 @@ static void dsi_phy_hw_v3_0_lane_settings(struct msm_dsi_phy *phy)
 	}
 }
 
+static int dsi_10nm_timing(struct msm_dsi_dphy_timing *timing,
+			   struct msm_dsi_phy_clk_request *req)
+{
+	if (!req->j706f_cmd_mode)
+		return msm_dsi_dphy_timing_calc_v3(timing, req);
+
+	/* The J706F EDO module has fixed D-PHY v3 timing on both links. */
+	if (req->bitclk_rate != 872448000 || !req->escclk_rate)
+		return -EINVAL;
+
+	*timing = (struct msm_dsi_dphy_timing) {
+		.clk_zero = 0x1b,
+		.clk_prepare = 7,
+		.clk_trail = 7,
+		.hs_exit = 0x22,
+		.hs_zero = 0x21,
+		.hs_prepare = 7,
+		.hs_trail = 7,
+		.hs_rqst = 4,
+		.ta_go = 2,
+		.ta_get = 4,
+		.shared_timings = {
+			.clk_pre = 0x2b,
+			.clk_post = 0x0d,
+			.byte_intf_clk_div_2 = true,
+		},
+	};
+	return 0;
+}
+
 static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 			       struct msm_dsi_phy_clk_request *clk_req)
 {
@@ -801,7 +831,7 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 
 	DBG("");
 
-	if (msm_dsi_dphy_timing_calc_v3(timing, clk_req)) {
+	if (dsi_10nm_timing(timing, clk_req)) {
 		DRM_DEV_ERROR(&phy->pdev->dev,
 			"%s: D-PHY timing calculation failed\n", __func__);
 		return -EINVAL;

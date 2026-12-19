@@ -172,6 +172,7 @@ struct msm_dsi_host {
 	unsigned int lanes;
 	enum mipi_dsi_pixel_format format;
 	unsigned long mode_flags;
+	bool j706f_cmd_mode;
 
 	/* lane data parsed via DT */
 	int dlane_swap;
@@ -613,10 +614,31 @@ dsi_adjust_pclk_for_compression(const struct drm_display_mode *mode,
 	return mult_frac(mode->clock * 1000u, new_htotal, mode->htotal);
 }
 
-static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
-		const struct drm_dsc_config *dsc, bool is_bonded_dsi)
+static bool dsi_use_j706f_timing(const struct msm_dsi_host *host,
+				 const struct drm_display_mode *mode, bool bonded)
 {
+	return host->j706f_cmd_mode && bonded && !host->dsc && !host->cphy_mode &&
+		!(host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+		host->format == MIPI_DSI_FMT_RGB888 && host->lanes == 4 &&
+		mode->hdisplay == 2560 && mode->vdisplay == 1600 &&
+		drm_mode_vrefresh(mode) == 60;
+}
+
+static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
+		const struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+{
+	const struct drm_dsc_config *dsc = msm_host->dsc;
 	unsigned long pclk_rate;
+
+	/*
+	 * Each J706F command link sends half the active frame in the
+	 * original 14 ms transfer window. Match the firmware driver's
+	 * integer rate (71 transfers/s) without changing the 60 Hz mode
+	 * used by DRM and the DPU tear check. Both hosts use this path
+	 * for OPP validation and clock programming.
+	 */
+	if (dsi_use_j706f_timing(msm_host, mode, is_bonded_dsi))
+		return (mode->hdisplay / 2) * mode->vdisplay * (USEC_PER_SEC / 14000);
 
 	pclk_rate = mode->clock * 1000u;
 
@@ -641,7 +663,7 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	u8 lanes = msm_host->lanes;
 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
-	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
+	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host, is_bonded_dsi);
 	unsigned long pclk_bpp;
 
 	if (lanes == 0) {
@@ -660,7 +682,7 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 
 static void dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
-	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
+	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host, is_bonded_dsi);
 	msm_host->byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
 							msm_host->mode);
 
@@ -1903,6 +1925,14 @@ static int dsi_host_parse_dt(struct msm_dsi_host *msm_host)
 		return 0;
 	}
 
+	if (of_device_is_compatible(np, "qcom,sm7150-dsi-ctrl")) {
+		struct device_node *panel = of_graph_get_remote_port_parent(endpoint);
+
+		msm_host->j706f_cmd_mode = panel &&
+			of_device_is_compatible(panel, "lenovo,j706f-edo-rm69380");
+		of_node_put(panel);
+	}
+
 	ret = dsi_host_parse_lane_data(msm_host, endpoint);
 	if (ret) {
 		DRM_DEV_ERROR(dev, "%s: invalid lane configuration %d\n",
@@ -2356,7 +2386,7 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	udelay(100);
 }
 
-void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
+int msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
 			struct msm_dsi_phy_clk_request *clk_req,
 			bool is_bonded_dsi)
 {
@@ -2367,7 +2397,7 @@ void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
 	ret = cfg_hnd->ops->calc_clk_rate(msm_host, is_bonded_dsi);
 	if (ret) {
 		pr_err("%s: unable to calc clk rate, %d\n", __func__, ret);
-		return;
+		return ret;
 	}
 
 	/* CPHY transmits 16 bits over 7 clock cycles
@@ -2379,6 +2409,9 @@ void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
 	else
 		clk_req->bitclk_rate = msm_host->byte_clk_rate * 8;
 	clk_req->escclk_rate = msm_host->esc_clk_rate;
+	clk_req->j706f_cmd_mode = dsi_use_j706f_timing(msm_host, msm_host->mode, is_bonded_dsi);
+
+	return 0;
 }
 
 void msm_dsi_host_enable_irq(struct mipi_dsi_host *host)
