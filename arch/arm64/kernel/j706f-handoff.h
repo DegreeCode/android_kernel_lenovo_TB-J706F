@@ -39,11 +39,24 @@ static inline bool diag_cells(const void *dt, const char *node, const char *key,
 	diag_cells(dt, path, prop, (const unsigned int[]){ __VA_ARGS__ }, \
 		   sizeof((const unsigned int[]){ __VA_ARGS__ }) / sizeof(unsigned int))
 
+#ifdef CONFIG_TB_J706F_KMS_RAM
+/* Called after checking the range for overflow. Include the DFPS tail. */
+static inline bool diag_display_overlap(uint64_t base, uint64_t size)
+{
+	return base < 0x9d800000 && base + size > 0x9c000000;
+}
+#endif
+
 /* The ROW firmware must not claim any part of the working RAM window. */
 static inline bool diag_reservations(const void *dt)
 {
 	int root = fdt_path_offset(dt, "/reserved-memory");
 	int node;
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	int pixels = fdt_path_offset(dt, "/reserved-memory/cont_splash_region@9c000000");
+	int dump = fdt_path_offset(dt, "/reserved-memory/disp_rdump_region@9c000000");
+	int dfps = fdt_path_offset(dt, "/reserved-memory/dfps_data_region@9d700000");
+#endif
 
 	if (root < 0 || !MATCH_CELLS(dt, "/reserved-memory", "#address-cells", 2) ||
 	    !MATCH_CELLS(dt, "/reserved-memory", "#size-cells", 2))
@@ -65,6 +78,14 @@ static inline bool diag_reservations(const void *dt)
 			if (size > ~base || (base < 0x85000000 &&
 					    base + size > 0x80000000))
 				return false;
+#ifdef CONFIG_TB_J706F_KMS_RAM
+			/* The display dump aliases both exact regions checked below. */
+			if (diag_display_overlap(base, size) &&
+			    ((node != pixels && node != dump && node != dfps) ||
+			     fdt_getprop(dt, node, "reusable", NULL) ||
+			     fdt_getprop(dt, node, "status", NULL)))
+				return false;
+#endif
 		}
 	}
 	return node == -FDT_ERR_NOTFOUND;
@@ -130,6 +151,33 @@ static inline bool diag_smmu_handoff(const void *dt)
 }
 #endif
 
+#ifdef CONFIG_TB_J706F_KMS_RAM
+static inline bool diag_kms_source(const void *dt, const char *mdp)
+{
+	static const char sspp_types[] = "vig\0vig\0dma\0dma\0dma";
+	const char *vig = "/soc/qcom,mdss_mdp@ae00000/qcom,sde-sspp-vig-blocks";
+	int len, node = fdt_path_offset(dt, mdp);
+	const char *types = fdt_getprop(dt, node, "qcom,sde-sspp-type", &len);
+
+	/* Check all five ROW source entries even though DMA2 is never mapped. */
+	return types && len == sizeof(sspp_types) && !memcmp(types, sspp_types, len) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-sspp-off", 0x5000, 0x7000,
+			    0x25000, 0x27000, 0x29000) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-sspp-src-size", 0x1f0) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-sspp-xin-id", 0, 4, 1, 5, 9) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-sspp-linewidth", 0xb40) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-mixer-linewidth", 0xa00) &&
+		fdt_getprop(dt, node, "qcom,sde-has-src-split", &len) && !len &&
+		diag_string(dt, mdp, "qcom,sde-qseed-type", "qseedv3lite") &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-sspp-qseed-off", 0xa00) &&
+		MATCH_CELLS(dt, vig, "qcom,sde-vig-qseed-off", 0xa00) &&
+		MATCH_CELLS(dt, vig, "qcom,sde-vig-qseed-size", 0xa0) &&
+		fdt_getprop(dt, node, "qcom,sde-has-dest-scaler", &len) && !len &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-dest-scaler-top-off", 0x61000) &&
+		MATCH_CELLS(dt, mdp, "qcom,sde-dest-scaler-top-size", 0x1c);
+}
+#endif
+
 #ifdef CONFIG_TB_J706F_SPLASH_RAM
 static inline bool diag_splash_handoff(const void *dt)
 {
@@ -141,6 +189,10 @@ static inline bool diag_splash_handoff(const void *dt)
 	int len;
 	const char *types = fdt_getprop(dt, fdt_path_offset(dt, mdp), "qcom,sde-intf-type", &len);
 
+	if (!diag_kms_source(dt, mdp) ||
+	    !MATCH_CELLS(dt, "/reserved-memory/disp_rdump_region@9c000000",
+			 "reg", 0, 0x9c000000, 0, 0x1800000))
+		return false;
 	if (!types || len != sizeof(intf_types) || memcmp(types, intf_types, len) ||
 	    !MATCH_CELLS(dt, mdp, "qcom,sde-off", 0x1000) ||
 	    !MATCH_CELLS(dt, mdp, "qcom,sde-intf-off", 0x6b000, 0x6b800, 0x6c000, 0x6c800) ||
@@ -269,8 +321,13 @@ static inline int DIAG_INIT diag_build_tree(const void *dt, unsigned long size,
 	for (i = 0; i < count; i++) {
 		uint64_t addr, length;
 
-		if (fdt_get_mem_rsv(dt, i, &addr, &length) ||
-		    length > ~addr || fdt_add_mem_rsv(output, addr, length))
+		if (fdt_get_mem_rsv(dt, i, &addr, &length) || length > ~addr)
+			return -FDT_ERR_BADLAYOUT;
+#ifdef CONFIG_TB_J706F_KMS_RAM
+		if (template == pearl && diag_display_overlap(addr, length))
+			return -FDT_ERR_BADLAYOUT;
+#endif
+		if (fdt_add_mem_rsv(output, addr, length))
 			return -FDT_ERR_BADLAYOUT;
 	}
 

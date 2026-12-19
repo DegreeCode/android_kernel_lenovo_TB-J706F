@@ -67,6 +67,10 @@ static void check_splash_windows(const void *dt)
 		{ "intf1", 0xae6b800, 0x2b8 }, { "intf2", 0xae6c000, 0x2b8 },
 		{ "pp0", 0xae71000, 0xd4 }, { "pp1", 0xae71800, 0xd4 },
 		{ "llcc-bwmon", 0x90cd000, 0x1000 },
+		{ "vig0", 0xae05000, 0x1f0 }, { "vig1", 0xae07000, 0x1f0 },
+		{ "dma0", 0xae25000, 0x1f0 }, { "dma1", 0xae27000, 0x1f0 },
+		{ "qseed0", 0xae05a00, 0xa0 }, { "qseed1", 0xae07a00, 0xa0 },
+		{ "ds-top", 0xae61000, 0x1c },
 #endif
 	};
 	const char *path = "/soc@0/display-subsystem@ae00000";
@@ -92,7 +96,11 @@ static void reject_kms_property(const char *path, const char *key)
 	stock(34);
 	node = fdt_path_offset(fixture, path);
 	p = fdt_getprop_w(fixture, node, key, &len);
-	assert(p && len > 0);
+	assert(p && len >= 0);
+	if (!len) {
+		assert(!fdt_setprop_u32(fixture, node, key, 0));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	}
 	/* Exercise same-length changes, including each string terminator. */
 	for (int i = 0; i < len; i++) {
 		p[i] ^= 1;
@@ -101,6 +109,67 @@ static void reject_kms_property(const char *path, const char *key)
 	}
 	assert(!fdt_delprop(fixture, node, key));
 	assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+}
+
+static void check_kms_sources(const char *mdp)
+{
+	const char *vig = "/soc/qcom,mdss_mdp@ae00000/qcom,sde-sspp-vig-blocks";
+	const char * const source_keys[] = {
+		"qcom,sde-sspp-type", "qcom,sde-sspp-off", "qcom,sde-sspp-src-size",
+		"qcom,sde-sspp-xin-id", "qcom,sde-sspp-linewidth", "qcom,sde-mixer-linewidth",
+		"qcom,sde-has-src-split", "qcom,sde-qseed-type", "qcom,sde-sspp-qseed-off",
+		"qcom,sde-has-dest-scaler", "qcom,sde-dest-scaler-top-off",
+		"qcom,sde-dest-scaler-top-size",
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(source_keys); i++)
+		reject_kms_property(mdp, source_keys[i]);
+	reject_kms_property(vig, "qcom,sde-vig-qseed-off");
+	reject_kms_property(vig, "qcom,sde-vig-qseed-size");
+	puts("PASS missing and altered ROW SSPP, QSEED and destination scaler properties rejected");
+}
+
+static void check_kms_reservations(void)
+{
+	static const char * const regions[] = {
+		"/reserved-memory/cont_splash_region@9c000000",
+		"/reserved-memory/dfps_data_region@9d700000",
+		"/reserved-memory/disp_rdump_region@9c000000",
+	};
+	static const unsigned int overlaps[] = {
+		0x9bfff000, 0x9c000000, 0x9d6ff000, 0x9d700000, 0x9d7ff000,
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(regions); i++) {
+		int node;
+
+		reject_kms_property(regions[i], "reg");
+		stock(34);
+		node = fdt_path_offset(fixture, regions[i]);
+		assert(!fdt_setprop_empty(fixture, node, "reusable"));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+		assert(!fdt_delprop(fixture, node, "reusable"));
+		assert(!fdt_setprop_string(fixture, node, "status", "disabled"));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(overlaps); i++) {
+		fdt32_t reg[] = { 0, cpu_to_fdt32(overlaps[i]), 0, cpu_to_fdt32(0x2000) };
+		int node;
+
+		stock(34);
+		node = fdt_add_subnode(fixture, fdt_path_offset(fixture, "/reserved-memory"),
+				       "display-conflict");
+		assert(node > 0 && !fdt_setprop(fixture, node, "reg", reg, sizeof(reg)));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADVALUE);
+		stock(34);
+		assert(!fdt_add_mem_rsv(fixture, overlaps[i], 0x2000));
+		assert(convert(0x80200000, 0x81000000) == -FDT_ERR_BADLAYOUT);
+	}
+	stock(34);
+	assert(!fdt_add_mem_rsv(fixture, 0x9bfff000, 0x1000));
+	assert(!fdt_add_mem_rsv(fixture, 0x9d800000, 0x1000));
+	assert(!convert(0x80200000, 0x81000000));
+	puts("PASS exact ROW splash, DFPS and dump alias, conflicting reservations rejected");
 }
 #endif
 
@@ -349,6 +418,8 @@ int main(int argc, char **argv)
 		for (unsigned int i = 0; i < ARRAY_SIZE(bwmon_keys); i++)
 			reject_kms_property(bwmon, bwmon_keys[i]);
 		puts("PASS missing and altered ROW INTF, PP and LLCC properties rejected");
+		check_kms_sources(mdp);
+		check_kms_reservations();
 	}
 #endif
 	stock(35);

@@ -3,7 +3,7 @@
 #define __SOC_QCOM_J706F_DIAG_H
 
 #ifdef CONFIG_TB_J706F_KMS_RAM
-#define J706F_POWER_TAG "J706F-DIAG-v18 "
+#define J706F_POWER_TAG "J706F-DIAG-v19 "
 #elif defined(CONFIG_TB_J706F_SPLASH_RAM)
 #define J706F_POWER_TAG "J706F-DIAG-v12 "
 #elif defined(CONFIG_TB_J706F_MDP_RAM)
@@ -33,6 +33,7 @@ struct j706f_tx {
 };
 int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx, unsigned int sample);
 int j706f_kms_route(struct platform_device *pdev, unsigned int *ctl, unsigned int *mixers);
+int j706f_mdp_identity(struct platform_device *pdev);
 bool j706f_mdp_ready(struct platform_device *pdev);
 #endif
 int j706f_splash_acquire(struct platform_device *pdev);

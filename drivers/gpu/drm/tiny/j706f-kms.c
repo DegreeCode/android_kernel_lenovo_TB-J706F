@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Isolated TB-J706F command-mode frame test. Pause automatic refresh
- * before the first mixer change. Keep the original scanout addresses.
- * Restore the firmware mixer image before rearming the primary interface.
+ * Copy GEM pixels to the validated firmware scanout buffer, preserving
+ * both fetch addresses and the compositor. The only controller writes
+ * are command-mode handover, flush and kickoff.
  */
+#include <linux/slab.h>
+#include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
@@ -38,6 +40,8 @@
 #define LM_RIGHT	BIT(31)
 #define FILL_ENABLE	BIT(16)
 #define ROW_HEIGHT	1600
+#define ROW_FRAMES	32
+#define DRM_IOCTL_J706F_ADVANCE DRM_IOW(DRM_COMMAND_BASE + 1, __u32)
 #define DRM_IOCTL_J706F_STATUS DRM_IOR(DRM_COMMAND_BASE, __u32)
 
 static const u32 stages[] = { 0xc8, 0xe0, 0xf8, 0x110 };
@@ -75,6 +79,7 @@ static int row_map(struct platform_device *pdev, const char *name, phys_addr_t a
 }
 
 #include "j706f-dpu.h"
+#include "j706f-source.h"
 
 struct row_controls {
 	u32 te[2];
@@ -82,10 +87,9 @@ struct row_controls {
 };
 
 struct row_lm {
-	void __iomem *base;
+	const void __iomem *base;
 	u32 op, size, layer;
 	u32 saved[ARRAY_SIZE(stages)][6];
-	u32 programmed[ARRAY_SIZE(stages)][6];
 };
 
 struct row_kms {
@@ -97,6 +101,16 @@ struct row_kms {
 	unsigned int index, mask;
 	struct row_lm lm[2];
 	struct row_dpu dpu;
+	struct row_source source;
+	struct mutex lock;
+	struct drm_framebuffer *fb;
+	struct iosys_map maps[DRM_FORMAT_MAX_PLANES];
+	const u32 *buffer;
+	void __iomem *front;
+	void *saved;
+	u32 *shadow, *bounce;
+	bool saved_valid;
+	u32 frames;
 	struct row_controls orig, state;
 	bool pattern, frame_dirty, frame_fault, restore_attempted;
 	void __iomem *master;
@@ -105,6 +119,8 @@ struct row_kms {
 	bool fixture;
 	u32 status;
 };
+
+#include "j706f-pixels.h"
 
 /* Revalidate all upstream guards after each sleep and before CTL/LM access. */
 static int row_route_check(struct row_kms *k, unsigned int sample, u32 *pending)
@@ -157,6 +173,8 @@ static int row_route_check(struct row_kms *k, unsigned int sample, u32 *pending)
 			goto fail;
 		lm->layer = layer;
 	}
+	if (k->source.valid)
+		return row_source_check(k->pdev, &k->source);
 	return 0;
 fail:
 	pr_err(TAG "ROUTE-FAIL sample=%u\n", sample);
@@ -209,15 +227,13 @@ static int row_compare(const struct row_kms *k, unsigned int sample)
 
 	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
 		const struct row_lm *lm = &k->lm[i];
-		const u32 (*words)[6] = k->pattern ? lm->programmed : lm->saved;
-		u32 op = lm->op | (k->pattern ? GENMASK(11, 8) : 0);
 
 		if (!(k->mask & BIT(i)))
 			continue;
 		if (!j706f_kms_mdp_ready(k->pdev))
 			return -EAGAIN;
 		offset = LM_OP;
-		if (readl(lm->base + offset) != op)
+		if (readl(lm->base + offset) != lm->op)
 			goto changed;
 		offset = LM_SIZE;
 		if (readl(lm->base + offset) != lm->size)
@@ -225,7 +241,7 @@ static int row_compare(const struct row_kms *k, unsigned int sample)
 		for (j = 0; j < ARRAY_SIZE(stages); j++) {
 			for (n = 0; n < ARRAY_SIZE(lm->saved[j]); n++) {
 				offset = stages[j] + 4 * n;
-				if (readl(lm->base + offset) != words[j][n])
+				if (readl(lm->base + offset) != lm->saved[j][n])
 					goto changed;
 			}
 		}
@@ -279,21 +295,69 @@ static int row_check(struct drm_simple_display_pipe *pipe, struct drm_plane_stat
 	return 0;
 }
 
-/* Only accept the exact low-brightness bars submitted by the built-in PID 1. */
-static int row_colors(struct drm_plane_state *plane)
+/* A shadow plane mapping expires at the end of the atomic commit.
+ * Hold an independent mapping and framebuffer reference until disable.
+ */
+static void row_unpin(struct row_kms *k)
 {
-	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(plane);
-	const u32 *data;
-	unsigned int x, y;
+	if (k->fb) {
+		k->buffer = NULL;
+		drm_gem_fb_vunmap(k->fb, k->maps);
+		drm_framebuffer_put(k->fb);
+		k->fb = NULL;
+	}
+}
 
-	if (shadow->data[0].is_iomem || iosys_map_is_null(&shadow->data[0]))
+static int row_pin(struct row_kms *k, struct drm_framebuffer *fb)
+{
+	int ret;
+
+	if (k->fb || !fb || fb->format->num_planes != 1 ||
+	    fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] ||
+	    fb->pitches[0] != ROW_PITCH || fb->height != ROW_HEIGHT)
 		return -EINVAL;
-	data = shadow->data[0].vaddr;
-	for (y = 0; y < ROW_HEIGHT; y++)
-		for (x = 0; x < 2560; x++)
-			if (data[y * 2560 + x] != palette[y / BAND_HEIGHT])
-				return -EINVAL;
+	ret = drm_gem_fb_vmap(fb, k->maps, NULL);
+	if (ret)
+		return ret;
+	drm_framebuffer_get(fb);
+	k->fb = fb;
+	if (k->maps[0].is_iomem || iosys_map_is_null(&k->maps[0])) {
+		row_unpin(k);
+		return -EINVAL;
+	}
+	k->buffer = k->maps[0].vaddr;
 	return 0;
+}
+
+/* Registered after the pixel mapping, so a last shutdown attempt can
+ * still use it even if PID 1 failed before disabling the DRM plane.
+ */
+static void row_scanout_release(void *data)
+{
+	struct row_kms *k = data;
+
+	mutex_lock(&k->lock);
+	if (k->frame_dirty && !k->restore_attempted)
+		row_finish(k);
+	row_unpin(k);
+	mutex_unlock(&k->lock);
+}
+
+static int row_present(struct row_kms *k, u32 index)
+{
+	int ret;
+
+	if (k->status != 1 || !index || index >= ROW_FRAMES || index != k->frames ||
+	    !k->buffer || k->restore_attempted || !k->frame_dirty || k->frame_fault)
+		return -EINVAL;
+	ret = row_program(k, &k->state, false);
+	if (ret) {
+		k->status = 3;
+		pr_err(TAG "FRAME-FAIL index=%u code=%d\n", index, ret);
+		if (k->frame_dirty && !k->restore_attempted)
+			row_finish(k);
+	}
+	return ret;
 }
 
 static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_state *crtc,
@@ -302,11 +366,11 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 	struct row_kms *k = container_of(pipe, struct row_kms, pipe);
 	int ret;
 
+	mutex_lock(&k->lock);
 	k->status = 3;
-	ret = row_colors(plane);
+	ret = row_pin(k, plane->fb);
 	if (ret)
 		goto fail;
-	pr_info(TAG "PATTERN-OK\n");
 	ret = j706f_kms_streams(k->pdev);
 	if (ret)
 		goto fail;
@@ -315,34 +379,52 @@ static void row_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_sta
 	if (ret)
 		goto fail;
 	pr_info(TAG "SNAPSHOT-OK\n");
+	ret = row_source_snapshot(k->pdev, &k->source, k->lm[0].layer, k->lm[1].layer);
+	if (ret)
+		goto fail;
+	ret = row_pixels_map(k);
+	if (ret)
+		goto fail;
+	ret = devm_add_action_or_reset(&k->pdev->dev, row_pixels_release, k);
+	if (ret)
+		goto fail;
+	ret = devm_add_action(&k->pdev->dev, row_scanout_release, k);
+	if (ret)
+		goto fail;
+	pr_info(TAG "IDENTITY-OK\n");
 	ret = row_handover(k);
 	if (ret)
 		goto fail;
 	k->status = 1;
 	pr_info(TAG "COMMIT-OK\n");
+	mutex_unlock(&k->lock);
 	return;
 fail:
+	row_unpin(k);
 	pr_err(TAG "REJECT code=%d\n", ret);
+	mutex_unlock(&k->lock);
 }
 
 static void row_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct row_kms *k = container_of(pipe, struct row_kms, pipe);
 
+	mutex_lock(&k->lock);
 	if (k->status == 1) {
 		k->status = 3;
-		if (row_finish(k))
-			return;
-		k->status = 2;
-		pr_info(TAG "DISABLED\n");
+		if (!row_finish(k) && k->frames == ROW_FRAMES) {
+			k->status = 2;
+			pr_info(TAG "DISABLED\n");
+		}
 	}
+	row_unpin(k);
+	mutex_unlock(&k->lock);
 }
 
 static const struct drm_simple_display_pipe_funcs row_pipe = {
 	.check = row_check,
 	.enable = row_enable,
 	.disable = row_disable,
-	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
 };
 
 #define to_row(dev) container_of(dev, struct row_kms, drm)
@@ -353,7 +435,19 @@ static int row_status(struct drm_device *dev, void *data, struct drm_file *file)
 	return 0;
 }
 
+static int row_advance(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct row_kms *k = to_row(dev);
+	int ret;
+
+	mutex_lock(&k->lock);
+	ret = row_present(k, *(__u32 *)data);
+	mutex_unlock(&k->lock);
+	return ret;
+}
+
 static const struct drm_ioctl_desc row_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(J706F_ADVANCE, row_advance, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(J706F_STATUS, row_status, DRM_MASTER),
 };
 
@@ -362,7 +456,7 @@ DEFINE_DRM_GEM_FOPS(row_fops);
 static const struct drm_driver row_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 	.name = "j706f-kms",
-	.desc = "J706F guarded command frame",
+	.desc = "J706F guarded framebuffer scanout",
 	.major = 1,
 	.fops = &row_fops,
 	.ioctls = row_ioctls,
@@ -382,15 +476,13 @@ static void row_unregister(void *data)
 
 	drm_dev_unregister(&k->drm);
 	drm_atomic_helper_shutdown(&k->drm);
-	if (k->frame_dirty && !k->restore_attempted)
-		row_finish(k);
 	pr_info(TAG "UNREGISTERED\n");
 }
 
 static int row_resources(struct row_kms *k)
 {
 	/* QEMU uses writable fixture RAM, never physical MMIO. */
-	static u32 ctl[] = { [0] = 1, [1] = 2, [CTL_INTF / 4] = BIT(1) | BIT(2) };
+	static u32 ctl[] = { [0] = 1, [1] = 8, [CTL_INTF / 4] = BIT(1) | BIT(2) };
 	static u32 lm[2][0x320 / 4] = {
 		{ [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
 		{ [LM_OP / 4] = LM_RIGHT, [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
@@ -417,15 +509,15 @@ static int row_resources(struct row_kms *k)
 		if (!k->ctl)
 			return -ENOMEM;
 		for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
-			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "lm1" : "lm0");
-			if (!res || res->start != 0xae45000 + i * 0x1000 ||
-			    resource_size(res) != 0x320)
-				return -EINVAL;
-			k->lm[i].base = devm_ioremap_resource(dev, res);
-			if (IS_ERR(k->lm[i].base))
-				return PTR_ERR(k->lm[i].base);
+			ret = row_map(pdev, i ? "lm1" : "lm0", 0xae45000 + i * 0x1000,
+				      0x320, &k->lm[i].base);
+			if (ret)
+				return ret;
 		}
 	}
+	ret = row_source_map(pdev, &k->source, k->fixture);
+	if (ret)
+		return ret;
 	ret = row_dpu_map(pdev, &k->dpu, k->mask, k->fixture);
 	if (ret)
 		return ret;
@@ -448,6 +540,7 @@ int j706f_kms_register(struct platform_device *pdev)
 	if (IS_ERR(k))
 		return PTR_ERR(k);
 	k->pdev = pdev;
+	mutex_init(&k->lock);
 	k->fixture = of_machine_is_compatible("linux,dummy-virt");
 	ret = row_resources(k);
 	if (ret)

@@ -2,32 +2,10 @@
 #ifndef J706F_FRAME_H
 #define J706F_FRAME_H
 
-/* The two 1280-pixel mixers each cover half of every horizontal band. */
+/* Reuse the active linear scanout. Do not program an SSPP or mixer. */
 #define CTL_PREPARE	0x0d0
-#define FILL_MODE	(FILL_ENABLE | BIT(8))
-#define BAND_HEIGHT	400
 #define FRAME_SAMPLES	2000
 #define FRAME_TIMEOUT_NS	(200000ULL * NSEC_PER_USEC)
-
-static const u32 palette[] = { 0x982020, 0x209840, 0x2048b0, 0x909090 };
-
-static void row_plan(struct row_lm *lm)
-{
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(stages); i++) {
-		u32 color = palette[i];
-		u32 *p = lm->programmed[i];
-
-		/* The mixer takes green, blue and red in components 0, 1 and 2. */
-		p[0] = FILL_MODE;
-		p[1] = 0xff << 16;
-		p[2] = (((color >> 8) & 0xff) << 4) | ((color & 0xff) << 20);
-		p[3] = (((color >> 16) & 0xff) << 4) | (0xffU << 20);
-		p[4] = (BAND_HEIGHT << 16) | 1280;
-		p[5] = (i * BAND_HEIGHT) << 16;
-	}
-}
 
 /* Preserve FIFO faults even if a later register in the same sample fails. */
 static int row_frame_flow(struct row_kms *k, unsigned int sample, struct j706f_tx *tx,
@@ -122,12 +100,11 @@ static int row_wait_frame(struct row_kms *k, const struct row_controls *state,
 		if (samples < FRAME_SAMPLES)
 			usleep_range(80, 120);
 	}
-	/* Keep console output out of the interval between START and sampling. */
+	/* Emit one bounded record per synchronous transfer, after polling. */
 	fifo = (tx.fifo[0] ? BIT(0) : 0) | (tx.fifo[1] ? BIT(1) : 0);
 	us = elapsed / NSEC_PER_USEC;
-	pr_info(TAG "PREPARE restore=%u\n", restore);
-	pr_info(TAG "TX restore=%u samples=%u us=%u busy=%u fresh=%u idle=%u fifo=%u under=%u\n",
-		restore, samples, us, busy, fresh, idle, fifo, tx.under);
+	pr_info(TAG "FRAME index=%u samples=%u us=%u busy=%u fresh=%u idle=%u fifo=%u under=%u\n",
+		restore ? ROW_FRAMES : k->frames, samples, us, busy, fresh, idle, fifo, tx.under);
 	return ret;
 }
 
@@ -136,18 +113,30 @@ static noinline int row_program(struct row_kms *k, const struct row_controls *st
 {
 	u32 bits = BIT(17) | (k->mask << 6);
 	struct j706f_tx prior;
-	unsigned int i, j, n;
-	int ret, check;
+	unsigned int i;
+	int ret;
 
 	if (k->index || k->mask != 3 || k->dpu.mask != 3 || k->dirty != BIT(1) ||
-	    k->pattern != restore || k->frame_dirty != restore || k->frame_fault ||
+	    !k->source.valid || k->frame_fault || (restore && !k->frame_dirty) ||
+	    (!restore && (k->frames >= ROW_FRAMES || !k->buffer)) ||
 	    !(state->te[0] & ROW_EXT_TE) || !(state->te[1] & ROW_EXT_TE) ||
 	    state->ar[0] || state->ar[1] != ROW_AUTO_EN)
 		return -EINVAL;
 
-	if (!restore)
-		for (i = 0; i < ARRAY_SIZE(k->lm); i++)
-			row_plan(&k->lm[i]);
+	ret = row_frame_idle(k, state, 0, &prior);
+	if (ret)
+		return ret;
+	if (!restore && !k->frames) {
+		ret = row_pixels_save(k);
+		if (ret)
+			goto bad_pixels;
+	}
+	ret = row_frame_idle(k, state, 1, &prior);
+	if (ret)
+		return ret;
+	ret = row_pixels_copy(k, restore);
+	if (ret)
+		goto bad_pixels;
 	for (i = 0; i < 2; i++) {
 		ret = row_frame_idle(k, state, i, &prior);
 		if (ret)
@@ -156,55 +145,37 @@ static noinline int row_program(struct row_kms *k, const struct row_controls *st
 	if (!j706f_kms_mdp_ready(k->pdev))
 		return -EAGAIN;
 
-	/* Keep the two guarded idle samples, staging and kickoff together. */
-	k->frame_dirty = true;
+	/* Latch the same inherited route on both halves without
+	 * changing any source or mixer registers.
+	 */
 	writel(1, k->ctl + CTL_PREPARE);
-	for (i = 0; i < ARRAY_SIZE(k->lm); i++) {
-		struct row_lm *lm = &k->lm[i];
-
-		if (!j706f_kms_mdp_ready(k->pdev))
-			goto lost_power;
-		for (j = 0; j < ARRAY_SIZE(stages); j++) {
-			void __iomem *stage = lm->base + stages[j];
-			const u32 *p = restore ? lm->saved[j] : lm->programmed[j];
-
-			for (n = 1; n < ARRAY_SIZE(lm->saved[j]); n++)
-				writel(p[n], stage + 4 * n);
-			writel(p[0], stage);
-		}
-		writel(lm->op | (restore ? 0 : GENMASK(11, 8)), lm->base + LM_OP);
-	}
-	k->pattern = !restore;
-	if (!j706f_kms_mdp_ready(k->pdev))
-		goto lost_power;
-	/* Make both LM images visible to the controller before latching them. */
 	wmb();
 	writel(bits, k->ctl + CTL_FLUSH);
 	writel(1, k->ctl + CTL_START);
 	if (k->fixture) {
-		/* Only the in-memory controller needs explicit consumption. */
 		writel(0, k->ctl + CTL_START);
 		writel(0, k->ctl + CTL_FLUSH);
 	}
 	ret = row_wait_frame(k, state, restore, prior.done);
-
-	/* Report register state independently of the transmission result. */
-	check = row_route_check(k, 0, NULL);
-	if (check)
-		return ret ? ret : check;
-	check = row_compare(k, 0);
-	pr_info(TAG "READBACK restore=%u match=%u\n", restore, !check);
-	if (ret || check)
-		return ret ? ret : check;
+	if (ret)
+		return ret;
 	ret = row_frame_idle(k, state, 0, &prior);
-	if (!ret && restore)
+	if (ret)
+		return ret;
+	ret = row_pixels_ready(k);
+	if (ret)
+		return ret;
+	if (restore) {
 		k->frame_dirty = false;
-	return ret;
+		k->pattern = false;
+	} else {
+		k->frames++;
+	}
+	return 0;
 
-lost_power:
-	/* Partial staging cannot safely be attributed to either full image. */
-	k->frame_fault = true;
-	return -EAGAIN;
+bad_pixels:
+	pr_err(TAG "PIXELS-FAIL index=%u code=%d\n", restore ? ROW_FRAMES : k->frames, ret);
+	return ret;
 }
 
 #endif /* J706F_FRAME_H */

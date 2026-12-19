@@ -184,6 +184,11 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                     require(set(dt[area]) == {'reg', 'no-map', 'phandle'} and
                             dt[area]['no-map'] == '' and get(area, 'reg') == [0, addr, 0, length],
                             'invalid splash reservation')
+                    if kms:
+                        native_area = area.replace('/dfps@', '/dfps-data@')
+                        require(base[native_area]['no-map'] == '' and
+                                get(native_area, 'reg', base) == get(area, 'reg'),
+                                'native display reservation mismatch')
                 require(get(display, 'memory-region') == [ref(pixels), ref(dfps)] and
                         ref(pixels) != ref(dfps) and
                         dt[display]['memory-region-names'] == '"splash", "dfps"', 'splash references')
@@ -210,6 +215,14 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                     require(bwmon == [0, 0x90cd000, 0, 0x1000], 'native LLCC bandwidth monitor')
                     names += ', "llcc-bwmon"'
                     regs += bwmon
+                    # Only VIG0/1 and DMA0/1 can appear on the retained CTL route.
+                    for name, offset, length in (
+                            ('vig0', 0x4000, 0x1f0), ('vig1', 0x6000, 0x1f0),
+                            ('dma0', 0x24000, 0x1f0), ('dma1', 0x26000, 0x1f0),
+                            ('qseed0', 0x4a00, 0xa0), ('qseed1', 0x6a00, 0xa0),
+                            ('ds-top', 0x60000, 0x1c)):
+                        names += f', "{name}"'
+                        regs += [0, mdp_reg[1] + offset, 0, length]
                 require(dt[display]['reg-names'] == names, 'unexpected register order')
             require(get(display, 'reg') == regs, 'unexpected display register window')
             require(set(dt[display]) == props and
@@ -219,6 +232,7 @@ def check_power_tree(path, native, pins=False, icc=False, smmu=False, handoff=Fa
                 print('PASS splash and DFPS reservations, GDSC, branch, dual DSI and CTL windows')
                 if kms:
                     print('PASS LM0/1, DSI INTF1/2, PP0/1 and LLCC bandwidth monitor windows')
+                    print('PASS VIG0/1, DMA0/1, QSEED0/1 and destination scaler status windows')
         for n, data in dt.items():
             props = {'iommus', '#iommu-cells', 'iommu-map', 'iommu-addresses', 'iommu-map-mask'}
             if mdp and n == node:

@@ -92,30 +92,33 @@ def check_kms(buf):
     # Both simulated hosts already have DONE latched before each kick.
     # Samples 2..5 are busy and sample 6 is idle after four >=80 us sleeps.
     frames = []
-    for restore in (0, 1):
-        prefix = f'KMS TX restore={restore} samples=5 us='.encode()
+    frame_us = []
+    for index in range(33):
+        prefix = f'KMS FRAME index={index} samples=5 us='.encode()
         record = re.search(tag + prefix + rb'(\d+)', buf)
-        check(record and 320 <= int(record[1]) < 200_000, 'unexpected dual DSI transfer')
+        check(record and 320 <= int(record[1]) < 200_000, f'unexpected dual DSI frame {index}')
         elapsed = int(record[1])
-        duration += elapsed
+        frame_us.append(elapsed)
         frames.append(prefix + str(elapsed).encode() + b' busy=3 fresh=0 idle=1 fifo=0 under=0')
+    # The 31 ADVANCE calls run inside the timed presentation below.
+    duration += frame_us[0] + frame_us[32]
 
     # Compare full lines so unplanned operations, errors or duplicates fail.
     phases = [
         b'SPLASH ADOPTED', b'MDP LINKED', b'KMS ROUTE ctl=0 mixers=3', b'KMS REGISTERED',
         b'START', b'CONSOLE-PASS', b'PID1-ARM64-RAM', b'CPU-TIMERS-8-PASS',
-        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK', b'KMS PATTERN-OK',
+        b'KMS OPEN', b'KMS MODE-OK', b'KMS BUFFER-OK',
         b'KMS DSI link=0 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS DSI link=1 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS HANDOVER', b'KMS MIXER index=0 width=1280 height=1600',
         b'KMS MIXER index=1 width=1280 height=1600', b'KMS SNAPSHOT-OK',
+        b'KMS SOURCE pipes=2 width=2560 height=1600 pitch=10240 swap=0', b'KMS IDENTITY-OK',
         b'KMS MASTER intf=1 period=2 peer=0', tracks[0], b'KMS TE-OFF', b'KMS AUTO-OFF',
         f'KMS DRAIN samples=1 us={drain_us} busy=0 pending=0'.encode(),
-        b'KMS TE-ON', tracks[1],
-        b'KMS PREPARE restore=0', frames[0], b'KMS READBACK restore=0 match=1',
-        b'KMS COMMIT-OK', b'KMS SHOW', b'KMS RESTORE-BEGIN',
-        b'KMS PREPARE restore=1', frames[1], b'KMS READBACK restore=1 match=1',
-        b'KMS MIXER-RESTORED', b'KMS CONFIG-RESTORED', tracks[2], b'KMS RESUMED',
+        b'KMS TE-ON', tracks[1], b'KMS SAVED bytes=16384000', frames[0],
+        b'KMS COMMIT-OK', b'KMS SHOW', *frames[1:32], b'KMS FRAMES-OK',
+        b'KMS RESTORE-BEGIN', frames[32], b'KMS PIXELS-RESTORED',
+        b'KMS CONFIG-RESTORED', tracks[2], b'KMS RESUMED',
         b'KMS DISABLED', b'KMS RESTORE-OK', b'KMS USER-PASS', b'TIMER-PASS',
         b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH UNCHANGED',
         b'SPLASH RELEASED', b'MDP FIRMWARE refs=1', b'MDP RESTORED',
@@ -132,8 +135,17 @@ def check_kms(buf):
         actual.append(event)
     check(actual == phases, 'unexpected KMS transaction sequence ' + repr(actual))
     check(list(stamps.values()) == sorted(stamps.values()), 'KMS timestamps out of order')
-    hold = stamps[b'KMS RESTORE-BEGIN'] - stamps[b'KMS SHOW']
-    check(8_000_000 <= hold < 9_000_000, 'expected an 8-second KMS hold')
+    # FRAME is a completion timestamp. Allow for the copy, readback and
+    # both simulated DSI links after each 250 ms submission deadline.
+    show = stamps[b'KMS SHOW']
+    check(stamps[frames[0]] - stamps[b'KMS SAVED bytes=16384000'] >= frame_us[0] and
+          stamps[frames[32]] - stamps[b'KMS RESTORE-BEGIN'] >= frame_us[32],
+          'impossible first or restore frame timing')
+    for index in range(1, 32):
+        late = stamps[frames[index]] - show - index * 250_000
+        check(frame_us[index] <= late < 250_000, f'unexpected frame {index} timing')
+    hold = stamps[b'KMS FRAMES-OK'] - show
+    check(8_000_000 <= hold < 8_250_000, 'expected 32 quarter-second intervals')
     check(duration <= stamps[b'KMS DISABLED'] - stamps[b'KMS SNAPSHOT-OK'] - hold < 8_000_000,
           'unexpected KMS transaction timing')
     return stamps
@@ -269,8 +281,8 @@ def run(mode, extra, payload=kernel):
             print('PASS virtual splash guards, 15 clock references, adoption and release')
         if kms:
             check(check_kms(text) == check_kms(data[12:12+count]), 'serial and RAM KMS logs differ')
-            print('PASS simulated dual DSI activity, INTF1 pause, 8-second bars, '
-                  'mixer restore and resumed autorefresh')
+            print('PASS simulated dual DSI activity, INTF1 pause, 32 timed framebuffer updates, '
+                  'boot pixel restore and resumed autorefresh')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

@@ -320,9 +320,31 @@ static int row_recover(struct row_kms *k, const struct row_controls *orig)
 	return ret;
 }
 
+/* A latched FIFO fault precludes a further display command. If the
+ * reader is demonstrably idle we can still restore the memory contents.
+ * Never credit that as a successful display or control restoration.
+ */
+static void row_buffer_recover(struct row_kms *k)
+{
+	struct row_flow flow;
+	unsigned int i;
+
+	if (!k->frame_dirty || !k->saved_valid || k->dirty != BIT(1) || k->state.ar[0])
+		return;
+	for (i = 0; i < 2; i++) {
+		if (i)
+			usleep_range(2000, 2200);
+		if (j706f_kms_streams_valid(k->pdev) ||
+		    row_read_flow(k, &k->state, i, &flow) || flow.busy || flow.pending)
+			return;
+	}
+	if (!row_pixels_copy(k, true))
+		pr_info(TAG "BUFFER-RESTORED\n");
+}
+
 /*
- * The initial modeset and the disable callback span the PID 1 hold.
- * Only a confirmed mixer restoration permits automatic refresh again.
+ * The initial modeset and the disable callback span the PID 1 sequence.
+ * Only a confirmed pixel restoration permits automatic refresh again.
  * A second DRM shutdown must never repeat an uncertain hardware request.
  */
 static noinline int row_finish(struct row_kms *k)
@@ -335,16 +357,16 @@ static noinline int row_finish(struct row_kms *k)
 	pr_info(TAG "RESTORE-BEGIN\n");
 	if (k->frame_fault || !k->pattern || k->dirty != BIT(1)) {
 		ret = -EIO;
-		goto mixer_fail;
+		goto frame_fail;
 	}
 	ret = row_program(k, &k->state, true);
 	if (ret)
-		goto mixer_fail;
+		goto frame_fail;
 	if (k->frame_dirty || k->pattern || k->frame_fault) {
 		ret = -EIO;
-		goto mixer_fail;
+		goto frame_fail;
 	}
-	pr_info(TAG "MIXER-RESTORED\n");
+	pr_info(TAG "PIXELS-RESTORED\n");
 
 	ret = row_switch(k, &k->state, &k->orig, true, true);
 	if (ret)
@@ -363,8 +385,10 @@ static noinline int row_finish(struct row_kms *k)
 	pr_info(TAG "RESUMED\n");
 	return 0;
 
-mixer_fail:
-	pr_err(TAG "MIXER-FAIL code=%d\n", ret);
+frame_fail:
+	pr_err(TAG "FRAME-FAIL index=%u code=%d\n", ROW_FRAMES, ret);
+	if (k->frame_fault)
+		row_buffer_recover(k);
 	goto fail;
 recover:
 	if (k->dirty && !k->frame_fault) {
@@ -431,10 +455,11 @@ static noinline int row_handover(struct row_kms *k)
 		goto recover;
 	step = 7;
 	ret = row_program(k, state, false);
-	if (!ret && (!k->frame_dirty || !k->pattern || k->frame_fault))
+	if (!ret && (!k->frame_dirty || !k->pattern || k->frame_fault || k->frames != 1))
 		ret = -EIO;
 	if (!ret)
 		return 0;
+	pr_err(TAG "FRAME-FAIL index=0 code=%d\n", ret);
 	if (k->frame_dirty) {
 		row_finish(k);
 		goto fail;

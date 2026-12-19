@@ -7,8 +7,9 @@
 };
 
 /*
- * Preserve the splash and mixer indices. Expose only the DSI interfaces
- * and their primary ping-pongs, bounded by the ROW register lengths.
+ * Keep the splash and KMS indices stable. The four possible source pipes
+ * and their scalers get read-only status mappings within the ROW lengths.
+ * DMA2 needs a CTL layer extension, which the retained route disallows.
  * The LLCC monitor gets no IRQ, driver, or interconnect client.
  */
 &{/soc@0/display-subsystem@ae00000} {
@@ -24,7 +25,15 @@
 	      <0 0x0ae6c000 0 0x2b8>,
 	      <0 0x0ae71000 0 0xd4>,
 	      <0 0x0ae71800 0 0xd4>,
-	      <0 0x090cd000 0 0x1000>;
+	      <0 0x090cd000 0 0x1000>,
+	      <0 0x0ae05000 0 0x1f0>,
+	      <0 0x0ae07000 0 0x1f0>,
+	      <0 0x0ae25000 0 0x1f0>,
+	      <0 0x0ae27000 0 0x1f0>,
+	      <0 0x0ae05a00 0 0xa0>,
+	      <0 0x0ae07a00 0 0xa0>,
+	      <0 0x0ae61000 0 0x1c>;
 	reg-names = "mdss", "gdsc", "branches", "dsi0", "dsi1", "ctl", "lm0", "lm1",
-		    "intf1", "intf2", "pp0", "pp1", "llcc-bwmon";
+		    "intf1", "intf2", "pp0", "pp1", "llcc-bwmon",
+		    "vig0", "vig1", "dma0", "dma1", "qseed0", "qseed1", "ds-top";
 };

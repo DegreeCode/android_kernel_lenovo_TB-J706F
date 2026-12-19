@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Isolated MDSS client for the ROW boot mapping. The platform domain
- * represents firmware-owned translations. No map, unmap or MMIO methods.
+ * represents firmware-owned translations. No map or unmap methods.
  */
 #include <linux/bitmap.h>
 #include <linux/iommu.h>
@@ -203,6 +203,8 @@ bool j706f_mdp_ready(struct platform_device *pdev)
 {
 	return mdp.bound && mdp.match.mask == ROW_MDP_MASK && mdp_connected(&pdev->dev);
 }
+
+#include "j706f-identity.h"
 #endif
 
 static int mdss_probe(struct platform_device *pdev)
@@ -341,6 +343,13 @@ int j706f_mdp_fixture(struct arm_smmu_device *smmu)
 	s->s2cr[2] = 3;
 	s->smr[78] = ARM_SMMU_SMR_VALID | 7;
 	s->s2cr[78] = 3;
+#ifdef CONFIG_TB_J706F_KMS_RAM
+	/* The KMS identity check also reads the live stream entries in GR0. */
+	id[ARM_SMMU_GR0_SMR(2) / 4] = s->smr[2];
+	id[ARM_SMMU_GR0_S2CR(2) / 4] = s->s2cr[2];
+	id[ARM_SMMU_GR0_SMR(78) / 4] = s->smr[78];
+	id[ARM_SMMU_GR0_S2CR(78) / 4] = s->s2cr[78];
+#endif
 	ret = j706f_configure(smmu);
 	if (!ret)
 		ret = j706f_import(smmu, s);

@@ -14,10 +14,10 @@ MAGIC = b'ARMd'
 HEADER = struct.Struct('<II6Q4sI')
 NOP = 0xd503201f
 BRANCH = 0x14000000
-# Reject earlier KMS experiments, including the v17 handover without a frame.
+# Reject earlier KMS experiments, including the v18 mixer-only pattern.
 VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
-    'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 18,
+    'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 
@@ -56,15 +56,16 @@ def validate_kernel(raw, profile=None):
         require(b'-j706f-kms' in raw and b'isolated kms test tree selected' in raw,
                 'wrong isolated KMS kernel')
         # Kernel markers must survive the VM-only stalled PID 1 substitution.
-        for op in (b'PATTERN-OK\n', b'HANDOVER\n', b'MASTER intf=', b'TRACK phase=',
+        for op in (b'HANDOVER\n', b'SOURCE pipes=', b'IDENTITY-OK\n', b'MASTER intf=', b'TRACK phase=',
                    b'TE-OFF\n', b'AUTO-OFF\n', b'DRAIN samples=', b'TE-ON\n',
-                   b'PREPARE restore=', b'TX restore=%u samples=', b'READBACK restore=',
-                   b'COMMIT-OK\n', b'RESTORE-BEGIN\n', b'MIXER-RESTORED\n',
+                   b'SAVED bytes=', b'FRAME index=%u samples=',
+                   b'COMMIT-OK\n', b'RESTORE-BEGIN\n', b'PIXELS-RESTORED\n',
                    b'CONFIG-RESTORED\n', b'RESUMED\n', b'DISABLED\n',
                    b'ROLLBACK code=', b'HANDOVER-FAIL step='):
             require(tag + b'KMS ' + op in raw, 'missing KMS transaction marker ' + repr(op))
         for op in (b'GBR-ROWS', b'WAIT ', b'RESTORED\n', b'LINK sample=', b'OBSERVE',
-                   b'READONLY', b'WINDOW ', b'FIFO link=', b'PERIOD link='):
+                   b'READONLY', b'WINDOW ', b'FIFO link=', b'PERIOD link=', b'PATTERN-OK',
+                   b'PREPARE restore=', b'TX restore=', b'READBACK restore=', b'MIXER-RESTORED'):
             require(tag + b'KMS ' + op not in raw, 'stale KMS marker ' + repr(op))
     elif splash:
         require(b'-j706f-splash' in raw and b'isolated splash test tree selected' in raw,
