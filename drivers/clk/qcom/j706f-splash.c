@@ -558,6 +558,7 @@ int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx, unsigned int
 		if (ret)
 			return ret;
 		if (fifo & BIT(7)) {
+			tx->under |= BIT(i);
 			pr_err(KMS_TAG "UNDERFLOW sample=%u link=%u\n", sample, i);
 			return -EIO;
 		}
@@ -574,7 +575,7 @@ int j706f_kms_tx(struct platform_device *pdev, struct j706f_tx *tx, unsigned int
 	return 0;
 }
 
-int j706f_kms_streams(struct platform_device *pdev)
+static int row_dsi_streams(struct platform_device *pdev, bool report)
 {
 	unsigned int i;
 	int ret;
@@ -600,9 +601,10 @@ int j706f_kms_streams(struct platform_device *pdev)
 		ret = row_dsi_read(pdev, 0, i, ROW_FIFO, &fifo);
 		if (ret)
 			return ret;
-		pr_info(KMS_TAG "DSI link=%u w=%u h=%u wc=%u fmt=%u mode=%u dsc=%u dt=%u under=%u\n",
-			i, total & 0xffff, total >> 16, stream >> 16, fmt & 15,
-			ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & BIT(7)));
+		if (report)
+			pr_info(KMS_TAG "DSI link=%u w=%u h=%u wc=%u fmt=%u mode=%u dsc=%u dt=%u under=%u\n",
+				i, total & 0xffff, total >> 16, stream >> 16, fmt & 15,
+				ctrl & 7, dsc & 1, stream & 0x3f, !!(fifo & BIT(7)));
 		/* Only accept full-width, uncompressed RGB888, VC0 DCS long writes. */
 		if ((ctrl & 7) != 5 || (fmt & 15) != 8 || (dsc & 1) ||
 		    (stream & 0x33f) != 0x39 || (stream >> 16) != 3841 ||
@@ -610,6 +612,17 @@ int j706f_kms_streams(struct platform_device *pdev)
 			return -EINVAL;
 	}
 	return 0;
+}
+
+int j706f_kms_streams(struct platform_device *pdev)
+{
+	return row_dsi_streams(pdev, true);
+}
+
+/* Keep console I/O outside the final idle and route checks. */
+int j706f_kms_streams_valid(struct platform_device *pdev)
+{
+	return row_dsi_streams(pdev, false);
 }
 
 /* Require the very same command links, clock requests and mixer routing. */

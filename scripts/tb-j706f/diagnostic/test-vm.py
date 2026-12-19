@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess as sp
@@ -67,18 +68,35 @@ def check_kms(buf):
         b'KMS PATTERN-OK',
         b'KMS DSI link=0 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
         b'KMS DSI link=1 w=1280 h=1600 wc=3841 fmt=8 mode=5 dsc=0 dt=57 under=0',
-        b'KMS READONLY', b'KMS MIXER index=0 width=2560 height=1600', b'KMS SNAPSHOT-OK',
-        b'KMS LINK sample=0 link=0 busy=1 under=0 done=0',
-        b'KMS LINK sample=0 link=1 busy=1 under=0 done=0',
-        b'KMS LINK sample=9 link=0 busy=0 under=0 done=1',
-        b'KMS LINK sample=9 link=1 busy=0 under=0 done=1',
-        b'KMS OBSERVE samples=10 first=3 seen=3 last=0 cleared=3 persistent=0',
-        b'KMS OBSERVED', b'KMS DISABLED', b'KMS USER-PASS', b'TIMER-PASS',
+        b'KMS GBR-ROWS', b'KMS MIXER index=0 width=2560 height=1600', b'KMS SNAPSHOT-OK',
+        b'KMS WAIT restore=0 samples=3 first=3 seen=3 last=0',
+        b'KMS PREPARE restore=0', b'KMS TX restore=0 busy=3 fresh=0 idle=1 under=0',
+        b'KMS COMMIT-OK', b'KMS SHOW',
+        b'KMS WAIT restore=1 samples=3 first=3 seen=3 last=0',
+        b'KMS PREPARE restore=1', b'KMS TX restore=1 busy=3 fresh=0 idle=1 under=0',
+        b'KMS RESTORED', b'KMS USER-PASS', b'TIMER-PASS',
         b'PASS-RESTART', b'KMS UNREGISTERED', b'SPLASH RECHECK', b'SPLASH RELEASED',
     ]
-    events = (line.partition(tag)[2] for line in buf.splitlines() if tag in line)
-    actual = [event for event in events if event.startswith(b'KMS ') or event in phases]
-    check(actual == phases, 'unexpected read-only KMS sequence ' + repr(actual))
+    actual = []
+    shown = None
+    for line in buf.splitlines():
+        prefix, _, event = line.partition(tag)
+        if event == b'KMS SHOW' or event.startswith(b'KMS WAIT '):
+            stamp = re.search(rb'\[\s*(\d+)\.(\d{6})\]\s*$', prefix)
+            check(stamp, 'missing KMS timestamp')
+            now = int(stamp[1]) * 1_000_000 + int(stamp[2])
+            if event == b'KMS SHOW':
+                shown = now
+            else:
+                event, sep, elapsed = event.rpartition(b' us=')
+                check(sep and elapsed.isdigit() and 0 < int(elapsed) < 200_000,
+                      'invalid dual DSI idle wait')
+                if event.startswith(b'KMS WAIT restore=1 '):
+                    check(shown is not None and now - int(elapsed) - shown >= 8_000_000,
+                          'restore began before the 8-second hold completed')
+        if event.startswith(b'KMS ') or event in phases:
+            actual.append(event)
+    check(actual == phases, 'unexpected KMS transaction ' + repr(actual))
 
 
 def run(mode, extra, payload=kernel):
@@ -206,7 +224,7 @@ def run(mode, extra, payload=kernel):
         if kms:
             for buf in (text, data[12:12+count]):
                 check_kms(buf)
-            print('PASS DRM RAM pattern, read-only dual DSI observation, disable and device removal')
+            print('PASS DRM dual DSI idle waits, 8-second bars, mixer restore and device removal')
         for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
                      tag + b'PMIC ', tag + b'TLMM ', tag + b'PMIC-GPIO ',
                      tag + b'SMMU ', tag + b'ICC ', tag + b'MISSING ',

@@ -48,6 +48,7 @@ static long map_test(long fd, unsigned long offset, unsigned long len)
 static int test_frame(void)
 {
 	static const __u32 bars[] = { 0x982020, 0x209840, 0x2048b0, 0x909090 };
+	const struct __kernel_timespec show = { .tv_sec = 8 };
 	struct drm_mode_modeinfo mode = {};
 	__u32 crtc = 0, connector = 0, result = 0;
 	struct drm_mode_card_res res = {
@@ -107,13 +108,13 @@ static int test_frame(void)
 	set.set_connectors_ptr = PTR(&connector);
 	set.count_connectors = 1;
 	set.mode = mode;
-	if (MODE(SETCRTC, &set))
-		goto out;
-	/* The driver sampled the inherited links without changing scanout. */
-	ok = !sys(__NR_ioctl, fd, STATUS, PTR(&result), 0) && result == 1;
-	if (ok)
-		note(TAG "KMS OBSERVED\n");
-	/* Always release the DRM state, even if observation was rejected. */
+	/* The atomic enable callback reports hardware success via STATUS. */
+	if (!MODE(SETCRTC, &set) &&
+	    !sys(__NR_ioctl, fd, STATUS, PTR(&result), 0) && result == 1) {
+		note(TAG "KMS SHOW\n");
+		ok = !sys(__NR_nanosleep, PTR(&show), 0, 0, 0);
+	}
+	/* Attempt disable even if enable, the status query or the hold failed. */
 	if (MODE(SETCRTC, &off) || sys(__NR_ioctl, fd, STATUS, PTR(&result), 0) ||
 	    result != 2)
 		ok = 0;
