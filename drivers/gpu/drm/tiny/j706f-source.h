@@ -72,8 +72,12 @@ static int row_source_map(struct platform_device *pdev, struct row_source *s, bo
 			[0x0c / 4] = (ROW_HEIGHT << 16) | 1280,
 			[0x14 / 4] = ROW_SPLASH_BASE,
 			[0x24 / 4] = ROW_PITCH,
-			[0x30 / 4] = ROW_FMT_8888,
+			[0x30 / 4] = ROW_FMT_8888 | BIT(8),
 			[0x34 / 4] = ROW_UNPACK_RGB,
+			[0x38 / 4] = ROW_PE_OVERRIDE,
+			[0x108 / 4] = (ROW_HEIGHT << 16) | 1280,
+			[0x118 / 4] = (ROW_HEIGHT << 16) | 1280,
+			[0x128 / 4] = (ROW_HEIGHT << 16) | 1280,
 		}, {
 			[0] = (ROW_HEIGHT << 16) | 1280,
 			[0x08 / 4] = 1280,
@@ -81,8 +85,12 @@ static int row_source_map(struct platform_device *pdev, struct row_source *s, bo
 			[0x10 / 4] = 1280,
 			[0x14 / 4] = ROW_SPLASH_BASE,
 			[0x24 / 4] = ROW_PITCH,
-			[0x30 / 4] = ROW_FMT_8888,
+			[0x30 / 4] = ROW_FMT_8888 | BIT(8),
 			[0x34 / 4] = ROW_UNPACK_RGB,
+			[0x38 / 4] = ROW_PE_OVERRIDE,
+			[0x108 / 4] = (ROW_HEIGHT << 16) | 1280,
+			[0x118 / 4] = (ROW_HEIGHT << 16) | 1280,
+			[0x128 / 4] = (ROW_HEIGHT << 16) | 1280,
 		},
 	};
 	unsigned int i;
@@ -112,7 +120,8 @@ static int row_source_map(struct platform_device *pdev, struct row_source *s, bo
 }
 
 /*
- * Accept just one occupied stage, either BASE or STAGE_0 above the border.
+ * Accept just one occupied stage. In addition to BASE and STAGE_0 above
+ * the border, ROW boots with VIG0 and VIG1 on separate STAGE_3 mixers.
  * A common stage map across both mixers can describe one full-width pipe or
  * two half-width pipes. Distinct maps must name one separate pipe apiece.
  */
@@ -141,7 +150,8 @@ static bool row_source_route(struct row_source *s, u32 lm0, u32 lm1)
 	}
 	if ((lm0 | lm1) & ~known)
 		return false;
-	return stage == 1 || (stage == 2 && (lm0 & ROW_BORDER_OUT));
+	return stage == 1 || (stage == 2 && (lm0 & ROW_BORDER_OUT)) ||
+	       (lm0 == (ROW_BORDER_OUT | 5) && lm1 == (ROW_BORDER_OUT | (5U << 3)));
 }
 
 /*

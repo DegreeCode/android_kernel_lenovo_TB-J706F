@@ -171,6 +171,10 @@ static int row_route_check(struct row_kms *k, unsigned int sample, u32 *pending)
 		    readl(k->ctl + 0x40 + 4 * i) || readl(k->ctl + 0x70 + 4 * i) ||
 		    readl(k->ctl + 0xa0 + 4 * i))
 			goto fail;
+		/* ROW's STAGE_3 must keep fetching VIG pixels, never a solid fill. */
+		if (layer == (ROW_BORDER_OUT | (5U << (3 * i))) &&
+		    (readl(lm->base + 0x68) & FILL_ENABLE))
+			goto fail;
 		lm->layer = layer;
 	}
 	if (k->source.valid)
@@ -482,7 +486,11 @@ static void row_unregister(void *data)
 static int row_resources(struct row_kms *k)
 {
 	/* QEMU uses writable fixture RAM, never physical MMIO. */
-	static u32 ctl[] = { [0] = 1, [1] = 8, [CTL_INTF / 4] = BIT(1) | BIT(2) };
+	static u32 ctl[] = {
+		[0] = ROW_BORDER_OUT | 5,
+		[1] = ROW_BORDER_OUT | (5U << 3),
+		[CTL_INTF / 4] = BIT(1) | BIT(2),
+	};
 	static u32 lm[2][0x320 / 4] = {
 		{ [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
 		{ [LM_OP / 4] = LM_RIGHT, [LM_SIZE / 4] = (ROW_HEIGHT << 16) | 1280 },
