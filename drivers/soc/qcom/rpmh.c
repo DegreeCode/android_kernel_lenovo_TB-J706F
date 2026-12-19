@@ -730,3 +730,110 @@ void rpmh_invalidate(const struct device *dev)
 	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
 }
 EXPORT_SYMBOL_GPL(rpmh_invalidate);
+
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+#include <soc/qcom/j706f-vote-cache.h>
+
+static const char * const vote_resources[] = { "bobc1", "ldoc7", "ldoc11" };
+
+/* The private cache has keys for individual register offsets. A batch,
+ * headroom word, duplicate or unknown client invalidates this observation.
+ */
+static int j706f_vote_scan(struct rpmh_ctrlr *ctrlr, const u32 *base,
+			   struct j706f_vote_cache *s)
+{
+	const struct cache_req *req;
+	bool clock = false;
+	u32 seen = 0;
+
+	lockdep_assert_held(&ctrlr->cache_lock);
+	if (ctrlr->dirty || !list_empty(&ctrlr->batch_cache))
+		return -EBUSY;
+	list_for_each_entry(req, &ctrlr->cache, list) {
+		unsigned int i;
+		u32 bit, offset = req->addr & 15;
+
+		if (req->addr == xo.addr) {
+			if (clock || req->sleep_val != UINT_MAX || req->wake_val != 3)
+				return -ESTALE;
+			clock = true;
+			continue;
+		}
+		for (i = 0; i < ARRAY_SIZE(vote_resources); i++)
+			if (req->addr - offset == base[i])
+				break;
+		if (i == ARRAY_SIZE(vote_resources) || offset > 8 || (offset & 3))
+			return -ESTALE;
+		bit = BIT(3 * i + offset / 4);
+		if ((seen & bit) || (req->sleep_val == UINT_MAX && req->wake_val == UINT_MAX))
+			return -ESTALE;
+		seen |= bit;
+		if (req->sleep_val != UINT_MAX)
+			s->sleep |= bit;
+		if (req->wake_val != UINT_MAX)
+			s->wake |= bit;
+	}
+	return clock ? 0 : -ESTALE;
+}
+
+int j706f_vote_cache_observe(struct j706f_vote_cache *s)
+{
+	struct j706f_vote_cache sample = {};
+	u32 base[ARRAY_SIZE(vote_resources)];
+	struct platform_device *pdev;
+	struct rsc_drv *drv;
+	unsigned long flags;
+	unsigned int i, j;
+	int ret = -ESTALE;
+
+	if (!s)
+		return -EINVAL;
+	*s = (struct j706f_vote_cache){};
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-votes"))
+		return -ENODEV;
+	pdev = xo_clock();
+	if (!pdev)
+		return -ENODEV;
+	device_lock(&pdev->dev);
+	if (atomic_read_acquire(&xo.phase) != XO_DONE || xo.clock != &pdev->dev ||
+	    !device_is_bound(&pdev->dev) || !xo_source(&pdev->dev))
+		goto out;
+	drv = dev_get_drvdata(pdev->dev.parent);
+	if (!drv || drv != xo.drv || drv->dev != pdev->dev.parent || drv->id != 2 ||
+	    drv->ver.major != 1 || drv->ver.minor != 1 ||
+	    xo.addr >> 16 != CMD_DB_HW_ARC || xo.addr != cmd_db_read_addr("xo.lvl") ||
+	    cmd_db_read_slave_id("xo.lvl") != CMD_DB_HW_ARC ||
+	    xo.active.msg.state != RPMH_ACTIVE_ONLY_STATE || !xo.active.msg.wait_for_compl ||
+	    xo.active.msg.num_cmds != 1 || xo.active.msg.cmds != xo.active.cmd ||
+	    xo.active.cmd[0].addr != xo.addr || xo.active.cmd[0].data != 3 || xo.active.cmd[0].wait)
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(base); i++) {
+		const char *name = vote_resources[i];
+
+		base[i] = cmd_db_read_addr(name);
+		if (base[i] >> 16 != CMD_DB_HW_VRM || (base[i] & 15) ||
+		    cmd_db_read_slave_id(name) != CMD_DB_HW_VRM)
+			goto out;
+		for (j = 0; j < i; j++)
+			if (base[i] == base[j])
+				goto out;
+		sample.resources |= BIT(i);
+	}
+	spin_lock_irqsave(&drv->client.cache_lock, flags);
+	ret = j706f_vote_scan(&drv->client, base, &sample);
+	spin_unlock_irqrestore(&drv->client.cache_lock, flags);
+	/*
+	 * The only ACTIVE submission was XO. The cache holds no ACTIVE
+	 * history and DRV2 has no supported passive VRM readback here.
+	 * Both evidence masks stay empty regardless of any WAKE values.
+	 */
+	if (READ_ONCE(xo.blocked) || !j706f_rsc_verified(drv->dev))
+		ret = -EPERM;
+	if (!ret)
+		*s = sample;
+out:
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	return ret;
+}
+#endif /* CONFIG_TB_J706F_TOUCH_VOTES_RAM */

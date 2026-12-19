@@ -522,7 +522,60 @@ def check_touch_owner(out, sync=False, ao=False, bob=False):
     print('PASS L7C and CX ownership, command capture in both providers, no RPMh submission')
 
 
-def check_rpmh_observer(out):
+def check_vote_sources(root):
+    arch = root/'arch/arm64/kernel'
+    soc = root/'drivers/soc/qcom'
+    source = arch/'j706f-votes.c'
+    policy = arch/'j706f-vote-policy.h'
+    check_mmio(source)
+    check_mmio(policy, offsets={'VOTE_FIELDS': '0x1ffU', 'VOTE_RAILS': '7U'})
+    code = c_source(source)
+    # There is no evidence for a voltage vote in the diagnostic. Only
+    # the count of captured commands may change during the BOB cycle.
+    require(re.findall(r'\b(?:vote_sample|j706f_rpmh_test|vote_report)\(([^()]+)\);', code) ==
+            ['&before, 0', 'fixture, providers_ok', '&after, 23', '&after'] and
+            re.search(r'if \(providers_ok && !fixture &&\s*'
+                      r'of_machine_is_compatible\("lenovo,tb-j706f-touch-votes"\) &&\s*'
+                      r'of_machine_is_compatible\("lenovo,tb-j706f-touch-rpmh"\) &&\s*'
+                      r'of_machine_is_compatible\("lenovo,tb-j706f-touch-bob"\)\)\s*\{\s*'
+                      r'ret = vote_sample\(&before, 0\);', code) and
+            'before.rails.captured = after.rails.captured;' in code and
+            'memcmp(&before, &after, sizeof(before))' in code,
+            'missing physical vote observation guard or comparison')
+    require(code.count('vote_sample(') == 3 and
+            re.search(r'if \(fixture\)\s*\{\s*if \(providers_ok && '
+                      r'of_machine_is_compatible\("linux,dummy-virt"\)\)\s*\{[^{}]*\}'
+                      r'\s*goto out;\s*\}\s*if \(ret\)\s*goto out;\s*ret = vote_sample\(&after, 23\);',
+                      code), 'virtual fixture must skip both hardware samples')
+    require('c->resources != VOTE_RAILS || c->sleep || c->wake || c->active || c->readback' in code and
+            'r->topology != VOTE_RAILS || r->defaults != VOTE_RAILS || r->enabled_known' in code and
+            'r->mode_known || r->users || r->parent_unknown != 1 || r->captured != captured' in code and
+            't->before != (t->after | t->overwritten) || t->stable != 1 || t->submitted' in code and
+            'denied == (NO_READBACK | NO_BASELINE | NO_SUPPLY | NO_OWNERSHIP | NO_RECOVERY)' in code,
+            'missing vote evidence or denial check')
+
+    # Restrict the new provider sections independently from their existing
+    # v27 operations. Disabled ACTIVE slots contribute addresses only.
+    client = touch_blocks(soc/'rpmh.c', 'VOTES')
+    rsc = touch_blocks(soc/'j706f-rsc.h', 'VOTES')
+    rail = touch_blocks(root/'drivers/regulator/j706f-bob-owner.h', 'VOTES')
+    fields = re.findall(r'\bread_tcs_cmd\(drv, drv->regs\[(\w+)\]', rsc)
+    require('drv->ver.major != 1 || drv->ver.minor != 1' in rsc and 'ncpt != 16' in rsc and
+            'DRV_NUM_TCS_MASK) != 8' in rsc and fields == ['RSC_DRV_CMD_ADDR'] and
+            rsc.count('read_tcs_cmd(') == 1 and
+            'row_rsc.rails.submitted |= j706f_rail_mask(row_rsc.pending->cmds[0].addr)' in rsc and
+            'drv->ver.major != 1 || drv->ver.minor != 1' in client and
+            'vote_capture_count(&before)' in rail, 'unexpected rail observation scope')
+    for fn in re.findall(r'\b(\w+)\s*\(', '\n'.join((client, rsc, rail))):
+        if fn == 'regulator_desc_list_voltage_linear_range':
+            continue
+        require(not MMIO_WRITE.search(fn) and not re.search(
+            r'ioremap|memremap|write_tcs|rpmh_|rsc_send|set_trigger|mbox_|regulator_|regmap_|'
+            r'i2c_|geni_|gpio|spmi_|clk_|request_irq|pm_runtime|pm_genpd_|dma_', fn),
+            'unexpected vote observer operation ' + fn)
+
+
+def check_rpmh_observer(out, votes=False):
     # The clock's original XO request runs before this test. Only the
     # provider observation functions can inspect the client and controller.
     root = Path(__file__).resolve().parents[3]
@@ -544,8 +597,16 @@ def check_rpmh_observer(out):
     require(reads <= calls <= reads | support,
             'unexpected RPMh observer references ' + repr((reads - calls) | (calls - reads - support)))
     dispatch = refs(arch/'j706f-power-trace.c')
-    require({fn for fn in dispatch if fn.startswith('j706f_')} == {'j706f_rpmh_test'},
+    entry = 'j706f_votes_test' if votes else 'j706f_rpmh_test'
+    require({fn for fn in dispatch if fn.startswith('j706f_')} == {entry},
             'wrong RPMh dispatch')
+    if votes:
+        check_vote_sources(root)
+        providers = {'j706f_rpmh_test', 'j706f_vote_cache_observe', 'j706f_vote_rails_observe',
+                     'j706f_rsc_rails_observe'}
+        calls = refs(arch/'j706f-votes.c')
+        require(providers <= calls <= providers | support, 'unexpected vote observer references ' +
+                repr((providers - calls) | (calls - providers - support)))
     require(re.findall(r'\b(?:j706f_touch_bob_observe|observe)\((true, true|false, true|&before|&after)\)',
                        code) == ['true, true', '&before', 'false, true', '&after'] and
             re.search(r'if \(fixture\)\s*\{\s*if \(!of_machine_is_compatible\("linux,dummy-virt"\)\)'
@@ -822,7 +883,8 @@ def configuration(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_rpmh = profile == 'touch-rpmh'
+    touch_votes = profile == 'touch-votes'
+    touch_rpmh = touch_votes or profile == 'touch-rpmh'
     touch_bob = touch_rpmh or profile == 'touch-bob'
     touch_ao = touch_bob or profile == 'touch-ao'
     touch_sync = touch_ao or profile == 'touch-sync'
@@ -838,7 +900,7 @@ def configuration(out, profile):
     suffix = profile if power or screen else 'ackram' if ack else 'ramdiag'
     if touch_rpmh:
         from row_image import rpmh_release
-        expected = rpmh_release()
+        expected = rpmh_release(profile)
     else:
         makefile = (Path(__file__).resolve().parents[3] / 'Makefile').read_text()
         sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
@@ -870,6 +932,8 @@ def configuration(out, profile):
         configs.append(wanted.with_name('tb-j706f-touch-bob.fragment'))
     if touch_rpmh:
         configs.append(wanted.with_name('tb-j706f-touch-rpmh.fragment'))
+    if touch_votes:
+        configs.append(wanted.with_name('tb-j706f-touch-votes.fragment'))
     if icc:
         configs.append(wanted.with_name('tb-j706f-icc.fragment'))
     if smmu:
@@ -912,6 +976,8 @@ def configuration(out, profile):
             'unexpected shared BOB profile')
     require(('CONFIG_TB_J706F_TOUCH_RPMH_RAM=y' in lines) == touch_rpmh,
             'unexpected RPMh profile')
+    require(('CONFIG_TB_J706F_TOUCH_VOTES_RAM=y' in lines) == touch_votes,
+            'unexpected vote observation profile')
     require(('CONFIG_TB_J706F_ICC_RAM=y' in lines) == icc, 'unexpected interconnect profile')
     require(('CONFIG_TB_J706F_SMMU_RAM=y' in lines) == smmu, 'unexpected SMMU profile')
     require(('CONFIG_TB_J706F_HANDOFF_RAM=y' in lines) == handoff, 'unexpected handoff profile')
@@ -1043,7 +1109,8 @@ def check(out, profile):
     mdp = splash or profile == 'mdp'
     handoff = mdp or profile == 'handoff'
     icc = handoff or smmu or profile == 'icc'
-    touch_rpmh = profile == 'touch-rpmh'
+    touch_votes = profile == 'touch-votes'
+    touch_rpmh = touch_votes or profile == 'touch-rpmh'
     touch_bob = touch_rpmh or profile == 'touch-bob'
     touch_ao = touch_bob or profile == 'touch-ao'
     touch_sync = touch_ao or profile == 'touch-sync'
@@ -1111,7 +1178,7 @@ def check(out, profile):
         if power and name == profile:
             check_power_tree(path, path.with_name('j706f-native.dtb'), pins, icc, smmu,
                              handoff, mdp, splash, kms, touch, touch_power, touch_bias,
-                             touch_owner, touch_sync, touch_ao, touch_bob, touch_rpmh)
+                             touch_owner, touch_sync, touch_ao, touch_bob, touch_rpmh, touch_votes)
         if name in ('power-virt', 'mdp-virt'):
             check_stage_tree(path, True, mdp)
         if name.startswith('screen'):
@@ -1138,12 +1205,16 @@ def check(out, profile):
         for helper in ('j706f_rpmh_test', 'j706f_rsc_verified', 'j706f_rpmh_expected',
                        'j706f_rpmh_observe', 'j706f_rsc_observe'):
             require((helper in symbols) == touch_rpmh, 'unexpected RPMh helper ' + helper)
+        for helper in ('j706f_votes_test', 'j706f_vote_rails_observe', 'j706f_vote_cache_observe',
+                       'j706f_rsc_rails_observe'):
+            require((helper in symbols) == touch_votes, 'unexpected vote observer ' + helper)
         if touch_rpmh:
-            require('__dtb_j706f_touch_rpmh_begin' in symbols and
+            require(('__dtb_j706f_touch_rpmh_begin' in symbols) == (not touch_votes) and
+                    ('__dtb_j706f_touch_votes_begin' in symbols) == touch_votes and
                     '__dtb_j706f_touch_bob_begin' not in symbols and
                     tag + b'RSC DENIED stage=%u\n' in raw,
                     'incorrect RPMh tree or missing RSC denial marker')
-            check_rpmh_observer(out)
+            check_rpmh_observer(out, votes=touch_votes)
         require(('j706f_touch_observe' in symbols) == (touch and not touch_power) and
                 ('j706f_touch_power_observe' in symbols) == (profile == 'touch-power') and
                 ('j706f_touch_bias_observe' in symbols) == touch_bias and
@@ -1368,7 +1439,8 @@ if __name__ == '__main__':
     parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power', 'pins',
                                             'icc', 'smmu', 'handoff', 'mdp', 'splash', 'kms',
                                             'touch-id', 'touch-power', 'touch-bias', 'touch-owner',
-                                            'touch-sync', 'touch-ao', 'touch-bob', 'touch-rpmh'),
+                                            'touch-sync', 'touch-ao', 'touch-bob', 'touch-rpmh',
+                                            'touch-votes'),
                         default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

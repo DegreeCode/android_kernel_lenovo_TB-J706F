@@ -4,6 +4,9 @@
 
 #include <soc/qcom/j706f-diag.h>
 #include <soc/qcom/j706f-rpmh.h>
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+#include <soc/qcom/j706f-rsc-rails.h>
+#endif
 
 /* Compare the firmware's enabled command words privately. Never infer a
  * current vote from an inactive slot, command register or completion IRQ.
@@ -20,6 +23,11 @@ static struct {
 	struct j706f_tcs_image firmware[6];
 	struct j706f_rsc_status status;
 	u32 xo, denied, reason, id, cfg;
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	struct j706f_rsc_rails rails;
+	u32 bases[3], addresses[2][MAX_CMDS_PER_TCS], after_first;
+	bool saved, compared, classified;
+#endif
 } row_rsc;
 
 static struct platform_driver rpmh_driver;
@@ -67,6 +75,10 @@ static bool j706f_rsc_resource(struct platform_device *pdev, const struct rsc_dr
 	const struct resource *res;
 
 	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-rpmh") ||
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	    !of_machine_is_compatible("lenovo,tb-j706f-touch-votes") ||
+	    !of_machine_is_compatible("lenovo,tb-j706f-touch-bob") ||
+#endif
 	    !node || pdev->dev.of_node != node || !of_device_is_available(node) ||
 	    !of_device_is_compatible(node, "qcom,rpmh-rsc") || drv->id != 2)
 		return false;
@@ -82,6 +94,12 @@ static enum j706f_rsc_source j706f_rsc_identity(const struct rsc_drv *drv)
 {
 	u32 ncpt = (row_rsc.cfg >> DRV_NCPT_SHIFT) & DRV_NCPT_MASK;
 
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	if (drv->ver.major != 1 || drv->ver.minor != 1)
+		return RSC_REVISION;
+	if (ncpt != 16 || ((row_rsc.cfg >> (DRV_NUM_TCS_SHIFT * 2)) & DRV_NUM_TCS_MASK) != 8)
+		return RSC_GEOMETRY;
+#endif
 	if (!drv->ver.major || drv->ver.major > 3 ||
 	    (drv->ver.major == 1 && drv->ver.minor != 1) ||
 	    drv->regs != (drv->ver.major == 3 ? rpmh_rsc_reg_offset_ver_3_0 :
@@ -218,11 +236,106 @@ static bool j706f_rsc_quiet(struct rsc_drv *drv, bool armed)
 	return idle == 3;
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+/* The VRM blocks contain four word addresses. Do not normalize malformed
+ * high bits or unaligned values into a match.
+ */
+static u32 j706f_rail_mask(u32 addr)
+{
+	unsigned int i;
+
+	if (addr >> 16 != CMD_DB_HW_VRM || !IS_ALIGNED(addr, sizeof(u32)))
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(row_rsc.bases); i++)
+		if (cmd_db_match_resource_addr(row_rsc.bases[i], addr))
+			return BIT(i);
+	return 0;
+}
+
+static bool j706f_rail_resources(bool save)
+{
+	static const char * const names[] = { "bobc1", "ldoc7", "ldoc11" };
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		u32 base = cmd_db_read_addr(names[i]);
+
+		if (base >> 16 != CMD_DB_HW_VRM || !IS_ALIGNED(base, 16) ||
+		    cmd_db_read_slave_id(names[i]) != CMD_DB_HW_VRM)
+			return false;
+		for (j = 0; j < i; j++)
+			if (base == row_rsc.bases[j])
+				return false;
+		if (save)
+			row_rsc.bases[i] = base;
+		else if (row_rsc.bases[i] != base)
+			return false;
+	}
+	return true;
+}
+
+/* Sample only CMD_ADDR in the two idle ACTIVE slots. Never inspect residual
+ * data or issue an RPMh read. The XO command can replace only slot 0 word 0.
+ */
+static bool j706f_rail_addresses(struct rsc_drv *drv, bool save, bool after)
+{
+	struct j706f_rsc_rails *s = &row_rsc.rails;
+	u32 sample[2][MAX_CMDS_PER_TCS], mask = 0;
+	unsigned int pass, i, j;
+
+	if (!j706f_rsc_quiet(drv, !save))
+		return false;
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < ARRAY_SIZE(sample); i++) {
+			for (j = 0; j < MAX_CMDS_PER_TCS; j++) {
+				u32 addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
+
+				if (addr == U32_MAX || (pass && sample[i][j] != addr))
+					return false;
+				if (!save && (!after || i || j) && row_rsc.addresses[i][j] != addr)
+					return false;
+				sample[i][j] = addr;
+				mask |= j706f_rail_mask(addr);
+			}
+		}
+		if (!j706f_rsc_quiet(drv, !save))
+			return false;
+	}
+	if (save) {
+		memcpy(row_rsc.addresses, sample, sizeof(sample));
+		s->before = mask;
+		s->overwritten = j706f_rail_mask(sample[0][0]);
+		for (i = 0; i < ARRAY_SIZE(row_rsc.firmware); i++) {
+			const struct j706f_tcs_image *f = &row_rsc.firmware[i];
+			u32 *set = i < 3 ? &s->sleep : &s->wake;
+
+			for (j = 0; j < MAX_CMDS_PER_TCS; j++)
+				if (f->enable & BIT(j))
+					*set |= j706f_rail_mask(f->command[j][1]);
+		}
+	} else if (after) {
+		if ((sample[0][0] && sample[0][0] != row_rsc.xo) ||
+		    (row_rsc.compared && row_rsc.after_first != sample[0][0]) ||
+		    (mask | s->overwritten) != s->before)
+			return false;
+		row_rsc.after_first = sample[0][0];
+		row_rsc.compared = true;
+		s->after = mask;
+	}
+	return true;
+}
+#endif
+
 static void j706f_rsc_release(void *data)
 {
 	/* Withdraw the published identity before dropping the private data. */
 	smp_store_release(&row_rsc.ready, NULL);
 	memzero_explicit(row_rsc.firmware, sizeof(row_rsc.firmware));
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	memzero_explicit(row_rsc.addresses, sizeof(row_rsc.addresses));
+	memzero_explicit(row_rsc.bases, sizeof(row_rsc.bases));
+	row_rsc.after_first = 0;
+#endif
 }
 
 /* Run before claiming the IRQ or enabling the active interrupt mask. */
@@ -251,6 +364,10 @@ static int j706f_rsc_prepare(struct platform_device *pdev, struct rsc_drv *drv)
 	if (!j706f_rsc_firmware(drv, true) || !j706f_rsc_firmware(drv, false) ||
 	    !j706f_rsc_quiet(drv, false))
 		return j706f_rsc_deny(3);
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	/* Ambiguous disabled-slot residue invalidates only the evidence. */
+	row_rsc.saved = j706f_rail_resources(true) && j706f_rail_addresses(drv, true, false);
+#endif
 	return 0;
 }
 
@@ -270,6 +387,10 @@ static bool j706f_rsc_allow(struct rsc_drv *drv, const struct tcs_request *msg)
 	    row_rsc.status.attempts)
 		return j706f_rsc_reject(12);
 	row_rsc.status.attempts = 1;
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	if (row_rsc.saved)
+		row_rsc.saved = j706f_rail_addresses(drv, false, false);
+#endif
 	return j706f_rsc_quiet(drv, true) && j706f_rsc_firmware(drv, false) &&
 		j706f_rsc_quiet(drv, true);
 }
@@ -287,6 +408,11 @@ static bool j706f_rsc_arm(struct rsc_drv *drv, int slot)
 	    !j706f_rsc_payload(drv) || j706f_rsc_identity(drv) ||
 	    j706f_rsc_pending(drv, read_tcs_reg(drv, drv->regs[RSC_DRV_IRQ_STATUS], 0)))
 		return false;
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	/* The exact request was checked against the staged register above. */
+	row_rsc.rails.submitted |= j706f_rail_mask(row_rsc.pending->cmds[0].addr);
+	row_rsc.classified = row_rsc.saved;
+#endif
 	row_rsc.status.triggered = 1;
 	return true;
 }
@@ -324,7 +450,11 @@ static unsigned long j706f_rsc_irq(struct rsc_drv *drv, u32 pending, bool *forei
 	return own ? BIT(0) : 0;
 }
 
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+static int j706f_rsc_sample(struct j706f_rsc_status *s, struct j706f_rsc_rails *rails)
+#else
 int j706f_rsc_observe(struct j706f_rsc_status *s)
+#endif
 {
 	struct j706f_rsc_status *r = &row_rsc.status;
 	struct platform_device *pdev;
@@ -357,11 +487,39 @@ int j706f_rsc_observe(struct j706f_rsc_status *s)
 		ret = 0;
 	else
 		ret = j706f_rsc_deny(8);
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	if (rails) {
+		row_rsc.saved = !ret && row_rsc.saved && row_rsc.classified &&
+			!row_rsc.rails.submitted && j706f_rail_resources(false) &&
+			j706f_rail_addresses(drv, false, true);
+		row_rsc.rails.stable = row_rsc.saved;
+		*rails = row_rsc.rails;
+		if (!row_rsc.saved)
+			ret = ret ?: -ESTALE;
+	}
+#endif
 	spin_unlock_irqrestore(&drv->lock, flags);
 out:
 	device_unlock(&pdev->dev);
 	put_device(&pdev->dev);
 	return ret;
 }
+
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+int j706f_rsc_observe(struct j706f_rsc_status *s)
+{
+	return j706f_rsc_sample(s, NULL);
+}
+
+int j706f_rsc_rails_observe(struct j706f_rsc_rails *s)
+{
+	struct j706f_rsc_status status;
+
+	if (!s)
+		return -EINVAL;
+	*s = (struct j706f_rsc_rails){};
+	return j706f_rsc_sample(&status, s);
+}
+#endif
 
 #endif /* J706F_RSC_H */

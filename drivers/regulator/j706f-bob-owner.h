@@ -3,6 +3,9 @@
 #define J706F_BOB_OWNER_H
 
 #include "j706f-bob-policy.h"
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+#include <soc/qcom/j706f-vote-rails.h>
+#endif
 
 /* The two fixed votes are exact Lenovo requests, never PMIC readback.
  * Do not change the normal PMIC5 selector tables or round either value.
@@ -498,4 +501,171 @@ void j706f_bob_status(struct j706f_bob_status *s)
 	if (s)
 		*s = bob_test.status;
 }
+
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+/* Only the untouched and fully closed states are meaningful observations. */
+static int vote_capture_count(u32 *words)
+{
+	static const struct j706f_bob_status completed = {
+		.commands = 17, .defaults = 6, .exact = 1, .mv = 3296,
+		.sleep = PMIC5_BOB_MODE_PASS, .wake = PMIC5_BOB_MODE_AUTO,
+		.active = PMIC5_BOB_MODE_AUTO,
+	};
+
+	if (READ_ONCE(bob_task) || READ_ONCE(bob_rejected) || bob_test.fixture ||
+	    bob_test.running || bob_test.failed || bob_test.step || bob_test.provider ||
+	    memchr_inv(bob_test.rail, 0, sizeof(bob_test.rail)))
+		return -EBUSY;
+	if (!bob_test.cleanup) {
+		if (bob_test.dummy_users || bob_test.dummy_handles ||
+		    memchr_inv(&bob_test.status, 0, sizeof(bob_test.status)))
+			return -ESTALE;
+		*words = 0;
+	} else {
+		if (memcmp(&bob_test.status, &completed, sizeof(completed)) ||
+		    READ_ONCE(dummy_regulator_rdev->use_count) != bob_test.dummy_users ||
+		    READ_ONCE(dummy_regulator_rdev->open_count) != bob_test.dummy_handles)
+			return -ESTALE;
+		*words = completed.commands + completed.defaults;
+	}
+	return 0;
+}
+
+/* Inspect the already registered child and its existing SUPPLY handle.
+ * A regulator lookup here could resolve a missing parent or propagate votes.
+ */
+static int vote_rail_idle(struct device *dev, struct bob_rail *rails, unsigned int i,
+			  struct j706f_vote_rails *s)
+{
+	struct regulator_dev *rdev = rails[i].rdev;
+	struct rpmh_vreg *v = rdev_get_drvdata(rdev);
+	const struct regulation_constraints *c = rdev->constraints;
+	const struct regulator_desc *desc = rdev->desc;
+	struct regulator *parent = READ_ONCE(rdev->supply);
+	const struct linear_range *range;
+	unsigned int j;
+	int selector;
+
+	if (!v || v->dev != dev || v->hw_data != bob_desc[i].hw ||
+	    desc != &v->rdesc || desc->ops != v->hw_data->ops ||
+	    v->hw_data->regulator_type != VRM || desc->type != REGULATOR_VOLTAGE ||
+	    strcmp(desc->name, bob_desc[i].node) || strcmp(rdev_get_name(rdev), bob_desc[i].name) ||
+	    !rdev->supply_name || strcmp(rdev->supply_name, i ? "vdd-l7-l11" : "vdd-bob") ||
+	    !c || !c->apply_uV || c->min_uV != bob_desc[i].uv || c->max_uV != bob_desc[i].uv ||
+	    c->always_on || c->boot_on || c->initial_mode || c->uV_offset ||
+	    c->valid_ops_mask != REGULATOR_CHANGE_STATUS || rdev->coupling_desc.n_coupled != 1 ||
+	    rdev->coupling_desc.n_resolved != 1 || rdev->exclusive || rdev->bypass_count ||
+	    v->always_wait_for_ack || v->bypassed)
+		return -EINVAL;
+	if (!parent || parent->dev != rails[i].child || parent->bypass ||
+	    parent->rdev != (i ? rails[BOB_PARENT].rdev : dummy_regulator_rdev) ||
+	    READ_ONCE(parent->enable_count) || READ_ONCE(parent->deferred_disables) ||
+	    READ_ONCE(parent->uA_load) || READ_ONCE(parent->voltage[PM_SUSPEND_ON].min_uV) ||
+	    READ_ONCE(parent->voltage[PM_SUSPEND_ON].max_uV) ||
+	    READ_ONCE(rdev->open_count) != (i ? 0 : 2))
+		return -EBUSY;
+	rails[i].addr = cmd_db_read_addr(bob_desc[i].resource);
+	if (!rails[i].addr || !IS_ALIGNED(rails[i].addr, 16) ||
+	    rails[i].addr >> 16 != CMD_DB_HW_VRM || rails[i].addr != v->addr ||
+	    cmd_db_read_slave_id(bob_desc[i].resource) != CMD_DB_HW_VRM)
+		return -EINVAL;
+	for (j = 0; j < i; j++)
+		if (rails[j].addr == rails[i].addr || rails[j].rdev == rdev ||
+		    rails[j].rdev->supply == parent)
+			return -EINVAL;
+	s->topology |= BIT(i);
+	if (!i)
+		s->parent_unknown = 1;
+
+	selector = READ_ONCE(v->voltage_selector);
+	range = desc->linear_ranges;
+	if (!range || desc->n_linear_ranges != 1 || selector != bob_desc[i].selector ||
+	    desc->n_voltages != (i == BOB_L7 ? 256 : 1) || range->min_sel ||
+	    range->max_sel != desc->n_voltages - 1 ||
+	    range->min != (i == BOB_L7 ? 1504000 : bob_desc[i].uv) ||
+	    range->step != (i == BOB_L7 ? 8000 : 0) ||
+	    regulator_desc_list_voltage_linear_range(desc, selector) != bob_desc[i].uv)
+		return -ERANGE;
+	s->defaults |= BIT(i);
+	if (READ_ONCE(v->enabled) != -EINVAL)
+		s->enabled_known |= BIT(i);
+	if (READ_ONCE(v->mode) != REGULATOR_MODE_INVALID)
+		s->mode_known |= BIT(i);
+	s->users = READ_ONCE(rdev->use_count);
+	return s->users || s->enabled_known || s->mode_known ? -EBUSY : 0;
+}
+
+int j706f_vote_rails_observe(struct j706f_vote_rails *s)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct device_node *bob __free(device_node) = NULL;
+	struct j706f_vote_rails sample = {};
+	struct bob_rail rails[BOB_COUNT] = {};
+	struct platform_device *pdev;
+	u32 enabled, known, target, before;
+	const char *id;
+	unsigned int i;
+	int ret;
+
+	if (!s)
+		return -EINVAL;
+	*s = (struct j706f_vote_rails){};
+	if (!of_machine_is_compatible("lenovo,tb-j706f-touch-votes") ||
+	    !of_machine_is_compatible("lenovo,tb-j706f-touch-rpmh") ||
+	    !of_machine_is_compatible("lenovo,tb-j706f-touch-bob") ||
+	    !dummy_regulator_rdev || cmd_db_ready())
+		return -ENODEV;
+	ret = vote_capture_count(&before);
+	if (ret)
+		return ret;
+	np = of_find_node_by_path("/soc@0/rsc@18200000/regulators-1");
+	if (!np || !of_device_is_available(np) ||
+	    !of_device_is_compatible(np, "qcom,pm6150l-rpmh-regulators") ||
+	    of_property_read_string(np, "qcom,pmic-id", &id) || strcmp(id, "c") ||
+	    of_property_present(np, "vdd-bob-supply") ||
+	    of_property_count_u32_elems(np, "vdd-l7-l11-supply") != 1)
+		return -ENODEV;
+	bob = of_parse_phandle(np, "vdd-l7-l11-supply", 0);
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -ENODEV;
+	device_lock(&pdev->dev);
+	ret = -ENODEV;
+	if (pdev->dev.of_node != np || !device_is_bound(&pdev->dev) ||
+	    pdev->dev.driver != &rpmh_regulator_driver.driver ||
+	    of_device_get_match_data(&pdev->dev) != pm6150l_vreg_data ||
+	    j706f_l7c_observe(&enabled, &known, &target) || enabled || !known || !target)
+		goto out;
+	for (i = 0; i < BOB_COUNT; i++) {
+		struct device_node *node __free(device_node) =
+			of_get_child_by_name(np, bob_desc[i].node);
+		struct device *child;
+
+		ret = -ENODEV;
+		if (!node || !of_device_is_available(node) || (!i && node != bob))
+			goto out;
+		child = device_find_child(&pdev->dev, node, device_match_of_node);
+		rails[i].child = child;
+		if (!child || child->class != &regulator_class || child->parent != &pdev->dev)
+			goto out;
+		rails[i].rdev = dev_get_drvdata(child);
+		if (!rails[i].rdev || rdev_get_dev(rails[i].rdev) != child)
+			goto out;
+		ret = vote_rail_idle(&pdev->dev, rails, i, &sample);
+		if (ret)
+			goto out;
+	}
+	ret = vote_capture_count(&sample.captured);
+	if (!ret && sample.captured != before)
+		ret = -ESTALE;
+	if (!ret)
+		*s = sample;
+out:
+	for (i = 0; i < BOB_COUNT; i++)
+		put_device(rails[i].child);
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	return ret;
+}
+#endif
 #endif /* J706F_BOB_OWNER_H */

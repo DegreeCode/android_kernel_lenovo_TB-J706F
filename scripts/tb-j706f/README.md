@@ -59,11 +59,13 @@ Keep `Image.gz`, `sm7150-lenovo-tb-j706f.dtb` and the matching signed modules fr
 
 ## Kernel and module versions
 
-The regular release is `6.18.68-android17-6-revanta-26.12.1`. The ACK branch and KMI generation come from `build.config.constants`. Only the regular kernel includes the Android release and generation before the `-revanta-YY.MM.N` suffix. Use two digits each for the year and month and a positive build number without leading zeroes.
+The regular development build is `6.18.68-android17-6-revanta-26.12.2`. The ACK branch and KMI generation come from `build.config.constants`. Only the regular kernel includes the Android release and generation before the `-revanta-YY.MM.N` suffix. Use two digits each for the year and month and a positive build number without leading zeroes.
 
-Run `scripts/tb-j706f/revanta-version.py` to display both releases. Rebuilding leaves the version unchanged. To prepare a new build, run the script with `--next` to increment the tracked number or `--next --month YY.MM` to start a later month at 1. Selecting the current month also increments the number. Commit both updated fragments, `tb-j706f.fragment` and `tb-j706f-touch-rpmh.fragment`, together.
+Run `scripts/tb-j706f/revanta-version.py` to display both build names. Rebuilding leaves the version unchanged. To prepare a new build, run the script with `--next` to increment the tracked number or `--next --month YY.MM` to start a later month at 1. Selecting the current month also increments the number. Commit both updated fragments, `tb-j706f.fragment` and `tb-j706f-touch-votes.fragment`, together.
 
-The verifier also accepts a complete historical `6.18.68-android17-6-tb-j706f` build. Use a fresh output directory to keep that build intact. A `full` rebuild in the same directory updates the kernel and modules together. Their release strings must match even when the KMI generation stays the same.
+The version helper never creates tags. RAM diagnostics stay untagged. Reserve release tags for builds that support everyday use on the tablet. Document known minor issues or limitations of optional features with the release.
+
+Version `26.12.1` is retired. Leave the v27 `tb-j706f-touch-rpmh.fragment` unchanged for historical checks. The verifier can still check complete `6.18.68-android17-6-revanta-26.12.1` and `6.18.68-android17-6-tb-j706f` builds. Use a fresh output directory to keep those builds intact. A `full` rebuild in the same directory updates the kernel and modules together. Their release strings must match even when the KMI generation stays the same.
 
 The build uses the kernel's stable DWARF symbol versioning mode. KUnit stays modular to preserve type layout, with no test suites, automatic execution or debug controls enabled. Only matching modules from this build are supported. The project does not assert GKI compatibility.
 

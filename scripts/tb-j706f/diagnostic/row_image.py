@@ -5,6 +5,7 @@ import argparse
 import gzip
 from pathlib import Path
 import re
+import runpy
 import struct
 
 ALIGN = 2 * 1024 * 1024
@@ -19,7 +20,7 @@ VERSIONS = {
     'single': 2, 'smp': 3, 'ack': 4, 'screen': 5, 'power': 6, 'pins': 7,
     'icc': 8, 'smmu': 9, 'handoff': 10, 'mdp': 11, 'splash': 12, 'kms': 19,
     'touch-id': 20, 'touch-power': 21, 'touch-bias': 22, 'touch-owner': 23, 'touch-sync': 24,
-    'touch-ao': 25, 'touch-bob': 26, 'touch-rpmh': 27,
+    'touch-ao': 25, 'touch-bob': 26, 'touch-rpmh': 27, 'touch-votes': 28,
 }
 TAGS = {name: f'J706F-DIAG-v{version} '.encode() for name, version in VERSIONS.items()}
 TOUCH_NAMES = {tag: name.encode() for name, tag in TAGS.items() if name.startswith('touch-')}
@@ -38,20 +39,19 @@ def image_tag(raw):
     return tag
 
 
-def rpmh_release():
+def rpmh_release(profile='touch-rpmh'):
+    require(profile in ('touch-rpmh', 'touch-votes'), 'unknown RPMh release profile')
     root = Path(__file__).resolve().parents[3]
-    makefile = (root/'Makefile').read_text()
-    sublevel = re.search(r'^SUBLEVEL = (\d+)$', makefile, re.M)
-    fragment = root/'arch/arm64/configs/tb-j706f-touch-rpmh.fragment'
-    suffixes = re.findall(r'^CONFIG_LOCALVERSION=(.*)$', fragment.read_text(), re.M)
-    require(sublevel and len(suffixes) == 1 and
-            re.fullmatch(r'"-revanta-[0-9]{2}\.(?:0[1-9]|1[0-2])\.[1-9][0-9]*"', suffixes[0]),
-            'invalid RPMh diagnostic release')
-    suffix = suffixes[0][1:-1]
-    board = fragment.with_name('tb-j706f.fragment').read_text()
-    require(re.findall(r'^CONFIG_LOCALVERSION=(.*)$', board, re.M) == [f'"-android17-6{suffix}"'],
-            'board and RPMh diagnostic versions differ')
-    return f'6.18.{sublevel[1]}' + suffix
+    naming = runpy.run_path(str(root/'scripts/tb-j706f/revanta-version.py'))
+    if profile == 'touch-rpmh':
+        # Verify the archived image independently of the current board build.
+        fragment = root/'arch/arm64/configs/tb-j706f-touch-rpmh.fragment'
+        suffix = naming['RETIRED']
+        require(re.findall(r'^CONFIG_LOCALVERSION=(.*)$', fragment.read_text(), re.M) ==
+                [f'"{suffix}"'], 'unexpected archived RPMh diagnostic release')
+        return '6.18.68' + suffix
+    linux, _, suffix = naming['versions']()
+    return linux + suffix
 
 
 def validate_kernel(raw, profile=None):
@@ -108,13 +108,17 @@ def validate_kernel(raw, profile=None):
         name = TOUCH_NAMES[tag]
         marker = b'TB-J706F: isolated ' + name + b' test tree selected'
         require(marker in raw, 'wrong isolated touch kernel')
-        if name == b'touch-rpmh':
+        if name in (b'touch-rpmh', b'touch-votes'):
             # The short release alone cannot identify this profile. Require
-            # the isolated diagnostic tree and the complete v27 traces too.
-            require(set(re.findall(rb'Linux version ([^ \0\n]+) ', raw)) == {rpmh_release().encode()},
+            # the isolated diagnostic tree and its observation markers too.
+            compatible = b'lenovo,tb-j706f-touch-rpmh\0lenovo,tb-j706f-touch-bob\0'
+            if name == b'touch-votes':
+                compatible = b'lenovo,tb-j706f-touch-votes\0' + compatible
+            release = rpmh_release(name.decode()).encode()
+            require(set(re.findall(rb'Linux version ([^ \0\n]+) ', raw)) == {release},
                     'wrong RPMh kernel version')
             require(set(re.findall(rb'TB-J706F: isolated [^\n\0]+ test tree selected', raw)) == {marker} and
-                    b'lenovo,tb-j706f-touch-rpmh\0lenovo,tb-j706f-touch-bob\0' in raw and
+                    compatible in raw and
                     b'accepted ROW handoff into the native board tree' not in raw,
                     'RPMh diagnostic tree not isolated')
             traces = {b'BEGIN fixture=%u', b'VIRTUAL hardware=0',
@@ -125,6 +129,18 @@ def validate_kernel(raw, profile=None):
             require(set(re.findall(tag + rb'RPMH ([^\0\n]*)\n', raw)) == traces and
                     tag + b'RSC DENIED stage=%u\n' in raw,
                     'incomplete or unexpected RPMh observation markers')
+            votes = set()
+            if name == b'touch-votes':
+                votes = {
+                    b'BEGIN fixture=%u', b'VIRTUAL hardware=0',
+                    b'RSC before=%u after=%u overwritten=%u sleep=%u wake=%u stable=%u',
+                    b'CACHE resources=%u sleep=%u wake=%u active=%u readback=%u',
+                    b'RAILS topology=%u defaults=%u enabled_known=%u mode_known=%u users=%u parent_unknown=%u captured=%u',
+                    b'GATE known=%u denied=%u allowed=%u submitted=%u',
+                    b'END samples=%u stable=%u result=%d',
+                }
+            require(set(re.findall(tag + rb'VOTES ([^\0\n]*)\n', raw)) == votes,
+                    'incomplete or unexpected vote observation markers')
         else:
             require(b'-j706f-' + name in raw, 'wrong isolated touch release')
         # Keep both VM outcomes and the complete physical trace in the
@@ -132,7 +148,7 @@ def validate_kernel(raw, profile=None):
         expected = {b'BEGIN', b'PADS flags=%u', b'END', b'ERROR stage=%u code=%d',
                     b'CLOCK votes=%u running=%u hwcg=%u dfs=%u source=%u divider=%u cx=%u rate=%u',
                     b'VM-PASS', b'VM-FAIL'}
-        if name in (b'touch-bob', b'touch-rpmh'):
+        if name in (b'touch-bob', b'touch-rpmh', b'touch-votes'):
             expected = {b'BEGIN fixture=%u capture=1',
                         b'SOURCE hz=%u branches=%u', b'AO users=%u level=%u arc=%u',
                         b'DEFAULT mv=%u sleep=%u wake=%u active=%u words=%u',

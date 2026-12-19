@@ -37,7 +37,8 @@ touch_power = touch_bias or tag == TAGS['touch-power']
 touch_owner = tag == TAGS['touch-owner']
 touch_sync = tag == TAGS['touch-sync']
 touch_ao = tag == TAGS['touch-ao']
-touch_rpmh = tag == TAGS['touch-rpmh']
+touch_votes = tag == TAGS['touch-votes']
+touch_rpmh = touch_votes or tag == TAGS['touch-rpmh']
 touch_bob = touch_rpmh or tag == TAGS['touch-bob']
 touch = tag in TOUCH_NAMES
 pins = icc or touch or tag == TAGS['pins']
@@ -72,10 +73,13 @@ if touch_bob:
     ]
     if touch_rpmh:
         from row_image import rpmh_release
-        rpmh_banner = b'Linux version ' + rpmh_release().encode() + b' '
-        rpmh_tree = b'TB-J706F: isolated touch-rpmh test tree selected'
+        rpmh_banner = b'Linux version ' + rpmh_release(TOUCH_NAMES[tag].decode()).encode() + b' '
+        rpmh_tree = b'TB-J706F: isolated ' + TOUCH_NAMES[tag] + b' test tree selected'
         touch_events[:0] = ['RPMH BEGIN fixture=1', 'RPMH VIRTUAL hardware=0']
         touch_events.append('RPMH END samples=0 stable=0 added=0 result=0')
+        if touch_votes:
+            touch_events.extend(['VOTES BEGIN fixture=1', 'VOTES VIRTUAL hardware=0',
+                                 'VOTES END samples=0 stable=0 result=0'])
 elif touch_ao:
     touch_events = [
         'TOUCH BEGIN fixture=1 capture=1',
@@ -135,7 +139,7 @@ def check_touch(buf):
               'unexpected diagnostic release or RPMh source selection')
     events = [line.partition(tag)[2] for line in buf.splitlines() if tag in line]
     expected = [event.encode() for event in touch_events]
-    check([event for event in events if event.startswith((b'TOUCH', b'RPMH ', b'RSC '))] == expected,
+    check([event for event in events if event.startswith((b'TOUCH', b'RPMH ', b'RSC ', b'VOTES '))] == expected,
           'unexpected touch fixture or physical operation')
     check(events.count(b'VIRTUAL providers=0') == 1 and
           events.index(b'VIRTUAL providers=0') < events.index(expected[0]) and
@@ -305,7 +309,9 @@ def run(mode, extra, payload=kernel):
     if touch:
         for buf in (text, data[12:12+count]):
             check_touch(buf)
-        if touch_rpmh:
+        if touch_votes:
+            print('PASS virtual provider cycle and vote observation wrapper, zero hardware samples')
+        elif touch_rpmh:
             print('PASS simulated BOB cycle bracketed by virtual RPMh checks, zero hardware samples')
         elif touch_bob:
             print('PASS simulated shared BOB supply and both LDO release orders, no RPMh submissions')

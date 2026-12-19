@@ -1057,6 +1057,44 @@ of populated entries and rejection of changes were exercised using
 simulated registers. The tablet returned to the installed kernel with
 the original boot partition hashes and sampled regulator requests.
 
-The signed tag `6.18.68-revanta-26.12.1` identifies the tested source.
+The v27 diagnostic tag was withdrawn. The build identifier
+`6.18.68-revanta-26.12.1` is retired. Commit `b4af1417eb67` retains the
+tested source and its release configuration.
 The regular build passed ARM64 virtual boot and module checks. Android
 17 userspace with the original ROW vendor is still unverified.
+
+## RAM diagnostic v28 for the active requests on BOB, L7C and L11C
+
+Build `touch-votes` in its own output directory. Use only an attended
+temporary RAM boot. The embedded device tree identifies the v28 observer,
+the v27 XO transport and the v26 BOB workload, in that order. The same
+physical devices are present as in v27. The storage, display and I2C
+drivers remain absent.
+
+The original ROW driver implements an RPMh read as a new transaction.
+There is no verified way to query the previously applied APPS requests
+passively on this board. Do not issue a read command on DRV2 revision 1.1.
+The diagnostic instead checks three independent sources of evidence.
+
+* RSC records the resource mask for command addresses in two idle ACTIVE
+  slots. Each address is sampled twice. Only the first word of slot zero
+  can be replaced by the existing XO transfer. The sleep and wake masks
+  include enabled entries only. Bit values 1, 2 and 4 identify BOB, L7C
+  and L11C. Residual addresses give no evidence of ownership or voltage.
+* CACHE distinguishes a missing request from an explicit zero request.
+  Each resource has separate bits for voltage, enable and mode. Sleep
+  and wake entries cannot establish the current ACTIVE request.
+* RAILS checks the Linux supply topology, cached defaults, known state
+  and user counts before and after 23 intercepted regulator commands.
+  These checks do not measure output voltage.
+
+The GATE denial mask assigns 1 to unavailable per-voter readback, 2 to
+a missing or unstable nine-field baseline from the same boot, 4 to an
+unconfirmed upstream supply, 8 to incomplete ownership and 16 to missing
+recovery evidence. Each condition blocks live regulator writes. The
+simulated policy has no submission interface. The transport independently
+admits only the existing XO request, even with complete synthetic data.
+
+On the tablet a successful observation requires two consistent samples,
+all five reasons for denial and zero rail submissions. Check both the
+RPMH and TOUCH results separately. QEMU reports zero hardware samples.

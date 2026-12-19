@@ -23,12 +23,16 @@ def require(ok, message):
 
 def release_info(out, *, allow_legacy=True):
     """Check the board release independently of any KMI inferred by Android."""
-    linux, ack, short = runpy.run_path(str(HERE / 'revanta-version.py'))['versions']()
+    naming = runpy.run_path(str(HERE / 'revanta-version.py'))
+    linux, ack, short = naming['versions']()
     suffix = ack + short
     release = (out / 'include/config/kernel.release').read_text().removesuffix('\n')
     # Old builds remain verifiable, but cannot substitute for new outputs.
-    if allow_legacy and release == '6.18.68-android17-6-tb-j706f':
-        suffix = ack + '-tb-j706f'
+    if allow_legacy:
+        for historical in ('-tb-j706f', naming['RETIRED']):
+            if release == '6.18.68-android17-6' + historical:
+                suffix = ack + historical
+                break
     require(release == linux + suffix, f'Unexpected kernel release: {release}')
     config = (out / '.config').read_text().splitlines()
     require([s for s in config if s.startswith('CONFIG_LOCALVERSION=')] ==

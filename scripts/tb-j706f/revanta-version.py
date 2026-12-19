@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Show both Revanta kernel releases or explicitly advance their tracked build."""
+"""Show both Revanta build names or explicitly advance their tracked number."""
 import argparse
 import fcntl
 import os
@@ -11,8 +11,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGS = ROOT / 'arch/arm64/configs'
 BOARD = CONFIGS / 'tb-j706f.fragment'
-RAM = CONFIGS / 'tb-j706f-touch-rpmh.fragment'
+RAM = CONFIGS / 'tb-j706f-touch-votes.fragment'
 MONTH = r'[0-9]{2}\.(?:0[1-9]|1[0-2])'
+RETIRED = '-revanta-26.12.1'
 
 
 def single(pattern, text, name):
@@ -66,6 +67,8 @@ def versions(*, advance=False, month=None):
         if advance:
             number = str(int(number) + 1) if month in (None, current) else '1'
         suffix = f'-revanta-{month or current}.{number}'
+        if short == f'"{RETIRED}"' or suffix == RETIRED:
+            raise ValueError('Revanta 26.12.1 is retired and reserved for historical verification')
         if len(linux + ack + suffix) > 64:
             raise ValueError('Release exceeds the 64-byte kernel limit')
         if advance:

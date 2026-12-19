@@ -407,7 +407,16 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(out, "/soc@0/interconnect@18321000") < 0);
 #else
 #ifdef CONFIG_TB_J706F_TOUCH_RAM
-#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	{
+		static const char ids[] = "lenovo,tb-j706f-touch-votes\0"
+					  "lenovo,tb-j706f-touch-rpmh\0lenovo,tb-j706f-touch-bob";
+		int size;
+		const void *prop = fdt_getprop(out, 0, "compatible", &size);
+
+		assert(prop && size == (int)sizeof(ids) && !memcmp(prop, ids, sizeof(ids)));
+	}
+#elif defined(CONFIG_TB_J706F_TOUCH_RPMH_RAM)
 	{
 		static const char ids[] = "lenovo,tb-j706f-touch-rpmh\0lenovo,tb-j706f-touch-bob";
 		int size;

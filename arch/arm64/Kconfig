@@ -598,6 +598,15 @@ config TB_J706F_TOUCH_RPMH_RAM
 	  verify that programmed sleep and wake slots have not changed.
 	  Keep regulator and domain experiments off the firmware transport.
 
+config TB_J706F_TOUCH_VOTES_RAM
+	bool "TB-J706F active request evidence and regulator safety checks"
+	depends on TB_J706F_TOUCH_RPMH_RAM
+	help
+	  Compare the Linux request cache, regulator accounting and RSC
+	  command slots. Never infer an applied vote from a stale slot.
+	  No new RPMh read or regulator commands reach the controller.
+	  Use only for RAM diagnostics on the isolated board tree.
+
 config TB_J706F_ICC_RAM
 	bool "TB-J706F isolated interconnect registration test"
 	depends on TB_J706F_PINS_RAM && INTERCONNECT_QCOM_SM7150=y

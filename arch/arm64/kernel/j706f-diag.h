@@ -5,6 +5,9 @@
 #ifdef CONFIG_TB_J706F_POWER_RAM
 #include <soc/qcom/j706f-diag.h>
 #define DIAG_TAG J706F_POWER_TAG
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+void __init j706f_votes_test(bool fixture, bool providers_ok);
+#endif
 #ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
 void __init j706f_rpmh_test(bool fixture, bool providers_ok);
 #endif

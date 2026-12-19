@@ -135,7 +135,9 @@ static int __init power_watch_report(void)
 	wait_for_device_probe();
 	if (of_machine_is_compatible("linux,dummy-virt")) {
 		pr_info(DIAG_TAG "VIRTUAL providers=%lu\n", hweight_long(ready));
-#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+		j706f_votes_test(true, !ready);
+#elif defined(CONFIG_TB_J706F_TOUCH_RPMH_RAM)
 		j706f_rpmh_test(true, !ready);
 #elif defined(CONFIG_TB_J706F_TOUCH_BOB_RAM)
 		j706f_touch_bob_observe(true, !ready);
@@ -162,7 +164,9 @@ static int __init power_watch_report(void)
 			pr_err(DIAG_TAG "MISSING %s\n", providers[i].label);
 	}
 	pr_info(DIAG_TAG "PROVIDERS bound=%u expected=%zu\n", count, ARRAY_SIZE(providers));
-#ifdef CONFIG_TB_J706F_TOUCH_RPMH_RAM
+#ifdef CONFIG_TB_J706F_TOUCH_VOTES_RAM
+	j706f_votes_test(false, count == ARRAY_SIZE(providers));
+#elif defined(CONFIG_TB_J706F_TOUCH_RPMH_RAM)
 	j706f_rpmh_test(false, count == ARRAY_SIZE(providers));
 #elif defined(CONFIG_TB_J706F_TOUCH_BOB_RAM)
 	j706f_touch_bob_observe(false, count == ARRAY_SIZE(providers));
