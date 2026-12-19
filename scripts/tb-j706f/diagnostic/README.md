@@ -357,3 +357,11 @@ the installed kernel separately.
 The ARM64 VM checks synthetic clock, power and display state and the
 reference lifecycle. This test does not prove that pixels were visible
 or perform a DRM modeset. Keep touch disabled. Never flash this image.
+
+On the ROW GCC display AHB branch only, bit 1 selects hardware clock
+gating. With an asserted enable, an idle clock-off indication is valid
+in this mode. The first v12 image did not check this mode. Check the
+AHB hwcg marker on subsequent images. The running bitmap preserves the
+instantaneous state. AHB ACTIVITY indicates a change in the idle bit
+while both enable and hardware gating stayed set. Any other gate,
+mode or power change still fails the comparison.
