@@ -60,6 +60,7 @@ static void pm_wakeup_event(struct device *d, int ms)
 	assert(d == &dev && ms > 0);
 	wakes++;
 }
+static void msleep(unsigned int ms) { assert(ms == 20 && !adapter_asleep); }
 static int regmap_bulk_read(struct regmap *m, int reg, u8 *b, size_t len)
 {
 	assert(!adapter_asleep && reg == 0x824d && len == 37);
@@ -105,7 +106,7 @@ static int gt7386_start(struct gt7386 *p)
 	return failed_start ? -ENODEV : 0;
 }
 """
-for suffix in ('enter_doze', 'double_tap', 'gesture', 'doze_irq', 'writeable',
+for suffix in ('read', 'enter_doze', 'double_tap', 'gesture', 'doze_irq', 'writeable',
                'transition', 'panel_changed', 'panel_prepared', 'panel_unpreparing',
                'suspend', 'resume'):
     test += function('gt7386_' + suffix)

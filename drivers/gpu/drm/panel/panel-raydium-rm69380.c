@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_graph.h>
@@ -26,6 +27,9 @@ struct rm69380_panel {
 	struct regulator_bulk_data supplies[2];
 	struct gpio_desc *reset_gpio;
 	bool j706f;
+	struct mutex bl_lock;
+	bool bl_ready;
+	u8 applied_brightness;
 };
 
 static inline
@@ -94,25 +98,40 @@ static const u8 rm69380_j706f_init[][2] = {
 	{ 0x53, 0x28 }, { 0xc2, 0x08 }, { 0x35, 0x00 },
 };
 
-static int rm69380_j706f_on(struct mipi_dsi_device *dsi)
+static int rm69380_j706f_write(struct mipi_dsi_device *dsi, const u8 *buf,
+			      size_t len, u16 flags)
 {
-	struct mipi_dsi_multi_context ctx = { .dsi = dsi };
 	struct mipi_dsi_msg msg = {
 		.channel = dsi->channel,
 		.type = MIPI_DSI_DCS_LONG_WRITE,
-		.flags = MIPI_DSI_MSG_USE_LPM,
-		.tx_len = sizeof(rm69380_j706f_init[0]),
+		.flags = flags,
+		.tx_buf = buf,
+		.tx_len = len,
 	};
-	unsigned int i;
 	ssize_t ret;
 
-	if (!dsi->host->ops->transfer)
+	if (!dsi->host->ops || !dsi->host->ops->transfer)
 		return -EOPNOTSUPP;
 
+	ret = dsi->host->ops->transfer(dsi->host, &msg);
+	if (ret < 0)
+		return ret;
+
+	/* The MSM host reports the padded DMA packet length. */
+	return (size_t)ret < len ? -EIO : 0;
+}
+
+static int rm69380_j706f_on(struct mipi_dsi_device *dsi)
+{
+	struct mipi_dsi_multi_context ctx = { .dsi = dsi };
+	unsigned int i;
+	int ret;
+
 	for (i = 0; i < ARRAY_SIZE(rm69380_j706f_init); i++) {
-		msg.tx_buf = rm69380_j706f_init[i];
-		ret = dsi->host->ops->transfer(dsi->host, &msg);
-		if (ret < 0)
+		ret = rm69380_j706f_write(dsi, rm69380_j706f_init[i],
+					  sizeof(rm69380_j706f_init[i]),
+					  MIPI_DSI_MSG_USE_LPM);
+		if (ret)
 			return ret;
 	}
 
@@ -204,6 +223,16 @@ static void rm69380_power_off(struct rm69380_panel *ctx)
 	regulator_disable(ctx->supplies[0].consumer);
 }
 
+static void rm69380_set_bl_ready(struct rm69380_panel *ctx, bool ready)
+{
+	if (!ctx->j706f)
+		return;
+
+	guard(mutex)(&ctx->bl_lock);
+	ctx->bl_ready = ready;
+	ctx->applied_brightness = 0;
+}
+
 static int rm69380_prepare(struct drm_panel *panel)
 {
 	struct rm69380_panel *ctx = to_rm69380_panel(panel);
@@ -219,6 +248,8 @@ static int rm69380_prepare(struct drm_panel *panel)
 	if (ret < 0) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		rm69380_power_off(ctx);
+	} else {
+		rm69380_set_bl_ready(ctx, true);
 	}
 
 	return ret;
@@ -228,6 +259,7 @@ static int rm69380_unprepare(struct drm_panel *panel)
 {
 	struct rm69380_panel *ctx = to_rm69380_panel(panel);
 
+	rm69380_set_bl_ready(ctx, false);
 	rm69380_off(ctx);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
@@ -262,6 +294,8 @@ static const struct drm_display_mode rm69380_j706f_mode = {
 	.vsync_start = 1600 + 20,
 	.vsync_end = 1600 + 20 + 4,
 	.vtotal = 1600 + 20 + 4 + 8,
+	.width_mm = 248,
+	.height_mm = 155,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
@@ -320,17 +354,67 @@ static const struct backlight_ops rm69380_bl_ops = {
 	.get_brightness = rm69380_bl_get_brightness,
 };
 
-static struct backlight_device *
-rm69380_create_backlight(struct mipi_dsi_device *dsi, struct mipi_dsi_device *tx)
+/* The Lenovo lights HAL writes 8-bit levels to panel0-backlight. */
+static int rm69380_j706f_bl_update(struct backlight_device *bl)
 {
+	struct rm69380_panel *ctx = bl_get_data(bl);
+	unsigned int level = backlight_get_brightness(bl);
+	u8 cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0, 0 };
+	unsigned int dbv;
+	int ret;
+
+	if (level > 255)
+		return -EINVAL;
+
+	guard(mutex)(&ctx->bl_lock);
+	if (!ctx->bl_ready)
+		return 0;
+
+	/* Keep the normal 11-bit range and the original integer scaling. */
+	dbv = level * 2047 / 255;
+	cmd[1] = dbv >> 8;
+	cmd[2] = dbv;
+	ret = rm69380_j706f_write(ctx->dsi[1], cmd, sizeof(cmd), 0);
+	if (!ret)
+		ctx->applied_brightness = level;
+
+	return ret;
+}
+
+static int rm69380_j706f_bl_get(struct backlight_device *bl)
+{
+	struct rm69380_panel *ctx = bl_get_data(bl);
+
+	guard(mutex)(&ctx->bl_lock);
+	return ctx->applied_brightness;
+}
+
+static const struct backlight_ops rm69380_j706f_bl_ops = {
+	.update_status = rm69380_j706f_bl_update,
+	.get_brightness = rm69380_j706f_bl_get,
+};
+
+static struct backlight_device *
+rm69380_create_backlight(struct rm69380_panel *ctx)
+{
+	struct mipi_dsi_device *dsi = ctx->dsi[0];
 	struct device *dev = &dsi->dev;
-	const struct backlight_properties props = {
+	struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.brightness = 511,
 		.max_brightness = 2047,
 	};
 
-	return devm_backlight_device_register(dev, dev_name(dev), dev, tx,
+	if (ctx->j706f) {
+		mutex_init(&ctx->bl_lock);
+		props.power = BACKLIGHT_POWER_OFF;
+		props.brightness = 63;
+		props.max_brightness = 255;
+		return devm_backlight_device_register(dev, "panel0-backlight", dev,
+						      ctx, &rm69380_j706f_bl_ops, &props);
+	}
+
+	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
 					      &rm69380_bl_ops, &props);
 }
 
@@ -390,7 +474,7 @@ static int rm69380_probe(struct mipi_dsi_device *dsi)
 
 	ctx->panel.prepare_prev_first = true;
 
-	ctx->panel.backlight = rm69380_create_backlight(dsi, ctx->j706f ? ctx->dsi[1] : dsi);
+	ctx->panel.backlight = rm69380_create_backlight(ctx);
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "Failed to create backlight\n");
@@ -423,6 +507,7 @@ static void rm69380_remove(struct mipi_dsi_device *dsi)
 {
 	struct rm69380_panel *ctx = mipi_dsi_get_drvdata(dsi);
 
+	rm69380_set_bl_ready(ctx, false);
 	drm_panel_remove(&ctx->panel);
 }
 

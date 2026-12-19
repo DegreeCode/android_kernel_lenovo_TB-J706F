@@ -216,6 +216,19 @@ static void gt7386_report(struct gt7386 *ts, const struct gt7386_frame *f)
 	input_sync(input);
 }
 
+/* The controller keeps the current packet until the host acknowledges it. */
+static int gt7386_read(struct gt7386 *ts, unsigned int reg, u8 *buf, size_t len)
+{
+	int attempt, ret;
+
+	for (attempt = 0; ; attempt++) {
+		ret = regmap_bulk_read(ts->map, reg, buf, len);
+		if (attempt == 2 || (ret != -EIO && ret != -EREMOTEIO && ret != -ENXIO))
+			return ret;
+		msleep(20);
+	}
+}
+
 static int gt7386_enter_doze(struct gt7386 *ts)
 {
 	const u8 cmd[] = { GT_DOZE_CMD, 0, 0x100 - GT_DOZE_CMD };
@@ -237,7 +250,7 @@ static void gt7386_gesture(struct gt7386 *ts, bool rearm)
 	bool matched;
 	int ret;
 
-	ret = regmap_bulk_read(ts->map, GT_REPORT, packet, sizeof(packet));
+	ret = gt7386_read(ts, GT_REPORT, packet, sizeof(packet));
 	matched = !ret && device_may_wakeup(dev) &&
 		  gt7386_double_tap(packet, sizeof(packet));
 	if (ret)
@@ -286,18 +299,27 @@ static irqreturn_t gt7386_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	ret = regmap_bulk_read(ts->map, GT_REPORT, buf, GT_HEADER);
+	ret = gt7386_read(ts, GT_REPORT, buf, GT_HEADER);
 	if (ret)
-		return IRQ_HANDLED;
+		goto release;
 	len = gt7386_size(buf);
 	if (len == -ENODATA)
 		return IRQ_HANDLED;
 	if (len > 0) {
-		ret = regmap_bulk_read(ts->map, GT_REPORT + GT_HEADER,
+		ret = gt7386_read(ts, GT_REPORT + GT_HEADER,
 				       buf + GT_HEADER, len - GT_HEADER);
-		if (!ret && !gt7386_decode(buf, len, &frame))
+		if (ret)
+			goto release;
+		if (!gt7386_decode(buf, len, &frame))
 			gt7386_report(ts, &frame);
 	}
+	goto ack;
+
+release:
+	/* An unreadable release event must not leave contacts held indefinitely. */
+	dev_warn_ratelimited(regmap_get_device(ts->map), "Report read failed (%d)\n", ret);
+	gt7386_report(ts, &frame);
+ack:
 	ret = regmap_bulk_write(ts->map, GT_REPORT, ack, sizeof(ack));
 	if (ret)
 		dev_warn_ratelimited(regmap_get_device(ts->map),
@@ -324,7 +346,7 @@ static int gt7386_start(struct gt7386 *ts)
 	gpiod_set_value_cansleep(ts->reset, 0);
 	msleep(440);
 
-	ret = regmap_bulk_read(ts->map, GT_VERSION, version, sizeof(version));
+	ret = gt7386_read(ts, GT_VERSION, version, sizeof(version));
 	if (ret)
 		return ret;
 	if (!gt7386_checksum(version, sizeof(version)) ||
