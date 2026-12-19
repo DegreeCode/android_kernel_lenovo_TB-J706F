@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "j706f-stage-virt.dts"
+
+/ {
+	model = "TB-J706F power control test on QEMU virt";
+};

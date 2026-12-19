@@ -268,9 +268,16 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 
 	/* Only the first slave id for a PMIC contains this information */
 	if (sdev->usid % ctx->num_usids == 0) {
+		if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
+			pr_info("J706F-DIAG-v6 PMIC REV-BEGIN\n");
 		ret = pmic_spmi_load_revid(regmap, &sdev->dev, &ctx->pmic);
 		if (ret < 0)
 			return ret;
+		if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM)) {
+			if (ctx->pmic.type != PMIC_TYPE_VALUE)
+				return -ENODEV;
+			pr_info("J706F-DIAG-v6 PMIC REV-DONE\n");
+		}
 	} else {
 		ret = pmic_spmi_get_base_revid(sdev, ctx);
 		if (ret)
@@ -281,6 +288,8 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 	spmi_device_set_drvdata(sdev, ctx);
 	mutex_unlock(&pmic_spmi_revid_lock);
 
+	if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
+		pr_info("J706F-DIAG-v6 PMIC READY usid=%u\n", sdev->usid);
 	return devm_of_platform_populate(&sdev->dev);
 }
 

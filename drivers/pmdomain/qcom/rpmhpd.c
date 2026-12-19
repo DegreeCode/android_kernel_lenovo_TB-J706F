@@ -1076,6 +1076,10 @@ static void rpmhpd_sync_state(struct device *dev)
 	unsigned int i;
 	int ret;
 
+	/* A provider-only RAM boot must not drop the firmware's corner votes. */
+	if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
+		return;
+
 	of_genpd_sync_state(dev->of_node);
 
 	mutex_lock(&rpmhpd_lock);

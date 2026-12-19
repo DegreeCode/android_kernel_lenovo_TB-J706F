@@ -25,6 +25,8 @@ static int __init diag_deadline(void)
 
 	if (IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM))
 		seconds = 90;
+	if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
+		seconds = 25;
 	timer_setup(&deadline, diag_reset, TIMER_PINNED);
 	mod_timer(&deadline, jiffies + seconds * HZ);
 	return 0;

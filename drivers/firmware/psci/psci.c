@@ -795,7 +795,7 @@ static int __init psci_1_0_init(const struct device_node *np)
 	 * suspend coordination untouched when there are no suspend users.
 	 */
 	if ((IS_ENABLED(CONFIG_TB_J706F_RAM_DIAG) || IS_ENABLED(CONFIG_TB_J706F_ACK_RAM) ||
-	     IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM)) &&
+	     IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM) || IS_ENABLED(CONFIG_TB_J706F_POWER_RAM)) &&
 	    !IS_ENABLED(CONFIG_CPU_IDLE) && !IS_ENABLED(CONFIG_SUSPEND) &&
 	    !IS_ENABLED(CONFIG_HOTPLUG_CPU)) {
 		pr_info("RAM diagnostic preserving firmware suspend mode\n");

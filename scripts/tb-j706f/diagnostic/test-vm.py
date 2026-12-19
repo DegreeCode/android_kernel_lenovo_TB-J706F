@@ -24,10 +24,11 @@ work.mkdir(exist_ok=True, parents=True)
 kernel = args.kernel.resolve()
 cpio = args.initramfs.resolve()
 image = unwrap(gzip.decompress(kernel.read_bytes()))
+power = b'J706F-DIAG-v6 ' in image
 screen = b'J706F-DIAG-v5 ' in image
 ack = b'J706F-DIAG-v4 ' in image
-smp = screen or ack or b'J706F-DIAG-v3 ' in image
-tag = b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+smp = power or screen or ack or b'J706F-DIAG-v3 ' in image
+tag = b'J706F-DIAG-v6 ' if power else b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
 required = ['START', 'CONSOLE-PASS', 'PID1-ARM64-RAM', 'TIMER-PASS', 'PASS-RESTART']
 if smp:
     required[:0] = ['SMP online=8 mapped=8']
@@ -37,9 +38,12 @@ if ack:
 if screen:
     required[-2:-2] = ['WAIT-KMS', 'VIRTUAL-OUTPUT', 'MODESET-PASS',
                        'VIRTUAL-KMS-PASS', 'BLANK-PASS']
+if power:
+    required[:0] = ['WATCH-BEGIN']
+    required.insert(2, 'VIRTUAL providers=0')
 markers = [tag + s.encode() for s in required]
 base = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'max',
-        '-accel', 'tcg', '-m', '512M' if ack or screen else '128M', '-smp', '8' if smp else '1', '-nodefaults',
+        '-accel', 'tcg', '-m', '512M' if ack or screen or power else '128M', '-smp', '8' if smp else '1', '-nodefaults',
         '-no-user-config', '-display', 'none', '-nic', 'none']
 
 
@@ -60,8 +64,8 @@ def run(mode, extra, payload=kernel):
         proc = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, cwd=tmp)
         try:
             with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(140 if screen else 65 if ack else 35)
-                limit = time.monotonic() + (150 if screen else 75 if ack else 45)
+                sock.settimeout(140 if screen else 65 if ack or power else 35)
+                limit = time.monotonic() + (150 if screen else 75 if ack or power else 45)
                 for _ in range(500):
                     try:
                         sock.connect(str(Path(tmp)/'qmp'))
@@ -113,7 +117,7 @@ def run(mode, extra, payload=kernel):
     if mode == 'deadline':
         # In interrupt context the asynchronous UART can still have pending
         # bytes when PSCI resets the CPUs. The tablet only has the RAM log.
-        check(time.monotonic() - start_time >= (88 if screen else 19 if ack else 9.5),
+        check(time.monotonic() - start_time >= (88 if screen else 24 if power else 19 if ack else 9.5),
               'emergency restart occurred too soon')
         check(data[12:12+count].count(tag + b'DEADLINE') == 1, 'missing RAM deadline')
         check(text.count(tag + b'DEADLINE') <= 1, 'duplicate serial deadline')
@@ -136,6 +140,13 @@ def run(mode, extra, payload=kernel):
           tag + b'IMAGE-MOD-2M=0x0\n' in text, 'physical kernel alignment')
     check(tag + b'CACHE levels=2 leaves=3 mapped=1' in text, 'virt cache map')
     check(b'RAM diagnostic preserving firmware suspend mode' in text, 'PSCI mode policy')
+    if power:
+        check(b'isolated power test tree selected' in text and
+              b'TB-J706F power control test on QEMU virt' in text and b'/344064K' in text,
+              'unexpected power tree or memory')
+        for item in (tag + b'PROBE ', tag + b'PROVIDERS ', tag + b'SPMI ',
+                     tag + b'PMIC ', tag + b'MISSING ', b'accepted ROW handoff into the native'):
+            check(item not in text and item not in data, 'hardware path executed in virtual test')
     if screen:
         check(b'isolated screen test tree selected' in text and
               b'TB-J706F display test on QEMU virt' in text and b'/344064K' in text,

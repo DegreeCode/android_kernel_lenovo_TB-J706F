@@ -124,7 +124,16 @@ int main(int argc, char **argv)
 	assert(!convert(0x80200000, 0x81000000));
 	check_topology(out, true);
 	assert(!fdt_check_full(out, fdt_totalsize(out)));
-#ifdef CONFIG_TB_J706F_SCREEN_RAM
+#ifdef CONFIG_TB_J706F_POWER_RAM
+	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f-power"));
+	assert(fdt_path_offset(out, "/memory@a2000000") > 0);
+	assert(fdt_path_offset(out, "/soc@0/clock-controller@100000") > 0);
+	assert(fdt_path_offset(out, "/soc@0/rsc@18200000/power-controller") > 0);
+	assert(fdt_path_offset(out, "/soc@0/spmi@c440000/pmic@4") > 0);
+	assert(fdt_path_offset(out, "/soc@0/ufshc@1d84000") < 0);
+	assert(fdt_path_offset(out, "/soc@0/display-subsystem@ae00000") < 0);
+	assert(fdt_path_offset(out, "/soc@0/geniqup@ac0000") < 0);
+#elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 	assert(!fdt_node_check_compatible(out, 0, "lenovo,tb-j706f"));
 	assert(fdt_path_offset(out, "/memory@a2000000") > 0);
 	assert(fdt_path_offset(out, "/memory@80000000") > 0);
@@ -143,7 +152,9 @@ int main(int argc, char **argv)
 	assert(!fdt_get_mem_rsv(out, fdt_num_mem_rsv(out) - 1, &addr, &size));
 	assert(addr == 0x84f00000 && size == 0x10000);
 #ifndef CONFIG_TB_J706F_SCREEN_RAM
+#ifndef CONFIG_TB_J706F_POWER_RAM
 	assert(fdt_path_offset(out, "/soc") < 0);
+#endif
 	assert(fdt_path_offset(out, "/firmware") < 0);
 #endif
 	assert(fdt_path_offset(out, "/reserved-memory/ramoops@fff40000") > 0);
@@ -189,7 +200,7 @@ int main(int argc, char **argv)
 	check_topology(out, false);
 	assert(!fdt_node_check_compatible(out, 0, "linux,dummy-virt"));
 	assert(fdt_path_offset(out, "/pl011@9000000") > 0);
-#if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM)
+#if defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	assert(fdt_path_offset(out, "/memory@48000000") > 0);
 #endif
 	assert(convert(0x80080000, 0x81000000) < 0);

@@ -130,7 +130,7 @@ static inline bool diag_pearl(const void *dt)
 
 static inline bool diag_virt(const void *dt)
 {
-#if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM)
+#if defined(CONFIG_TB_J706F_ROW_HANDOFF)
 	const unsigned int size = 0x20000000;
 #else
 	const unsigned int size = 0x08000000;

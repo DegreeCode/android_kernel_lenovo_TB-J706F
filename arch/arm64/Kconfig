@@ -483,6 +483,21 @@ config TB_J706F_SCREEN_RAM
 	  and an embedded initramfs with a fixed restart deadline.
 	  Keep this off for normal boots and all other diagnostics.
 
+config TB_J706F_POWER_RAM
+	bool "TB-J706F isolated power and clock initialization test"
+	depends on TB_J706F_ROW_HANDOFF && NR_CPUS = 8
+	depends on CMDLINE_FORCE && INITRAMFS_FORCE && !BOOT_CONFIG
+	depends on !BLOCK && !MODULES && !MTD && !USB_SUPPORT && !PCI
+	depends on !NET && !SOUND && !KVM && !EFI && !HOTPLUG_CPU
+	depends on !CPU_IDLE && !SUSPEND && !CPU_FREQ && !WATCHDOG
+	depends on !I2C && !INPUT && !DRM && !FB && SPMI
+	select PM_OPP
+	help
+	  Test the clock and power providers independently of the display,
+	  touch controller and storage on the 6 GiB ROW tablet. Record
+	  progress in the reserved RAM console and request a restart.
+	  This profile must never be used to boot Android.
+
 config TB_J706F_RAM_DIAG
 	bool "TB-J706F minimal RAM diagnostic"
 	depends on EXPERT && !BLOCK && !MODULES && !NET && !ARCH_QCOM

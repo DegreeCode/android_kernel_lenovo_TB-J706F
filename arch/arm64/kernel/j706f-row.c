@@ -24,7 +24,12 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 	/* Let the normal early scanner handle a missing or invalid FDT header. */
 	if (!fdt || size < (int)sizeof(struct fdt_header) || fdt_check_header(fdt))
 		return;
-#if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM)
+#if defined(CONFIG_TB_J706F_ACK_RAM) || defined(CONFIG_TB_J706F_SCREEN_RAM) || \
+	defined(CONFIG_TB_J706F_POWER_RAM)
+	BUILD_BUG_ON(IS_ENABLED(CONFIG_TB_J706F_POWER_RAM) &&
+		     (IS_ENABLED(CONFIG_DRM) || IS_ENABLED(CONFIG_FB) ||
+		      IS_ENABLED(CONFIG_INPUT) || IS_ENABLED(CONFIG_I2C) ||
+		      IS_ENABLED(CONFIG_NET) || IS_ENABLED(CONFIG_DEVTMPFS)));
 	BUILD_BUG_ON(IS_ENABLED(CONFIG_BLOCK) || IS_ENABLED(CONFIG_MODULES) ||
 		     IS_ENABLED(CONFIG_SCSI_UFSHCD) || IS_ENABLED(CONFIG_MMC) ||
 		     IS_ENABLED(CONFIG_USB_SUPPORT) || IS_ENABLED(CONFIG_MTD) ||
@@ -38,7 +43,8 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 		return;
 #endif
 	if ((IS_ENABLED(CONFIG_TB_J706F_ACK_RAM) ||
-	     IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM)) && diag_virt(fdt)) {
+	     IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM) ||
+	     IS_ENABLED(CONFIG_TB_J706F_POWER_RAM)) && diag_virt(fdt)) {
 		ret = 0;
 	} else {
 		ret = row_handoff_tree(fdt, size, phys, __pa_symbol(_text), __pa_symbol(_end),
@@ -46,7 +52,13 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 				       __dtb_j706f_native_end - __dtb_j706f_native_begin,
 				       row_fdt, sizeof(row_fdt));
 	}
-#ifdef CONFIG_TB_J706F_SCREEN_RAM
+#ifdef CONFIG_TB_J706F_POWER_RAM
+	/* The normal board validates the handoff only. No peripheral consumers. */
+	if (!ret)
+		ret = diag_build_tree(fdt, size, __pa_symbol(_text), __pa_symbol(_end),
+				      __dtb_j706f_power_begin, __dtb_j706f_power_virt_begin,
+				      row_fdt, sizeof(row_fdt));
+#elif defined(CONFIG_TB_J706F_SCREEN_RAM)
 	/* Never probe the unrestricted native tree in the screen profile. */
 	if (!ret)
 		ret = diag_build_tree(fdt, size, __pa_symbol(_text), __pa_symbol(_end),
@@ -63,7 +75,9 @@ void __init j706f_row_handoff(void *fdt, phys_addr_t phys, int size)
 		memcpy(fdt, row_fdt, fdt_totalsize(row_fdt));
 	memzero_explicit(row_fdt, sizeof(row_fdt));
 	if (!ret) {
-		if (IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM))
+		if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))
+			pr_info("TB-J706F: isolated power test tree selected\n");
+		else if (IS_ENABLED(CONFIG_TB_J706F_SCREEN_RAM))
 			pr_info("TB-J706F: isolated screen test tree selected\n");
 		else if (IS_ENABLED(CONFIG_TB_J706F_ACK_RAM))
 			pr_info("TB-J706F: isolated ACK test tree selected\n");

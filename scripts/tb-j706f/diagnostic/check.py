@@ -80,18 +80,19 @@ def check_stage_tree(path, virt):
 
 
 def configuration(out, profile):
+    power = profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
     release = (out/'include/config/kernel.release').read_text().strip()
-    suffix = 'screen' if screen else 'ackram' if ack else 'ramdiag'
+    suffix = profile if power or screen else 'ackram' if ack else 'ramdiag'
     require(re.fullmatch(r'6\.18\.\d+-j706f-' + suffix, release), 'release mismatch')
     config = (out/'.config').read_bytes()
     lines = config.decode().splitlines()
     wanted = Path(__file__).resolve().parents[3]/'arch/arm64/configs/tb-j706f-diagnostic.config'
     smp = profile == 'smp'
     configs = [wanted.with_name('tb-j706f-ack-ram.fragment') if ack else wanted]
-    if screen:
-        configs = [wanted.with_name('tb-j706f-screen.config')]
+    if screen or power:
+        configs = [wanted.with_name(f'tb-j706f-{profile}.config')]
     if smp:
         configs.append(wanted.with_name('tb-j706f-diagnostic-smp.fragment'))
     requested = {line.split('=', 1)[0]: line for config_file in configs
@@ -100,8 +101,9 @@ def configuration(out, profile):
         require(lines.count(line) == 1, 'missing configuration ' + line)
     require(('CONFIG_TB_J706F_RAM_SMP=y' in lines) == smp, 'wrong CPU profile')
     require(('CONFIG_TB_J706F_ACK_RAM=y' in lines) == ack and
-            ('CONFIG_TB_J706F_RAM_DIAG=y' in lines) == (not ack and not screen), 'unexpected test variant')
+            ('CONFIG_TB_J706F_RAM_DIAG=y' in lines) == (not ack and not screen and not power), 'unexpected test variant')
     require(('CONFIG_TB_J706F_SCREEN_RAM=y' in lines) == screen, 'unexpected screen profile')
+    require(('CONFIG_TB_J706F_POWER_RAM=y' in lines) == power, 'unexpected power profile')
     disabled = '''
         BLOCK MODULES KUNIT NET PCI HOTPLUG_CPU SCSI SCSI_UFSHCD MMC MTD USB_SUPPORT USB_GADGET
         USB_DWC3 MD BLK_DEV_DM ARCH_QCOM REGULATOR WATCHDOG CPU_FREQ CPU_IDLE
@@ -156,12 +158,27 @@ def configuration(out, profile):
                     'DRM_MSM_DSI_10NM_PHY', 'DRM_SIMPLEDRM', 'TOUCHSCREEN_GOODIX_GT7386',
                     'CFI', 'FORTIFY_SOURCE', 'ARM64_PAN', 'INIT_STACK_ALL_ZERO'):
             require('CONFIG_' + key + '=y' in lines, 'missing screen feature ' + key)
+    if power:
+        disabled.remove('ARCH_QCOM')
+        disabled.remove('REGULATOR')
+        disabled += '''FB BACKLIGHT_CLASS_DEVICE INPUT_TOUCHSCREEN INPUT_EVDEV DRM_MSM
+            SM_DISPCC_7150 SM_CAMCC_7150 SM_VIDEOCC_7150 QCOM_AOSS_QMP INPUT_KEYBOARD
+            QCOM_GPI_DMA I2C_QCOM_GENI QCOM_GENI_SE PINCTRL_QCOM_SPMI_PMIC
+            PINCTRL_SM7150 QCOM_SMP2P QCOM_SMEM QCOM_SCM QCOM_SYSMON INTERCONNECT_QCOM
+            POWER_RESET_QCOM_PON POWER_RESET_SYSCON SCSI_UFS_QCOM PHY_QCOM_QMP_UFS
+            SPMI_HISI3670 QCOM_PM6150_USBIN TYPEC USB_STORAGE ARM_SMMU NETDEVICES
+            ARM_QCOM_CPUFREQ_HW HID RTC_CLASS MEDIA_SUPPORT IIO KVM GPIO_CDEV'''.split()
+        for line in configs[0].read_text().splitlines():
+            if line.startswith('# CONFIG_') and line.endswith(' is not set'):
+                require(line.split()[1] + '=y' not in lines, 'unexpected setting '+line)
     for key in disabled:
         require(not any(line.startswith('CONFIG_' + key + '=') for line in lines),
                 'unexpected setting ' + key)
     # ARM64 selects the power supply and reset classes even on allnoconfig.
     # They have no charger or platform reset driver in this build.
     for line in lines:
+        if power and line == 'CONFIG_REGULATOR_QCOM_RPMH=y':
+            continue
         if screen and line in ('CONFIG_REGULATOR_FIXED_VOLTAGE=y', 'CONFIG_REGULATOR_QCOM_REFGEN=y',
                                'CONFIG_REGULATOR_QCOM_RPMH=y', 'CONFIG_REGULATOR_QCOM_SPMI=y'):
             continue
@@ -173,6 +190,7 @@ def configuration(out, profile):
 
 def check(out, profile):
     config, release, disabled = configuration(out, profile)
+    power = profile == 'power'
     screen = profile == 'screen'
     ack = profile == 'ack'
     smp = profile == 'smp'
@@ -180,14 +198,14 @@ def check(out, profile):
     compressed = (out/'arch/arm64/boot/Image.gz').read_bytes()
     require(raw[56:60] == b'ARMd' and gzip.decompress(compressed) == raw, 'arm64 image mismatch')
     offset, span, flags = struct.unpack_from('<QQQ', raw, 8)
-    require(offset == 0 and len(raw) <= span <= (78 << 20 if ack or screen else 16 << 20) and flags == 10,
+    require(offset == 0 and len(raw) <= span <= (78 << 20 if ack or screen or power else 16 << 20) and flags == 10,
             'unexpected kernel placement requirements')
     at = raw.index(b'IKCFG_ST' + bytes.fromhex('1f8b'))
     decoder = zlib.decompressobj(31)
     require(decoder.decompress(raw[at+8:]) == config and decoder.eof and
             decoder.unused_data.startswith(b'IKCFG_ED'), 'embedded config')
     require(b'Linux version ' + release.encode() + b' ' in raw, 'image version')
-    cpio = (out/('screen.cpio' if screen else 'stage.cpio' if ack else 'diag.cpio')).read_bytes()
+    cpio = (out/(profile+'.cpio' if screen or power else 'stage.cpio' if ack else 'diag.cpio')).read_bytes()
     require(raw.count(cpio) == 1 and cpio == (out/'usr/initramfs_inc_data').read_bytes(),
             'built-in initramfs mismatch')
     init = (out/'diag/init').read_bytes()
@@ -196,9 +214,9 @@ def check(out, profile):
     require('INTERP' not in subprocess.check_output(['readelf', '-l', out/'diag/init'], text=True),
             'unexpected interpreter')
     check_cpio(cpio, init, ack, screen)
-    tag = b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
+    tag = b'J706F-DIAG-v6 ' if power else b'J706F-DIAG-v5 ' if screen else b'J706F-DIAG-v4 ' if ack else b'J706F-DIAG-v3 ' if smp else b'J706F-DIAG-v2 '
     require(tag + b'START' in init and tag + b'PASS-RESTART' in init, 'PID 1 profile')
-    require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen), 'CPU check mismatch')
+    require((tag + b'CPU-TIMERS-8-PASS' in init) == (smp or ack or screen or power), 'CPU check mismatch')
     suffix = '-smp' if smp else ''
     names = ['stage', 'stage-virt', 'native'] if ack else ['diag' + suffix, 'virt' + suffix]
     if screen:
@@ -210,10 +228,23 @@ def check(out, profile):
         require(b'isolated screen test tree selected' in raw and
                 b'accepted ROW handoff into the native board tree' not in raw,
                 'screen tree not isolated')
+    if power:
+        from power_check import check_power_tree
+        names = ['power', 'power-virt', 'native']
+        require(b'isolated power test tree selected' in raw and
+                b'accepted ROW handoff into the native board tree' not in raw and
+                b'isolated screen test tree selected' not in raw, 'power tree not isolated')
+        for item in (b'WATCH-BEGIN', b'PROBE ', b'PROVIDERS bound=', b'SPMI APID-BEGIN',
+                     b'SPMI MAP-DONE', b'PMIC REV-BEGIN', b'PMIC READY'):
+            require(tag + item in raw, 'missing diagnostic step ' + repr(item))
     for name in names:
         path = out/f'arch/arm64/kernel/j706f-{name}.dtb'
         dtb = path.read_bytes()
         require(raw.count(dtb) == 1, 'embedded tree ' + name)
+        if name == 'power':
+            check_power_tree(path, path.with_name('j706f-native.dtb'))
+        if name == 'power-virt':
+            check_stage_tree(path, True)
         if name.startswith('screen'):
             check_screen_tree(path, name == 'screen-virt')
         if name.startswith('stage'):
@@ -228,12 +259,31 @@ def check(out, profile):
                 b'accepted ROW handoff into the native board tree' not in raw,
                 'unrestricted native path available')
     symbols = {line.split()[-1] for line in (out/'System.map').read_text().splitlines() if line}
-    hook = 'j706f_row_handoff' if ack or screen else 'j706f_diag_handoff'
+    hook = 'j706f_row_handoff' if ack or screen or power else 'j706f_diag_handoff'
     require({hook, 'ramoops_probe', 'psci_sys_reset', 'diag_reset'} <= symbols,
             'missing diagnostic hooks')
     require(not symbols.intersection({'ufshcd_init', 'mmc_add_host', 'submit_bio',
                                       'blk_mq_alloc_disk', 'mount_bdev', 'mount_block_root', 'usb_add_gadget_udc'}),
             'storage or USB symbols present')
+    if power:
+        clocks = out/'drivers/clk/qcom/gcc-sm7150.o'
+        nm = subprocess.check_output(['llvm-nm', clocks], text=True)
+        registered = {line.split()[-1] for line in nm.splitlines()
+                      if re.search(r' [dD] (gcc_|gpll)', line)}
+        require(registered == {'gcc_power_test_clocks', 'gcc_sm7150_driver', 'gpll0',
+                               'gpll0_out_even', 'gcc_cpuss_ahb_clk_src', 'gcc_cpuss_ahb_clk',
+                               'gcc_sys_noc_cpuss_ahb_clk'}, 'unexpected GCC registration data')
+        require(' U qcom_cc_probe' in nm and ' U regmap_update_bits' not in nm,
+                'unexpected GCC setup path')
+        print('PASS five core GCC clocks, no peripheral clock or reset table')
+        require({'power_watch_begin', 'power_watch_report', 'gcc_sm7150_probe',
+                 'spmi_pmic_arb_probe', 'pmic_spmi_probe', 'rpmh_regulator_probe',
+                 'clk_rpmh_probe', 'rpmh_rsc_probe', 'rpmhpd_probe'} <= symbols,
+                'missing power probe or notifier')
+        require(not symbols.intersection({'gt7386_probe', 'geni_i2c_probe', 'rm69380_probe',
+                                         'drm_dev_register', 'msm_drm_init', 'evdev_init',
+                                         'dsi_host_attach', 'disp_cc_sm7150_probe'}),
+                'display or input driver present')
     require({'ttynull_open', 'diag_report'} <= symbols, 'console or diagnosis missing')
     print(f'PASS {release} {profile}, {len(disabled)} excluded features, {12 if screen else 5 if ack else 4} initramfs entries')
     print(f'Image.gz {len(compressed)} bytes, sha256 {hashlib.sha256(compressed).hexdigest()}')
@@ -242,6 +292,6 @@ def check(out, profile):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('out', type=Path)
-    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen'), default='single')
+    parser.add_argument('--profile', choices=('single', 'smp', 'ack', 'screen', 'power'), default='single')
     args = parser.parse_args()
     check(args.out, args.profile)

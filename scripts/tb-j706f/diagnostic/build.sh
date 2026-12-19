@@ -7,11 +7,12 @@ src=$(realpath "$here/../../..")
 out=$(realpath -m "${1:?pass a separate diagnostic output directory}")
 profile=${2:-single}
 [[ $# -le 2 ]] || exit 2
-case "$profile" in single|smp|ack|screen) ;; *) exit 2 ;; esac
+case "$profile" in single|smp|ack|screen|power) ;; *) exit 2 ;; esac
 [[ "$out" != "$src" && "$out" != "$src/"* && "$out" != *[[:space:]:]* ]] || exit 2
 marker=CONFIG_TB_J706F_RAM_DIAG=y
 if [[ $profile == ack ]]; then marker=CONFIG_TB_J706F_ACK_RAM=y; fi
 if [[ $profile == screen ]]; then marker=CONFIG_TB_J706F_SCREEN_RAM=y; fi
+if [[ $profile == power ]]; then marker=CONFIG_TB_J706F_POWER_RAM=y; fi
 if [[ -f "$out/.config" ]] && ! grep -Fxq "$marker" "$out/.config"; then
     echo "Use a separate output directory for each RAM profile." >&2
     exit 2
@@ -23,8 +24,8 @@ export TMPDIR="${TMPDIR:-$out/tmp}"
 mkdir -p "$out/diag" "$TMPDIR"
 cd "$src"
 config="$src/arch/arm64/configs/tb-j706f-diagnostic.config"
-if [[ $profile == screen ]]; then
-    config="$src/arch/arm64/configs/tb-j706f-screen.config"
+if [[ $profile == screen || $profile == power ]]; then
+    config="$src/arch/arm64/configs/tb-j706f-$profile.config"
 fi
 if [[ $profile == smp ]]; then
     (cd "$out"; KCONFIG_CONFIG="$out/smp.config" "$src/scripts/kconfig/merge_config.sh" -m \
@@ -41,7 +42,7 @@ if [[ $profile == ack ]]; then
 else
     "${kmake[@]}" KCONFIG_ALLCONFIG="$config" allnoconfig
 fi
-if [[ $profile == ack || $profile == screen ]]; then
+if [[ $profile == ack || $profile == screen || $profile == power ]]; then
     targets+=(qcom/sm7150-lenovo-tb-j706f.dtb)
 fi
 grep -Fxq "$marker" "$out/.config"

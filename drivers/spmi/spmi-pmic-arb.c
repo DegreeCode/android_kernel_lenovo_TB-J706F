@@ -19,6 +19,12 @@
 #include <linux/slab.h>
 #include <linux/spmi.h>
 
+/* Checkpoints only in the diskless TB-J706F power profile. */
+#define power_step(label) do {							\
+	if (IS_ENABLED(CONFIG_TB_J706F_POWER_RAM))				\
+		pr_info("J706F-DIAG-v6 SPMI " label "\n");				\
+} while (0)
+
 /* PMIC Arbiter configuration registers */
 #define PMIC_ARB_VERSION		0x0000
 #define PMIC_ARB_VERSION_V2_MIN		0x20010000
@@ -1275,6 +1281,7 @@ static int pmic_arb_init_apid_v5(struct spmi_pmic_arb_bus *bus, int index)
 	}
 
 	bus->base_apid = 0;
+	power_step("FEATURES-BEGIN");
 	bus->apid_count = readl_relaxed(pmic_arb->core + PMIC_ARB_FEATURES) &
 					PMIC_ARB_FEATURES_PERIPH_MASK;
 
@@ -1284,10 +1291,12 @@ static int pmic_arb_init_apid_v5(struct spmi_pmic_arb_bus *bus, int index)
 		return -EINVAL;
 	}
 
+	power_step("FEATURES-DONE");
 	ret = pmic_arb_init_apid_min_max(bus);
 	if (ret)
 		return ret;
 
+	power_step("MAP-BEGIN");
 	ret = pmic_arb_read_apid_map_v5(bus);
 	if (ret) {
 		dev_err(&bus->spmic->dev, "could not read APID->PPID mapping table, rc= %d\n",
@@ -1295,6 +1304,7 @@ static int pmic_arb_init_apid_v5(struct spmi_pmic_arb_bus *bus, int index)
 		return ret;
 	}
 
+	power_step("MAP-DONE");
 	return 0;
 }
 
@@ -1720,9 +1730,12 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	if (IS_ERR(intr))
 		return PTR_ERR(intr);
 
+	power_step("IRQ-BEGIN");
 	irq = of_irq_get_byname(node, "periph_irq");
 	if (irq <= 0)
 		return irq ?: -ENXIO;
+
+	power_step("IRQ-DONE");
 
 	bus->pmic_arb = pmic_arb;
 	bus->intr = intr;
@@ -1731,10 +1744,13 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	bus->spmic = ctrl;
 	bus->id = bus_index;
 
+	power_step("APID-BEGIN");
 	ret = pmic_arb->ver_ops->init_apid(bus, bus_index);
 	if (ret)
 		return ret;
 
+	power_step("APID-DONE");
+	power_step("DOMAIN-BEGIN");
 	dev_dbg(&pdev->dev, "adding irq domain for bus %d\n", bus_index);
 
 	bus->domain = irq_domain_create_tree(of_fwnode_handle(node), &pmic_arb_irq_domain_ops, bus);
@@ -1746,13 +1762,16 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	irq_set_chained_handler_and_data(bus->irq,
 					 pmic_arb_chained_irq, bus);
 
+	power_step("DOMAIN-DONE");
 	ctrl->dev.of_node = node;
 	dev_set_name(&ctrl->dev, "spmi-%d", bus_index);
 
+	power_step("CHILDREN-BEGIN");
 	ret = devm_spmi_controller_add(dev, ctrl);
 	if (ret)
 		return ret;
 
+	power_step("CHILDREN-DONE");
 	pmic_arb->buses_available++;
 
 	return 0;
@@ -1815,7 +1834,9 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pmic_arb);
 
+	power_step("VERSION-BEGIN");
 	hw_ver = readl_relaxed(core + PMIC_ARB_VERSION);
+	power_step("VERSION-DONE");
 
 	if (hw_ver < PMIC_ARB_VERSION_V2_MIN)
 		pmic_arb->ver_ops = &pmic_arb_v1;
@@ -1862,7 +1883,11 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 
 	pmic_arb->ee = ee;
 
-	return spmi_pmic_arb_register_buses(pmic_arb, pdev);
+	power_step("BUS-BEGIN");
+	err = spmi_pmic_arb_register_buses(pmic_arb, pdev);
+	if (!err)
+		power_step("BUS-DONE");
+	return err;
 }
 
 static void spmi_pmic_arb_remove(struct platform_device *pdev)

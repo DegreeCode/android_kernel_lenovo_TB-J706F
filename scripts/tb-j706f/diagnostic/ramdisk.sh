@@ -8,7 +8,11 @@ cd "$out"
 release=$(cat include/config/kernel.release)
 flags=()
 archive=diag.cpio
-if grep -Fxq CONFIG_TB_J706F_SCREEN_RAM=y .config; then
+if grep -Fxq CONFIG_TB_J706F_POWER_RAM=y .config; then
+    [[ "$release" =~ ^6\.18\.[0-9]+-j706f-power$ ]]
+    flags+=(-DDIAG_SMP -DDIAG_POWER)
+    archive=power.cpio
+elif grep -Fxq CONFIG_TB_J706F_SCREEN_RAM=y .config; then
     [[ "$release" =~ ^6\.18\.[0-9]+-j706f-screen$ ]]
     mkdir -p diag/sys
     cat >diag/sys/time.h <<'EOF'

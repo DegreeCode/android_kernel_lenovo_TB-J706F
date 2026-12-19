@@ -2985,10 +2985,35 @@ static const struct of_device_id gcc_sm7150_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gcc_sm7150_match_table);
 
+#ifdef CONFIG_TB_J706F_POWER_RAM
+/*
+ * No display, storage or multimedia users exist on this isolated tree.
+ * Keep the real CPUSS AHB parent chain. Do not register peripheral gates,
+ * reset lines, GDSCs or QUP DFS, or force the usual MM branch enables.
+ */
+static struct clk_regmap *gcc_power_test_clocks[] = {
+	[GPLL0] = &gpll0.clkr,
+	[GPLL0_OUT_EVEN] = &gpll0_out_even.clkr,
+	[GCC_CPUSS_AHB_CLK_SRC] = &gcc_cpuss_ahb_clk_src.clkr,
+	[GCC_CPUSS_AHB_CLK] = &gcc_cpuss_ahb_clk.clkr,
+	[GCC_SYS_NOC_CPUSS_AHB_CLK] = &gcc_sys_noc_cpuss_ahb_clk.clkr,
+};
+
+static const struct qcom_cc_desc gcc_power_test = {
+	.config = &gcc_sm7150_regmap_config,
+	.clks = gcc_power_test_clocks,
+	.num_clks = ARRAY_SIZE(gcc_power_test_clocks),
+};
+#endif
+
 static int gcc_sm7150_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
 	int ret;
+
+#ifdef CONFIG_TB_J706F_POWER_RAM
+	return qcom_cc_probe(pdev, &gcc_power_test);
+#endif
 
 	regmap = qcom_cc_map(pdev, &gcc_sm7150_desc);
 	if (IS_ERR(regmap))

@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Verify the physical power test by enumerating every permitted node."""
+import re
+
+from screen_check import parse, require
+
+
+def check_power_tree(path, native):
+    dt, base = parse(path), parse(native)
+    soc = '/soc@0'
+    gcc = soc + '/clock-controller@100000'
+    pdc = soc + '/interrupt-controller@b220000'
+    gic = '/interrupt-controller@17a00000'
+    rsc = soc + '/rsc@18200000'
+    clk = rsc + '/clock-controller'
+    power = rsc + '/power-controller'
+    spmi = soc + '/spmi@c440000'
+    reserved = '/reserved-memory'
+    log = reserved + '/ramoops@fff40000'
+    db = reserved + '/aop-cmd-db@85f20000'
+    xo = '/clocks/xo-board'
+    sleep = '/clocks/sleep-clk'
+
+    def get(node, key, table=dt):
+        prop = table[node][key]
+        require(prop.startswith('<') and prop.endswith('>'), f'{node}/{key}')
+        return [int(x, 0) for x in prop[1:-1].split()]
+
+    def ref(node):
+        result, = get(node, 'phandle')
+        require(result > 0, node)
+        return result
+
+    def same(node, *props):
+        for key in props:
+            require(dt[node][key] == base[node][key], f'different {node}/{key}')
+
+    allowed = {'', '/chosen', '/cpus', '/psci', '/timer', reserved, log, db, gic, '/clocks',
+               xo, sleep, soc, gcc, pdc, rsc, clk, power, power+'/opp-table', spmi}
+    allowed |= {f'{power}/opp-table/opp{n}' for n in range(1, 12)}
+    types = {'lenovo,tb-j706f-power', 'arm,armv8', 'arm,psci-1.0', 'arm,psci-0.2',
+             'arm,gic-v3', 'arm,armv8-timer', 'ramoops', 'cache', 'fixed-clock', 'simple-bus',
+             'qcom,cmd-db', 'qcom,sm7150-gcc', 'qcom,sm7150-pdc', 'qcom,pdc', 'qcom,rpmh-rsc',
+             'qcom,sm7150-rpmh-clk', 'qcom,sc7180-rpmh-clk', 'qcom,sm7150-rpmhpd',
+             'qcom,spmi-pmic-arb', 'qcom,pm6150l', 'qcom,spmi-pmic', 'operating-points-v2',
+             'qcom,pm6150-rpmh-regulators', 'qcom,pm6150l-rpmh-regulators'}
+    for cpu in range(8):
+        node = f'/cpus/cpu@{cpu << 8:x}'
+        allowed |= {node, node+'/l2-cache'}
+        require(get(node, 'reg') == [0, cpu << 8], node)
+    allowed.add('/cpus/cpu@0/l2-cache/l3-cache')
+    for start, size in ((0x80000000, 0x5000000), (0xa2000000, 0x10000000)):
+        node = f'/memory@{start:x}'
+        allowed.add(node)
+        require(dt[node]['device_type'] == '"memory"' and
+                get(node, 'reg') == [0, start, 0, size], 'RAM bank')
+    require(get(log, 'reg') == [0, 0xfff40000, 0, 0x40000] and
+            get(log, 'console-size') == [0x40000] and 'no-map' in dt[log], 'console reservation')
+    require(get(db, 'reg') == [0, 0x85f20000, 0, 0x20000] and 'no-map' in dt[db], 'command DB')
+    require(not dt['/chosen'], 'untrusted initrd or command line')
+    require(get(soc, 'ranges') == [0, 0, 0, 0, 0, 0x20000000], 'bus mapping')
+    require(get('', 'interrupt-parent') == [ref(gic)] and
+            get(pdc, 'interrupt-parent') == [ref(gic)], 'interrupt hierarchy')
+    for n in (xo, sleep):
+        same(n, 'compatible', 'clock-frequency')
+    same(db, 'reg', 'compatible')
+    same(pdc, 'reg', 'compatible', 'qcom,pdc-ranges')
+    same(gcc, 'reg', 'compatible')
+    require(get(gcc, 'clocks') == [ref(clk), 0, ref(clk), 1, ref(sleep)], 'GCC parents')
+    require(get(clk, 'clocks') == [ref(xo)], 'RPMh clock source')
+    same(clk, 'compatible')
+    same(power, 'compatible')
+    require(get(power, 'operating-points-v2') == [ref(power+'/opp-table')], 'OPP table')
+    for n in range(1, 12):
+        same(f'{power}/opp-table/opp{n}', 'opp-level')
+    same(rsc, 'compatible', 'reg', 'reg-names', 'interrupts', 'qcom,tcs-offset',
+         'qcom,drv-id', 'qcom,tcs-config')
+    require('power-domains' not in dt[rsc], 'unexpected idle domain')
+    same(spmi, 'compatible', 'reg', 'reg-names', 'interrupt-names', 'qcom,ee', 'qcom,channel')
+    require(get(spmi, 'interrupts-extended') == [ref(pdc), 1, 4] and
+            get(pdc, 'qcom,pdc-ranges')[:3] == [0, 480, 94], 'SPMI IRQ')
+    for sid in (4, 5):
+        dev = spmi + f'/pmic@{sid}'
+        allowed.add(dev)
+        same(dev, 'compatible', 'reg')
+        require(set(dt[dev]) == {'compatible', 'reg'}, 'unexpected PMIC config')
+    for i, numbers in enumerate(((4, 13, 18), (3, 7))):
+        group = f'{rsc}/regulators-{i}'
+        allowed.add(group)
+        same(group, 'compatible', 'qcom,pmic-id')
+        for number in numbers:
+            node = f'{group}/ldo{number}'
+            allowed.add(node)
+            same(node, 'regulator-name')
+            require(set(dt[node]) == {'regulator-name'}, 'unexpected power vote')
+    require(set(dt) == allowed, 'unexpected power test nodes '+repr(set(dt) ^ allowed))
+    actual = {c for data in dt.values() for c in re.findall(r'"([^"]+)"', data.get('compatible', ''))}
+    require(types == actual, 'unexpected devices '+repr(actual ^ types))
+    for name, data in dt.items():
+        require('status' not in data and 'pinctrl-0' not in data and
+                not any(key.endswith('-supply') for key in data), 'consumer in '+name)
+    print('PASS provider-only tree, CPU clocks, RPMh DB, 5 regulator descriptions and SPMI IRQ')

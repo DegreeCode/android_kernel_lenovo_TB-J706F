@@ -7,7 +7,9 @@
 #include <linux/time_types.h>
 #include <linux/utsname.h>
 
-#ifdef DIAG_SCREEN
+#ifdef DIAG_POWER
+#define TAG "<3>J706F-DIAG-v6 "
+#elif defined(DIAG_SCREEN)
 #define TAG "<3>J706F-DIAG-v5 "
 #elif defined(DIAG_ACK)
 #define TAG "<3>J706F-DIAG-v4 "
@@ -108,7 +110,7 @@ void _start(void)
 	     equal(name.machine, "aarch64") && equal(name.release, DIAG_RELEASE) &&
 	     !sys(__NR_sysinfo, (unsigned long)&info, 0, 0, 0) &&
 	     info.totalram * info.mem_unit >= 16UL * 1024 * 1024;
-#if defined(DIAG_ACK) || defined(DIAG_SCREEN)
+#if defined(DIAG_ACK) || defined(DIAG_SCREEN) || defined(DIAG_POWER)
 	ok = ok && info.totalram * info.mem_unit >= 192UL * 1024 * 1024 &&
 		info.totalram * info.mem_unit <= 336UL * 1024 * 1024;
 #endif
@@ -141,9 +143,11 @@ void _start(void)
 		note(TAG "TIMER-PASS\n");
 	note(ok ? TAG "PASS-RESTART\n" :
 		  TAG "FAIL-RESTART\n");
-#ifdef DIAG_SCREEN
+#if defined(DIAG_SCREEN) || defined(DIAG_POWER)
 	/* Let both consoles drain before initiating a firmware reset. */
-	delay_ms(150);
+	const struct __kernel_timespec drain = { .tv_nsec = 150000000 };
+
+	sys(__NR_nanosleep, (unsigned long)&drain, 0, 0, 0);
 #endif
 	sys(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 	    LINUX_REBOOT_CMD_RESTART, 0);
