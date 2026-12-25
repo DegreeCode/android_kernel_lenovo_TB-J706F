@@ -1247,6 +1247,8 @@ static int npu_close(struct inode *inode, struct file *file)
 		kevent = list_first_entry(&client->evt_list,
 			struct npu_kevent, list);
 		list_del(&kevent->list);
+		if (kevent->evt.type == MSM_NPU_EVENT_TYPE_EXEC_V2_DONE)
+			kfree((void *)(uintptr_t)kevent->reserved[0]);
 		kfree(kevent);
 	}
 	mutex_unlock(&client->list_lock);
@@ -1619,6 +1621,8 @@ static int npu_receive_event(struct npu_client *client,
 			pr_err("fail to copy to user\n");
 			ret = -EFAULT;
 		}
+		if (kevt->evt.type == MSM_NPU_EVENT_TYPE_EXEC_V2_DONE)
+			kfree((void *)(uintptr_t)kevt->reserved[0]);
 		kfree(kevt);
 	}
 	mutex_unlock(&client->list_lock);

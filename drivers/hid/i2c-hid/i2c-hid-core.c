@@ -523,8 +523,9 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 		return;
 	}
 	//add for keyboard &tpd version &adc value
-	if(ihid->inbuf[2]==0x06)
-		{
+	if (ret_size > 2 && ihid->inbuf[2] == 0x06) {
+		if (ret_size < 9)
+			return;
 	kb_connect=ihid->inbuf[3]&0x01;
 	tpd_status =( ihid->inbuf[3]>>6) &0x01;
 	kb_status= (ihid->inbuf[3] >>4)&0x03;

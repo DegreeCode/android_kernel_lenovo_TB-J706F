@@ -827,6 +827,8 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 		network->cmd_pending = false;
 		network->cmd_ret_status = exe_rsp_pkt->header.status;
 		if (network->cmd_async) {
+			void *stats_copy = NULL;
+
 			pr_debug("async cmd, queue event\n");
 			memset(&kevt, 0, sizeof(kevt));
 			kevt.evt.type = MSM_NPU_EVENT_TYPE_EXEC_V2_DONE;
@@ -834,11 +836,24 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 				exe_rsp_pkt->network_hdl;
 			kevt.evt.u.exec_v2_done.exec_result =
 				exe_rsp_pkt->header.status;
-			kevt.evt.u.exec_v2_done.stats_buf_size = stats_size;
-			kevt.reserved[0] = (uint64_t)(uintptr_t)network->stats_buf;
+			if (stats_size && network->stats_buf) {
+				stats_copy = kmemdup(network->stats_buf,
+						     stats_size, GFP_KERNEL);
+				if (stats_copy) {
+					kevt.evt.u.exec_v2_done.stats_buf_size =
+						stats_size;
+					kevt.reserved[0] =
+						(uint64_t)(uintptr_t)stats_copy;
+				} else {
+					pr_err("failed to copy async stats\n");
+					kevt.evt.u.exec_v2_done.stats_buf_size = 0;
+				}
+			}
 			kevt.reserved[1] = (uint64_t)(uintptr_t)network->stats_buf_u;
-			if (npu_queue_event(network->client, &kevt))
+			if (npu_queue_event(network->client, &kevt)) {
 				pr_err("queue npu event failed\n");
+				kfree(stats_copy);
+			}
 		} else {
 			complete(&network->cmd_done);
 		}

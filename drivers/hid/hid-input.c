@@ -71,6 +71,7 @@ static const struct {
 #define map_key_clear(c)	hid_map_usage_clear(hidinput, usage, &bit, \
 		&max, EV_KEY, (c))
 bool irq_wake_enabled;
+EXPORT_SYMBOL_GPL(irq_wake_enabled);
 #if IS_REACHABLE(CONFIG_I2C_HID)
 extern int kb_connect;
 extern int power_flag;
@@ -95,6 +96,7 @@ void report_powerkey(void )
 		}
 	}
 }
+EXPORT_SYMBOL_GPL(report_powerkey);
 /*void report_mousekey(char lr )
 {
 if(lr==0x01)
