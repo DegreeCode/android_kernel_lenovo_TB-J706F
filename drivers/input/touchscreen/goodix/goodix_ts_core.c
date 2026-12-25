@@ -62,6 +62,8 @@ char hardinfo[64];
 
 //@reset_delay_time reset_delay_time flag;  -0730
 int reset_delay_time =0;
+int esd_flag;
+struct goodix_ts_core *tp_core;
 /**
  * __do_register_ext_module - register external module
  * to register into touch core modules structure
@@ -1558,7 +1560,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
 /**
  * goodix_ts_esd_on - turn on esd protection
  */
-static void goodix_ts_esd_on(struct goodix_ts_core *core)
+void goodix_ts_esd_on(struct goodix_ts_core *core)
 {
 	struct goodix_ts_esd *ts_esd = &core->ts_esd;
 
@@ -1572,7 +1574,7 @@ static void goodix_ts_esd_on(struct goodix_ts_core *core)
 /**
  * goodix_ts_esd_off - turn off esd protection
  */
-static void goodix_ts_esd_off(struct goodix_ts_core *core)
+void goodix_ts_esd_off(struct goodix_ts_core *core)
 {
 	struct goodix_ts_esd *ts_esd = &core->ts_esd;
 	int ret;
@@ -1596,6 +1598,8 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 {
 	struct goodix_ts_esd *ts_esd = container_of(nb,
 			struct goodix_ts_esd, esd_notifier);
+
+	esd_flag = (int)action;
 
 	switch (action) {
 	case NOTIFY_FWUPDATE_START:
@@ -2071,6 +2075,8 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_data->pdev = pdev;
 	core_data->ts_dev = ts_device;
 	platform_set_drvdata(pdev, core_data);
+	tp_core = core_data;
+	esd_flag = 0;
 
 	r = goodix_ts_power_init(core_data);
 	if (r < 0)
@@ -2120,8 +2126,11 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_module_prob_sate = CORE_MODULE_PROB_SUCCESS;
 out:
 	if (r) {
-		if (core_data)
+		if (core_data) {
+			if (tp_core == core_data)
+				tp_core = NULL;
 			kfree(core_data);
+		}
 		core_data = NULL;
 		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
 	}
@@ -2135,6 +2144,8 @@ static int goodix_ts_remove(struct platform_device *pdev)
 {
 	struct goodix_ts_core *core_data = platform_get_drvdata(pdev);
 
+	tp_core = NULL;
+	esd_flag = 0;
 	core_data->initialized = 0;
 	core_module_prob_sate = CORE_MODULE_REMOVED;
 	if (atomic_read(&core_data->ts_esd.esd_on))

@@ -67,6 +67,7 @@
 
 #define N_SPI_MINORS		32	/* ... up to 256 */
 extern int register_hardware_info(const char *name, const char *model);
+extern bool hall_disable_fp_pk;
 static int SPIDEV_MAJOR;
 
 static DECLARE_BITMAP(minors, N_SPI_MINORS);
@@ -319,6 +320,10 @@ static void nav_event_input(struct gf_dev *gf_dev, gf_nav_event_t nav_event)
 
 static irqreturn_t gf_irq(int irq, void *handle)
 {
+	if (hall_disable_fp_pk) {
+		pr_info("[zsq] hall sensor disable fignerprint!\n");
+		return IRQ_HANDLED;
+	}
 #if defined(GF_NETLINK_ENABLE)
 	char msg = GF_NET_EVENT_IRQ;
 

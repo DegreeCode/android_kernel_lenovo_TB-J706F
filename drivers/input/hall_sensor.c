@@ -25,9 +25,22 @@
 #include <linux/regulator/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
+#include <linux/kobject.h>
 
 #define	LID_DEV_NAME	"hall_sensor"
 #define HALL_INPUT	"/dev/input/hall_dev"
+
+bool hall_disable_fp_pk = false;
+EXPORT_SYMBOL_GPL(hall_disable_fp_pk);
+
+#if IS_REACHABLE(CONFIG_TOUCHSCREEN_GOODIX_GT738X)
+int goodix_tp_reset(void);
+#else
+static inline int goodix_tp_reset(void)
+{
+	return 0;
+}
+#endif
 
 struct hall_data {
 	int gpio;	/* device use gpio number */
@@ -43,18 +56,34 @@ struct hall_data {
 static irqreturn_t hall_interrupt_handler(int irq, void *dev)
 {
 	int value;
+	const char *status;
+	char *envp[2];
 	struct hall_data *data = dev;
 
+	printk("hall_interrupt_handler enter\n");
 	value = (gpio_get_value_cansleep(data->gpio) ? 1 : 0) ^
 		data->active_low;
 	if (value) {
 		input_report_switch(data->hall_dev, SW_LID, 0);
-		dev_dbg(&data->hall_dev->dev, "far\n");
+		hall_disable_fp_pk = false;
+		if (goodix_tp_reset())
+			printk("hall far away tp reset file\n");
+		status = "FAR";
+		printk("hall switch far\n");
 	} else {
 		input_report_switch(data->hall_dev, SW_LID, 1);
-		dev_dbg(&data->hall_dev->dev, "near\n");
+		hall_disable_fp_pk = false;
+		status = "NEAR";
+		printk("hall switch near\n");
 	}
 	input_sync(data->hall_dev);
+
+	envp[0] = kasprintf(GFP_KERNEL, "HALL_STATUS=%s", status);
+	envp[1] = NULL;
+	if (envp[0])
+		kobject_uevent_env(&data->hall_dev->dev.kobj, KOBJ_CHANGE,
+				envp);
+	kfree(envp[0]);
 
 	return IRQ_HANDLED;
 }

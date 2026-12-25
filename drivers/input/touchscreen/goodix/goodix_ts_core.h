@@ -743,6 +743,16 @@ int goodix_ts_irq_setup(struct goodix_ts_core *core_data);
 
 int goodix_ts_esd_init(struct goodix_ts_core *core);
 
+void goodix_ts_esd_on(struct goodix_ts_core *core);
+void goodix_ts_esd_off(struct goodix_ts_core *core);
+
+extern int esd_flag;
+extern struct goodix_ts_core *tp_core;
+extern struct goodix_ts_device *tp_device;
+
+int goodix_reset(struct goodix_ts_device *dev);
+int goodix_tp_reset(void);
+
 int goodix_ts_register_notifier(struct notifier_block *nb);
 
 int goodix_ts_fb_notifier_callback(struct notifier_block *self,

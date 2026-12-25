@@ -1027,6 +1027,43 @@ int goodix_hw_reset(struct goodix_ts_device *dev)
 }
 
 /**
+ * goodix_reset - reset device
+ *
+ * @dev: pointer to touch device
+ * Returns 0 - succeed,<0 - failed
+ */
+int goodix_reset(struct goodix_ts_device *dev)
+{
+	ts_info("goodix reset");
+
+	gpio_direction_output(dev->board_data.reset_gpio, 0);
+	udelay(10000);
+	gpio_direction_output(dev->board_data.reset_gpio, 1);
+	msleep(400);
+
+	return goodix_init_esd(dev);
+}
+
+/**
+ * goodix_tp_reset - reset touch device on hall FAR event when resumed
+ *
+ * Returns 0 - succeed
+ */
+int goodix_tp_reset(void)
+{
+	ts_info("goodix_hall reset esd_flag==%d\n", esd_flag);
+
+	if (esd_flag == 4 && tp_core && tp_device) {
+		goodix_ts_esd_off(tp_core);
+		goodix_reset(tp_device);
+		goodix_ts_esd_on(tp_core);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(goodix_tp_reset);
+
+/**
  * goodix_request_handler - handle firmware request
  *
  * @dev: pointer to touch device
@@ -1586,6 +1623,7 @@ static const struct goodix_ts_hw_ops hw_i2c_ops = {
 };
 
 static struct platform_device *goodix_pdev;
+struct goodix_ts_device *tp_device;
 
 static void goodix_pdev_release(struct device *dev)
 {
@@ -1661,6 +1699,7 @@ static int goodix_i2c_probe(struct i2c_client *client,
 		ts_err("failed register goodix platform device, %d", r);
 		goto err_pdev;
 	}
+	tp_device = ts_device;
 	goodix_core_init_work();
 	ts_info("i2c probe out");
 	return r;
@@ -1674,6 +1713,7 @@ err_pdev:
 
 static int goodix_i2c_remove(struct i2c_client *client)
 {
+	tp_device = NULL;
 	if (goodix_pdev) {
 		platform_device_unregister(goodix_pdev);
 		kfree(goodix_pdev);
