@@ -608,11 +608,12 @@ void dsi_display_enable_event(struct drm_connector *connector,
  * @connector:          Pointer to drm connector structure
  * @display:            Handle to display.
  * @bl_lvl:             Backlight level.
+ * @hbm:                High brightness mode.
  * @event_info:         Event callback definition.
  * @enable:             Whether to enable/disable the event interrupt.
  */
 int dsi_display_set_backlight(struct drm_connector *connector,
-		void *display, u32 bl_lvl);
+		void *display, u32 bl_lvl, u32 hbm);
 
 /**
  * dsi_display_check_status() - check if panel is dead or alive

@@ -103,7 +103,7 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		msm_mode_object_event_notify(&c_conn->base.base,
 				c_conn->base.dev, &event, (u8 *)&brightness);
 		rc = c_conn->ops.set_backlight(&c_conn->base,
-				c_conn->display, bl_lvl);
+				c_conn->display, bl_lvl, bd->props.hbm);
 		c_conn->unset_bl_level = 0;
 	}
 
@@ -501,7 +501,7 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 		bl_config->bl_scale, bl_config->bl_scale_ad,
 		bl_config->bl_level);
 	rc = c_conn->ops.set_backlight(&c_conn->base,
-			dsi_display, bl_config->bl_level);
+			dsi_display, bl_config->bl_level, 0);
 	c_conn->unset_bl_level = 0;
 
 	return rc;

@@ -19253,14 +19253,17 @@ static int dbmdx_screen_status_set(struct snd_kcontrol *kcontrol,
 				   struct snd_ctl_elem_value *ucontrol)
 {
 	struct dbmdx_private *p = dbmdx_screen_data(kcontrol);
-	long value = ucontrol->value.integer.value[0];
+	unsigned int value = ucontrol->value.integer.value[0];
 
-	if (!p || !p->device_ready)
+	if (!p)
 		return -EAGAIN;
-	if (value < 0 || value > 0x7fffffff)
-		return -EINVAL;
+	if (!p->device_ready) {
+		dev_err(p->dev, "%s: device not ready\n", __func__);
+		return -EAGAIN;
+	}
 
-	WRITE_ONCE(p->screen_status, (unsigned int)value);
+	dev_info(p->dev, "%s: ##screen_status cmd=0x%x\n", __func__, value);
+	WRITE_ONCE(p->screen_status, value);
 	return 0;
 }
 

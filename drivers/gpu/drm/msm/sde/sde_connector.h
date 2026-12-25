@@ -165,9 +165,10 @@ struct sde_connector_ops {
 	 * @connector: Pointer to drm connector structure
 	 * @display: Pointer to private display structure
 	 * @bl_lvel: Backlight level
+	 * @hbm: High brightness mode
 	 */
 	int (*set_backlight)(struct drm_connector *connector,
-			void *display, u32 bl_lvl);
+			void *display, u32 bl_lvl, u32 hbm);
 
 	/**
 	 * soft_reset - perform a soft reset on the connector

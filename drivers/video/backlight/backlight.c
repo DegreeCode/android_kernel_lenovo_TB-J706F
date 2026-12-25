@@ -162,6 +162,38 @@ static ssize_t bl_power_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(bl_power);
 
+static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
+		char *buf)
+{
+	struct backlight_device *bd = to_backlight_device(dev);
+
+	return sprintf(buf, "%d\n", bd->props.hbm);
+}
+
+static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct backlight_device *bd = to_backlight_device(dev);
+	unsigned long long value;
+	int rc;
+
+	rc = kstrtoull(buf, 0, &value);
+	if (rc)
+		return rc;
+
+	mutex_lock(&bd->ops_lock);
+	if (bd->ops) {
+		bd->props.hbm = value;
+		rc = backlight_update_status(bd);
+		if (rc)
+			count = rc;
+	}
+	mutex_unlock(&bd->ops_lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(hbm);
+
 static ssize_t brightness_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -293,6 +325,7 @@ static void bl_device_release(struct device *dev)
 
 static struct attribute *bl_device_attrs[] = {
 	&dev_attr_bl_power.attr,
+	&dev_attr_hbm.attr,
 	&dev_attr_brightness.attr,
 	&dev_attr_actual_brightness.attr,
 	&dev_attr_max_brightness.attr,
