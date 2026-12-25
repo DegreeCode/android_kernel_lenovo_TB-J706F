@@ -1054,7 +1054,7 @@ EXPORT_SYMBOL(mipi_dsi_dcs_set_tear_scanline);
  * Return: 0 on success or a negative error code on failure.
  */
 int mipi_dsi_dcs_set_display_brightness(struct mipi_dsi_device *dsi,
-					u16 brightness, u32 hbm)
+					u16 brightness, u8 hbm)
 {
 	u8 payload[2];
 	ssize_t err;

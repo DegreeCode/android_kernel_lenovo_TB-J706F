@@ -747,6 +747,7 @@ void goodix_ts_esd_on(struct goodix_ts_core *core);
 void goodix_ts_esd_off(struct goodix_ts_core *core);
 
 extern int esd_flag;
+extern struct mutex goodix_tp_reset_lock;
 extern struct goodix_ts_core *tp_core;
 extern struct goodix_ts_device *tp_device;
 

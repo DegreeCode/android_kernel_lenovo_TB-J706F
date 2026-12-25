@@ -1221,6 +1221,7 @@ static enum power_supply_property smb5_usb_main_props[] = {
 	POWER_SUPPLY_PROP_COMP_CLAMP_LEVEL,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_HOT_TEMP,
+	POWER_SUPPLY_PROP_MAX_FV,
 };
 
 static int smb5_usb_main_get_prop(struct power_supply *psy,
@@ -1291,6 +1292,9 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 	/* Use this property to report overheat status */
 	case POWER_SUPPLY_PROP_HOT_TEMP:
 		val->intval = chg->thermal_overheat;
+		break;
+	case POWER_SUPPLY_PROP_MAX_FV:
+		val->intval = chip->dt.batt_profile_fv_uv;
 		break;
 	default:
 		pr_debug("get prop %d is not supported in usb-main\n", psp);
@@ -1390,6 +1394,12 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HOT_TEMP:
 		rc = smblib_set_prop_thermal_overheat(chg, val->intval);
 		break;
+	case POWER_SUPPLY_PROP_MAX_FV:
+		chip->dt.batt_profile_fv_uv = val->intval;
+		if (chg->fv_votable)
+			vote(chg->fv_votable, BATT_PROFILE_VOTER,
+			     val->intval > 0, val->intval);
+		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
 		rc = -EINVAL;
@@ -1411,6 +1421,7 @@ static int smb5_usb_main_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_FORCE_MAIN_ICL:
 	case POWER_SUPPLY_PROP_COMP_CLAMP_LEVEL:
 	case POWER_SUPPLY_PROP_HOT_TEMP:
+	case POWER_SUPPLY_PROP_MAX_FV:
 		rc = 1;
 		break;
 	default:

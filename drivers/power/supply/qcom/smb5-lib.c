@@ -2009,7 +2009,7 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	int rc, suspend = 0;
 
 	if (chg->fv_votable) {
-		int fv_uv = get_effective_result(chg->fv_votable);
+		int fv_uv = get_effective_result_locked(chg->fv_votable);
 
 		if ((fv_uv == 4400000 || fv_uv == 4200000) &&
 		    chg->last_maint_fv_uv != fv_uv) {

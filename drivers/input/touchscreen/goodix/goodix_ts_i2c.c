@@ -1053,11 +1053,13 @@ int goodix_tp_reset(void)
 {
 	ts_info("goodix_hall reset esd_flag==%d\n", esd_flag);
 
+	mutex_lock(&goodix_tp_reset_lock);
 	if (esd_flag == 4 && tp_core && tp_device) {
 		goodix_ts_esd_off(tp_core);
 		goodix_reset(tp_device);
 		goodix_ts_esd_on(tp_core);
 	}
+	mutex_unlock(&goodix_tp_reset_lock);
 
 	return 0;
 }
@@ -1699,7 +1701,9 @@ static int goodix_i2c_probe(struct i2c_client *client,
 		ts_err("failed register goodix platform device, %d", r);
 		goto err_pdev;
 	}
+	mutex_lock(&goodix_tp_reset_lock);
 	tp_device = ts_device;
+	mutex_unlock(&goodix_tp_reset_lock);
 	goodix_core_init_work();
 	ts_info("i2c probe out");
 	return r;
@@ -1713,7 +1717,9 @@ err_pdev:
 
 static int goodix_i2c_remove(struct i2c_client *client)
 {
+	mutex_lock(&goodix_tp_reset_lock);
 	tp_device = NULL;
+	mutex_unlock(&goodix_tp_reset_lock);
 	if (goodix_pdev) {
 		platform_device_unregister(goodix_pdev);
 		kfree(goodix_pdev);

@@ -619,7 +619,7 @@ static int dsi_panel_wled_register(struct dsi_panel *panel,
 }
 
 static int dsi_panel_update_backlight(struct dsi_panel *panel,
-	u32 bl_lvl, u32 hbm)
+	u32 bl_lvl, u8 hbm)
 {
 	int rc = 0;
 	struct mipi_dsi_device *dsi;
@@ -692,7 +692,7 @@ error:
 	return rc;
 }
 
-int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl, u32 hbm)
+int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl, u8 hbm)
 {
 	int rc = 0;
 	struct dsi_backlight_config *bl = &panel->bl_config;

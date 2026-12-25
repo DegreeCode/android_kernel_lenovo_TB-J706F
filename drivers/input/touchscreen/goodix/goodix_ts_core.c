@@ -63,6 +63,7 @@ char hardinfo[64];
 //@reset_delay_time reset_delay_time flag;  -0730
 int reset_delay_time =0;
 int esd_flag;
+DEFINE_MUTEX(goodix_tp_reset_lock);
 struct goodix_ts_core *tp_core;
 /**
  * __do_register_ext_module - register external module
@@ -2075,8 +2076,10 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_data->pdev = pdev;
 	core_data->ts_dev = ts_device;
 	platform_set_drvdata(pdev, core_data);
+	mutex_lock(&goodix_tp_reset_lock);
 	tp_core = core_data;
 	esd_flag = 0;
+	mutex_unlock(&goodix_tp_reset_lock);
 
 	r = goodix_ts_power_init(core_data);
 	if (r < 0)
@@ -2127,8 +2130,10 @@ static int goodix_ts_probe(struct platform_device *pdev)
 out:
 	if (r) {
 		if (core_data) {
+			mutex_lock(&goodix_tp_reset_lock);
 			if (tp_core == core_data)
 				tp_core = NULL;
+			mutex_unlock(&goodix_tp_reset_lock);
 			kfree(core_data);
 		}
 		core_data = NULL;
@@ -2144,8 +2149,10 @@ static int goodix_ts_remove(struct platform_device *pdev)
 {
 	struct goodix_ts_core *core_data = platform_get_drvdata(pdev);
 
+	mutex_lock(&goodix_tp_reset_lock);
 	tp_core = NULL;
 	esd_flag = 0;
+	mutex_unlock(&goodix_tp_reset_lock);
 	core_data->initialized = 0;
 	core_module_prob_sate = CORE_MODULE_REMOVED;
 	if (atomic_read(&core_data->ts_esd.esd_on))

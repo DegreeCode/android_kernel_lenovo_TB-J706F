@@ -320,19 +320,21 @@ static void nav_event_input(struct gf_dev *gf_dev, gf_nav_event_t nav_event)
 
 static irqreturn_t gf_irq(int irq, void *handle)
 {
+#if defined(GF_NETLINK_ENABLE)
+	char msg = GF_NET_EVENT_IRQ;
+#elif defined(GF_FASYNC)
+	struct gf_dev *gf_dev = &gf;
+#endif
+
 	if (hall_disable_fp_pk) {
 		pr_info("[zsq] hall sensor disable fignerprint!\n");
 		return IRQ_HANDLED;
 	}
 #if defined(GF_NETLINK_ENABLE)
-	char msg = GF_NET_EVENT_IRQ;
-
 //	wake_lock_timeout(&fp_wakelock, msecs_to_jiffies(WAKELOCK_HOLD_TIME));
 __pm_wakeup_event(&fp_wakesrc, WAKELOCK_HOLD_TIME);
 	sendnlmsg(&msg);
 #elif defined(GF_FASYNC)
-	struct gf_dev *gf_dev = &gf;
-
 	if (gf_dev->async)
 		kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
 #endif
