@@ -394,6 +394,7 @@ struct smb_charger {
 	int			otg_delay_ms;
 	int			*weak_chg_icl_ua;
 	bool			pd_not_supported;
+	int			last_maint_fv_uv;
 
 	/* locks */
 	struct mutex		smb_lock;

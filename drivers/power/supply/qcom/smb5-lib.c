@@ -2008,6 +2008,45 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	u8 stat;
 	int rc, suspend = 0;
 
+	if (chg->fv_votable) {
+		int fv_uv = get_effective_result(chg->fv_votable);
+
+		if ((fv_uv == 4400000 || fv_uv == 4200000) &&
+		    chg->last_maint_fv_uv != fv_uv) {
+			u32 temp;
+
+			if (fv_uv == 4400000) {
+				pr_info("reinstall CHGR_ADC_RECHARGE_THRESHOLD to 4330mV\n");
+				temp = VBAT_TO_VRAW_ADC(4330);
+			} else {
+				pr_info("reinstall CHGR_ADC_RECHARGE_THRESHOLD to 4130mV\n");
+				temp = VBAT_TO_VRAW_ADC(4130);
+			}
+
+			temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
+			rc = smblib_batch_write(chg,
+					CHGR_ADC_RECHARGE_THRESHOLD_MSB_REG,
+					(u8 *)&temp, 2);
+			if (rc < 0) {
+				dev_err(chg->dev, "Couldn't configure ADC_RECHARGE_THRESHOLD REG rc=%d\n",
+					rc);
+				return rc;
+			}
+
+			rc = smblib_masked_write(chg,
+					CHGR_NO_SAMPLE_TERM_RCHG_CFG_REG,
+					NO_OF_SAMPLE_FOR_RCHG,
+					2 << NO_OF_SAMPLE_FOR_RCHG_SHIFT);
+			if (rc < 0) {
+				dev_err(chg->dev, "Couldn't configure CHGR_NO_SAMPLE_FOR_TERM_RCHG_CFG rc=%d\n",
+					rc);
+				return rc;
+			}
+
+			chg->last_maint_fv_uv = fv_uv;
+		}
+	}
+
 	if (chg->fake_chg_status_on_debug_batt) {
 		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_DEBUG_BATTERY, &pval);

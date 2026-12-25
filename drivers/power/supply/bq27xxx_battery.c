@@ -119,6 +119,8 @@ enum bq27xxx_reg_index {
 	BQ27XXX_DM_BLOCK,	/* Data Block */
 	BQ27XXX_DM_DATA,	/* Block Data */
 	BQ27XXX_DM_CKSUM,	/* Block Data Checksum */
+	BQ27XXX_REG_ELAPSED_TIME,
+	BQ27XXX_REG_CHARGE_VOLTAGE,
 	BQ27XXX_REG_MAX,	/* sentinel */
 };
 
@@ -363,6 +365,8 @@ static u8
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
+		[BQ27XXX_REG_ELAPSED_TIME] = 0x74,
+		[BQ27XXX_REG_CHARGE_VOLTAGE] = 0x30,
 	},
 #define bq27542_regs bq27541_regs
 #define bq27546_regs bq27541_regs
@@ -593,6 +597,8 @@ static enum power_supply_property bq27541_props[] = {
 	POWER_SUPPLY_PROP_POWER_AVG,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_ELAPSED_TIME,
+	POWER_SUPPLY_PROP_CHARGE_VOLTAGE,
 };
 #define bq27542_props bq27541_props
 #define bq27546_props bq27541_props
@@ -1565,6 +1571,21 @@ void bq27xxx_battery_update(struct bq27xxx_device_info *di)
 		if (di->regs[BQ27XXX_REG_AP] != INVALID_REG_ADDR)
 			cache.power_avg = bq27xxx_battery_read_pwr_avg(di);
 
+		if (di->regs[BQ27XXX_REG_ELAPSED_TIME] &&
+		    di->regs[BQ27XXX_REG_ELAPSED_TIME] != INVALID_REG_ADDR) {
+			int elapsed_time;
+
+			elapsed_time = bq27xxx_read(di,
+					BQ27XXX_REG_ELAPSED_TIME, false);
+			if (elapsed_time == 65535)
+				elapsed_time = -ENODATA;
+			cache.elapsed_time = elapsed_time;
+		}
+		if (di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] &&
+		    di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] != INVALID_REG_ADDR)
+			cache.charge_voltage = bq27xxx_read(di,
+					BQ27XXX_REG_CHARGE_VOLTAGE, false);
+
 		/* We only have to read charge design full once */
 		if (di->charge_design_full <= 0)
 			di->charge_design_full = bq27xxx_battery_read_dcap(di);
@@ -1582,6 +1603,58 @@ void bq27xxx_battery_update(struct bq27xxx_device_info *di)
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_update);
 
+void bq27xxx_battery_maintenance(struct bq27xxx_device_info *di)
+{
+	struct power_supply *main_psy;
+	union power_supply_propval val = {0, };
+	int cycle_count = di->cache.cycle_count;
+	int charge_voltage, charge_voltage_mv;
+
+	main_psy = power_supply_get_by_name("main");
+	if (!main_psy) {
+		dev_err(di->dev, "fail to get main_psy\n");
+		return;
+	}
+
+	if (main_psy->desc && main_psy->desc->get_property)
+		main_psy->desc->get_property(main_psy,
+				POWER_SUPPLY_PROP_VOLTAGE_MAX, &val);
+	dev_err(di->dev,
+		"battery maintenance debug log cycle_count:%d\tmm8013 charge_voltage:%d,pmic charge_voltage:%d\n",
+		cycle_count, di->cache.charge_voltage, val.intval);
+
+	if (cycle_count >= 150 && cycle_count <= 399) {
+		charge_voltage = 4350000;
+		charge_voltage_mv = 4350;
+	} else if (cycle_count >= 400 && cycle_count <= 409) {
+		charge_voltage = 4300000;
+		charge_voltage_mv = 4300;
+	} else if (cycle_count >= 410) {
+		charge_voltage = 4200000;
+		charge_voltage_mv = 4200;
+	} else {
+		charge_voltage = 4400000;
+		charge_voltage_mv = 4400;
+	}
+
+	if (di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] &&
+	    di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] != INVALID_REG_ADDR)
+		bq27xxx_write(di, BQ27XXX_REG_CHARGE_VOLTAGE,
+			      charge_voltage_mv, false);
+
+	val.intval = charge_voltage;
+	if (main_psy->desc && main_psy->desc->set_property)
+		main_psy->desc->set_property(main_psy,
+				POWER_SUPPLY_PROP_MAX_FV, &val);
+
+	if (cycle_count >= 410)
+		dev_err(di->dev, "battery maintenance set 4.2v\n");
+	else if (cycle_count < 150)
+		dev_err(di->dev, "error value for battery maintenance\n");
+
+	power_supply_put(main_psy);
+}
+
 static void bq27xxx_battery_poll(struct work_struct *work)
 {
 	struct bq27xxx_device_info *di =
@@ -1589,6 +1662,7 @@ static void bq27xxx_battery_poll(struct work_struct *work)
 				     work.work);
 
 	bq27xxx_battery_update(di);
+	bq27xxx_battery_maintenance(di);
 
 	if (poll_interval > 0)
 		schedule_delayed_work(&di->work, poll_interval * HZ);
@@ -1726,7 +1800,11 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	mutex_lock(&di->lock);
 	if (time_is_before_jiffies(di->last_update + 5 * HZ) || (di->cache.flags < 0)) {
 		cancel_delayed_work_sync(&di->work);
-		bq27xxx_battery_poll(&di->work.work);
+		bq27xxx_battery_update(di);
+		bq27xxx_battery_maintenance(di);
+		if (poll_interval > 0)
+			queue_delayed_work_on(WORK_CPU_UNBOUND, system_wq,
+					      &di->work, poll_interval * HZ);
 	}
 	mutex_unlock(&di->lock);
 
@@ -1797,6 +1875,12 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		ret = bq27xxx_simple_value(di->cache.health, val);
 		break;
+	case POWER_SUPPLY_PROP_ELAPSED_TIME:
+		ret = bq27xxx_simple_value(di->cache.elapsed_time, val);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_VOLTAGE:
+		ret = bq27xxx_simple_value(di->cache.charge_voltage, val);
+		break;
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = BQ27XXX_MANUFACTURER;
 		break;
@@ -1805,6 +1889,38 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	}
 
 	return ret;
+}
+
+static int bq27xxx_battery_set_property(struct power_supply *psy,
+					enum power_supply_property psp,
+					const union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+
+	dev_err(di->dev, "set property psp:%d,value:%d\n", psp, val->intval);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		di->cache.cycle_count_debug = val->intval;
+		break;
+	case POWER_SUPPLY_PROP_ELAPSED_TIME:
+		di->cache.elapsed_time_debug = val->intval;
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+static int bq27xxx_battery_is_writeable(struct power_supply *psy,
+					enum power_supply_property psp)
+{
+	if (psp == POWER_SUPPLY_PROP_CYCLE_COUNT ||
+	    psp == POWER_SUPPLY_PROP_ELAPSED_TIME)
+		return 1;
+
+	return 0;
 }
 
 static void bq27xxx_external_power_changed(struct power_supply *psy)
@@ -1840,6 +1956,8 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;
+	psy_desc->set_property = bq27xxx_battery_set_property;
+	psy_desc->property_is_writeable = bq27xxx_battery_is_writeable;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 
 	di->bat = power_supply_register_no_ws(di->dev, psy_desc, &psy_cfg);
