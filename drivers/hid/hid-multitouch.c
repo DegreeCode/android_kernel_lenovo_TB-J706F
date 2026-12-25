@@ -185,6 +185,11 @@ static void mt_post_parse(struct mt_device *td);
  * to a valid contact that was just read.
  */
 extern bool irq_wake_enabled;
+#if IS_REACHABLE(CONFIG_I2C_HID)
+extern int power_flag;
+#else
+static int power_flag;
+#endif
 static int cypress_compute_slot(struct mt_device *td)
 {
 	if (td->curdata.contactid != 0 || td->num_received == 0)
@@ -1033,7 +1038,7 @@ static void mt_report(struct hid_device *hid, struct hid_report *report)
 	struct hid_field *field = report->field[0];
 //printk("hid mt_report . \n");
 	//add for wakeup by anykey
-if(irq_wake_enabled==true)
+if (irq_wake_enabled && power_flag == 1)
 {
   if (field && field->hidinput && field->hidinput->input){
 	input_report_key(field->hidinput->input,KEY_POWER,1);

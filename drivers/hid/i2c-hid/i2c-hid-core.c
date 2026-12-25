@@ -81,7 +81,10 @@ int kb_status =0;
 char hall_status= 0;
 int cradle_status;
 int power_status;
+int power_flag;
+EXPORT_SYMBOL_GPL(power_flag);
 struct input_dev *kb_input_dev;
+EXPORT_SYMBOL_GPL(kb_input_dev);
 char KBhwinfo[64];
 char tpdhwinfo[64];
 char cradleconnect;
@@ -556,6 +559,7 @@ if(ihid->hid->kbhwinforeg==0)
 
 	if(kb_connect ==0)
 		{
+		power_flag = 0;
 		if(ihid->hid->inputregister==true)
 			{
 		printk("hid kbconnect disconnect .\n");
@@ -576,24 +580,19 @@ if(ihid->hid->kbhwinforeg==0)
 
 			if(strcmp(ihid->hid->name,"hid-over-i2c 17EF:610B") == 0)
 			{
-		schedule_delayed_work(&connectwake_work, 100);//100->80
+		schedule_delayed_work(&connectwake_work, 0);
 		printk("hid wake up-----200. \n");
 		__pm_wakeup_event(&kbwakesource, 200);//200->150
 			}
 
 			}
-		if(tpd_status==1)
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_ADD);
-			printk("touchpad disabe shortcutkey .\n");	
-	
-			}
-		else
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_REMOVE);
-		printk("touchpad enable shortcutkey .\n");	
-
-			}
+		if (tpd_status == 0) {
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_ADD);
+			printk("touchpad enable shortcutkey .\n");
+		} else {
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_REMOVE);
+			printk("touchpad disable shortcutkey .\n");
+		}
 		if(hall_status==1)
 			{
 		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_ONLINE);
@@ -606,6 +605,13 @@ if(ihid->hid->kbhwinforeg==0)
 		printk("touchpad hall disable .\n");	
 
 			}
+		if (kb_status == 2) {
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_BIND);
+			printk("keyboard disable\n");
+		} else {
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_UNBIND);
+			printk("keyboard enable\n");
+		}
 		if(ihid->hid->tpdhwinforeg==0)
 			{
 	sprintf(tpdhwinfo,"mcu:%d,tp:%d,kb:%d,online:%d",host_mcuver,tpd_ver,kb_ver,kb_connect);
@@ -1158,6 +1164,8 @@ static DEVICE_ATTR(version, 0444,
 static void hid_connectwake_work(struct work_struct *work)
 {
 	report_powerkey();
+	power_flag = 1;
+	printk("hid_connectwake_work power_flag==%d\n", power_flag);
 }
 
 int register_input_pwkey(void)
@@ -1378,9 +1386,10 @@ static int i2c_hid_probe(struct i2c_client *client,
 		int pwkey_ret;
 
 		pwkey_ret = register_input_pwkey();
-		power_status++;
 		if (pwkey_ret)
 			printk(KERN_ERR "failed to register_input_pwkey\n");
+		else
+			power_status = 1;
 	}
 
 	INIT_WORK(&hid->connection_work, hidinput_connection_worker);
@@ -1551,9 +1560,17 @@ static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 		usleep_range(1000, 5000);
 		ret = i2c_hid_pearl_wake_cmd(ihid->client,
 					      &hid_reset_nowait_cmd);
-	}
-	if (!ret)
+		if (ret)
+			dev_warn(&ihid->client->dev,
+				 "pearl resume reset failed (%d), reading status anyway\n",
+				 ret);
 		ret = hid_i2c_read(ihid->client);
+		if (ret) {
+			dev_warn(&ihid->client->dev,
+				 "pearl resume status read failed (%d)\n", ret);
+			ret = 0;
+		}
+	}
 	mutex_unlock(&ihid->reset_lock);
 
 	return ret;
@@ -1585,14 +1602,15 @@ static int i2c_hid_power_on_reset(struct i2c_hid *ihid)
 	i2c_hid_dbg(ihid, "%s: i2c_hid_set power success\n", __func__);
 
 	ret = i2c_hid_command(client, &hid_reset_nowait_cmd, NULL, 0);
-	if (ret) {
-		dev_err(&client->dev, "failed to reset device.\n");
-		goto out_unlock;
-	}
+	if (ret)
+		dev_err(&client->dev, "failed to reset device (%d).\n", ret);
 
 	ret = hid_i2c_read(client);
-	if (ret)
-		dev_err(&client->dev, "failed to read status after reset.\n");
+	if (ret) {
+		dev_warn(&client->dev,
+			 "failed to read status after reset (%d).\n", ret);
+		ret = 0;
+	}
 
 out_unlock:
 	mutex_unlock(&ihid->reset_lock);

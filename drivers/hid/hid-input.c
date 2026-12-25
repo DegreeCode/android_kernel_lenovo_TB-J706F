@@ -73,24 +73,27 @@ static const struct {
 bool irq_wake_enabled;
 #if IS_REACHABLE(CONFIG_I2C_HID)
 extern int kb_connect;
+extern int power_flag;
+extern struct input_dev *kb_input_dev;
 #else
 static int kb_connect;
+static int power_flag;
+static struct input_dev *kb_input_dev;
 #endif
 void report_powerkey(void )
 {
-if(irq_wake_enabled==true)
-{
-	if(hidinputall->input !=NULL){
-		input_report_key(hidinputall->input,KEY_POWER,1);
-		input_sync(hidinputall->input);
-		input_report_key(hidinputall->input,KEY_POWER,0);
-		input_sync(hidinputall->input);
-		irq_wake_enabled=false;
-	}else{
-          printk("null point causes report fail");
-        }
-printk("hid connect report power key 120.\n");
-}
+	if (irq_wake_enabled) {
+		if (kb_input_dev) {
+			input_report_key(kb_input_dev, KEY_POWER, 1);
+			input_sync(kb_input_dev);
+			input_report_key(kb_input_dev, KEY_POWER, 0);
+			input_sync(kb_input_dev);
+			irq_wake_enabled = false;
+			printk("hid connect report power key 120.\n");
+		} else {
+			printk("null point causes report fail\n");
+		}
+	}
 }
 /*void report_mousekey(char lr )
 {
@@ -1358,7 +1361,7 @@ void hidinput_hid_event(struct hid_device *hid, struct hid_field *field, struct 
 //printk("hidinput_hid_event  input usage->code 0x%x ,input->key 0x%x. \n",usage->code, input->key);
 /* report the usage code as scancode if the key status has changed */
 //add for wakeup by anykey
-if(irq_wake_enabled==true)
+if (irq_wake_enabled && power_flag == 1)
 {
 if(usage->code!=0x98)
 {
@@ -1823,6 +1826,8 @@ void hidinput_disconnect(struct hid_device *hid)
 			pr_err(" hid free input device .\n");
 			input_free_device(hidinput->input);
 			}
+		if (hidinputall == hidinput)
+			hidinputall = NULL;
 		kfree(hidinput);
 	}
 
