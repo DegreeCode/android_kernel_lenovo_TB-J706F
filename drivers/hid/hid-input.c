@@ -71,6 +71,11 @@ static const struct {
 #define map_key_clear(c)	hid_map_usage_clear(hidinput, usage, &bit, \
 		&max, EV_KEY, (c))
 bool irq_wake_enabled;
+#if IS_REACHABLE(CONFIG_I2C_HID)
+extern int kb_connect;
+#else
+static int kb_connect;
+#endif
 void report_powerkey(void )
 {
 if(irq_wake_enabled==true)
@@ -1829,3 +1834,17 @@ void hidinput_disconnect(struct hid_device *hid)
 }
 EXPORT_SYMBOL_GPL(hidinput_disconnect);
 
+void hidinput_connection_worker(struct work_struct *work)
+{
+	struct hid_device *hid =
+		container_of(work, struct hid_device, connection_work);
+
+	printk("archermind_hid : hidinput connection work start,vendor:0x%x\n",
+	       hid->vendor);
+
+	if (!hid->inputregister && kb_connect)
+		hidinput_connect(hid, 0);
+	else if (hid->inputregister && !kb_connect)
+		hidinput_disconnect(hid);
+}
+EXPORT_SYMBOL_GPL(hidinput_connection_worker);

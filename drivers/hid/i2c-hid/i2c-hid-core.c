@@ -19,6 +19,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/atomic.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/input.h>
@@ -72,16 +73,23 @@ static bool debug=1;
 int tpd_ver =0;
 int kb_ver =0;
 int kb_connect=0;
+EXPORT_SYMBOL_GPL(kb_connect);
 int host_mcuver=0;
 int adc_value=0;
 int tpd_status =0;
 int kb_status =0;
 char hall_status= 0;
+int cradle_status;
+int power_status;
+struct input_dev *kb_input_dev;
 char KBhwinfo[64];
 char tpdhwinfo[64];
 char cradleconnect;
 static struct wakeup_source kbwakesource;
 struct delayed_work connectwake_work;
+static char *cradle_enter_env[] = { "cradle_mode=on", NULL };
+static char *cradle_exit_env[] = { "cradle_mode=off", NULL };
+static atomic_t i2c_hid_clients = ATOMIC_INIT(0);
 
 module_param(debug, bool, 0444);
 MODULE_PARM_DESC(debug, "print a lot of debug information");
@@ -531,6 +539,20 @@ if(ihid->hid->kbhwinforeg==0)
 	register_hardware_info("padmcu", KBhwinfo);
 	ihid->hid->kbhwinforeg=1;
 }
+
+	if (cradleconnect == 1) {
+		if (cradle_status != 1) {
+			kobject_uevent_env(&ihid->hid->dev.kobj, KOBJ_CHANGE,
+					   cradle_enter_env);
+			printk("cradle mode enter\n");
+			cradle_status = 1;
+		}
+	} else if (cradle_status != 2) {
+		kobject_uevent_env(&ihid->hid->dev.kobj, KOBJ_CHANGE,
+				   cradle_exit_env);
+		printk("cradle mode exit\n");
+		cradle_status = 2;
+	}
 
 	if(kb_connect ==0)
 		{
@@ -1138,6 +1160,83 @@ static void hid_connectwake_work(struct work_struct *work)
 	report_powerkey();
 }
 
+int register_input_pwkey(void)
+{
+	int ret;
+
+	kb_input_dev = input_allocate_device();
+	if (!kb_input_dev) {
+		printk(KERN_ERR "failed to allocate input device\n");
+		return -ENOMEM;
+	}
+
+	set_bit(EV_KEY, kb_input_dev->evbit);
+	set_bit(EV_SYN, kb_input_dev->evbit);
+	set_bit(KEY_POWER, kb_input_dev->keybit);
+	kb_input_dev->name = "kb_input";
+
+	ret = input_register_device(kb_input_dev);
+	if (ret) {
+		printk(KERN_ERR "failed to register input device: %s\n",
+		       __func__);
+		input_free_device(kb_input_dev);
+		kb_input_dev = NULL;
+	}
+
+	return ret;
+}
+
+static void unregister_input_pwkey(void)
+{
+	if (kb_input_dev) {
+		input_unregister_device(kb_input_dev);
+		kb_input_dev = NULL;
+	}
+	power_status = 0;
+}
+
+#ifdef CONFIG_PM_SLEEP
+static int hid_i2c_read(struct i2c_client *client)
+{
+	u8 cmd[2] = { 0, 0 };
+	u8 buf[15];
+	struct i2c_msg msgs[2] = {
+		{
+			.addr = client->addr,
+			.flags = client->flags & I2C_M_TEN,
+			.len = sizeof(cmd),
+			.buf = cmd,
+		},
+		{
+			.addr = client->addr,
+			.flags = (client->flags & I2C_M_TEN) | I2C_M_RD,
+			.len = sizeof(buf),
+			.buf = buf,
+		},
+	};
+	int ret = -EIO;
+	int attempt;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			usleep_range(10000, 12000);
+		ret = i2c_transfer(client->adapter, msgs, 2);
+		if (ret == 2) {
+			if (attempt)
+				dev_info_ratelimited(&client->dev,
+					"%s: status read recovered on attempt %d\n",
+					__func__, attempt + 1);
+			return 0;
+		}
+		if (ret != -ENOTCONN)
+			break;
+	}
+
+	dev_err(&client->dev, "%s: I2C READ FAILED=[%d]\n", __func__, ret);
+	return ret < 0 ? ret : -EIO;
+}
+#endif
+
 static int i2c_hid_probe(struct i2c_client *client,
 			 const struct i2c_device_id *dev_id)
 {
@@ -1274,6 +1373,18 @@ static int i2c_hid_probe(struct i2c_client *client,
 	ret = device_create_file(&hid->dev, &dev_attr_version);
 		if (ret)
 			hid_err(hid,"can't create version attribute err: %d\n",ret);
+
+	if (power_status != 1) {
+		int pwkey_ret;
+
+		pwkey_ret = register_input_pwkey();
+		power_status++;
+		if (pwkey_ret)
+			printk(KERN_ERR "failed to register_input_pwkey\n");
+	}
+
+	INIT_WORK(&hid->connection_work, hidinput_connection_worker);
+	schedule_work(&hid->connection_work);
 	
 #ifdef CONFIG_DRM
 	 ihid->fb_notifier.notifier_call = hid_drm_notifier_callback;
@@ -1283,6 +1394,7 @@ static int i2c_hid_probe(struct i2c_client *client,
 #endif
 
 //printk("hid i2c-hid-probe %s.\n",hid->name);
+	atomic_inc(&i2c_hid_clients);
 	pm_runtime_put(&client->dev);
 	return 0;
 
@@ -1308,25 +1420,31 @@ err:
 static int i2c_hid_remove(struct i2c_client *client)
 {
 	struct i2c_hid *ihid = i2c_get_clientdata(client);
-	struct hid_device *hid;
-		if(strcmp(hid->name,"hid-over-i2c 17EF:610B") == 0)
-			wakeup_source_trash(&kbwakesource);
-		
+	struct hid_device *hid = ihid->hid;
+
 	pm_runtime_get_sync(&client->dev);
 	pm_runtime_disable(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 	pm_runtime_put_noidle(&client->dev);
-	device_remove_file(&hid->dev, &dev_attr_version);
-
-	hid = ihid->hid;
-	hid_destroy_device(hid);
 
 	free_irq(client->irq, ihid);
+	cancel_work_sync(&hid->connection_work);
+
+	if (strcmp(hid->name, "hid-over-i2c 17EF:610B") == 0) {
+		cancel_delayed_work_sync(&connectwake_work);
+		wakeup_source_trash(&kbwakesource);
+	}
+
+	device_remove_file(&hid->dev, &dev_attr_version);
+	hid_destroy_device(hid);
 
 	if (ihid->bufsize)
 		i2c_hid_free_buffers(ihid);
 
 	regulator_disable(ihid->pdata.supply);
+
+	if (atomic_dec_and_test(&i2c_hid_clients))
+		unregister_input_pwkey();
 
 	kfree(ihid);
 
@@ -1434,8 +1552,50 @@ static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 		ret = i2c_hid_pearl_wake_cmd(ihid->client,
 					      &hid_reset_nowait_cmd);
 	}
+	if (!ret)
+		ret = hid_i2c_read(ihid->client);
 	mutex_unlock(&ihid->reset_lock);
 
+	return ret;
+}
+
+static int i2c_hid_power_on_reset(struct i2c_hid *ihid)
+{
+	struct i2c_client *client = ihid->client;
+	int ret;
+	int i;
+
+	mutex_lock(&ihid->reset_lock);
+	mdelay(4);
+
+	for (i = 1; i <= 5; i++) {
+		ret = i2c_hid_set_power(client, I2C_HID_PWR_ON);
+		if (!ret)
+			break;
+		mdelay(10);
+		i2c_hid_dbg(ihid,
+			    "%s: i2c_hid_set power faile,retry i==%d\n",
+			    __func__, i);
+	}
+	if (ret) {
+		dev_err(&client->dev, "failed to power on device.\n");
+		goto out_unlock;
+	}
+
+	i2c_hid_dbg(ihid, "%s: i2c_hid_set power success\n", __func__);
+
+	ret = i2c_hid_command(client, &hid_reset_nowait_cmd, NULL, 0);
+	if (ret) {
+		dev_err(&client->dev, "failed to reset device.\n");
+		goto out_unlock;
+	}
+
+	ret = hid_i2c_read(client);
+	if (ret)
+		dev_err(&client->dev, "failed to read status after reset.\n");
+
+out_unlock:
+	mutex_unlock(&ihid->reset_lock);
 	return ret;
 }
 
@@ -1469,15 +1629,10 @@ dbg_hid("i2c_hid_resume .\n");
 	pm_runtime_enable(dev);
 
 	enable_irq(client->irq);
-	if (ihid->quirks & I2C_HID_QUIRK_RETRY_RESUME) {
+	if (ihid->quirks & I2C_HID_QUIRK_RETRY_RESUME)
 		ret = i2c_hid_pearl_resume(ihid);
-	} else {
-		mdelay(4);
-		i2c_hid_set_power(client, I2C_HID_PWR_ON);
-		ret = i2c_hid_command(client, &hid_reset_nowait_cmd, NULL, 0);
-		if (ret)
-			dev_err(&client->dev, "failed to reset device.\n");
-	}
+	else
+		ret = i2c_hid_power_on_reset(ihid);
 	if (ret)
 		return ret;
 
