@@ -78,6 +78,9 @@ struct voltage_supply {
 	//struct regulator *vcc3v3;
 	struct regulator *dvcc_1v8;
 	struct regulator *avcc_vccio_3v3;
+	struct regulator *usb_vdd_l4a;
+	struct regulator *usb_vdd_l11a;
+	struct regulator *usb_vdd_l17a;
 };
 
 struct ac108_priv {
@@ -1532,6 +1535,7 @@ static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i
 	//struct device_node *np = i2c->dev.of_node;
 	//char *regulator_name = NULL;
 	int ret = 0;
+	bool l4_en = false, l11_en = false, l17_en = false, dvcc_en = false;
 
 	ac108 = devm_kzalloc(&i2c->dev, sizeof(struct ac108_priv), GFP_KERNEL);
 	if (ac108 == NULL) {
@@ -1561,30 +1565,79 @@ static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i
 		}
 	}
 #endif
-        if (!regulator_en){
-                ac108->vol_supply.dvcc_1v8 = regulator_get(NULL, "pm6150_l10");
-	        if (IS_ERR(ac108->vol_supply.dvcc_1v8) || !ac108->vol_supply.dvcc_1v8) {
-		        pr_err("get ac108 dvcc_1v8 failed, return!\n");
-		        return -EFAULT;
-	        }
-	        regulator_set_voltage(ac108->vol_supply.dvcc_1v8, 1800000, 1800000);
-	        ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
-	        if(ret != 0)
-		        pr_err("[AC108] %s: some error happen, fail to enable regulator dvcc_1v8!\n", __func__);
+        if (!regulator_en) {
+                ac108->vol_supply.usb_vdd_l4a = regulator_get(NULL, "pm6150_l4");
+                if (IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a)) {
+                        pr_err("[AC108] %s: get usb_vdd_l4a failed!\n", __func__);
+                        ac108->vol_supply.usb_vdd_l4a = NULL;
+                        return -EFAULT;
+                }
+                regulator_set_voltage(ac108->vol_supply.usb_vdd_l4a, 880000, 880000);
 
-	        pr_debug("%s:enable regulator dvcc_1v8 successful!", __func__);
-                ac108->vol_supply.avcc_vccio_3v3= regulator_get(NULL, "pm6150_l16");
-	        if (IS_ERR(ac108->vol_supply.avcc_vccio_3v3) || !ac108->vol_supply.avcc_vccio_3v3) {
-	                pr_err("get ac108 avcc_vccio_3v3 failed, return!\n");
-		        return -EFAULT;
-		}
-	        regulator_set_voltage(ac108->vol_supply.avcc_vccio_3v3, 3300000, 3300000);
-	        ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
-	        if(ret != 0)
-		        pr_err("[AC108] %s: some error happen, fail to enable regulator avcc_vccio_3v3!\n", __func__);
-	
-	        pr_debug("%s:enable regulator avcc_vccio_3v3 successful!", __func__);
-		regulator_en = 1;
+                ac108->vol_supply.usb_vdd_l11a = regulator_get(NULL, "pm6150_l11");
+                if (IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a)) {
+                        pr_err("[AC108] %s: get usb_vdd_l11a failed!\n", __func__);
+                        ac108->vol_supply.usb_vdd_l11a = NULL;
+                        goto err_put_l4a;
+                }
+                regulator_set_voltage(ac108->vol_supply.usb_vdd_l11a, 1800000, 1800000);
+
+                ac108->vol_supply.usb_vdd_l17a = regulator_get(NULL, "pm6150_l17");
+                if (IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a)) {
+                        pr_err("[AC108] %s: get usb_vdd_l17a failed!\n", __func__);
+                        ac108->vol_supply.usb_vdd_l17a = NULL;
+                        goto err_put_l11a;
+                }
+                regulator_set_voltage(ac108->vol_supply.usb_vdd_l17a, 3000000, 3200000);
+
+                ret = regulator_enable(ac108->vol_supply.usb_vdd_l4a);
+                pr_err("[AC108] %s: enable usb_vdd_l4a\n", __func__);
+                if (ret != 0)
+                        pr_err("[AC108] %s: fail to enable usb_vdd_l4a!\n", __func__);
+                else
+                        l4_en = true;
+
+                ret = regulator_enable(ac108->vol_supply.usb_vdd_l11a);
+                pr_err("[AC108] %s: enable usb_vdd_l11a\n", __func__);
+                if (ret != 0)
+                        pr_err("[AC108] %s: fail to enable usb_vdd_l11a!\n", __func__);
+                else
+                        l11_en = true;
+
+                ret = regulator_enable(ac108->vol_supply.usb_vdd_l17a);
+                pr_err("[AC108] %s: enable usb_vdd_l17a\n", __func__);
+                if (ret != 0)
+                        pr_err("[AC108] %s: fail to enable usb_vdd_l17a!\n", __func__);
+                else
+                        l17_en = true;
+
+                ac108->vol_supply.dvcc_1v8 = regulator_get(NULL, "pm6150_l10");
+                if (IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8)) {
+                        pr_err("get ac108 dvcc_1v8 failed, return!\n");
+                        ac108->vol_supply.dvcc_1v8 = NULL;
+                        goto err_disable_usb;
+                }
+                regulator_set_voltage(ac108->vol_supply.dvcc_1v8, 1800000, 1800000);
+                ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
+                if (ret != 0)
+                        pr_err("[AC108] %s: some error happen, fail to enable regulator dvcc_1v8!\n", __func__);
+                else
+                        dvcc_en = true;
+
+                pr_debug("%s:enable regulator dvcc_1v8 successful!", __func__);
+                ac108->vol_supply.avcc_vccio_3v3 = regulator_get(NULL, "pm6150_l16");
+                if (IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3)) {
+                        pr_err("get ac108 avcc_vccio_3v3 failed, return!\n");
+                        ac108->vol_supply.avcc_vccio_3v3 = NULL;
+                        goto err_disable_dvcc;
+                }
+                regulator_set_voltage(ac108->vol_supply.avcc_vccio_3v3, 3300000, 3300000);
+                ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
+                if (ret != 0)
+                        pr_err("[AC108] %s: some error happen, fail to enable regulator avcc_vccio_3v3!\n", __func__);
+
+                pr_debug("%s:enable regulator avcc_vccio_3v3 successful!", __func__);
+                regulator_en = 1;
         }
 #if 0
 	if (i2c_id->driver_data < (AC108_CHANNELS_MAX+3)/4) {
@@ -1613,11 +1666,62 @@ static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i
 	ac108_hw_init(i2c_clt[0]);
 	
 	return ret;
+
+err_disable_dvcc:
+	if (dvcc_en)
+		regulator_disable(ac108->vol_supply.dvcc_1v8);
+	regulator_put(ac108->vol_supply.dvcc_1v8);
+	ac108->vol_supply.dvcc_1v8 = NULL;
+err_disable_usb:
+	if (l17_en)
+		regulator_disable(ac108->vol_supply.usb_vdd_l17a);
+	if (l11_en)
+		regulator_disable(ac108->vol_supply.usb_vdd_l11a);
+	if (l4_en)
+		regulator_disable(ac108->vol_supply.usb_vdd_l4a);
+	regulator_put(ac108->vol_supply.usb_vdd_l17a);
+	ac108->vol_supply.usb_vdd_l17a = NULL;
+err_put_l11a:
+	regulator_put(ac108->vol_supply.usb_vdd_l11a);
+	ac108->vol_supply.usb_vdd_l11a = NULL;
+err_put_l4a:
+	regulator_put(ac108->vol_supply.usb_vdd_l4a);
+	ac108->vol_supply.usb_vdd_l4a = NULL;
+	return -EFAULT;
 }
 
 static int ac108_i2c_remove(struct i2c_client *i2c)
 {
-	//sysfs_remove_group(&i2c->dev.kobj, &ac108_debug_attr_group);
+	struct ac108_priv *ac108 = dev_get_drvdata(&i2c->dev);
+
+	sysfs_remove_group(&i2c->dev.kobj, &ac108_debug_attr_group);
+	if (i2c_clt[0] == i2c)
+		i2c_clt[0] = NULL;
+	if (ac108) {
+		if (regulator_en) {
+			if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a))
+				regulator_disable(ac108->vol_supply.usb_vdd_l17a);
+			if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a))
+				regulator_disable(ac108->vol_supply.usb_vdd_l11a);
+			if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a))
+				regulator_disable(ac108->vol_supply.usb_vdd_l4a);
+			if (!IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3))
+				regulator_disable(ac108->vol_supply.avcc_vccio_3v3);
+			if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8))
+				regulator_disable(ac108->vol_supply.dvcc_1v8);
+			regulator_en = 0;
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3))
+			regulator_put(ac108->vol_supply.avcc_vccio_3v3);
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8))
+			regulator_put(ac108->vol_supply.dvcc_1v8);
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a))
+			regulator_put(ac108->vol_supply.usb_vdd_l17a);
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a))
+			regulator_put(ac108->vol_supply.usb_vdd_l11a);
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a))
+			regulator_put(ac108->vol_supply.usb_vdd_l4a);
+	}
 	snd_soc_unregister_codec(&i2c->dev);
 	return 0;
 }
@@ -1736,40 +1840,78 @@ MODULE_DEVICE_TABLE(of, ac108_dt_ids);
 static int ac108_i2c_suspend(struct device *dev){
 	int ret;
 	struct ac108_priv *ac108;
-	 pr_err("[AC108] %s:  Enter\n", __func__);
-	ac108=dev_get_drvdata(dev);
+	pr_err("[AC108] %s:  Enter\n", __func__);
+	ac108 = dev_get_drvdata(dev);
 	ac108_stop();
-      if (regulator_en && !IS_ERR(ac108->vol_supply.dvcc_1v8) && !IS_ERR(ac108->vol_supply.avcc_vccio_3v3)) {
-
-	 ret = regulator_disable(ac108->vol_supply.avcc_vccio_3v3);
-               if(ret != 0)
-	        pr_err("[AC108] %s: some error happen, fail to disable regulator 3v3!\n", __func__);
-	 ret = regulator_disable(ac108->vol_supply.dvcc_1v8);
-	        if(ret != 0)
-		 pr_err("[AC108] %s: some error happen, fail to disable regulator 1v8!\n", __func__);
-       regulator_en = 0;
+	if (regulator_en) {
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a)) {
+			ret = regulator_disable(ac108->vol_supply.usb_vdd_l17a);
+			pr_err("[AC108] %s: disable usb_vdd_l17a\n", __func__);
+			if (ret != 0)
+				pr_err("[AC108] %s: fail to disable usb_vdd_l17a!\n", __func__);
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a)) {
+			ret = regulator_disable(ac108->vol_supply.usb_vdd_l11a);
+			pr_err("[AC108] %s: disable usb_vdd_l11a\n", __func__);
+			if (ret != 0)
+				pr_err("[AC108] %s: fail to disable usb_vdd_l11a!\n", __func__);
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a)) {
+			ret = regulator_disable(ac108->vol_supply.usb_vdd_l4a);
+			pr_err("[AC108] %s:disable usb_vdd_l4a\n", __func__);
+			if (ret != 0)
+				pr_err("[AC108] %s: fail to disable usb_vdd_l4a!\n", __func__);
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8) && !IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3)) {
+			ret = regulator_disable(ac108->vol_supply.avcc_vccio_3v3);
+			if (ret != 0)
+				pr_err("[AC108] %s: some error happen, fail to disable regulator 3v3!\n", __func__);
+			ret = regulator_disable(ac108->vol_supply.dvcc_1v8);
+			if (ret != 0)
+				pr_err("[AC108] %s: some error happen, fail to disable regulator 1v8!\n", __func__);
+		}
+		regulator_en = 0;
 	}
-	  return 0;
-	}
+	return 0;
+}
 
 static int ac108_i2c_resume(struct device *dev){
-	 int ret;
+	int ret;
 	struct ac108_priv *ac108;
-	 pr_err("[AC108] %s:  Enter\n", __func__);
-	ac108=dev_get_drvdata(dev);
-        if (!regulator_en && !IS_ERR(ac108->vol_supply.dvcc_1v8) && !IS_ERR(ac108->vol_supply.avcc_vccio_3v3)) {
-
-	ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
-		if(ret != 0)
-			pr_err("[AC108] %s: some error happen, fail to enable regulator 1v8!\n", __func__);
-	ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
-		if(ret != 0)
-			pr_err("[AC108] %s: some error happen, fail to enable regulator 3v3!\n", __func__);
-	regulator_en = 1;
+	pr_err("[AC108] %s:  Enter\n", __func__);
+	ac108 = dev_get_drvdata(dev);
+	if (!regulator_en) {
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a)) {
+			ret = regulator_enable(ac108->vol_supply.usb_vdd_l4a);
+			pr_err("[AC108] %s: enable usb_vdd_l4a\n", __func__);
+			if (ret != 0)
+				pr_err("[AC108] %s: fail to enable usb_vdd_l4a!\n", __func__);
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a)) {
+			ret = regulator_enable(ac108->vol_supply.usb_vdd_l11a);
+			pr_err("[AC108] %s: enable usb_vdd_l11a\n", __func__);
+			if (ret != 0)
+				pr_err("[AC108] %s: fail to enable usb_vdd_l11a!\n", __func__);
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a)) {
+			ret = regulator_enable(ac108->vol_supply.usb_vdd_l17a);
+			pr_err("[AC108] %s: enable usb_vdd_l17a\n", __func__);
+			if (ret != 0)
+				pr_err("[AC108] %s: fail to enable usb_vdd_l17a!\n", __func__);
+		}
+		if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8) && !IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3)) {
+			ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
+			if (ret != 0)
+				pr_err("[AC108] %s: some error happen, fail to enable regulator 1v8!\n", __func__);
+			ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
+			if (ret != 0)
+				pr_err("[AC108] %s: some error happen, fail to enable regulator 3v3!\n", __func__);
+		}
+		regulator_en = 1;
 	}
-		ac108_start();
-		return 0;
-	}
+	ac108_start();
+	return 0;
+}
 
 const struct dev_pm_ops ac108_pm_ops = {
 	.resume=ac108_i2c_resume,

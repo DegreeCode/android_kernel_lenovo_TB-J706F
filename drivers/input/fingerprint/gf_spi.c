@@ -586,8 +586,10 @@ static int gf_open(struct inode *inode, struct file *filp)
 
 	return status;
 err_irq:
+	gf_dev->users = 0;
 	gf_cleanup(gf_dev);
 err_parse_dt:
+	mutex_unlock(&device_list_lock);
 	return status;
 }
 

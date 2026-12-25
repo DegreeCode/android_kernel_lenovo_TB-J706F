@@ -1059,8 +1059,10 @@ int mipi_dsi_dcs_set_display_brightness(struct mipi_dsi_device *dsi,
 	u8 payload[2];
 	ssize_t err;
 
-	if (hbm)
+	if (hbm) {
+		pr_info("turn on hbm.\n");
 		brightness = 0x0fff;
+	}
 	payload[0] = brightness >> 8;
 	payload[1] = brightness & 0xff;
 

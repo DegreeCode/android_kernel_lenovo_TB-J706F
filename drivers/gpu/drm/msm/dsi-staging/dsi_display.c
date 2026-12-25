@@ -5275,7 +5275,8 @@ static int dsi_display_bind(struct device *dev,
 		if (register_hardware_info("OLED", "EDO, Raydium-RM692E6"))
 			pr_err("[%s] failed to register hardware info RM692E6\n",
 			       __func__);
-	} else {
+	} else if (display->name &&
+		   !strcmp(display->name, "dsi_rm69380_edo_amoled_cmd_display")) {
 		if (register_hardware_info("OLED", "EDO, Raydium-RM69380"))
 			pr_err("[%s] failed to register hardware info\n",
 			       __func__);

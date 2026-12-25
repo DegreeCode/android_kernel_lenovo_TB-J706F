@@ -3699,6 +3699,11 @@ static void _sde_dbg_dump_sde_dbg_bus(struct sde_dbg_sde_debug_bus *bus)
 	if (!bus || !bus->cmn.entries_size)
 		return;
 
+	if (!bus->cmn.name) {
+		pr_err("archermind : bus->cmn.name is null\n");
+		return;
+	}
+
 	list_for_each_entry(reg_base, &sde_dbg_base.reg_base_list,
 			reg_base_head)
 		if (strlen(reg_base->name) &&
@@ -3848,6 +3853,11 @@ static void _sde_dbg_dump_vbif_dbg_bus(struct sde_dbg_vbif_debug_bus *bus)
 
 	if (!bus || !bus->cmn.entries_size)
 		return;
+
+	if (!bus->cmn.name) {
+		pr_err("archermind : bus->cmn.name is null\n");
+		return;
+	}
 
 	list_for_each_entry(reg_base, &sde_dbg_base.reg_base_list,
 			reg_base_head)

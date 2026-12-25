@@ -473,6 +473,7 @@ struct smb_charger {
 	struct delayed_work	role_reversal_check;
 	struct delayed_work	pr_swap_detach_work;
 	struct delayed_work	pr_lock_clear_work;
+	struct delayed_work	rerun_apsd_work;
 #ifdef FACTORY_VERSION
 	struct delayed_work	factory_work;
 #endif	

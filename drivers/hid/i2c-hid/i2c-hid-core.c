@@ -1519,22 +1519,22 @@ dbg_hid("i2c_hid disable irq .\n");
 }
 
 /*
- * Both Pearl HID endpoints can NACK the first transfer after sleep.
- * GENI reports a NACK as -ENOTCONN. Retry only the command that was not
- * acknowledged and never reset a controller that failed to power up.
+ * Both Pearl HID endpoints can NACK or fail transient transfers right after
+ * sleep. Retry up to 5 times (10 ms apart, matching S630601 resume behavior)
+ * on any I2C error and never reset a controller that failed to power up.
  */
 static int i2c_hid_pearl_wake_cmd(struct i2c_client *client,
 				  const struct i2c_hid_cmd *cmd)
 {
 	int ret, attempt;
 
-	for (attempt = 0; attempt < 3; attempt++) {
+	for (attempt = 0; attempt < 5; attempt++) {
 		if (attempt)
 			usleep_range(10000, 12000);
 
 		/* SET_POWER(ON) and RESET both have a zero report ID. */
 		ret = i2c_hid_command(client, cmd, NULL, 0);
-		if (ret != -ENOTCONN)
+		if (!ret)
 			break;
 	}
 

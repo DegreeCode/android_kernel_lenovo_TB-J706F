@@ -5891,6 +5891,11 @@ static void typec_src_insertion(struct smb_charger *chg)
 	if (smblib_get_prop_typec_mode(chg) == POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
 		smblib_hvdcp_detect_enable(chg, false);
 	smblib_err(chg, "typec_src_insertion\n");
+	if (!chg->pd_active) {
+		smblib_rerun_apsd_if_required(chg);
+		schedule_delayed_work(&chg->rerun_apsd_work,
+				      msecs_to_jiffies(15000));
+	}
 #ifdef FACTORY_VERSION	
 	schedule_delayed_work(&chg->factory_work, msecs_to_jiffies(10000));
 #endif
@@ -5929,6 +5934,7 @@ static void typec_src_removal(struct smb_charger *chg)
 	int sec_charger;
 
 	smblib_err(chg, "typec_src_removal\n");
+	cancel_delayed_work(&chg->rerun_apsd_work);
 #ifdef FACTORY_VERSION	
 	cancel_delayed_work(&chg->factory_work);
 #endif
@@ -7832,6 +7838,40 @@ static void smblib_iio_deinit(struct smb_charger *chg)
 		iio_channel_release(chg->iio.smb_temp_chan);
 }
 
+static void smblib_rerun_apsd_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					       rerun_apsd_work.work);
+	u8 val;
+	int rc;
+
+	smblib_dbg(chg, PR_MISC, "Enter smblib_rerun_apsd_work\n");
+
+	rc = smblib_read(chg, APSD_STATUS_REG, &val);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't read APSD_STATUS_REG rc=%d\n", rc);
+		return;
+	}
+
+	smblib_dbg(chg, PR_MISC, "APSD_STATUS = 0x%02x\n", val);
+	if (!(val & APSD_DTC_STATUS_DONE_BIT))
+		return;
+
+	rc = smblib_read(chg, APSD_RESULT_STATUS_REG, &val);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't read APSD_RESULT_STATUS_REG rc=%d\n",
+			   rc);
+		return;
+	}
+
+	if (((val & OCP_CHARGER_BIT) ||
+	     chg->real_charger_type == POWER_SUPPLY_TYPE_USB_FLOAT) &&
+	    !chg->pd_active) {
+		smblib_err(chg, "Rerun APSD for OCP/FLOAT charger\n");
+		smblib_rerun_apsd_if_required(chg);
+	}
+}
+
 int smblib_init(struct smb_charger *chg)
 {
 	union power_supply_propval prop_val;
@@ -7862,6 +7902,8 @@ int smblib_init(struct smb_charger *chg)
 					smblib_pr_swap_detach_work);
 	INIT_DELAYED_WORK(&chg->pr_lock_clear_work,
 					smblib_pr_lock_clear_work);
+	INIT_DELAYED_WORK(&chg->rerun_apsd_work,
+					smblib_rerun_apsd_work);
 #ifdef FACTORY_VERSION
 	INIT_DELAYED_WORK(&chg->factory_work,
 					smblib_factory_work);
@@ -8021,6 +8063,7 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->usbov_dbc_work);
 		cancel_delayed_work_sync(&chg->role_reversal_check);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
+		cancel_delayed_work_sync(&chg->rerun_apsd_work);
 		power_supply_unreg_notifier(&chg->nb);
 		smblib_destroy_votables(chg);
 		qcom_step_chg_deinit();

@@ -793,6 +793,68 @@ err_out:
 	return -EINVAL;
 }
 
+static int write_mode;
+
+static ssize_t goodix_ts_writemode_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
+	struct goodix_ts_device *ts_dev = core_data ? core_data->ts_dev : NULL;
+	u8 reg_val[3] = { 0 };
+	int ret;
+
+	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->read)
+		return -ENODEV;
+
+	ret = ts_dev->hw_ops->read(ts_dev, 0x8040, reg_val, sizeof(reg_val));
+	if (ret) {
+		pr_err("read fail\n");
+		return -EINVAL;
+	}
+
+	pr_info("mela read0 0x8040:0x%x\n", reg_val[0]);
+	pr_info("mela read1 0x8040:0x%x\n", reg_val[1]);
+	pr_info("mela read2 0x8040:0x%x\n", reg_val[2]);
+
+	return snprintf(buf, PAGE_SIZE, "writing mode:%d\n",
+			READ_ONCE(write_mode));
+}
+
+static ssize_t goodix_ts_writemode_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
+	struct goodix_ts_device *ts_dev = core_data ? core_data->ts_dev : NULL;
+	u8 cmd_on[3] = { 0x16, 0x00, 0xea };
+	u8 cmd_off[3] = { 0x17, 0x00, 0xe9 };
+	int val, ret;
+
+	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->write)
+		return -ENODEV;
+
+	if (sscanf(buf, "%d", &val) != 1) {
+		pr_err("get status faile\n");
+		return -EINVAL;
+	}
+
+	pr_info("write_mode =%d\n", val);
+	if (val == 1)
+		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, cmd_on,
+					    sizeof(cmd_on));
+	else
+		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, cmd_off,
+					    sizeof(cmd_off));
+	if (ret) {
+		ts_err("write_mode %d command failed: %d", val, ret);
+		return -EINVAL;
+	}
+
+	WRITE_ONCE(write_mode, val);
+	return count;
+}
+
 static DEVICE_ATTR(extmod_info, S_IRUGO, goodix_ts_extmod_show, NULL);
 static DEVICE_ATTR(driver_info, S_IRUGO, goodix_ts_driver_info_show, NULL);
 static DEVICE_ATTR(chip_info, S_IRUGO, goodix_ts_chip_info_show, NULL);
@@ -803,6 +865,8 @@ static DEVICE_ATTR(irq_info, S_IRUGO | S_IWUSR | S_IWGRP,
 		   goodix_ts_irq_info_show, goodix_ts_irq_info_store);
 static DEVICE_ATTR(reg_rw, S_IRUGO | S_IWUSR | S_IWGRP,
 		   goodix_ts_reg_rw_show, goodix_ts_reg_rw_store);
+static DEVICE_ATTR(writemode, S_IRUGO | S_IWUSR | S_IWGRP,
+		   goodix_ts_writemode_show, goodix_ts_writemode_store);
 
 static struct attribute *sysfs_attrs[] = {
 	&dev_attr_extmod_info.attr,
@@ -813,6 +877,7 @@ static struct attribute *sysfs_attrs[] = {
 	&dev_attr_read_cfg.attr,
 	&dev_attr_irq_info.attr,
 	&dev_attr_reg_rw.attr,
+	&dev_attr_writemode.attr,
 	NULL,
 };
 
@@ -2078,7 +2143,7 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, core_data);
 	mutex_lock(&goodix_tp_reset_lock);
 	tp_core = core_data;
-	esd_flag = 0;
+	WRITE_ONCE(esd_flag, 0);
 	mutex_unlock(&goodix_tp_reset_lock);
 
 	r = goodix_ts_power_init(core_data);
@@ -2151,7 +2216,7 @@ static int goodix_ts_remove(struct platform_device *pdev)
 
 	mutex_lock(&goodix_tp_reset_lock);
 	tp_core = NULL;
-	esd_flag = 0;
+	WRITE_ONCE(esd_flag, 0);
 	mutex_unlock(&goodix_tp_reset_lock);
 	core_data->initialized = 0;
 	core_module_prob_sate = CORE_MODULE_REMOVED;
