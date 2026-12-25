@@ -1051,10 +1051,12 @@ int goodix_reset(struct goodix_ts_device *dev)
  */
 int goodix_tp_reset(void)
 {
-	ts_info("goodix_hall reset esd_flag==%d\n", esd_flag);
+	int cur_esd_flag = READ_ONCE(esd_flag);
+
+	ts_info("goodix_hall reset esd_flag==%d\n", cur_esd_flag);
 
 	mutex_lock(&goodix_tp_reset_lock);
-	if (esd_flag == 4 && tp_core && tp_device) {
+	if (READ_ONCE(esd_flag) == 4 && tp_core && tp_device) {
 		goodix_ts_esd_off(tp_core);
 		goodix_reset(tp_device);
 		goodix_ts_esd_on(tp_core);

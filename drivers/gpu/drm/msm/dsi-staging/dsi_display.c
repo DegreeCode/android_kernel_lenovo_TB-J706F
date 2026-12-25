@@ -233,7 +233,7 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	if (hbm && bl_temp &&
 	    (!bd || (bd->props.power == FB_BLANK_UNBLANK &&
 		     !(bd->props.state & (BL_CORE_FBBLANK | BL_CORE_SUSPENDED)))))
-		eff_hbm = (u8)hbm;
+		eff_hbm = 1;
 	rc = dsi_panel_set_backlight(panel, (u32)bl_temp, eff_hbm);
 	if (rc)
 		pr_err("unable to set backlight\n");
@@ -5270,8 +5270,15 @@ static int dsi_display_bind(struct device *dev,
 	pr_info("Successfully bind display panel '%s'\n", display->name);
 	display->drm_dev = drm;
 
-	if(register_hardware_info("OLED", "EDO, Raydium-RM69380")) {
-		pr_err("failed to register hardware info\n");
+	if (display->name &&
+	    !strcmp(display->name, "dsi_rm692e6_edo_amoled_cmd_display")) {
+		if (register_hardware_info("OLED", "EDO, Raydium-RM692E6"))
+			pr_err("[%s] failed to register hardware info RM692E6\n",
+			       __func__);
+	} else {
+		if (register_hardware_info("OLED", "EDO, Raydium-RM69380"))
+			pr_err("[%s] failed to register hardware info\n",
+			       __func__);
 	}
 
 	display_for_each_ctrl(i, display) {

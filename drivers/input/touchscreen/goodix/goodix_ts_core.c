@@ -1600,7 +1600,7 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 	struct goodix_ts_esd *ts_esd = container_of(nb,
 			struct goodix_ts_esd, esd_notifier);
 
-	esd_flag = (int)action;
+	WRITE_ONCE(esd_flag, (int)action);
 
 	switch (action) {
 	case NOTIFY_FWUPDATE_START:

@@ -180,10 +180,12 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 	rc = kstrtoull(buf, 0, &value);
 	if (rc)
 		return rc;
+	if (value > 1)
+		return -EINVAL;
 
 	mutex_lock(&bd->ops_lock);
 	if (bd->ops) {
-		bd->props.hbm = value;
+		bd->props.hbm = (u8)value;
 		rc = backlight_update_status(bd);
 		if (rc)
 			count = rc;
