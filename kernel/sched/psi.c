@@ -135,6 +135,7 @@
 #include <linux/seqlock.h>
 #include <linux/uaccess.h>
 #include <linux/cgroup.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/ctype.h>
@@ -456,6 +457,28 @@ static void window_reset(struct psi_window *win, u64 now, u64 value,
 	win->prev_growth = prev_growth;
 }
 
+/* Compute floor(prev_growth * remaining / size) in nanoseconds. */
+static u64 window_prev_growth(const struct psi_window *win, u64 remaining)
+{
+	u64 whole, fraction;
+
+	if (likely(win->prev_growth <= U32_MAX && remaining <= U32_MAX))
+		return div64_u64(win->prev_growth * remaining, win->size);
+
+	/*
+	 * A delayed poll can accumulate more than one window of stalls.
+	 * Separate whole windows so both factors below are at most 10^10.
+	 * Window sizes are whole microseconds, hence divisible by 8 ns.
+	 * Shifting the wide product and divisor by three preserves the
+	 * quotient and leaves at most 1.25 * 10^19 in the numerator.
+	 */
+	BUILD_BUG_ON(WINDOW_MAX_US > 10000000);
+	whole = div64_u64_rem(win->prev_growth, win->size, &fraction);
+	return whole * remaining +
+		div_u64(mul_u64_u64_shr(fraction, remaining, 3),
+			win->size >> 3);
+}
+
 /*
  * PSI growth tracking window update and growth calculation routine.
  *
@@ -483,12 +506,8 @@ static u64 window_update(struct psi_window *win, u64 now, u64 value)
 	 */
 	if (elapsed > win->size)
 		window_reset(win, now, value, growth);
-	else {
-		u32 remaining;
-
-		remaining = win->size - elapsed;
-		growth += div64_u64(win->prev_growth * remaining, win->size);
-	}
+	else
+		growth += window_prev_growth(win, win->size - elapsed);
 
 	return growth;
 }
@@ -731,7 +750,8 @@ static struct psi_group *iterate_groups(struct task_struct *task, void **iter)
 		return NULL;
 
 #ifdef CONFIG_CGROUPS
-	if (static_branch_likely(&psi_cgroups_enabled)) {
+	/* A non-NULL iterator is already walking the enabled hierarchy. */
+	if (*iter || static_branch_likely(&psi_cgroups_enabled)) {
 		struct cgroup *cgroup = NULL;
 
 		if (!*iter)
@@ -869,9 +889,15 @@ void psi_memstall_leave(unsigned long *flags)
 }
 
 #ifdef CONFIG_CGROUPS
+static bool psi_cgroup_disabled(void)
+{
+	return static_branch_likely(&psi_disabled) ||
+		!static_branch_likely(&psi_cgroups_enabled);
+}
+
 int psi_cgroup_alloc(struct cgroup *cgroup)
 {
-	if (static_branch_likely(&psi_disabled))
+	if (psi_cgroup_disabled())
 		return 0;
 
 	cgroup->psi.pcpu = alloc_percpu(struct psi_group_cpu);
@@ -883,7 +909,7 @@ int psi_cgroup_alloc(struct cgroup *cgroup)
 
 void psi_cgroup_free(struct cgroup *cgroup)
 {
-	if (static_branch_likely(&psi_disabled))
+	if (psi_cgroup_disabled())
 		return;
 
 	cancel_delayed_work_sync(&cgroup->psi.avgs_work);
@@ -910,7 +936,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 	struct rq_flags rf;
 	struct rq *rq;
 
-	if (static_branch_likely(&psi_disabled)) {
+	if (psi_cgroup_disabled()) {
 		/*
 		 * Lame to do this here, but the scheduler cannot be locked
 		 * from the outside, so we move cgroups from inside sched/.
