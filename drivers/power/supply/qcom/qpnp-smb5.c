@@ -1297,7 +1297,7 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 		break;
 	/* Use this property to report overheat status */
 	case POWER_SUPPLY_PROP_HOT_TEMP:
-		val->intval = chg->thermal_overheat;
+		val->intval = READ_ONCE(chg->thermal_overheat);
 		break;
 	case POWER_SUPPLY_PROP_MAX_FV:
 		val->intval = READ_ONCE(chip->dt.batt_profile_fv_uv);
@@ -1366,10 +1366,21 @@ static int smb5_set_main_fv(struct smb5 *chip, int uv)
 		return rc;
 
 	if (chip->dt.auto_recharge_soc != -EINVAL ||
-	    chg->last_maint_fv_uv == uv || (uv != 4400000 && uv != 4200000))
+	    chg->last_maint_fv_uv == uv)
 		return 0;
 
-	temp = VBAT_TO_VRAW_ADC((uv == 4400000 ? 4330 : 4130));
+	/*
+	 * Pearl's 4400/4330 and 4200/4130 mV pairs both use a 70 mV
+	 * margin. Keep it across the other BQ and JEITA profile steps,
+	 * independent of which profile was active previously.
+	 */
+	if (uv != 4400000 && uv != 4200000 &&
+	    (!(chg->wa_flags & PEARL_POWER_WA) ||
+	     chip->dt.auto_recharge_vbat_mv != 4330 ||
+	     (uv != 4350000 && uv != 4300000 && uv != 4150000)))
+		return 0;
+
+	temp = VBAT_TO_VRAW_ADC((uv / 1000 - 70));
 	temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
 	/* A partial write invalidates the old threshold, too. */
 	chg->last_maint_fv_uv = 0;
@@ -1384,6 +1395,26 @@ static int smb5_set_main_fv(struct smb5 *chip, int uv)
 	if (!rc)
 		chg->last_maint_fv_uv = uv;
 	return rc;
+}
+
+static int smb5_override_main(struct smb_charger *chg, bool fcc, int ua)
+{
+	struct votable *v = fcc ? chg->fcc_main_votable : chg->usb_icl_votable;
+	const char *client = fcc ? THERMAL_DAEMON_VOTER : OVERHEAT_LIMIT_VOTER;
+	int limit, pending;
+
+	if ((chg->wa_flags & PEARL_POWER_WA) && ua >= 0) {
+		/* Include pending thermal reductions, even before a retry. */
+		limit = get_client_vote(v, client);
+		if (fcc) {
+			pending = get_client_vote(chg->fcc_votable, client);
+			if (pending >= 0 && (limit < 0 || pending < limit))
+				limit = pending;
+		}
+		if (limit >= 0 && (ua > limit || ua > get_effective_result(v)))
+			return -EBUSY;
+	}
+	return vote_override(v, CC_MODE_VOTER, ua >= 0, ua);
 }
 
 static int smb5_usb_main_set_prop(struct power_supply *psy,
@@ -1448,26 +1479,27 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_MAIN_FCC_MAX:
 		chg->main_fcc_max = val->intval;
-		rerun_election(chg->fcc_votable);
+		rc = rerun_election(chg->fcc_votable);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_FCC:
-		vote_override(chg->fcc_main_votable, CC_MODE_VOTER,
-				(val->intval < 0) ? false : true, val->intval);
-		if (val->intval >= 0)
-			chg->chg_param.forced_main_fcc = val->intval;
-
-		/* Main FCC updated re-calculate FCC */
-		rerun_election(chg->fcc_votable);
+		mutex_lock(&chg->ps_change_lock);
+		rc = smb5_override_main(chg, true, val->intval);
+		/* Release withdraws the override even if restoration fails. */
+		if (!rc || val->intval < 0)
+			WRITE_ONCE(chg->chg_param.forced_main_fcc,
+				   max(val->intval, 0));
+		if (!rc)
+			rc = rerun_election(chg->fcc_votable);
+		mutex_unlock(&chg->ps_change_lock);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_ICL:
-		rc = vote_override(chg->usb_icl_votable, CC_MODE_VOTER,
-				   val->intval >= 0, val->intval);
-		if (rc < 0)
-			break;
+		mutex_lock(&chg->ps_change_lock);
+		rc = smb5_override_main(chg, false, val->intval);
 		/* Main ICL updated re-calculate ILIM */
-		if (real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
-			real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)
-			rerun_election(chg->fcc_votable);
+		if (!rc && (real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+			    real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5))
+			rc = rerun_election(chg->fcc_votable);
+		mutex_unlock(&chg->ps_change_lock);
 		break;
 	case POWER_SUPPLY_PROP_COMP_CLAMP_LEVEL:
 		rc = smb5_set_prop_comp_clamp_level(chg, val);
@@ -1891,6 +1923,20 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	return 0;
 }
 
+static int smb5_force_recharge(struct smb_charger *chg)
+{
+	int rc, release_rc;
+
+	rc = vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER, true, 0);
+	if (!rc)
+		msleep(50);
+
+	/* The voter records a request even if its callback fails. */
+	release_rc = vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER,
+			  false, 0);
+	return rc ?: release_rc;
+}
+
 static int smb5_batt_set_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		const union power_supply_propval *val)
@@ -1970,13 +2016,7 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_rechg_soc_thresh(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_RECHARGE:
-			/* toggle charging to force recharge */
-			vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER,
-					true, 0);
-			/* charge disable delay */
-			msleep(50);
-			vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER,
-					false, 0);
+		rc = smb5_force_recharge(chg);
 		break;
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		chg->fcc_stepper_enable = val->intval;

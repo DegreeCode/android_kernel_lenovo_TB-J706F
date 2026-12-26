@@ -841,7 +841,9 @@ static int smblib_set_usb_pd_allowed_voltage(struct smb_charger *chg,
 	if (chg->chg_param.smb_version == PMI632_SUBTYPE)
 		return 0;
 
-	if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE) {
+	if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE &&
+	    !((chg->wa_flags & PEARL_POWER_WA) && chg->pd_hard_reset &&
+	      min_allowed_uv == MICRO_5V && max_allowed_uv == MICRO_5V)) {
 		vbus_allowance = CONTINUOUS;
 	} else if (min_allowed_uv == MICRO_5V && max_allowed_uv == MICRO_5V) {
 		vbus_allowance = FORCE_5V;
@@ -2242,7 +2244,7 @@ done:
 int smblib_get_prop_system_temp_level(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
-	val->intval = chg->system_temp_level;
+	val->intval = READ_ONCE(chg->system_temp_level);
 	return 0;
 }
 
@@ -2389,31 +2391,54 @@ int smblib_set_prop_batt_status(struct smb_charger *chg,
 	return 0;
 }
 
-int smblib_set_prop_system_temp_level(struct smb_charger *chg,
-				const union power_supply_propval *val)
+static int smblib_vote_thermal_fcc(struct smb_charger *chg, int level)
 {
-	if (val->intval < 0)
+	struct votable *main = chg->fcc_main_votable;
+	int ua = level ? chg->thermal_mitigation[level] : 0;
+	int rc, split_rc;
+
+	rc = vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, level > 0, ua);
+	if (rc < 0 || !(chg->wa_flags & PEARL_POWER_WA))
+		return rc;
+
+	/* Install the ceiling before withdrawing a higher CC override. */
+	rc = vote(main, THERMAL_DAEMON_VOTER, level > 0, ua);
+	if (rc < 0 || !level || get_effective_result(main) <= ua)
+		return rc;
+	if (!is_override_vote_enabled(main))
+		return -EBUSY;
+
+	rc = vote_override(main, CC_MODE_VOTER, false, 0);
+	WRITE_ONCE(chg->chg_param.forced_main_fcc, 0);
+	/* Recompute the pump share even if the main write needs retrying. */
+	split_rc = rerun_election(chg->fcc_votable);
+	return rc ?: split_rc;
+}
+
+int smblib_set_prop_system_temp_level(struct smb_charger *chg,
+				      const union power_supply_propval *val)
+{
+	int level = val->intval, rc;
+
+	if (level < 0 || chg->thermal_levels <= 0 ||
+	    level > chg->thermal_levels)
 		return -EINVAL;
 
-	if (chg->thermal_levels <= 0)
-		return -EINVAL;
+	mutex_lock(&chg->ps_change_lock);
+	if (level < chg->thermal_levels) {
+		/* Keep charging stopped until the new FCC is in place. */
+		rc = smblib_vote_thermal_fcc(chg, level);
+		if (rc < 0)
+			goto out;
+	}
 
-	if (val->intval > chg->thermal_levels)
-		return -EINVAL;
-
-	chg->system_temp_level = val->intval;
-
-	if (chg->system_temp_level == chg->thermal_levels)
-		return vote(chg->chg_disable_votable,
-			THERMAL_DAEMON_VOTER, true, 0);
-
-	vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
-	if (chg->system_temp_level == 0)
-		return vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, false, 0);
-
-	vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, true,
-			chg->thermal_mitigation[chg->system_temp_level]);
-	return 0;
+	rc = vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER,
+		  level == chg->thermal_levels, 0);
+	if (!rc)
+		WRITE_ONCE(chg->system_temp_level, level);
+out:
+	mutex_unlock(&chg->ps_change_lock);
+	return rc;
 }
 
 int smblib_set_prop_input_current_limited(struct smb_charger *chg,
@@ -4461,7 +4486,10 @@ int smblib_set_prop_pd_voltage_max(struct smb_charger *chg,
 	int rc, max_uv;
 
 	max_uv = max(val->intval, chg->voltage_min_uv);
-	if (chg->voltage_max_uv == max_uv)
+	/* Reestablish 5 V after a partial FSW or adapter allowance write. */
+	if (chg->voltage_max_uv == max_uv &&
+	    !((chg->wa_flags & PEARL_POWER_WA) && chg->pd_hard_reset &&
+	      max_uv == MICRO_5V))
 		return 0;
 
 	rc = smblib_set_usb_pd_fsw(chg, max_uv);
@@ -4489,10 +4517,9 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
 	const struct apsd_result *apsd = smblib_get_apsd_result(chg);
-
-	int rc = 0;
-	int sec_charger;
 	bool pearl = chg->wa_flags & PEARL_POWER_WA;
+	int rc = 0, tmp, sec_charger;
+	u8 allowance;
 
 	chg->pd_active = val->intval;
 
@@ -4523,22 +4550,10 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		if (pearl && rc < 0)
 			goto update_type;
 		rc = 0;
-
-		/*
-		 * For PPS, Charge Pump is preferred over parallel charger if
-		 * present.
-		 */
-		if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE
-						&& chg->sec_cp_present) {
-			rc = smblib_select_sec_charger(chg,
-						POWER_SUPPLY_CHARGER_SEC_CP,
-						POWER_SUPPLY_CP_PPS, false);
-			if (rc < 0)
-				dev_err(chg->dev, "Couldn't enable secondary charger rc=%d\n",
-					rc);
-		}
 	} else {
-		vote(chg->usb_icl_votable, PD_VOTER, false, 0);
+		tmp = vote(chg->usb_icl_votable, PD_VOTER, false, 0);
+		if (pearl)
+			rc = tmp;
 		vote(chg->limited_irq_disable_votable, CHARGER_TYPE_VOTER,
 				true, 0);
 		vote(chg->hdc_irq_disable_votable, CHARGER_TYPE_VOTER,
@@ -4547,12 +4562,13 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		sec_charger = chg->sec_pl_present ?
 						POWER_SUPPLY_CHARGER_SEC_PL :
 						POWER_SUPPLY_CHARGER_SEC_NONE;
-		rc = smblib_select_sec_charger(chg, sec_charger,
+		tmp = smblib_select_sec_charger(chg, sec_charger,
 						POWER_SUPPLY_CP_NONE, false);
-		if (rc < 0)
+		if (tmp < 0)
 			dev_err(chg->dev,
 				"Couldn't enable secondary charger rc=%d\n",
-					rc);
+				tmp);
+		rc = rc ?: tmp;
 
 		/* PD hard resets failed, proceed to detect QC2/3 */
 		if (chg->ok_to_pd) {
@@ -4563,8 +4579,20 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 
 update_type:
 	/* Keep the 5 V restriction and allow the PD hard reset to suspend. */
-	smblib_usb_pd_adapter_allowance_override(chg,
-			!!chg->pd_active ? FORCE_5V : FORCE_NULL);
+	allowance = chg->pd_active ? FORCE_5V : FORCE_NULL;
+	tmp = smblib_usb_pd_adapter_allowance_override(chg, allowance);
+	if (pearl && !rc)
+		rc = tmp;
+
+	/* Do not enable the PPS pump after a failed initial limit. */
+	if (!rc && chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE &&
+	    chg->sec_cp_present) {
+		rc = smblib_select_sec_charger(chg, POWER_SUPPLY_CHARGER_SEC_CP,
+					       POWER_SUPPLY_CP_PPS, false);
+		if (rc < 0)
+			dev_err(chg->dev, "Couldn't enable charge pump rc=%d\n",
+				rc);
+	}
 	smblib_update_usb_type(chg);
 	power_supply_changed(chg->usb_psy);
 	return rc;
@@ -4589,18 +4617,20 @@ int smblib_set_prop_ship_mode(struct smb_charger *chg,
 int smblib_set_prop_pd_in_hard_reset(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
-	int rc = 0;
+	bool reset = !!val->intval;
+	int rc;
 
-	if (chg->pd_hard_reset == val->intval)
-		return rc;
-
-	chg->pd_hard_reset = val->intval;
+	/* A previous transfer may have failed after reaching the PMIC. */
+	mutex_lock(&chg->ps_change_lock);
 	rc = smblib_masked_write(chg, TYPE_C_EXIT_STATE_CFG_REG,
 			EXIT_SNK_BASED_ON_CC_BIT,
-			(chg->pd_hard_reset) ? EXIT_SNK_BASED_ON_CC_BIT : 0);
+			reset ? EXIT_SNK_BASED_ON_CC_BIT : 0);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't set EXIT_SNK_BASED_ON_CC rc=%d\n",
 				rc);
+	else
+		WRITE_ONCE(chg->pd_hard_reset, reset);
+	mutex_unlock(&chg->ps_change_lock);
 
 	return rc;
 }
@@ -4864,30 +4894,53 @@ int smblib_get_charge_current(struct smb_charger *chg,
 }
 
 #define IADP_OVERHEAT_UA	500000
-int smblib_set_prop_thermal_overheat(struct smb_charger *chg,
-						int therm_overheat)
+static int smblib_vote_overheat_icl(struct smb_charger *chg, bool hot)
 {
-	int icl_ua = 0;
+	struct votable *icl = chg->usb_icl_votable;
+	int rc;
 
-	if (chg->thermal_overheat == !!therm_overheat)
-		return 0;
+	rc = vote(icl, OVERHEAT_LIMIT_VOTER, hot, hot ? IADP_OVERHEAT_UA : 0);
+	if (rc < 0 || !hot || !(chg->wa_flags & PEARL_POWER_WA) ||
+	    get_effective_result(icl) <= IADP_OVERHEAT_UA)
+		return rc;
+	if (!is_override_vote_enabled(icl))
+		return -EBUSY;
 
-	/* Configure ICL to 500mA in case system health is Overheat */
-	if (therm_overheat)
-		icl_ua = IADP_OVERHEAT_UA;
+	return vote_override(icl, CC_MODE_VOTER, false, 0);
+}
+
+static int smblib_vote_overheat_locked(struct smb_charger *chg, bool hot)
+{
+	int rc = 0, icl_rc;
 
 	if (!chg->cp_disable_votable)
 		chg->cp_disable_votable = find_votable("CP_DISABLE");
+	if (chg->cp_disable_votable)
+		rc = vote(chg->cp_disable_votable, OVERHEAT_LIMIT_VOTER,
+			  hot, 0);
+	else if (hot && chg->sec_cp_present)
+		rc = -EAGAIN;
 
-	if (chg->cp_disable_votable) {
-		vote(chg->cp_disable_votable, OVERHEAT_LIMIT_VOTER,
-							therm_overheat, 0);
-		vote(chg->usb_icl_votable, OVERHEAT_LIMIT_VOTER,
-							therm_overheat, icl_ua);
-	}
+	/* Limit USB even if the pump is unavailable or failed to stop. */
+	icl_rc = smblib_vote_overheat_icl(chg, hot);
+	if (icl_rc < 0 && hot && (chg->wa_flags & PEARL_POWER_WA))
+		icl_rc = smblib_vote_overheat_icl(chg, true);
 
-	chg->thermal_overheat = !!therm_overheat;
-	return 0;
+	if (!rc && !icl_rc)
+		WRITE_ONCE(chg->thermal_overheat, hot);
+	return rc ?: icl_rc;
+}
+
+int smblib_set_prop_thermal_overheat(struct smb_charger *chg,
+				     int therm_overheat)
+{
+	int rc;
+
+	/* A partial transition must be reversible, even to the cached value. */
+	mutex_lock(&chg->ps_change_lock);
+	rc = smblib_vote_overheat_locked(chg, therm_overheat);
+	mutex_unlock(&chg->ps_change_lock);
+	return rc;
 }
 
 /**********************
@@ -5911,6 +5964,33 @@ static void typec_sink_removal(struct smb_charger *chg)
 	}
 }
 
+static void smblib_reset_cc_votes(struct smb_charger *chg)
+{
+	int rc;
+
+	mutex_lock(&chg->ps_change_lock);
+	chg->adapter_cc_mode = 0;
+	WRITE_ONCE(chg->chg_param.forced_main_fcc, 0);
+	/* Release the override on FCC_MAIN before recomputing its share. */
+	if (is_override_vote_enabled(chg->fcc_main_votable)) {
+		rc = vote_override(chg->fcc_main_votable, CC_MODE_VOTER,
+				   false, 0);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't clear FCC_MAIN rc=%d\n", rc);
+	}
+	rc = rerun_election(chg->fcc_votable);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't recalculate FCC rc=%d\n", rc);
+
+	rc = vote_override(chg->usb_icl_votable, CC_MODE_VOTER, false, 0);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't clear USB_ICL rc=%d\n", rc);
+	rc = smblib_vote_overheat_locked(chg, false);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't clear overheat votes rc=%d\n", rc);
+	mutex_unlock(&chg->ps_change_lock);
+}
+
 static void typec_src_removal(struct smb_charger *chg)
 {
 	int rc;
@@ -5993,16 +6073,7 @@ static void typec_src_removal(struct smb_charger *chg)
 	chg->voltage_min_uv = MICRO_5V;
 	chg->voltage_max_uv = MICRO_5V;
 	chg->usbin_forced_max_uv = 0;
-	chg->chg_param.forced_main_fcc = 0;
-
-	/* Reset CC mode votes */
-	vote(chg->fcc_main_votable, MAIN_FCC_VOTER, false, 0);
-	chg->adapter_cc_mode = 0;
-	chg->thermal_overheat = 0;
-	vote_override(chg->fcc_votable, CC_MODE_VOTER, false, 0);
-	vote_override(chg->usb_icl_votable, CC_MODE_VOTER, false, 0);
-	vote(chg->cp_disable_votable, OVERHEAT_LIMIT_VOTER, false, 0);
-	vote(chg->usb_icl_votable, OVERHEAT_LIMIT_VOTER, false, 0);
+	smblib_reset_cc_votes(chg);
 
 	/* write back the default FLOAT charger configuration */
 	rc = smblib_masked_write(chg, USBIN_OPTIONS_2_CFG_REG,
@@ -7863,6 +7934,7 @@ int smblib_init(struct smb_charger *chg)
 	int rc = 0;
 
 	mutex_init(&chg->smb_lock);
+	mutex_init(&chg->ps_change_lock);
 	mutex_init(&chg->irq_status_lock);
 	mutex_init(&chg->dpdm_lock);
 	spin_lock_init(&chg->typec_pr_lock);
@@ -8024,6 +8096,9 @@ int smblib_deinit(struct smb_charger *chg)
 {
 	switch (chg->mode) {
 	case PARALLEL_MASTER:
+		/* Stop new notifications and drain JEITA retries first. */
+		power_supply_unreg_notifier(&chg->nb);
+		qcom_step_chg_deinit();
 		if (chg->uusb_moisture_protection_enabled) {
 			alarm_cancel(&chg->moisture_protection_alarm);
 			cancel_work_sync(&chg->moisture_protection_work);
@@ -8049,10 +8124,9 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->role_reversal_check);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
 		cancel_delayed_work_sync(&chg->rerun_apsd_work);
-		power_supply_unreg_notifier(&chg->nb);
-		smblib_destroy_votables(chg);
-		qcom_step_chg_deinit();
+		/* Battery workers may still vote on USB_ICL and CHG_DISABLE. */
 		qcom_batt_deinit();
+		smblib_destroy_votables(chg);
 		break;
 	case PARALLEL_SLAVE:
 		break;

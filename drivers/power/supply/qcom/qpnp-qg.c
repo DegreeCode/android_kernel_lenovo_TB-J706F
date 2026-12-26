@@ -228,16 +228,15 @@ static void qg_notify_charger(struct qpnp_qg *chip)
 		return;
 	}
 
-	chip->charger_notified = true;
-	pr_debug("Notified charger on float voltage and FCC\n");
-
 	rc = power_supply_get_property(chip->batt_psy,
 			POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, &prop);
 	if (rc < 0) {
 		pr_err("Failed to get charge term current, rc=%d\n", rc);
 		return;
 	}
-	chip->chg_iterm_ma = prop.intval;
+	WRITE_ONCE(chip->chg_iterm_ma, prop.intval);
+	chip->charger_notified = true;
+	pr_debug("Notified charger on float voltage and FCC\n");
 }
 
 static bool is_batt_available(struct qpnp_qg *chip)
@@ -1831,10 +1830,9 @@ static int qg_get_ttf_param(void *data, enum ttf_param param, int *val)
 			*val = TTF_MODE_NORMAL;
 		break;
 	case TTF_ITERM:
-		if (chip->chg_iterm_ma == INT_MIN)
+		*val = READ_ONCE(chip->chg_iterm_ma);
+		if (*val == INT_MIN)
 			*val = 0;
-		else
-			*val = chip->chg_iterm_ma;
 		break;
 	case TTF_RBATT:
 		rc = qg_sdam_read(SDAM_RBAT_MOHM, val);

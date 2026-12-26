@@ -111,6 +111,8 @@ struct pl_data {
 	int			taper_entry_fv;
 	int			main_fcc_max;
 	u32			float_voltage_uv;
+	u32			failed_lower_uv;
+	bool			retry_recharge;
 	enum power_supply_type	charger_type;
 	/* debugfs directory */
 	struct dentry		*dfs_root;
@@ -955,7 +957,7 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 {
 	struct pl_data *chip = data;
 	int master_fcc_ua = total_fcc_ua, slave_fcc_ua = 0;
-	int cp_fcc_ua = 0, rc = 0;
+	int cp_fcc_ua, forced_main_fcc, cp_rc = 0, rc;
 	union power_supply_propval pval = {0, };
 
 	if (total_fcc_ua < 0)
@@ -982,17 +984,17 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 	 * CP charger current = Total FCC - Main charger's FCC.
 	 * Main charger FCC is userspace's override vote on main.
 	 */
-	cp_fcc_ua = total_fcc_ua - chip->chg_param->forced_main_fcc;
+	forced_main_fcc = READ_ONCE(chip->chg_param->forced_main_fcc);
+	cp_fcc_ua = total_fcc_ua - forced_main_fcc;
 	pl_dbg(chip, PR_PARALLEL,
 		"cp_fcc_ua=%d total_fcc_ua=%d forced_main_fcc=%d\n",
-		cp_fcc_ua, total_fcc_ua, chip->chg_param->forced_main_fcc);
-	if (cp_fcc_ua > 0) {
-		if (chip->cp_master_psy) {
-			rc = power_supply_get_property(chip->cp_master_psy,
-					POWER_SUPPLY_PROP_MIN_ICL, &pval);
-			if (rc < 0)
-				pr_err("Couldn't get MIN ICL threshold rc=%d\n",
-									rc);
+		cp_fcc_ua, total_fcc_ua, forced_main_fcc);
+	if (cp_fcc_ua > 0 && chip->cp_master_psy) {
+		cp_rc = power_supply_get_property(chip->cp_master_psy,
+				POWER_SUPPLY_PROP_MIN_ICL, &pval);
+		if (cp_rc < 0) {
+			pr_err("Couldn't get MIN ICL threshold rc=%d\n", cp_rc);
+			goto apply_main;
 		}
 
 		if (chip->cp_slave_psy && chip->cp_slave_disable_votable) {
@@ -1000,7 +1002,7 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 			 * Disable Slave CP if FCC share
 			 * falls below 3 * min ICL threshold.
 			 */
-			vote(chip->cp_slave_disable_votable, FCC_VOTER,
+			cp_rc = vote(chip->cp_slave_disable_votable, FCC_VOTER,
 				(cp_fcc_ua < (3 * pval.intval)), 0);
 		}
 
@@ -1009,11 +1011,14 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 			 * Disable Master CP if FCC share
 			 * falls below 2 * min ICL threshold.
 			 */
-			vote(chip->cp_disable_votable, FCC_VOTER,
-			     (cp_fcc_ua < (2 * pval.intval)), 0);
+			rc = vote(chip->cp_disable_votable, FCC_VOTER,
+				  cp_fcc_ua < 2 * pval.intval, 0);
+			cp_rc = cp_rc ?: rc;
 		}
 	}
 
+apply_main:
+	/* A pump error must not suppress the main charger's limit. */
 	if (chip->pl_mode != POWER_SUPPLY_PL_NONE) {
 		get_fcc_split(chip, total_fcc_ua, &master_fcc_ua,
 				&slave_fcc_ua);
@@ -1029,7 +1034,7 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 	if (chip->cp_master_psy)
 		power_supply_changed(chip->cp_master_psy);
 
-	return rc;
+	return cp_rc ?: rc;
 }
 
 static void fcc_stepper_work(struct work_struct *work)
@@ -1229,14 +1234,34 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 	if (!chip->main_psy)
 		return -EAGAIN;
 
+	/*
+	 * SMB5 can fail programming recharge after lowering the main FV.
+	 * Before raising it again recover the actual voltage. A retry at
+	 * the same or a lower target can proceed without a read.
+	 */
+	if (chip->failed_lower_uv && fv_uv > chip->failed_lower_uv) {
+		rc = power_supply_get_property(chip->main_psy,
+				POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
+		if (rc < 0)
+			return rc;
+		if (pval.intval > 0 && pval.intval < chip->float_voltage_uv)
+			chip->float_voltage_uv = pval.intval;
+		chip->failed_lower_uv = 0;
+	}
+
 	pval.intval = fv_uv;
 
 	rc = power_supply_set_property(chip->main_psy,
 			POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
 	if (rc < 0) {
+		if (fv_uv < chip->float_voltage_uv)
+			chip->failed_lower_uv = fv_uv;
 		pr_err("Couldn't set main fv, rc=%d\n", rc);
 		return rc;
 	}
+	chip->failed_lower_uv = 0;
+	if (fv_uv < chip->float_voltage_uv)
+		chip->float_voltage_uv = fv_uv;
 
 	if (chip->pl_mode != POWER_SUPPLY_PL_NONE) {
 		pval.intval += PARALLEL_FLOAT_VOLTAGE_DELTA_UV;
@@ -1252,22 +1277,27 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 	 * check for termination at reduced float voltage and re-trigger
 	 * charging if new float voltage is above last FV.
 	 */
-	if ((chip->float_voltage_uv < fv_uv) && is_batt_available(chip)) {
-		rc = power_supply_get_property(chip->batt_psy,
-				POWER_SUPPLY_PROP_STATUS, &pval);
-		if (rc < 0) {
-			pr_err("Couldn't get battery status rc=%d\n", rc);
-		} else {
-			if (pval.intval == POWER_SUPPLY_STATUS_FULL) {
-				pr_debug("re-triggering charging\n");
-				pval.intval = 1;
-				rc = power_supply_set_property(chip->batt_psy,
+	if (chip->float_voltage_uv < fv_uv || chip->retry_recharge) {
+		if (!is_batt_available(chip))
+			return -EAGAIN;
+
+		if (!chip->retry_recharge) {
+			rc = power_supply_get_property(chip->batt_psy,
+					POWER_SUPPLY_PROP_STATUS, &pval);
+			if (rc < 0)
+				return rc;
+			chip->retry_recharge =
+				pval.intval == POWER_SUPPLY_STATUS_FULL;
+		}
+		/* A failed release may have changed STATUS already. */
+		if (chip->retry_recharge) {
+			pval.intval = 1;
+			rc = power_supply_set_property(chip->batt_psy,
 					POWER_SUPPLY_PROP_FORCE_RECHARGE,
 					&pval);
-				if (rc < 0)
-					pr_err("Couldn't set force recharge rc=%d\n",
-							rc);
-			}
+			if (rc < 0)
+				return rc;
+			chip->retry_recharge = false;
 		}
 	}
 
@@ -1986,6 +2016,15 @@ static void pl_config_init(struct pl_data *chip, int smb_version)
 	}
 }
 
+static void pl_stop_work(struct pl_data *chip)
+{
+	power_supply_unreg_notifier(&chip->nb);
+	cancel_delayed_work_sync(&chip->status_change_work);
+	cancel_work_sync(&chip->pl_taper_work);
+	cancel_work_sync(&chip->pl_disable_forever_work);
+	cancel_delayed_work_sync(&chip->fcc_stepper_work);
+}
+
 #define DEFAULT_RESTRICTED_CURRENT_UA	1000000
 int qcom_batt_init(struct charger_param *chg_param)
 {
@@ -2092,7 +2131,7 @@ int qcom_batt_init(struct charger_param *chg_param)
 	rc = pl_register_notifier(chip);
 	if (rc < 0) {
 		pr_err("Couldn't register psy notifier rc = %d\n", rc);
-		goto unreg_notifier;
+		goto destroy_votable;
 	}
 
 	rc = pl_determine_initial_status(chip);
@@ -2118,7 +2157,7 @@ int qcom_batt_init(struct charger_param *chg_param)
 	return 0;
 
 unreg_notifier:
-	power_supply_unreg_notifier(&chip->nb);
+	pl_stop_work(chip);
 destroy_votable:
 	destroy_votable(chip->pl_enable_votable_indirect);
 	destroy_votable(chip->pl_awake_votable);
@@ -2141,12 +2180,8 @@ void qcom_batt_deinit(void)
 	if (chip == NULL)
 		return;
 
-	cancel_delayed_work_sync(&chip->status_change_work);
-	cancel_work_sync(&chip->pl_taper_work);
-	cancel_work_sync(&chip->pl_disable_forever_work);
-	cancel_delayed_work_sync(&chip->fcc_stepper_work);
-
-	power_supply_unreg_notifier(&chip->nb);
+	class_unregister(&chip->qcom_batt_class);
+	pl_stop_work(chip);
 	destroy_votable(chip->pl_enable_votable_indirect);
 	destroy_votable(chip->pl_awake_votable);
 	destroy_votable(chip->pl_disable_votable);

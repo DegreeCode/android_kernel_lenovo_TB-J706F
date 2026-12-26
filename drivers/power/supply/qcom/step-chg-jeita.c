@@ -13,6 +13,7 @@
 
 #include <linux/delay.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_batterydata.h>
 #include <linux/power_supply.h>
@@ -49,8 +50,13 @@ struct jeita_fv_cfg {
 
 struct step_chg_info {
 	struct device		*dev;
+	struct mutex		config_lock;
+	bool			stopping;
 	ktime_t			step_last_update_time;
 	ktime_t			jeita_last_update_time;
+	int			jeita_last_temp;
+	bool			jeita_temp_valid;
+	bool			jeita_retry;
 	bool			step_chg_enable;
 	bool			sw_jeita_enable;
 	bool			jeita_arb_en;
@@ -258,8 +264,10 @@ static int get_step_chg_jeita_setting_from_profile(struct step_chg_info *chip)
 	if (!is_bms_available(chip))
 		return -ENODEV;
 
-	power_supply_get_property(chip->bms_psy,
+	rc = power_supply_get_property(chip->bms_psy,
 			POWER_SUPPLY_PROP_RESISTANCE_ID, &prop);
+	if (rc < 0)
+		return -EBUSY;
 	batt_id_ohms = prop.intval;
 
 	/* bms_psy has not yet read the batt_id */
@@ -343,7 +351,6 @@ static int get_step_chg_jeita_setting_from_profile(struct step_chg_info *chip)
 		chip->step_chg_cfg_valid = false;
 	}
 
-	chip->sw_jeita_cfg_valid = true;
 	rc = read_range_data_from_node(profile_node,
 			"qcom,jeita-fcc-ranges",
 			chip->jeita_fcc_config->fcc_cfg,
@@ -351,7 +358,7 @@ static int get_step_chg_jeita_setting_from_profile(struct step_chg_info *chip)
 	if (rc < 0) {
 		pr_debug("Read qcom,jeita-fcc-ranges failed from battery profile, rc=%d\n",
 					rc);
-		chip->sw_jeita_cfg_valid = false;
+		return rc;
 	}
 
 	rc = read_range_data_from_node(profile_node,
@@ -361,10 +368,11 @@ static int get_step_chg_jeita_setting_from_profile(struct step_chg_info *chip)
 	if (rc < 0) {
 		pr_debug("Read qcom,jeita-fv-ranges failed from battery profile, rc=%d\n",
 					rc);
-		chip->sw_jeita_cfg_valid = false;
+		return rc;
 	}
 
-	return rc;
+	chip->sw_jeita_cfg_valid = true;
+	return 0;
 }
 
 static void get_config_work(struct work_struct *work)
@@ -373,7 +381,12 @@ static void get_config_work(struct work_struct *work)
 			struct step_chg_info, get_config_work.work);
 	int i, rc;
 
-	chip->config_is_read = false;
+	mutex_lock(&chip->config_lock);
+	if (chip->stopping || chip->batt_missing)
+		goto out;
+
+	WRITE_ONCE(chip->config_is_read, false);
+	chip->sw_jeita_cfg_valid = false;
 	rc = get_step_chg_jeita_setting_from_profile(chip);
 
 	if (rc < 0) {
@@ -387,7 +400,7 @@ static void get_config_work(struct work_struct *work)
 		}
 	}
 
-	chip->config_is_read = true;
+	WRITE_ONCE(chip->config_is_read, true);
 
 	for (i = 0; i < MAX_STEP_CHG_ENTRIES; i++)
 		pr_debug("step-chg-cfg: %duV(SoC) ~ %duV(SoC), %duA\n",
@@ -405,12 +418,20 @@ static void get_config_work(struct work_struct *work)
 			chip->jeita_fv_config->fv_cfg[i].high_threshold,
 			chip->jeita_fv_config->fv_cfg[i].value);
 
-	return;
+	/* The first temperature notification can precede profile loading. */
+	if (chip->sw_jeita_cfg_valid) {
+		chip->jeita_temp_valid = false;
+		chip->jeita_fcc_index = -EINVAL;
+		chip->jeita_fv_index = -EINVAL;
+		mod_delayed_work(system_wq, &chip->status_change_work, 0);
+	}
+	goto out;
 
 reschedule:
 	schedule_delayed_work(&chip->get_config_work,
 			msecs_to_jiffies(GET_CONFIG_DELAY_MS));
-
+out:
+	mutex_unlock(&chip->config_lock);
 }
 
 static int get_val(struct range_data *range, int hysteresis, int current_index,
@@ -623,7 +644,8 @@ static int handle_jeita(struct step_chg_info *chip)
 {
 	union power_supply_propval pval = {0, };
 	int rc = 0, fcc_ua = 0, fv_uv = 0;
-	int disable_rc = 0, fcc_rc = 0, icl_rc = 0;
+	int temp, disable_rc = 0, fcc_rc = 0, icl_rc = 0;
+	bool chg_disable;
 	u64 elapsed_us;
 
 	rc = power_supply_get_property(chip->batt_psy,
@@ -633,6 +655,7 @@ static int handle_jeita(struct step_chg_info *chip)
 	chip->sw_jeita_enable = pval.intval;
 
 	if (!chip->sw_jeita_enable || !chip->sw_jeita_cfg_valid) {
+		chip->jeita_temp_valid = false;
 		if (chip->fcc_votable)
 			fcc_rc = vote(chip->fcc_votable, JEITA_VOTER, false, 0);
 		if (chip->fv_votable)
@@ -643,13 +666,10 @@ static int handle_jeita(struct step_chg_info *chip)
 		return fcc_rc ?: rc ?: icl_rc;
 	}
 
-	elapsed_us = ktime_us_delta(ktime_get(), chip->jeita_last_update_time);
-	/* skip processing, event too early */
-	if (elapsed_us < STEP_CHG_HYSTERISIS_DELAY_US)
-		return 0;
-
-	power_supply_get_property(chip->batt_psy,
+	rc = power_supply_get_property(chip->batt_psy,
 			POWER_SUPPLY_PROP_HAVE_EXFG, &pval);
+	if (rc < 0 && chip->jeita_fcc_config->param.use_bms)
+		return rc;
 	if (chip->jeita_fcc_config->param.use_bms && pval.intval == 0)
 		rc = power_supply_get_property(chip->bms_psy,
 				chip->jeita_fcc_config->param.psy_prop, &pval);
@@ -663,16 +683,23 @@ static int handle_jeita(struct step_chg_info *chip)
 		return rc;
 	}
 
+	/* A changed temperature may be the only notification of a trip. */
+	temp = pval.intval;
+	elapsed_us = ktime_us_delta(ktime_get(), chip->jeita_last_update_time);
+	if (chip->jeita_temp_valid && temp == chip->jeita_last_temp &&
+	    elapsed_us < STEP_CHG_HYSTERISIS_DELAY_US)
+		return 0;
+
+	chip->jeita_temp_valid = false;
+	chg_disable = temp <= COLD_TEMP || temp >= HOT_TEMP;
 	if (!chip->jetia_chg_disable_votable)
 		chip->jetia_chg_disable_votable = find_votable("CHG_DISABLE");
-	if (chip->jetia_chg_disable_votable) {
-		bool chg_disable = false;
-		chg_disable = ((pval.intval <= COLD_TEMP) ||
-				(pval.intval >= HOT_TEMP));
+	if (!chip->jetia_chg_disable_votable) {
+		disable_rc = -ENODEV;
+		pr_err("Couldn't find CHG_DISABLE votable\n");
+	} else if (chg_disable) {
 		disable_rc = vote(chip->jetia_chg_disable_votable, JEITA_VOTER,
-					chg_disable, 0);
-	} else {
-		pr_err("Couldn't found chg_disable_votable\n");
+				  true, 0);
 	}
 
 	rc = get_val(chip->jeita_fcc_config->fcc_cfg,
@@ -748,6 +775,16 @@ set_jeita_fv:
 	if (rc < 0)
 		return rc;
 
+	/* Release the stop vote only after applying both limits. */
+	if (!chg_disable) {
+		rc = vote(chip->jetia_chg_disable_votable,
+			  JEITA_VOTER, false, 0);
+		if (rc < 0)
+			return rc;
+	}
+
+	chip->jeita_last_temp = temp;
+	chip->jeita_temp_valid = true;
 	chip->jeita_last_update_time = ktime_get();
 
 	return 0;
@@ -793,15 +830,27 @@ static void status_change_work(struct work_struct *work)
 	int rc = 0;
 	union power_supply_propval prop = {0, };
 
-	if (!is_batt_available(chip) || !is_bms_available(chip))
+	__pm_stay_awake(chip->step_chg_ws);
+	mutex_lock(&chip->config_lock);
+	if (chip->stopping || !is_batt_available(chip) ||
+	    !is_bms_available(chip))
 		goto exit_work;
 
 	handle_battery_insertion(chip);
 
-	/* skip elapsed_us debounce for handling battery temperature */
 	rc = handle_jeita(chip);
-	if (rc < 0)
+	if (rc < 0) {
 		pr_err("Couldn't handle sw jeita rc = %d\n", rc);
+		/* Retry once even if no new event arrives. */
+		chip->jeita_temp_valid = false;
+		if (!chip->jeita_retry) {
+			chip->jeita_retry = true;
+			schedule_delayed_work(&chip->status_change_work,
+				usecs_to_jiffies(STEP_CHG_HYSTERISIS_DELAY_US));
+		}
+	} else {
+		chip->jeita_retry = false;
+	}
 
 	rc = handle_step_chg_config(chip);
 	if (rc < 0)
@@ -819,6 +868,7 @@ static void status_change_work(struct work_struct *work)
 	}
 
 exit_work:
+	mutex_unlock(&chip->config_lock);
 	__pm_relax(chip->step_chg_ws);
 }
 
@@ -835,15 +885,12 @@ static int step_chg_notifier_call(struct notifier_block *nb,
 			|| (strcmp(psy->desc->name, "bq27541-0") == 0)
 			|| (strcmp(psy->desc->name, "usb") == 0)) {
 		__pm_stay_awake(chip->step_chg_ws);
-		schedule_delayed_work(&chip->status_change_work, 0);
+		mod_delayed_work(system_wq, &chip->status_change_work, 0);
 	}
 
-	if ((strcmp(psy->desc->name, "bms") == 0)) {
-		if (chip->bms_psy == NULL)
-			chip->bms_psy = psy;
-		if (!chip->config_is_read)
-			schedule_delayed_work(&chip->get_config_work, 0);
-	}
+	if (!strcmp(psy->desc->name, "bms") &&
+	    !READ_ONCE(chip->config_is_read))
+		schedule_delayed_work(&chip->get_config_work, 0);
 
 	return NOTIFY_OK;
 }
@@ -912,6 +959,7 @@ int qcom_step_chg_init(struct device *dev,
 	chip->jeita_fv_config->param.prop_name = "BATT_TEMP";
 	chip->jeita_fv_config->param.hysteresis = 10;
 
+	mutex_init(&chip->config_lock);
 	INIT_DELAYED_WORK(&chip->status_change_work, status_change_work);
 	INIT_DELAYED_WORK(&chip->get_config_work, get_config_work);
 
@@ -940,9 +988,15 @@ void qcom_step_chg_deinit(void)
 	if (!chip)
 		return;
 
-	cancel_delayed_work_sync(&chip->status_change_work);
-	cancel_delayed_work_sync(&chip->get_config_work);
 	power_supply_unreg_notifier(&chip->nb);
+	/* The two workers can queue one another. Close both paths first. */
+	mutex_lock(&chip->config_lock);
+	chip->stopping = true;
+	mutex_unlock(&chip->config_lock);
+	cancel_delayed_work_sync(&chip->get_config_work);
+	cancel_delayed_work_sync(&chip->status_change_work);
+	if (chip->bms_psy)
+		power_supply_put(chip->bms_psy);
 	wakeup_source_unregister(chip->step_chg_ws);
 	the_chip = NULL;
 }
