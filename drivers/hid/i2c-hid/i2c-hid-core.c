@@ -74,7 +74,9 @@ static bool debug;
 int tpd_ver =0;
 int kb_ver =0;
 int kb_connect=0;
+#if IS_MODULE(CONFIG_HID)
 EXPORT_SYMBOL_GPL(kb_connect);
+#endif
 int host_mcuver=0;
 int adc_value=0;
 int tpd_status =0;
@@ -83,9 +85,13 @@ char hall_status= 0;
 int cradle_status;
 int power_status;
 int power_flag;
+#if IS_MODULE(CONFIG_HID) || IS_MODULE(CONFIG_HID_MULTITOUCH)
 EXPORT_SYMBOL_GPL(power_flag);
+#endif
 struct input_dev *kb_input_dev;
+#if IS_MODULE(CONFIG_HID)
 EXPORT_SYMBOL_GPL(kb_input_dev);
+#endif
 char KBhwinfo[64];
 char tpdhwinfo[64];
 char cradleconnect;
@@ -95,6 +101,7 @@ static LIST_HEAD(pearl_devices);
 static bool pearl_pad_info;
 static bool pearl_kb_info;
 static unsigned int pearl_generation;
+static u8 pearl_snapshot;
 static char *cradle_enter_env[] = { "cradle_mode=on", NULL };
 static char *cradle_exit_env[] = { "cradle_mode=off", NULL };
 
@@ -496,6 +503,32 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * A cover report can arrive before one or both input devices exist.
+ * Keep the latest shared snapshot separate from each endpoint's last
+ * successful notification. Caller holds pearl_lock and driver_input_lock.
+ */
+static void i2c_hid_pearl_notify(struct i2c_hid *ihid)
+{
+	struct kobject *kobj = &ihid->hid->dev.kobj;
+	u8 status = pearl_snapshot;
+	u8 changed = status ^ ihid->last_status;
+	int ret = 0;
+
+	if (changed & (BIT(0) | BIT(6)))
+		ret |= kobject_uevent(kobj, tpd_status ?
+				      KOBJ_REMOVE : KOBJ_ADD);
+	if (changed & (BIT(0) | BIT(7)))
+		ret |= kobject_uevent(kobj, hall_status ?
+				      KOBJ_OFFLINE : KOBJ_ONLINE);
+	if (changed & BIT(0) ||
+	    ((ihid->last_status & 0x30) == 0x20) != (kb_status == 2))
+		ret |= kobject_uevent(kobj, kb_status == 2 ?
+				      KOBJ_UNBIND : KOBJ_BIND);
+	if (!ret)
+		ihid->last_status = status;
+}
+
 /* Caller holds pearl_lock and the HID driver semaphore. */
 static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
 {
@@ -504,9 +537,14 @@ static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
 	if (!hid->driver || !(hid->claimed & HID_CLAIMED_INPUT))
 		return;
 
+	if (!hid->inputregister)
+		ihid->last_status = 0;
 	hidinput_connection_worker(&hid->connection_work);
-	if (kb_connect && hid->inputregister && !power_flag &&
-	    hid->vendor == USB_VENDOR_ID_LENOVO) {
+	if (!kb_connect || !hid->inputregister)
+		return;
+
+	i2c_hid_pearl_notify(ihid);
+	if (!power_flag && hid->vendor == USB_VENDOR_ID_LENOVO) {
 		pm_wakeup_event(&ihid->client->dev, 200);
 		report_powerkey();
 		WRITE_ONCE(power_flag, 1);
@@ -541,14 +579,14 @@ static void i2c_hid_pearl_update(struct i2c_hid *ihid)
 	up(&hid->driver_input_lock);
 }
 
-/* Only a complete, local status report can generate state notifications. */
+/* Only complete reports can update the shared cover state. */
 static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 {
 	struct i2c_hid *peer;
 	struct kobject *kobj = &ihid->hid->dev.kobj;
 	u8 status = report[3];
-	u8 changed = status ^ ihid->last_status;
 
+	pearl_snapshot = status;
 	WRITE_ONCE(pearl_generation, pearl_generation + 1);
 	WRITE_ONCE(kb_connect, status & BIT(0));
 	tpd_status = (status >> 6) & 1;
@@ -566,9 +604,9 @@ static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 	}
 
 	if (cradle_status != (cradleconnect ? 1 : 2)) {
-		kobject_uevent_env(kobj, KOBJ_CHANGE, cradleconnect ?
-				   cradle_enter_env : cradle_exit_env);
-		cradle_status = cradleconnect ? 1 : 2;
+		if (!kobject_uevent_env(kobj, KOBJ_CHANGE, cradleconnect ?
+					 cradle_enter_env : cradle_exit_env))
+			cradle_status = cradleconnect ? 1 : 2;
 	}
 
 	/* Also reconcile a silent peer. Its status IRQ may never arrive. */
@@ -576,6 +614,7 @@ static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 		if (!kb_connect)
 			peer->last_status = 0;
 		if (READ_ONCE(peer->hid->inputregister) != kb_connect ||
+		    (kb_connect && peer->last_status != status) ||
 		    (kb_connect && !power_flag &&
 		     peer->hid->vendor == USB_VENDOR_ID_LENOVO))
 			i2c_hid_pearl_update(peer);
@@ -597,37 +636,6 @@ static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 		pearl_kb_info = !register_hardware_info("keyboardmcu",
 						       tpdhwinfo);
 	}
-
-	/* Send the full snapshot on attach, then only changed actions. */
-	if (changed & (BIT(0) | BIT(6))) {
-		if (tpd_status == 0) {
-			kobject_uevent(kobj, KOBJ_ADD);
-			dev_dbg(&ihid->client->dev, "touchpad enabled\n");
-		} else {
-			kobject_uevent(kobj, KOBJ_REMOVE);
-			dev_dbg(&ihid->client->dev, "touchpad disabled\n");
-		}
-	}
-	if (changed & (BIT(0) | BIT(7))) {
-		if (hall_status == 1) {
-			kobject_uevent(kobj, KOBJ_OFFLINE);
-			dev_dbg(&ihid->client->dev, "cover offline\n");
-		} else {
-			kobject_uevent(kobj, KOBJ_ONLINE);
-			dev_dbg(&ihid->client->dev, "cover online\n");
-		}
-	}
-	if (changed & BIT(0) ||
-	    ((ihid->last_status & 0x30) == 0x20) != (kb_status == 2)) {
-		if (kb_status == 2) {
-			kobject_uevent(kobj, KOBJ_UNBIND);
-			dev_dbg(&ihid->client->dev, "keyboard disabled\n");
-		} else {
-			kobject_uevent(kobj, KOBJ_BIND);
-			dev_dbg(&ihid->client->dev, "keyboard enabled\n");
-		}
-	}
-	ihid->last_status = status;
 }
 
 static void i2c_hid_get_input(struct i2c_hid *ihid)
@@ -667,23 +675,29 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 	if (ihid->pearl) {
 		mutex_lock(&pearl_lock);
 		if (ret_size > 2 && ihid->inbuf[2] == 0x06) {
+			struct hid_report_enum *in;
+
 			if (ret_size < 9)
 				goto out;
 			if (list_empty(&ihid->pearl_node)) {
 				ihid->early_generation = pearl_generation;
 				memcpy(ihid->early_status, ihid->inbuf,
 				       sizeof(ihid->early_status));
-			} else {
-				i2c_hid_pearl_status(ihid, ihid->inbuf);
+				goto out;
 			}
-			goto out;
-		}
 
-		if (list_empty(&ihid->pearl_node))
-			goto out;
-		if (READ_ONCE(ihid->hid->inputregister) != kb_connect)
-			i2c_hid_pearl_update(ihid);
-		if (!READ_ONCE(ihid->hid->inputregister))
+			i2c_hid_pearl_status(ihid, ihid->inbuf);
+			/* The HID core validates numbered report IDs. */
+			in = &ihid->hid->report_enum[HID_INPUT_REPORT];
+			if (!READ_ONCE(in->numbered))
+				goto out;
+		} else {
+			if (list_empty(&ihid->pearl_node))
+				goto out;
+			if (READ_ONCE(ihid->hid->inputregister) != kb_connect)
+				i2c_hid_pearl_update(ihid);
+		}
+		if (!kb_connect || !READ_ONCE(ihid->hid->inputregister))
 			goto out;
 	}
 

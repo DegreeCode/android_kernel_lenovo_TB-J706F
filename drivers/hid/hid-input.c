@@ -71,7 +71,9 @@ static const struct {
 #define map_key_clear(c)	hid_map_usage_clear(hidinput, usage, &bit, \
 		&max, EV_KEY, (c))
 bool irq_wake_enabled;
+#if IS_MODULE(CONFIG_I2C_HID) || IS_MODULE(CONFIG_HID_MULTITOUCH)
 EXPORT_SYMBOL_GPL(irq_wake_enabled);
+#endif
 #if IS_REACHABLE(CONFIG_I2C_HID)
 extern int kb_connect;
 extern int power_flag;
@@ -96,7 +98,9 @@ void report_powerkey(void )
 		}
 	}
 }
+#if IS_MODULE(CONFIG_I2C_HID)
 EXPORT_SYMBOL_GPL(report_powerkey);
+#endif
 /*void report_mousekey(char lr )
 {
 if(lr==0x01)
@@ -1770,13 +1774,14 @@ int hidinput_connect(struct hid_device *hid, unsigned int force)
 		if (input_register_device(hidinput->input))
 			goto out_unwind;
 		hidinput->registered = true;
-		WRITE_ONCE(hid->inputregister, true);
 	}
 	if (list_empty(&hid->inputs)) {
 		hid_err(hid, "No inputs registered, leaving\n");
 		goto out_unwind;
 	}
 
+	/* Publish attachment only after all input registrations succeed. */
+	WRITE_ONCE(hid->inputregister, true);
 	return 0;
 
 out_unwind:
@@ -1840,4 +1845,6 @@ void hidinput_connection_worker(struct work_struct *work)
 		}
 	}
 }
+#if IS_MODULE(CONFIG_I2C_HID)
 EXPORT_SYMBOL_GPL(hidinput_connection_worker);
+#endif
