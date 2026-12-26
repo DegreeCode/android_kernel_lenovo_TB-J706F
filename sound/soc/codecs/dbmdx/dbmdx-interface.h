@@ -916,6 +916,14 @@ void snd_dbmdx_pcm_exit(void);
 #endif
 int dbmdx_snd_init(struct dbmdx_private *p);
 void dbmdx_snd_deinit(struct dbmdx_private *p);
+#ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
+void dbmdx_pcm_firmware_change(struct dbmdx_private *p, bool ready);
+#else
+static inline void dbmdx_pcm_firmware_change(struct dbmdx_private *p,
+					     bool ready)
+{
+}
+#endif
 #define DBMDX_CAPTURE_SKIPPED 1
 int dbmdx_finish_i2s_capture(struct dbmdx_private *p, unsigned int id);
 int dbmdx_dev_remove(struct snd_soc_codec *codec);

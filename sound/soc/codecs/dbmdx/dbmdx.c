@@ -206,6 +206,16 @@ static const char *dbmdx_fw_names[DBMDX_FW_MAX] = {
 	[DBMDX_FW_POWER_OFF_VA] = "POWER_OFF",
 };
 
+/* Keep the platform lifetime separate from the exported codec data. */
+struct dbmdx_platform {
+	struct dbmdx_private priv;
+	struct completion boot_done;
+	/* A failed full idle may be retried but is no longer a live route. */
+	unsigned int idle_retry_id;
+	/* Common, up to three VA/VE groups, VQE and a terminator. */
+	const struct attribute_group *groups[6];
+};
+
 /* Global Variables */
 struct dbmdx_private *dbmdx_data;
 struct snd_soc_codec *remote_codec;
@@ -5258,6 +5268,7 @@ static int dbmdx_va_ve_reset_tdm(struct dbmdx_private *p)
 				"%s Error switching to (VA) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		ret = dbmdx_send_cmd(p, DBMDX_REGN_TDM_ACTIVATION_CTL |
@@ -5288,6 +5299,7 @@ static int dbmdx_va_ve_reset_tdm(struct dbmdx_private *p)
 				"%s Error switching to (VA_VE) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		ret = dbmdx_send_cmd(p, DBMDX_REGN_TDM_ACTIVATION_CTL |
@@ -5311,6 +5323,7 @@ static int dbmdx_va_ve_reset_tdm(struct dbmdx_private *p)
 				"%s Error switching to (VA_VE) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		ret = dbmdx_send_cmd(p, DBMDX_REGN_TDM_ACTIVATION_CTL |
@@ -5332,6 +5345,7 @@ static int dbmdx_va_ve_reset_tdm(struct dbmdx_private *p)
 				"%s Error switching to (VA) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		ret = dbmdx_send_cmd(p, DBMDX_REGN_TDM_ACTIVATION_CTL |
@@ -5355,6 +5369,7 @@ static int dbmdx_va_ve_reset_tdm(struct dbmdx_private *p)
 				"%s Error switching to (VA_VE) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		for (ind = 0; ind < 4; ind++) {
@@ -5404,6 +5419,7 @@ static int dbmdx_va_ve_reset_tdm(struct dbmdx_private *p)
 				"%s Error switching to (VA) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 		for (ind = 0; ind < 2; ind++) {
 
@@ -5452,6 +5468,8 @@ out:
 static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 							bool allow_sleep)
 {
+	struct dbmdx_platform *platform =
+		container_of(p, struct dbmdx_platform, priv);
 	int ret, ret1;
 	u16 cur_config = 0xffff;
 
@@ -5474,7 +5492,15 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 		ret = -EIO;
 		goto out;
 	}
-	if (!(p->va_ve_flags.tdm_is_reset)) {
+	/*
+	 * Even a failed reset can have cleared some TDM registers. Do not
+	 * let a later START use an activation command without a full LOAD.
+	 */
+	if (p->va_ve_flags.cur_usecase)
+		platform->idle_retry_id = p->va_ve_flags.active_usecase_id;
+	p->va_ve_flags.active_usecase_id = 0;
+	p->va_ve_flags.cur_usecase = NULL;
+	if (!p->va_ve_flags.tdm_is_reset) {
 		ret = dbmdx_va_ve_reset_tdm(p);
 		if (ret) {
 			dev_err(p->dev,
@@ -5533,6 +5559,7 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 				"%s Error switching to (VA_VE) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		ret = dbmdx_send_cmd(p,
@@ -5580,6 +5607,7 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 				"%s Error switching to (VA) CMD interface\n",
 				__func__);
 			ret = -EIO;
+			goto out;
 		}
 
 		ret = dbmdx_send_cmd(p,
@@ -5710,6 +5738,8 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 	p->va_ve_flags.usecase_mode = DBMDX_IDLE;
 	p->va_flags.irq_inuse = 0;
 
+	platform->idle_retry_id = 0;
+	p->va_ve_flags.idle_usecase_active = 1;
 	if (allow_sleep) {
 		p->va_flags.sleep_not_allowed = false;
 		p->va_ve_flags.sleep_not_allowed = false;
@@ -5717,10 +5747,6 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 		/* Try to go to Low Power */
 		dbmdx_set_power_mode(p, DBMDX_PM_FALLING_ASLEEP);
 	}
-	p->va_ve_flags.idle_usecase_active = 1;
-	/* Keep the current profile available for a failed stop's retry. */
-	p->va_ve_flags.active_usecase_id = 0;
-	p->va_ve_flags.cur_usecase = NULL;
 out:
 	if (p->va_chip_enabled) {
 		ret1 = dbmdx_switch_to_va_chip_interface(p,
@@ -7624,12 +7650,24 @@ out:
 /* Called with p_lock held. A mixer change can supersede a pending stop. */
 int dbmdx_finish_i2s_capture(struct dbmdx_private *p, unsigned int id)
 {
+	struct dbmdx_platform *platform =
+		container_of(p, struct dbmdx_platform, priv);
 	struct usecase_config *uc = p->va_ve_flags.cur_usecase;
 	bool idle;
 	int ret;
 
 	if (!p->device_ready)
 		return -EAGAIN;
+	if (!uc && id && platform->idle_retry_id == id) {
+		ret = dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
+		if (ret)
+			return ret;
+		if (!p->device_ready || p->va_ve_flags.cur_usecase ||
+		    platform->idle_retry_id != id)
+			return DBMDX_CAPTURE_SKIPPED;
+
+		return dbmdx_va_ve_send_idle_usecase_config(p, true);
+	}
 	if (!uc || uc->id != id ||
 	    p->va_ve_flags.usecase_mode != DBMDX_BUFFERING)
 		return DBMDX_CAPTURE_SKIPPED;
@@ -8945,8 +8983,11 @@ static int dbmdx_switch_to_vqe_firmware(struct dbmdx_private *p, bool do_reset)
 	return 0;
 }
 #ifdef DBMDX_VA_VE_SUPPORT
-static int dbmdx_request_and_load_fw_va_ve_mode(struct dbmdx_private *p)
+static int dbmdx_request_and_load_fw_va_ve_mode(struct dbmdx_private *p,
+						bool recovering)
 {
+	struct dbmdx_platform *platform =
+		container_of(p, struct dbmdx_platform, priv);
 	int ret;
 	int retries = 30;
 
@@ -8959,6 +9000,8 @@ static int dbmdx_request_and_load_fw_va_ve_mode(struct dbmdx_private *p)
 
 	dbmdx_set_boot_active(p);
 	dbmdx_set_boot_active_va_ve_chip(p);
+	platform->idle_retry_id = 0;
+	dbmdx_pcm_firmware_change(p, false);
 
 	if (p->va_fw) {
 		release_firmware(p->va_fw);
@@ -9112,6 +9155,8 @@ static int dbmdx_request_and_load_fw_va_ve_mode(struct dbmdx_private *p)
 		goto out_err;
 	}
 	p->device_ready = true;
+	if (!recovering)
+		dbmdx_pcm_firmware_change(p, true);
 	ret = 0;
 	goto out;
 
@@ -10330,7 +10375,7 @@ static ssize_t dbmdx_reboot_store(struct device *dev,
 
 #ifdef DBMDX_VA_VE_SUPPORT
 	if (p->pdata->feature_va_ve)
-		ret = dbmdx_request_and_load_fw_va_ve_mode(p);
+		ret = dbmdx_request_and_load_fw_va_ve_mode(p, false);
 	else
 #endif
 		ret = dbmdx_request_and_load_fw(p, va, vqe, non_overlay);
@@ -14319,7 +14364,7 @@ static ssize_t dbmdx_va_alsa_streaming_options_store(struct device *dev,
 	if (!p)
 		return -EAGAIN;
 
-	p->pdata->alsa_streaming_options = val;
+	WRITE_ONCE(p->pdata->alsa_streaming_options, val);
 
 	dev_info(p->dev, "%s: alsa_streaming options was set to 0x%x\n",
 		__func__, p->pdata->alsa_streaming_options);
@@ -17279,7 +17324,7 @@ static int dbmdx_perform_recovery(struct dbmdx_private *p)
 		p->wakeup_release(p);
 #ifdef DBMDX_VA_VE_SUPPORT
 		if (p->pdata->feature_va_ve)
-			ret = dbmdx_request_and_load_fw_va_ve_mode(p);
+			ret = dbmdx_request_and_load_fw_va_ve_mode(p, true);
 		else
 #endif
 			ret = dbmdx_request_and_load_fw(p, 1, 0, 0);
@@ -17292,7 +17337,7 @@ static int dbmdx_perform_recovery(struct dbmdx_private *p)
 		p->wakeup_release(p);
 #ifdef DBMDX_VA_VE_SUPPORT
 		if (p->pdata->feature_va_ve)
-			ret = dbmdx_request_and_load_fw_va_ve_mode(p);
+			ret = dbmdx_request_and_load_fw_va_ve_mode(p, true);
 		else
 #endif
 			ret = dbmdx_request_and_load_fw(p, 1, 0, 0);
@@ -17495,8 +17540,8 @@ static int dbmdx_perform_recovery(struct dbmdx_private *p)
 	p->device_ready = true;
 
 	ret = dbmdx_set_power_mode(p, DBMDX_PM_FALLING_ASLEEP);
-	if (ret)
-		goto out;
+	if (!ret)
+		dbmdx_pcm_firmware_change(p, true);
 
 out:
 	p->unlock(p);
@@ -21209,14 +21254,6 @@ static irqreturn_t dbmdx_sv_interrupt_soft(int irq, void *dev)
 	return IRQ_HANDLED;
 }
 
-/* Keep the platform lifetime separate from the exported codec data. */
-struct dbmdx_platform {
-	struct dbmdx_private priv;
-	struct completion boot_done;
-	/* Common, up to three VA/VE groups, VQE and a terminator. */
-	const struct attribute_group *groups[6];
-};
-
 static int dbmdx_load_initial_fw(struct dbmdx_private *p)
 {
 	if (p->pdata->feature_va && p->pdata->feature_vqe &&
@@ -21230,7 +21267,7 @@ static int dbmdx_load_initial_fw(struct dbmdx_private *p)
 		return dbmdx_request_and_load_fw(p, 1, 0, 0);
 #ifdef DBMDX_VA_VE_SUPPORT
 	else if (p->pdata->feature_va_ve)
-		return dbmdx_request_and_load_fw_va_ve_mode(p);
+		return dbmdx_request_and_load_fw_va_ve_mode(p, false);
 #endif
 
 	return -EINVAL;

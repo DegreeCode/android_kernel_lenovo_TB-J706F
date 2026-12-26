@@ -38,6 +38,9 @@ struct snd_dbmdx_runtime_data {
 	bool stop_pending;
 	bool stop_retried;
 	bool running;
+	bool resetting;
+	bool replayed;
+	unsigned int generation;
 	unsigned int last_usecase;
 	unsigned int starts;
 	unsigned int stops;
@@ -50,7 +53,47 @@ struct snd_dbmdx_runtime_data {
 static struct snd_dbmdx_runtime_data g_runtime_data;
 static DEFINE_SPINLOCK(dbmdx_pcm_lock);
 
-static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id)
+static bool dbmdx_capture_disabled(struct dbmdx_private *p)
+{
+	return READ_ONCE(p->pdata->alsa_streaming_options) &
+		DBMDX_ALSA_STREAMING_DISABLED;
+}
+
+/*
+ * Called with p_lock held. A reset has stopped the old stream, including
+ * any transition in flight. Never wait for the worker here: its own
+ * attempt to load a default usecase may be what triggered recovery.
+ */
+void dbmdx_pcm_firmware_change(struct dbmdx_private *p, bool ready)
+{
+	struct snd_dbmdx_runtime_data *r = &g_runtime_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	if (!r->dbmdx_pcm_workq || r->p != p)
+		goto out;
+
+	if (!ready) {
+		r->generation++;
+		r->resetting = true;
+		r->capture_in_progress = false;
+		r->stop_pending = false;
+		r->stop_retried = false;
+	} else if (r->resetting) {
+		r->resetting = false;
+		/* Allow only one replay if that replay also resets the DSP. */
+		if (r->capture_requested && !r->replayed) {
+			r->replayed = true;
+			queue_delayed_work(r->dbmdx_pcm_workq, &r->capture_work,
+					   msecs_to_jiffies(100));
+		}
+	}
+out:
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+}
+
+static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id,
+				   unsigned int generation)
 {
 #ifdef DBMDX_I2S_BUFFERING_SUPPORTED
 	struct usecase_config *uc;
@@ -64,6 +107,11 @@ static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id)
 	flush_work(&p->sv_work);
 
 	p->lock(p);
+	if (!p->device_ready || generation != g_runtime_data.generation ||
+	    dbmdx_capture_disabled(p)) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	uc = p->va_ve_flags.cur_usecase;
 	/* Leave the idle DSP asleep if the display is already off. */
 	if (!uc && !READ_ONCE(p->screen_status)) {
@@ -90,7 +138,9 @@ static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id)
 	ret = dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
 	if (ret)
 		goto out;
-	if (!p->device_ready || !uc || uc != p->va_ve_flags.cur_usecase ||
+	if (!p->device_ready || generation != g_runtime_data.generation ||
+	    dbmdx_capture_disabled(p) || !uc ||
+	    uc != p->va_ve_flags.cur_usecase ||
 	    !uc->usecase_supports_i2s_buffering) {
 		ret = -EAGAIN;
 		goto out;
@@ -108,7 +158,8 @@ out:
 #endif
 }
 
-static int stop_usecase_streaming(struct dbmdx_private *p, unsigned int id)
+static int stop_usecase_streaming(struct dbmdx_private *p, unsigned int id,
+				  unsigned int generation)
 {
 #ifdef DBMDX_I2S_BUFFERING_SUPPORTED
 	int ret;
@@ -117,7 +168,9 @@ static int stop_usecase_streaming(struct dbmdx_private *p, unsigned int id)
 		return -EAGAIN;
 
 	p->lock(p);
-	if (!p->va_ve_flags.cur_usecase ||
+	if (!p->va_ve_flags.cur_usecase)
+		goto finish;
+	if (generation != g_runtime_data.generation ||
 	    p->va_ve_flags.cur_usecase->id != id ||
 	    p->va_ve_flags.usecase_mode != DBMDX_BUFFERING) {
 		p->unlock(p);
@@ -128,7 +181,11 @@ static int stop_usecase_streaming(struct dbmdx_private *p, unsigned int id)
 	flush_work(&p->sv_work);
 
 	p->lock(p);
-	ret = dbmdx_finish_i2s_capture(p, id);
+finish:
+	if (generation == g_runtime_data.generation)
+		ret = dbmdx_finish_i2s_capture(p, id);
+	else
+		ret = DBMDX_CAPTURE_SKIPPED;
 	p->unlock(p);
 	return ret;
 #else
@@ -147,13 +204,14 @@ static void dbmdx_pcm_capture_work(struct work_struct *work)
 		container_of(work, struct snd_dbmdx_runtime_data,
 			     capture_work.work);
 	unsigned long flags;
-	unsigned int id;
+	unsigned int id, generation;
 	bool start, stop;
 	int ret;
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
-	if (!prtd->dbmdx_pcm_workq)
+	if (!prtd->dbmdx_pcm_workq || prtd->resetting)
 		goto out;
+	generation = prtd->generation;
 	start = prtd->capture_requested && !prtd->capture_in_progress;
 	stop = prtd->stop_pending && prtd->capture_in_progress;
 	prtd->stop_pending = false;
@@ -164,15 +222,17 @@ static void dbmdx_pcm_capture_work(struct work_struct *work)
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
 	if (stop)
-		ret = stop_usecase_streaming(prtd->p, id);
+		ret = stop_usecase_streaming(prtd->p, id, generation);
 	else
-		ret = start_usecase_streaming(prtd->p, &id);
+		ret = start_usecase_streaming(prtd->p, &id, generation);
 	if (ret < 0)
 		dev_err(prtd->p->dev, "capture %s failed: %d\n",
 			stop ? "stop" : "start", ret);
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
 	prtd->running = false;
+	if (generation != prtd->generation)
+		goto out;
 	prtd->last_err = ret < 0 ? ret : 0;
 	if (ret < 0) {
 		if (stop)
@@ -184,6 +244,7 @@ static void dbmdx_pcm_capture_work(struct work_struct *work)
 		prtd->capture_in_progress = false;
 	} else if (start) {
 		prtd->last_usecase = id;
+		prtd->replayed = false;
 		prtd->capture_in_progress = true;
 		prtd->starts++;
 	} else {
@@ -216,7 +277,8 @@ ssize_t dbmdx_get_capture_status(char *buf, size_t size)
 	bool ready;
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
-	ready = r->dbmdx_pcm_workq && r->p && READ_ONCE(r->p->device_ready);
+	ready = r->dbmdx_pcm_workq && r->p && !r->resetting &&
+		READ_ONCE(r->p->device_ready);
 	len = scnprintf(buf, size,
 			"dbmdx: ready=%u requested=%u active=%u running=%u stop_pending=%u starts=%u stops=%u start_failures=%u stop_failures=%u skipped=%u last_err=%d last_usecase=0x%x\n",
 			ready, r->capture_requested, r->capture_in_progress,
@@ -242,17 +304,26 @@ static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
 	p = prtd->p;
-	if (!prtd->dbmdx_pcm_workq || !p || !p->device_ready) {
+	if (!prtd->dbmdx_pcm_workq || !p) {
 		ret = -EAGAIN;
 		goto out;
 	}
-	if (p->pdata->alsa_streaming_options & DBMDX_ALSA_STREAMING_DISABLED) {
+	if (cmd == SNDRV_PCM_TRIGGER_START &&
+	    (prtd->resetting || !READ_ONCE(p->device_ready))) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (cmd == SNDRV_PCM_TRIGGER_START && dbmdx_capture_disabled(p)) {
 		ret = -EINVAL;
 		goto out;
 	}
 
 	prtd->capture_requested = cmd == SNDRV_PCM_TRIGGER_START;
 	prtd->stop_retried = false;
+	prtd->replayed = false;
+	/* STOP also cancels a replay while the firmware is unavailable. */
+	if (prtd->resetting)
+		goto out;
 	if (!prtd->capture_requested)
 		prtd->stop_pending = true;
 	/* An already pending worker will observe the new request. */
@@ -357,7 +428,7 @@ void dbmdx_snd_deinit(struct dbmdx_private *p)
 	snd_soc_unregister_codec(p->dev);
 	cancel_delayed_work_sync(&prtd->capture_work);
 	if (prtd->capture_in_progress)
-		stop_usecase_streaming(p, prtd->last_usecase);
+		stop_usecase_streaming(p, prtd->last_usecase, prtd->generation);
 	destroy_workqueue(wq);
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
 	prtd->capture_in_progress = false;

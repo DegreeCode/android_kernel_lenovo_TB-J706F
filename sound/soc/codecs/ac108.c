@@ -129,6 +129,8 @@ struct ac108_priv {
 	struct snd_soc_codec *codec;
 	struct regulator *supplies[AC108_NUM_RAILS];
 	unsigned long enabled;
+	unsigned long pending_release;
+	int first_unwind_err;
 	bool initialized;
 	bool suspended;
 	bool debug_registered;
@@ -1018,10 +1020,11 @@ static int ac108_set_rail(struct ac108_priv *ac108, int rail, bool enable)
 /*
  * On Pearl L17 also takes a parent vote on L11. Keep our direct L11
  * vote until L17 has finished its release attempts. The regulator core
- * does not report errors releasing a parent through its child.
+ * does not report errors releasing a parent through its child. While
+ * still bound, keep L11 if L17 remains active after all three attempts.
  */
-static int ac108_unwind(struct ac108_priv *ac108, unsigned long keep,
-			bool final)
+static void ac108_unwind(struct ac108_priv *ac108, unsigned long keep,
+			 bool unbind)
 {
 	struct ac108_outcome *out = &ac108->unwind;
 	unsigned long pending = ac108->enabled & ~keep;
@@ -1050,29 +1053,27 @@ static int ac108_unwind(struct ac108_priv *ac108, unsigned long keep,
 			if (!error)
 				error = ret;
 			attempts[i]++;
-			if (!final || attempts[i] < 3)
+			if (attempts[i] < 3)
 				continue;
 
-			/* Release other votes even on permanent failure. */
 			pending &= ~BIT(i);
+			if (i == AC108_L17 && !unbind)
+				pending &= ~BIT(AC108_L11);
 			if (!out->error)
 				out->error = ret;
 		}
 		if (error)
 			out->failures++;
-		if (!final) {
-			out->error = error;
-			break;
-		}
 		if (pending)
 			msleep(20);
 	} while (pending);
 
-	if (final && ac108->enabled)
+	ac108->first_unwind_err = first;
+	ac108->pending_release = ac108->enabled & ~keep;
+	if (ac108->pending_release)
 		dev_err(&ac108->i2c->dev,
 			"Failed to release supplies %#lx: %d\n",
-			ac108->enabled, out->error);
-	return first;
+			ac108->pending_release, out->error);
 }
 
 static int ac108_enable_rails(struct ac108_priv *ac108, unsigned long rails)
@@ -1115,10 +1116,12 @@ static int ac108_power_up(struct ac108_priv *ac108, unsigned long rails,
 		if (ret)
 			goto unwind;
 	}
+	ac108->pending_release &= ~rails;
 	return 0;
 
 unwind:
-	ac108_unwind(ac108, before, false);
+	/* A failed release is not a standing request from a working route. */
+	ac108_unwind(ac108, before & ~ac108->pending_release, false);
 	return ret;
 }
 
@@ -1146,7 +1149,12 @@ void ac108_stop(void)
 	if (!i2c_clt[0])
 		goto out;
 	ac108 = i2c_get_clientdata(i2c_clt[0]);
-	if (ac108->suspended || ac108->enabled != AC108_ALL_RAILS)
+	if (ac108->suspended)
+		goto out;
+	if (ac108->pending_release)
+		ac108_unwind(ac108, ac108->enabled & ~ac108->pending_release,
+			     false);
+	if (ac108->enabled != AC108_ALL_RAILS || ac108->pending_release)
 		goto out;
 
 	ret = ac108_reset(ac108, NULL);
@@ -1759,13 +1767,33 @@ static struct attribute_group ac108_debug_attr_group = {
 static struct ac108_result ac108_failed_probe;
 static struct ac108_outcome ac108_failed_unwind;
 static int ac108_first_unwind_err;
+static unsigned long ac108_failed_rails;
+
+static int ac108_early_failure(const char *stage, int error)
+{
+	mutex_lock(&ac108_lock);
+	if (!i2c_clt[0]) {
+		ac108_failed_probe = (struct ac108_result) {
+			.stage = stage,
+			.error = error,
+		};
+		ac108_failed_unwind = (struct ac108_outcome) { 0 };
+		ac108_first_unwind_err = 0;
+		ac108_failed_rails = 0;
+	}
+	mutex_unlock(&ac108_lock);
+	return error;
+}
 
 /* Save both the first error and the final outcome across devres release. */
 static void ac108_release_client(struct ac108_priv *ac108)
 {
 	ac108_first_unwind_err = 0;
-	if (ac108->enabled)
-		ac108_first_unwind_err = ac108_unwind(ac108, 0, true);
+	if (ac108->enabled) {
+		ac108_unwind(ac108, 0, true);
+		ac108_first_unwind_err = ac108->first_unwind_err;
+	}
+	ac108_failed_rails = ac108->enabled;
 	ac108_failed_unwind = ac108->unwind;
 	ac108_failed_probe = ac108->probe;
 }
@@ -1801,9 +1829,11 @@ ssize_t ac108_get_init_status(char *buf, size_t size)
 				 ac108_failed_unwind.error,
 				 ac108_failed_unwind.count);
 		len += scnprintf(buf + len, size - len,
-				 " unwind_failures=%u unwind_first_err=%d\n",
+				 " unwind_failures=%u unwind_first_err=%d",
 				 ac108_failed_unwind.failures,
 				 ac108_first_unwind_err);
+		len += scnprintf(buf + len, size - len,
+				 " pending_rails=0x%lx\n", ac108_failed_rails);
 		goto out;
 	}
 
@@ -1827,9 +1857,15 @@ ssize_t ac108_get_init_status(char *buf, size_t size)
 			 ac108->suspend.count, ac108->suspend.failures,
 			 ac108->suspend.error);
 	len += scnprintf(buf + len, size - len,
-			 " unwinds=%u unwind_failures=%u unwind_err=%d\n",
+			 " unwinds=%u unwind_failures=%u unwind_err=%d",
 			 ac108->unwind.count, ac108->unwind.failures,
 			 ac108->unwind.error);
+	if (ac108->unwind.count)
+		len += scnprintf(buf + len, size - len,
+				 " unwind_first_err=%d pending_rails=0x%lx",
+				 ac108->first_unwind_err,
+				 ac108->pending_release);
+	len += scnprintf(buf + len, size - len, "\n");
 out:
 	mutex_unlock(&ac108_lock);
 	return len;
@@ -1860,13 +1896,13 @@ static int ac108_i2c_probe(struct i2c_client *i2c,
 
 	ac108 = devm_kzalloc(dev, sizeof(*ac108), GFP_KERNEL);
 	if (!ac108)
-		return -ENOMEM;
+		return ac108_early_failure("alloc", -ENOMEM);
 
 	ac108->i2c = i2c;
 	i2c_set_clientdata(i2c, ac108);
 	ret = devm_device_add_group(dev, &ac108_status_group);
 	if (ret)
-		return ret;
+		return ac108_early_failure("status", ret);
 
 	mutex_lock(&ac108_lock);
 	if (i2c_clt[0]) {
@@ -2088,6 +2124,15 @@ static int ac108_i2c_suspend(struct device *dev)
 	if (ac108->suspended)
 		goto out;
 
+	if (ac108->pending_release) {
+		ac108_unwind(ac108, ac108->enabled & ~ac108->pending_release,
+			     false);
+		ret = ac108->unwind.error;
+		if (ret) {
+			ac108->suspend.failures++;
+			goto record;
+		}
+	}
 	before = ac108->enabled;
 	initialized = ac108->initialized;
 	if (before == AC108_ALL_RAILS && initialized) {
