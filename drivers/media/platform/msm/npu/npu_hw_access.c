@@ -153,7 +153,7 @@ int32_t npu_mem_read(struct npu_device *npu_dev, void *src, void *dst,
 		(npu_dev->tcm_io.size - src_off) < size) {
 		pr_err("memory read exceeds io region %x:%x:%x\n",
 			src_off, size, npu_dev->tcm_io.size);
-		return 0;
+		return -EINVAL;
 	}
 
 	num = size/4;

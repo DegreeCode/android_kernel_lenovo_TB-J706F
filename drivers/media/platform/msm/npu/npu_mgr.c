@@ -110,6 +110,10 @@ int fw_init(struct npu_device *npu_dev)
 	bool need_retry;
 
 	mutex_lock(&host_ctx->lock);
+	if (host_ctx->stopping) {
+		mutex_unlock(&host_ctx->lock);
+		return -ENODEV;
+	}
 	if (host_ctx->fw_state == FW_ENABLED) {
 		if (READ_ONCE(host_ctx->fw_error)) {
 			mutex_unlock(&host_ctx->lock);
@@ -125,10 +129,9 @@ retry:
 	need_retry = false;
 	npu_notify_aop(npu_dev, true);
 
-	if (npu_enable_core_power(npu_dev)) {
-		ret = -EPERM;
+	ret = npu_enable_core_power(npu_dev);
+	if (ret)
 		goto enable_pw_fail;
-	}
 
 	if (npu_enable_sys_cache(npu_dev)) {
 		ret = -EPERM;
@@ -161,10 +164,9 @@ retry:
 	REGR(npu_dev, REG_NPU_HOST_CTRL_STATUS);
 
 	/* Post PIL clocks */
-	if (npu_enable_post_pil_clocks(npu_dev)) {
-		ret = -EPERM;
+	ret = npu_enable_post_pil_clocks(npu_dev);
+	if (ret)
 		goto enable_post_clk_fail;
-	}
 
 	/*
 	 * Set logging state and clock gating state
@@ -217,6 +219,7 @@ retry:
 		return -EIO;
 	}
 	host_ctx->fw_ref_cnt++;
+	WRITE_ONCE(host_ctx->generation, host_ctx->generation + 1);
 
 	mutex_unlock(&host_ctx->lock);
 	pr_debug("firmware init complete\n");
@@ -273,6 +276,8 @@ static void fw_deinit_locked(struct npu_device *npu_dev, bool ssr,
 		return;
 
 	npu_abort_properties(host_ctx);
+	/* DCVS acknowledgements belong to this firmware instance only. */
+	WRITE_ONCE(npu_dev->pwrctrl.dcvs_mode, 0);
 	npu_disable_irq(npu_dev);
 
 	if (fw_alive) {
@@ -347,12 +352,16 @@ int npu_host_init(struct npu_device *npu_dev)
 	init_completion(&host_ctx->loopback_done);
 	INIT_LIST_HEAD(&host_ctx->properties);
 	mutex_init(&host_ctx->lock);
+	mutex_init(&host_ctx->dcvs_lock);
 	atomic_set(&host_ctx->ipc_trans_id, 1);
 	host_ctx->npu_dev = npu_dev;
 
 	host_ctx->wq = npu_create_wq(host_ctx, "npu_wq");
-	if (!host_ctx->wq)
-		return -EPERM;
+	if (!host_ctx->wq) {
+		mutex_destroy(&host_ctx->dcvs_lock);
+		mutex_destroy(&host_ctx->lock);
+		return -ENOMEM;
+	}
 
 	return 0;
 }
@@ -362,6 +371,7 @@ void npu_host_deinit(struct npu_device *npu_dev)
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
 	npu_destroy_wq(host_ctx);
+	mutex_destroy(&host_ctx->dcvs_lock);
 	mutex_destroy(&host_ctx->lock);
 }
 
@@ -434,6 +444,19 @@ static int host_error_hdlr_locked(struct npu_device *npu_dev, bool force)
 	complete_all(&host_ctx->loopback_done);
 
 	return 1;
+}
+
+void npu_host_shutdown(struct npu_device *npu_dev)
+{
+	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
+
+	/* Stop new boots and wake ioctl/sysfs waiters before draining them. */
+	mutex_lock(&host_ctx->lock);
+	host_ctx->stopping = true;
+	if (host_ctx->fw_state == FW_ENABLED)
+		host_error_hdlr_locked(npu_dev, !READ_ONCE(host_ctx->fw_error));
+	host_ctx->fw_ref_cnt = 0;
+	mutex_unlock(&host_ctx->lock);
 }
 
 static int host_error_hdlr(struct npu_device *npu_dev, bool force)
@@ -826,6 +849,54 @@ done:
 	}
 }
 
+/* A single receive buffer is reused across the entire response batch. */
+static bool npu_valid_response(const struct ipc_msg_header_pkt *hdr)
+{
+	const struct ipc_msg_general_notify_pkt *notify = (const void *)hdr;
+
+	if (hdr->size < sizeof(*hdr) || hdr->size > NPU_IPC_APPS_RSP_BYTES)
+		return false;
+
+	switch (hdr->msg_type) {
+	case NPU_IPC_MSG_EXECUTE_DONE:
+		return hdr->size >= sizeof(struct ipc_msg_execute_pkt);
+	case NPU_IPC_MSG_EXECUTE_V2_DONE:
+		return hdr->size >= sizeof(struct ipc_msg_execute_pkt_v2);
+	case NPU_IPC_MSG_LOAD_DONE:
+		return hdr->size >= sizeof(struct ipc_msg_load_pkt);
+	case NPU_IPC_MSG_UNLOAD_DONE:
+		return hdr->size >= sizeof(struct ipc_msg_unload_pkt);
+	case NPU_IPC_MSG_LOOPBACK_DONE:
+		return hdr->size >= sizeof(struct ipc_msg_loopback_pkt);
+	case NPU_IPC_MSG_GENERAL_NOTIFY:
+		if (hdr->size < sizeof(*notify))
+			return false;
+		if (notify->num_params >
+		    (hdr->size - sizeof(*notify)) / sizeof(uint32_t))
+			return false;
+		return notify->notify_id != NPU_NOTIFY_DCVS_MODE ||
+		       notify->num_params > 0;
+	default:
+		/* Property errors are delivered to the matching caller. */
+		return true;
+	}
+}
+
+static bool npu_claim_response(struct npu_network *network,
+			       const struct ipc_msg_header_pkt *hdr)
+{
+	if (!network->cmd_pending || network->fw_error ||
+	    network->response != hdr->msg_type ||
+	    network->trans_id != hdr->trans_id)
+		return false;
+
+	/* A synchronous waiter still owns its completion and result. */
+	network->response = 0;
+	if (network->cmd_async)
+		network->cmd_pending = false;
+	return true;
+}
+
 static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 {
 	uint32_t msg_id;
@@ -860,15 +931,11 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 			break;
 		}
 
-		if (network->trans_id != exe_rsp_pkt->header.trans_id) {
-			pr_err("execute_pkt trans_id is not match %d:%d\n",
-				network->trans_id,
-				exe_rsp_pkt->header.trans_id);
+		if (!npu_claim_response(network, &exe_rsp_pkt->header)) {
 			network_put(network);
 			break;
 		}
 
-		network->cmd_pending = false;
 		network->cmd_ret_status = exe_rsp_pkt->header.status;
 
 		if (!network->cmd_async) {
@@ -906,25 +973,13 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 			break;
 		}
 
-		if (network->trans_id != exe_rsp_pkt->header.trans_id) {
-			pr_err("execute_pkt_v2 trans_id is not match %d:%d\n",
-				network->trans_id,
-				exe_rsp_pkt->header.trans_id);
+		if (!npu_claim_response(network, &exe_rsp_pkt->header)) {
 			network_put(network);
 			break;
 		}
 
 		pr_debug("network id : %llu\n", network->id);
-		if (exe_rsp_pkt->header.size < sizeof(*exe_rsp_pkt) ||
-		    exe_rsp_pkt->header.size >
-		    sizeof(uint32_t) * NPU_IPC_BUF_LENGTH) {
-			pr_err("invalid execute_v2_done size %u\n",
-				exe_rsp_pkt->header.size);
-			stats_size = 0;
-		} else {
-			stats_size = exe_rsp_pkt->header.size -
-				sizeof(*exe_rsp_pkt);
-		}
+		stats_size = exe_rsp_pkt->header.size - sizeof(*exe_rsp_pkt);
 		pr_debug("stats_size %d:%d\n", exe_rsp_pkt->header.size,
 			stats_size);
 		stats_size = stats_size < network->stats_buf_size ?
@@ -934,7 +989,6 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 				stats_size);
 
 		network->stats_buf_size = stats_size;
-		network->cmd_pending = false;
 		network->cmd_ret_status = exe_rsp_pkt->header.status;
 		if (network->cmd_async) {
 			void *stats_copy = NULL;
@@ -999,16 +1053,12 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 			break;
 		}
 
-		if (network->trans_id != load_rsp_pkt->header.trans_id) {
-			pr_err("load_rsp_pkt trans_id is not match %d:%d\n",
-				network->trans_id,
-				load_rsp_pkt->header.trans_id);
+		if (!npu_claim_response(network, &load_rsp_pkt->header)) {
 			network_put(network);
 			break;
 		}
 
 		network->network_hdl = load_rsp_pkt->network_hdl;
-		network->cmd_pending = false;
 		network->cmd_ret_status = load_rsp_pkt->header.status;
 
 		complete(&network->cmd_done);
@@ -1039,15 +1089,11 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 			break;
 		}
 
-		if (network->trans_id != unload_rsp_pkt->header.trans_id) {
-			pr_err("unload_rsp_pkt trans_id is not match %d:%d\n",
-				network->trans_id,
-				unload_rsp_pkt->header.trans_id);
+		if (!npu_claim_response(network, &unload_rsp_pkt->header)) {
 			network_put(network);
 			break;
 		}
 
-		network->cmd_pending = false;
 		network->cmd_ret_status = unload_rsp_pkt->header.status;
 
 		complete(&network->cmd_done);
@@ -1073,10 +1119,9 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 		struct ipc_msg_general_notify_pkt *notify_msg_pkt =
 			(struct ipc_msg_general_notify_pkt *)msg;
 
-		pr_debug("NPU_IPC_MSG_GENERAL_NOTIFY %d:0x%x:%d\n",
-			notify_msg_pkt->network_hdl,
-			notify_msg_pkt->notify_id,
-			notify_msg_pkt->notify_param[0]);
+		pr_debug("NPU_IPC_MSG_GENERAL_NOTIFY %d:0x%x\n",
+			 notify_msg_pkt->network_hdl,
+			 notify_msg_pkt->notify_id);
 
 		switch (notify_msg_pkt->notify_id) {
 		case NPU_NOTIFY_DCVS_MODE:
@@ -1104,7 +1149,7 @@ static void host_session_msg_hdlr(struct npu_device *npu_dev)
 	int ret;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
-	msg = kzalloc(sizeof(uint32_t) * NPU_IPC_BUF_LENGTH, GFP_KERNEL);
+	msg = kzalloc(NPU_IPC_APPS_RSP_BYTES, GFP_KERNEL);
 	if (!msg)
 		return;
 
@@ -1115,9 +1160,15 @@ static void host_session_msg_hdlr(struct npu_device *npu_dev)
 	}
 
 	for (;;) {
-		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_APPS_RSP, msg);
+		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_APPS_RSP, msg,
+					    NPU_IPC_APPS_RSP_BYTES);
 		if (ret)
 			break;
+		if (READ_ONCE(host_ctx->fw_error) ||
+		    !npu_valid_response((struct ipc_msg_header_pkt *)msg)) {
+			ret = -EPROTO;
+			break;
+		}
 		pr_debug("received from msg queue\n");
 		app_msg_proc(host_ctx, msg);
 	}
@@ -1171,7 +1222,8 @@ static void host_session_log_hdlr(struct npu_device *npu_dev)
 	}
 
 	for (;;) {
-		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_LOG, msg);
+		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_LOG, msg,
+					    sizeof(*msg) * NPU_IPC_BUF_LENGTH);
 		if (ret)
 			break;
 		pr_debug("received from log queue\n");
@@ -1251,6 +1303,24 @@ static int npu_send_network_cmd(struct npu_device *npu_dev,
 		pr_debug("Send cmd %d network id %lld\n",
 			((struct ipc_cmd_header_pkt *)cmd_ptr)->cmd_type,
 			network->id);
+		switch (((struct ipc_cmd_header_pkt *)cmd_ptr)->cmd_type) {
+		case NPU_IPC_CMD_LOAD:
+		case NPU_IPC_CMD_LOAD_V2:
+			network->response = NPU_IPC_MSG_LOAD_DONE;
+			break;
+		case NPU_IPC_CMD_UNLOAD:
+			network->response = NPU_IPC_MSG_UNLOAD_DONE;
+			break;
+		case NPU_IPC_CMD_EXECUTE:
+			network->response = NPU_IPC_MSG_EXECUTE_DONE;
+			break;
+		case NPU_IPC_CMD_EXECUTE_V2:
+			network->response = NPU_IPC_MSG_EXECUTE_V2_DONE;
+			break;
+		default:
+			return -EINVAL;
+		}
+		reinit_completion(&network->cmd_done);
 		network->cmd_async = async;
 		network->cmd_ret_status = 0;
 		network->cmd_pending = true;
@@ -1341,7 +1411,7 @@ static uint32_t find_networks_perf_mode(struct npu_host_ctx *host_ctx)
 	} else {
 		/* find the max level among all the networks */
 		for (i = 0; i < MAX_LOADED_NETWORK; i++) {
-			if ((network->id != 0) &&
+			if (network->id && !network->fw_error &&
 				(network->cur_perf_mode != 0) &&
 				(network->cur_perf_mode > max_perf_mode))
 				max_perf_mode = network->cur_perf_mode;
@@ -1384,7 +1454,8 @@ static int update_dcvs_activity(struct npu_device *npu_dev, uint32_t activity)
 }
 
 static int npu_request_property(struct npu_device *npu_dev,
-				struct msm_npu_property *property, bool get)
+				struct msm_npu_property *property, bool get,
+				u32 generation)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
@@ -1415,7 +1486,8 @@ static int npu_request_property(struct npu_device *npu_dev,
 
 	/* Publish the request in the same firmware generation as the send. */
 	mutex_lock(&host_ctx->lock);
-	if (host_ctx->fw_state != FW_ENABLED || READ_ONCE(host_ctx->fw_error)) {
+	if (host_ctx->fw_state != FW_ENABLED || READ_ONCE(host_ctx->fw_error) ||
+	    host_ctx->generation != generation) {
 		ret = -EIO;
 		goto unlock;
 	}
@@ -1449,20 +1521,55 @@ unlock:
 int32_t npu_host_set_fw_property(struct npu_device *npu_dev,
 	struct msm_npu_property *property)
 {
-	if (property->prop_id != MSM_NPU_PROP_ID_DCVS_MODE)
+	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
+	u32 generation = READ_ONCE(host_ctx->generation);
+	int ret;
+
+	if (property->prop_id != MSM_NPU_PROP_ID_DCVS_MODE ||
+	    !property->num_of_params)
 		return -EINVAL;
 
-	if (property->num_of_params)
-		property->prop_param[0] = min_t(uint32_t,
-			property->prop_param[0],
-			npu_dev->pwrctrl.num_pwrlevels - 1);
-	return npu_request_property(npu_dev, property, false);
+	property->prop_param[0] = min_t(uint32_t, property->prop_param[0],
+					 npu_dev->pwrctrl.num_pwrlevels - 1);
+	if (property->network_hdl)
+		return npu_request_property(npu_dev, property, false,
+						    generation);
+
+	/*
+	 * Only global writes share the sysfs cache. Never hold the host lock
+	 * across a wait for the previous writer's ACK.
+	 */
+	if (mutex_lock_interruptible(&host_ctx->dcvs_lock))
+		return -ERESTARTSYS;
+	ret = npu_request_property(npu_dev, property, false, generation);
+	mutex_unlock(&host_ctx->dcvs_lock);
+	return ret;
 }
 
 int32_t npu_host_get_fw_property(struct npu_device *npu_dev,
 	struct msm_npu_property *property)
 {
-	return npu_request_property(npu_dev, property, true);
+	return npu_request_property(npu_dev, property, true,
+				    READ_ONCE(npu_dev->host_ctx.generation));
+}
+
+static void npu_drop_failed_load(struct npu_client *client,
+				 struct npu_network *network, bool voted)
+{
+	struct npu_device *npu_dev = client->npu_dev;
+	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
+	bool restore;
+
+	lockdep_assert_held(&host_ctx->lock);
+	restore = voted && !network->fw_error &&
+		  host_ctx->fw_state == FW_ENABLED &&
+		  !READ_ONCE(host_ctx->fw_error);
+	network_put(network);
+	free_network(host_ctx, client, network->id);
+
+	/* Restore surviving demand without masking the original load error. */
+	if (restore && set_perf_mode(npu_dev))
+		pr_err("cannot restore power after failed load\n");
 }
 
 int32_t npu_host_load_network(struct npu_client *client,
@@ -1472,6 +1579,7 @@ int32_t npu_host_load_network(struct npu_client *client,
 	struct npu_device *npu_dev = client->npu_dev;
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	struct npu_network *network;
+	bool voted = false;
 	struct ipc_cmd_load_pkt load_packet;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
@@ -1513,9 +1621,12 @@ int32_t npu_host_load_network(struct npu_client *client,
 	load_packet.buf_pkt.buf_size = network->first_block_size;
 	load_packet.buf_pkt.network_id = network->id;
 
-	set_perf_mode(npu_dev);
+	voted = true;
+	ret = set_perf_mode(npu_dev);
+	if (ret)
+		goto error_free_network;
+
 	/* NPU_IPC_CMD_LOAD will go onto IPC_QUEUE_APPS_EXEC */
-	reinit_completion(&network->cmd_done);
 	ret = npu_send_network_cmd(npu_dev, network, &load_packet, false);
 	if (ret) {
 		pr_err("NPU_IPC_CMD_LOAD sent failed: %d\n", ret);
@@ -1530,14 +1641,13 @@ int32_t npu_host_load_network(struct npu_client *client,
 		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
 
 	mutex_lock(&host_ctx->lock);
+	network->cmd_pending = false;
 	if (!ret) {
 		pr_err_ratelimited("NPU_IPC_CMD_LOAD time out\n");
-		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto error_free_network;
 	} else if (ret < 0) {
 		pr_err("NPU_IPC_CMD_LOAD is interrupted by signal\n");
-		network->cmd_pending = false;
 		goto error_free_network;
 	}
 
@@ -1560,8 +1670,7 @@ int32_t npu_host_load_network(struct npu_client *client,
 	return ret;
 
 error_free_network:
-	network_put(network);
-	free_network(host_ctx, client, network->id);
+	npu_drop_failed_load(client, network, voted);
 err_deinit_fw:
 	mutex_unlock(&host_ctx->lock);
 	fw_deinit(npu_dev, false, true);
@@ -1576,6 +1685,7 @@ int32_t npu_host_load_network_v2(struct npu_client *client,
 	struct npu_device *npu_dev = client->npu_dev;
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	struct npu_network *network;
+	bool voted = false;
 	struct ipc_cmd_load_pkt_v2 *load_packet = NULL;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	uint32_t num_patch_params, pkt_size;
@@ -1636,9 +1746,12 @@ int32_t npu_host_load_network_v2(struct npu_client *client,
 	load_packet->buf_pkt.num_layers = network->num_layers;
 	load_packet->num_patch_params = num_patch_params;
 
-	set_perf_mode(npu_dev);
+	voted = true;
+	ret = set_perf_mode(npu_dev);
+	if (ret)
+		goto error_free_network;
+
 	/* NPU_IPC_CMD_LOAD_V2 will go onto IPC_QUEUE_APPS_EXEC */
-	reinit_completion(&network->cmd_done);
 	ret = npu_send_network_cmd(npu_dev, network, load_packet, false);
 	if (ret) {
 		pr_debug("NPU_IPC_CMD_LOAD_V2 sent failed: %d\n", ret);
@@ -1653,15 +1766,14 @@ int32_t npu_host_load_network_v2(struct npu_client *client,
 		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
 
 	mutex_lock(&host_ctx->lock);
+	network->cmd_pending = false;
 
 	if (!ret) {
 		pr_err_ratelimited("npu: NPU_IPC_CMD_LOAD time out\n");
-		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto error_free_network;
 	} else if (ret < 0) {
 		pr_err("NPU_IPC_CMD_LOAD_V2 is interrupted by signal\n");
-		network->cmd_pending = false;
 		goto error_free_network;
 	}
 
@@ -1686,8 +1798,7 @@ int32_t npu_host_load_network_v2(struct npu_client *client,
 
 error_free_network:
 	kfree(load_packet);
-	network_put(network);
-	free_network(host_ctx, client, network->id);
+	npu_drop_failed_load(client, network, voted);
 err_deinit_fw:
 	mutex_unlock(&host_ctx->lock);
 	fw_deinit(npu_dev, false, true);
@@ -1719,6 +1830,13 @@ int32_t npu_host_unload_network(struct npu_client *client,
 		return -EINVAL;
 	}
 
+	/* Another unload may hold its pin over the async retry delay. */
+	if (atomic_read(&network->ref_cnt) != 1) {
+		network_put(network);
+		mutex_unlock(&host_ctx->lock);
+		return -EBUSY;
+	}
+
 	if (network->fw_error) {
 		pr_err("fw in error state, skip unload network in fw\n");
 		goto free_network;
@@ -1735,7 +1853,6 @@ int32_t npu_host_unload_network(struct npu_client *client,
 
 retry:
 	/* NPU_IPC_CMD_UNLOAD will go onto IPC_QUEUE_APPS_EXEC */
-	reinit_completion(&network->cmd_done);
 	ret = npu_send_network_cmd(npu_dev, network, &unload_packet, false);
 
 	if (ret) {
@@ -1744,13 +1861,18 @@ retry:
 		 * If another command is running on this network,
 		 * retry after 500ms.
 		 */
-		if ((ret == -EBUSY) && (retry_cnt > 0)) {
+		if (ret == -EBUSY && network->cmd_async && retry_cnt) {
 			pr_err("Network is running, retry later\n");
 			mutex_unlock(&host_ctx->lock);
 			retry_cnt--;
 			msleep(500);
 			mutex_lock(&host_ctx->lock);
 			goto retry;
+		}
+		if (ret == -EBUSY) {
+			network_put(network);
+			mutex_unlock(&host_ctx->lock);
+			return ret;
 		}
 		goto free_network;
 	}
@@ -1763,15 +1885,14 @@ retry:
 		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
 
 	mutex_lock(&host_ctx->lock);
+	network->cmd_pending = false;
 
 	if (!ret) {
 		pr_err_ratelimited("npu: NPU_IPC_CMD_UNLOAD time out\n");
-		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto free_network;
 	} else if (ret < 0) {
 		pr_err("Wait for unload done interrupted by signal\n");
-		network->cmd_pending = false;
 		goto free_network;
 	}
 
@@ -1900,7 +2021,6 @@ int32_t npu_host_exec_network(struct npu_client *client,
 	exec_packet.network_hdl = network->network_hdl;
 
 	/* Send it on the high priority queue */
-	reinit_completion(&network->cmd_done);
 	ret = npu_send_network_cmd(npu_dev, network, &exec_packet, async_ioctl);
 
 	if (ret) {
@@ -1921,14 +2041,13 @@ int32_t npu_host_exec_network(struct npu_client *client,
 		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
 
 	mutex_lock(&host_ctx->lock);
+	network->cmd_pending = false;
 	if (!ret) {
 		pr_err_ratelimited("npu: NPU_IPC_CMD_EXECUTE time out\n");
-		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto exec_done;
 	} else if (ret == -ERESTARTSYS) {
 		pr_err("Wait for execution done interrupted by signal\n");
-		network->cmd_pending = false;
 		goto exec_done;
 	}
 
@@ -2025,20 +2144,20 @@ int32_t npu_host_exec_network_v2(struct npu_client *client,
 	exec_packet->network_hdl = network->network_hdl;
 	exec_packet->num_patch_params = num_patch_params;
 
-	network->stats_buf_u = (void __user *)exec_ioctl->stats_buf_addr;
-	network->stats_buf_size = exec_ioctl->stats_buf_size;
-
 	pr_debug("Execute_v2 flags %x stats_buf_size %d\n",
 		exec_packet->header.flags, exec_ioctl->stats_buf_size);
 
 	/* Send it on the high priority queue */
-	reinit_completion(&network->cmd_done);
 	ret = npu_send_network_cmd(npu_dev, network, exec_packet, async_ioctl);
 
 	if (ret) {
 		pr_err("NPU_IPC_CMD_EXECUTE_V2 sent failed: %d\n", ret);
 		goto free_exec_packet;
 	}
+
+	/* IPC replies take the same lock. Publish only an accepted request. */
+	network->stats_buf_u = (void __user *)exec_ioctl->stats_buf_addr;
+	network->stats_buf_size = exec_ioctl->stats_buf_size;
 
 	if (async_ioctl) {
 		pr_debug("Async ioctl, return now\n");
@@ -2053,14 +2172,13 @@ int32_t npu_host_exec_network_v2(struct npu_client *client,
 		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
 
 	mutex_lock(&host_ctx->lock);
+	network->cmd_pending = false;
 	if (!ret) {
 		pr_err_ratelimited("npu: NPU_IPC_CMD_EXECUTE_V2 time out\n");
-		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto free_exec_packet;
 	} else if (ret == -ERESTARTSYS) {
 		pr_err("Wait for execution_v2 done interrupted by signal\n");
-		network->cmd_pending = false;
 		goto free_exec_packet;
 	}
 
@@ -2079,6 +2197,7 @@ int32_t npu_host_exec_network_v2(struct npu_client *client,
 			exec_ioctl->stats_buf_size)) {
 			pr_err("copy stats to user failed\n");
 			exec_ioctl->stats_buf_size = 0;
+			ret = -EFAULT;
 		}
 	} else {
 		pr_err("execution failed %d\n", ret);
@@ -2165,7 +2284,19 @@ void npu_host_cleanup_networks(struct npu_client *client)
 			pr_warn("network %d is not unloaded before close\n",
 				network_hdl);
 			unload_req.network_hdl = network_hdl;
-			npu_host_unload_network(client, &unload_req);
+			if (npu_host_unload_network(client, &unload_req) ==
+			    -EBUSY) {
+				/*
+				 * Last close cannot leave an async DMA request
+				 * pointing at this client's mappings.
+				 */
+				mutex_lock(&host_ctx->lock);
+				if (network->cmd_pending && !network->fw_error)
+					host_error_hdlr_locked(npu_dev,
+						!READ_ONCE(host_ctx->fw_error));
+				mutex_unlock(&host_ctx->lock);
+				npu_host_unload_network(client, &unload_req);
+			}
 		}
 	}
 

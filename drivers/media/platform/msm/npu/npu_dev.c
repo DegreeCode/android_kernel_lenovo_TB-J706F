@@ -23,6 +23,7 @@
 #include <linux/of_platform.h>
 #include <linux/poll.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rwsem.h>
 #include <linux/sizes.h>
 #include <linux/thermal.h>
 #include <linux/soc/qcom/llcc-qcom.h>
@@ -180,6 +181,9 @@ static const struct npu_irq npu_irq_info[NPU_MAX_IRQ] = {
 	{"wdg_bite_irq", 0, IRQF_TRIGGER_RISING | IRQF_ONESHOT},
 };
 
+/* Protect publication, the CDSP callback target and the open file list. */
+static DEFINE_MUTEX(npu_device_lock);
+static DECLARE_RWSEM(npu_file_lock);
 static struct npu_device *g_npu_dev;
 
 /* -------------------------------------------------------------------------
@@ -344,12 +348,12 @@ static ssize_t npu_store_perf_mode_override(struct device *dev,
 	}
 
 	val = min(val, npu_dev->pwrctrl.num_pwrlevels);
-	npu_dev->pwrctrl.perf_mode_override = val;
 	pr_info("setting uc_pwrlevel_override to %d\n", val);
 
 	client.npu_dev = npu_dev;
-	npu_host_set_perf_mode(&client, 0, val);
-
+	rc = npu_host_set_perf_mode(&client, 0, val);
+	if (rc)
+		return rc;
 	return count;
 }
 
@@ -389,7 +393,7 @@ static ssize_t npu_store_dcvs_mode(struct device *dev,
 	ret = npu_host_set_fw_property(npu_dev, &prop);
 	if (ret) {
 		pr_err("npu_host_set_fw_property failed %d\n", ret);
-		return ret;
+		return ret < 0 ? ret : -EIO;
 	}
 
 	return count;
@@ -551,18 +555,21 @@ static enum cdsprm_npu_corner npu_power_level_to_cdsprm_corner(
 
 static int npu_set_cdsprm_corner_limit(enum cdsprm_npu_corner corner)
 {
-	struct npu_pwrctrl *pwr;
-	enum npu_power_level pwr_lvl;
+	struct npu_device *npu_dev;
+	int ret = -ENODEV;
 
-	if (!g_npu_dev)
-		return 0;
-
-	pwr = &g_npu_dev->pwrctrl;
-	pwr_lvl = cdsprm_corner_to_npu_power_level(corner);
-	pwr->cdsprm_pwrlevel = pwr_lvl;
-	pr_debug("power level from cdsp %d\n", pwr_lvl);
-
-	return npu_set_power_level(g_npu_dev, false);
+	/* CDSP releases its activity lock before invoking this callback. */
+	mutex_lock(&npu_device_lock);
+	npu_dev = g_npu_dev;
+	if (npu_dev) {
+		mutex_lock(&npu_dev->dev_lock);
+		npu_dev->pwrctrl.cdsprm_pwrlevel =
+			cdsprm_corner_to_npu_power_level(corner);
+		ret = npu_set_power_level(npu_dev, false);
+		mutex_unlock(&npu_dev->dev_lock);
+	}
+	mutex_unlock(&npu_device_lock);
+	return ret;
 }
 
 const struct cdsprm_npu_limit_cbs cdsprm_npu_limit_cbs = {
@@ -681,7 +688,6 @@ static int npu_update_power_vote(struct npu_device *npu_dev, bool enable,
 		ret = npu_disable_regulators(npu_dev);
 		pwr->active_pwrlevel = pwr->default_pwrlevel;
 		pwr->uc_pwrlevel = pwr->max_pwrlevel;
-		pwr->cdsprm_pwrlevel = pwr->max_pwrlevel;
 		pwr->cur_dcvs_activity = pwr->num_pwrlevels;
 		pr_debug("setting back to power level=%d\n",
 			pwr->active_pwrlevel);
@@ -713,12 +719,22 @@ static void npu_disable_core_clocks(struct npu_device *npu_dev)
 
 int npu_enable_post_pil_clocks(struct npu_device *npu_dev)
 {
-	return npu_enable_clocks(npu_dev, true);
+	int ret;
+
+	mutex_lock(&npu_dev->dev_lock);
+	ret = npu_enable_clocks(npu_dev, true);
+	if (!ret)
+		npu_dev->pwrctrl.post_clocks = true;
+	mutex_unlock(&npu_dev->dev_lock);
+	return ret;
 }
 
 void npu_disable_post_pil_clocks(struct npu_device *npu_dev)
 {
+	mutex_lock(&npu_dev->dev_lock);
 	npu_disable_clocks(npu_dev, true);
+	npu_dev->pwrctrl.post_clocks = false;
+	mutex_unlock(&npu_dev->dev_lock);
 }
 
 static uint32_t npu_power_level_from_index(struct npu_device *npu_dev,
@@ -781,7 +797,7 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	if (!pwr->pwr_vote_num) {
 		pr_debug("power is not enabled during set request\n");
 		pwr->active_pwrlevel = min(pwr_level_to_set,
-			npu_dev->pwrctrl.cdsprm_pwrlevel);
+			pwr->cdsprm_pwrlevel);
 		return 0;
 	}
 
@@ -801,7 +817,7 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	}
 
 	pwr_level_to_set = min(pwr_level_to_set,
-		npu_dev->pwrctrl.cdsprm_pwrlevel);
+		pwr->cdsprm_pwrlevel);
 
 	if (pwr_level_to_set == pwr->active_pwrlevel &&
 	    pending == NPU_PWRLEVEL_OFF) {
@@ -818,11 +834,9 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 			npu_dev->core_clks[i].clk_name))
 			continue;
 
-		if (npu_dev->host_ctx.fw_state == FW_DISABLED) {
-			if (npu_is_post_clock(
-				npu_dev->core_clks[i].clk_name))
-				continue;
-		}
+		if (!pwr->post_clocks &&
+		    npu_is_post_clock(npu_dev->core_clks[i].clk_name))
+			continue;
 
 		pr_debug("requested rate of clock [%s] to [%ld]\n",
 			npu_dev->core_clks[i].clk_name, pwrlevel->clk_freq[i]);
@@ -857,6 +871,7 @@ int npu_set_uc_power_level(struct npu_device *npu_dev,
 {
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	uint32_t uc_pwrlevel_to_set;
+	int ret;
 
 	uc_pwrlevel_to_set = npu_power_level_from_index(npu_dev,
 		perf_mode - 1);
@@ -864,8 +879,11 @@ int npu_set_uc_power_level(struct npu_device *npu_dev,
 	if (uc_pwrlevel_to_set > pwr->max_pwrlevel)
 		uc_pwrlevel_to_set = pwr->max_pwrlevel;
 
+	mutex_lock(&npu_dev->dev_lock);
 	pwr->uc_pwrlevel = uc_pwrlevel_to_set;
-	return npu_set_power_level(npu_dev, true);
+	ret = npu_set_power_level(npu_dev, true);
+	mutex_unlock(&npu_dev->dev_lock);
+	return ret;
 }
 
 /* -------------------------------------------------------------------------
@@ -974,11 +992,18 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 	uint32_t requested = pwr->active_pwrlevel;
 	uint32_t pwrlevel_to_set, pwrlevel_idx;
 
+	/* Hardware identification precedes parsing the frequency table. */
+	if (pwr->num_pwrlevels) {
+		requested = min(requested, npu_dev->thermalctrl.pwr_level);
+		requested = min(requested, pwr->uc_pwrlevel);
+		requested = min(requested, pwr->cdsprm_pwrlevel);
+	}
 	pwrlevel_to_set = requested;
 	if (!post_pil) {
 		WRITE_ONCE(pwr->pending_pwrlevel, NPU_PWRLEVEL_OFF);
 		pwrlevel_to_set = npu_notify_cdsprm_cxlimit_corner(
 			npu_dev, pwrlevel_to_set);
+		pwrlevel_to_set = min(requested, pwrlevel_to_set);
 		pr_debug("Notify cdsprm %d\n", pwrlevel_to_set);
 		pwr->active_pwrlevel = pwrlevel_to_set;
 	}
@@ -1003,7 +1028,8 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 			break;
 		}
 
-		if (npu_is_exclude_rate_clock(core_clks[i].clk_name))
+		if (!pwr->num_pwrlevels ||
+		    npu_is_exclude_rate_clock(core_clks[i].clk_name))
 			continue;
 
 		pr_debug("setting rate of clock %s to %ld\n",
@@ -1011,16 +1037,13 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 
 		rc = clk_set_rate(core_clks[i].clk,
 			pwrlevel->clk_freq[i]);
-		/* not fatal error, keep using previous clk rate */
 		if (rc) {
-			pr_err("clk_set_rate %s to %ld failed\n",
-				core_clks[i].clk_name,
-				pwrlevel->clk_freq[i]);
-			if (READ_ONCE(pwr->pending_pwrlevel) ==
-			    NPU_PWRLEVEL_OFF)
-				WRITE_ONCE(pwr->pending_pwrlevel,
-					   pwrlevel_to_set);
-			rc = 0;
+			pr_err("clk_set_rate %s to %ld failed: %d\n",
+			       core_clks[i].clk_name,
+			       pwrlevel->clk_freq[i], rc);
+			/* The failing clock is already enabled. */
+			i++;
+			break;
 		}
 	}
 
@@ -1098,7 +1121,7 @@ static int npu_get_cur_state(struct thermal_cooling_device *cdev,
 	pr_debug("enter %s thermal current state=%lu\n", __func__,
 		thermal->current_state);
 
-	*state = thermal->current_state;
+	*state = READ_ONCE(thermal->current_state);
 
 	return 0;
 }
@@ -1108,16 +1131,20 @@ npu_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 {
 	struct npu_device *npu_dev = cdev->devdata;
 	struct npu_thermalctrl *thermal = &npu_dev->thermalctrl;
+	int ret;
 
 	pr_debug("enter %s request state=%lu\n", __func__, state);
 	if (state > thermal->max_state)
 		return -EINVAL;
 
-	thermal->current_state = state;
-	thermal->pwr_level =  npu_power_level_from_index(npu_dev,
+	mutex_lock(&npu_dev->dev_lock);
+	thermal->pwr_level = npu_power_level_from_index(npu_dev,
 		thermal->max_state - state);
-
-	return npu_set_power_level(npu_dev, true);
+	ret = npu_set_power_level(npu_dev, true);
+	if (!ret)
+		WRITE_ONCE(thermal->current_state, state);
+	mutex_unlock(&npu_dev->dev_lock);
+	return ret;
 }
 
 /* -------------------------------------------------------------------------
@@ -1287,20 +1314,28 @@ void npu_disable_sys_cache(struct npu_device *npu_dev)
  */
 static int npu_open(struct inode *inode, struct file *file)
 {
-	struct npu_device *npu_dev = container_of(inode->i_cdev,
-		struct npu_device, cdev);
+	struct npu_device *npu_dev;
 	struct npu_client *client;
 
 	client = kmalloc(sizeof(*client), GFP_KERNEL);
 	if (!client)
 		return -ENOMEM;
 
+	mutex_lock(&npu_device_lock);
+	npu_dev = g_npu_dev;
+	if (!npu_dev || inode->i_cdev != npu_dev->cdev) {
+		mutex_unlock(&npu_device_lock);
+		kfree(client);
+		return -ENODEV;
+	}
 	client->npu_dev = npu_dev;
 	init_waitqueue_head(&client->wait);
 	mutex_init(&client->list_lock);
 	INIT_LIST_HEAD(&client->evt_list);
 	INIT_LIST_HEAD(&(client->mapped_buffer_list));
 	file->private_data = client;
+	list_add_tail(&client->node, &npu_dev->clients);
+	mutex_unlock(&npu_device_lock);
 
 	return 0;
 }
@@ -1310,7 +1345,14 @@ static int npu_close(struct inode *inode, struct file *file)
 	struct npu_client *client = file->private_data;
 	struct npu_kevent *kevent;
 
-	npu_host_cleanup_networks(client);
+	down_read(&npu_file_lock);
+	if (client->npu_dev) {
+		mutex_lock(&npu_device_lock);
+		list_del(&client->node);
+		mutex_unlock(&npu_device_lock);
+		npu_host_cleanup_networks(client);
+	}
+	up_read(&npu_file_lock);
 
 	mutex_lock(&client->list_lock);
 	while (!list_empty(&client->evt_list)) {
@@ -1684,9 +1726,10 @@ static int npu_receive_event(struct npu_client *client,
 		kevt = list_first_entry(&client->evt_list,
 			struct npu_kevent, list);
 		list_del(&kevt->list);
-		npu_process_kevent(kevt);
-		ret = copy_to_user(argp, &kevt->evt,
-			sizeof(struct msm_npu_event));
+		ret = npu_process_kevent(kevt);
+		if (!ret)
+			ret = copy_to_user(argp, &kevt->evt,
+					   sizeof(struct msm_npu_event));
 		if (ret) {
 			pr_err("fail to copy to user\n");
 			ret = -EFAULT;
@@ -1706,24 +1749,32 @@ static int npu_set_fw_state(struct npu_client *client, uint32_t enable)
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	int rc = 0;
 
-	if (host_ctx->network_num > 0) {
+	mutex_lock(&npu_dev->fw_vote_lock);
+	if (READ_ONCE(host_ctx->network_num) > 0) {
 		pr_err("Need to unload network first\n");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto out;
 	}
 
 	if (enable) {
-		pr_debug("enable fw\n");
 		rc = fw_init(npu_dev);
-		if (rc) {
-			pr_err("enable fw failed\n");
-		} else {
+		if (rc)
+			goto out;
+
+		/* A network may have been loaded while firmware was booting. */
+		mutex_lock(&host_ctx->lock);
+		if (host_ctx->network_num)
+			rc = -EINVAL;
+		else if (host_ctx->fw_state != FW_ENABLED ||
+			 READ_ONCE(host_ctx->fw_error))
+			rc = -EIO;
+		else
+			rc = npu_set_uc_power_level(npu_dev, 1);
+		if (!rc)
 			host_ctx->npu_init_cnt++;
-			pr_debug("npu_init_cnt %d\n",
-				host_ctx->npu_init_cnt);
-			/* set npu to lowest power level */
-			if (npu_set_uc_power_level(npu_dev, 1))
-				pr_warn("Failed to set uc power level");
-		}
+		mutex_unlock(&host_ctx->lock);
+		if (rc)
+			fw_deinit(npu_dev, false, true);
 	} else if (host_ctx->npu_init_cnt > 0) {
 		pr_debug("disable fw\n");
 		fw_deinit(npu_dev, false, true);
@@ -1733,6 +1784,8 @@ static int npu_set_fw_state(struct npu_client *client, uint32_t enable)
 		pr_err("can't disable fw %d\n", host_ctx->npu_init_cnt);
 	}
 
+out:
+	mutex_unlock(&npu_dev->fw_vote_lock);
 	return rc;
 }
 
@@ -1825,6 +1878,12 @@ static long npu_ioctl(struct file *file, unsigned int cmd,
 	int ret = -ENOIOCTLCMD;
 	struct npu_client *client = file->private_data;
 
+	down_read(&npu_file_lock);
+	if (!client->npu_dev) {
+		up_read(&npu_file_lock);
+		return -ENODEV;
+	}
+
 	switch (cmd) {
 	case MSM_NPU_GET_INFO:
 		ret = npu_get_info(client, arg);
@@ -1862,6 +1921,7 @@ static long npu_ioctl(struct file *file, unsigned int cmd,
 	default:
 		pr_err("unexpected IOCTL %x\n", cmd);
 	}
+	up_read(&npu_file_lock);
 
 	return ret;
 }
@@ -1872,6 +1932,8 @@ static unsigned int npu_poll(struct file *filp, struct poll_table_struct *p)
 	unsigned int rc = 0;
 
 	poll_wait(filp, &client->wait, p);
+	if (!READ_ONCE(client->npu_dev))
+		return POLLHUP | POLLERR;
 
 	mutex_lock(&client->list_lock);
 	if (!list_empty(&client->evt_list)) {
@@ -2132,6 +2194,7 @@ static int npu_thermalctrl_init(struct npu_device *npu_dev)
 
 	thermalctrl->max_state = pwr->num_pwrlevels - 1;
 	thermalctrl->current_state = 0;
+	thermalctrl->pwr_level = pwr->max_pwrlevel;
 	return 0;
 }
 
@@ -2235,6 +2298,8 @@ static int npu_probe(struct platform_device *pdev)
 
 	npu_dev->pdev = pdev;
 	mutex_init(&npu_dev->dev_lock);
+	mutex_init(&npu_dev->fw_vote_lock);
+	INIT_LIST_HEAD(&npu_dev->clients);
 
 	platform_set_drvdata(pdev, npu_dev);
 	res = platform_get_resource_byname(pdev,
@@ -2340,7 +2405,7 @@ static int npu_probe(struct platform_device *pdev)
 	rc = alloc_chrdev_region(&npu_dev->dev_num, 0, 1, DRIVER_NAME);
 	if (rc < 0) {
 		pr_err("alloc_chrdev_region failed: %d\n", rc);
-		goto error_get_dev_num;
+		goto error_mbox;
 	}
 
 	npu_dev->class = class_create(THIS_MODULE, CLASS_NAME);
@@ -2356,22 +2421,6 @@ static int npu_probe(struct platform_device *pdev)
 		rc = PTR_ERR(npu_dev->device);
 		pr_err("device_create failed: %d\n", rc);
 		goto error_class_device_create;
-	}
-
-	cdev_init(&npu_dev->cdev, &npu_fops);
-	rc = cdev_add(&npu_dev->cdev,
-			MKDEV(MAJOR(npu_dev->dev_num), 0), 1);
-	if (rc < 0) {
-		pr_err("cdev_add failed %d\n", rc);
-		goto error_cdev_add;
-	}
-	dev_set_drvdata(npu_dev->device, npu_dev);
-	pr_debug("drvdata %pK %pK\n", dev_get_drvdata(&pdev->dev),
-		dev_get_drvdata(npu_dev->device));
-	rc = sysfs_create_group(&npu_dev->device->kobj, &npu_fs_attr_group);
-	if (rc) {
-		pr_err("unable to register npu sysfs nodes\n");
-		goto error_res_init;
 	}
 
 	if (IS_ENABLED(CONFIG_THERMAL)) {
@@ -2392,14 +2441,12 @@ static int npu_probe(struct platform_device *pdev)
 	if (rc)
 		goto error_driver_init;
 
-	npu_debugfs_init(npu_dev);
-
 	npu_dev->smmu_ctx.attach_cnt = 0;
 	npu_dev->smmu_ctx.mmu_mapping = arm_iommu_create_mapping(
 		pdev->dev.bus, DDR_MAPPED_START_ADDR, DDR_MAPPED_SIZE);
 	if (IS_ERR(npu_dev->smmu_ctx.mmu_mapping)) {
 		pr_err("iommu create mapping failed\n");
-		rc = -ENOMEM;
+		rc = PTR_ERR(npu_dev->smmu_ctx.mmu_mapping);
 		npu_dev->smmu_ctx.mmu_mapping = NULL;
 		goto error_driver_init;
 	}
@@ -2408,33 +2455,55 @@ static int npu_probe(struct platform_device *pdev)
 			npu_dev->smmu_ctx.mmu_mapping);
 	if (rc) {
 		pr_err("arm_iommu_attach_device failed\n");
-		goto error_driver_init;
+		goto error_mapping;
 	}
 
 	rc = npu_host_init(npu_dev);
+	if (rc)
+		goto error_attached;
+
+	/* Open files can outlive the platform device on unbind. */
+	npu_dev->cdev = cdev_alloc();
+	if (!npu_dev->cdev) {
+		rc = -ENOMEM;
+		goto error_host;
+	}
+	npu_dev->cdev->owner = THIS_MODULE;
+	npu_dev->cdev->ops = &npu_fops;
+	rc = cdev_add(npu_dev->cdev, npu_dev->dev_num, 1);
 	if (rc) {
-		pr_err("unable to init host\n");
-		goto error_driver_init;
+		kobject_put(&npu_dev->cdev->kobj);
+		goto error_host;
 	}
 
-	g_npu_dev = npu_dev;
+	dev_set_drvdata(npu_dev->device, npu_dev);
+	rc = sysfs_create_group(&npu_dev->device->kobj, &npu_fs_attr_group);
+	if (rc)
+		goto error_cdev;
 
-	return rc;
+	npu_debugfs_init(npu_dev);
+	mutex_lock(&npu_device_lock);
+	g_npu_dev = npu_dev;
+	mutex_unlock(&npu_device_lock);
+	return 0;
+
+error_cdev:
+	cdev_del(npu_dev->cdev);
+error_host:
+	npu_host_deinit(npu_dev);
+error_attached:
+	arm_iommu_detach_device(&pdev->dev);
+error_mapping:
+	arm_iommu_release_mapping(npu_dev->smmu_ctx.mmu_mapping);
 error_driver_init:
-	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
-	arm_iommu_detach_device(&(npu_dev->pdev->dev));
-	if (!npu_dev->smmu_ctx.mmu_mapping)
-		arm_iommu_release_mapping(npu_dev->smmu_ctx.mmu_mapping);
 	if (npu_dev->tcdev)
 		thermal_cooling_device_unregister(npu_dev->tcdev);
-error_res_init:
-	cdev_del(&npu_dev->cdev);
-error_cdev_add:
 	device_destroy(npu_dev->class, npu_dev->dev_num);
 error_class_device_create:
 	class_destroy(npu_dev->class);
 error_class_create:
 	unregister_chrdev_region(npu_dev->dev_num, 1);
+error_mbox:
 	npu_mbox_deinit(npu_dev);
 error_get_dev_num:
 	/* Drop a manual vote or retry a failed probe-time rail release. */
@@ -2445,26 +2514,38 @@ error_get_dev_num:
 
 static int npu_remove(struct platform_device *pdev)
 {
-	struct npu_device *npu_dev;
+	struct npu_device *npu_dev = platform_get_drvdata(pdev);
+	struct npu_client *client, *next;
 
-	npu_dev = platform_get_drvdata(pdev);
+	mutex_lock(&npu_device_lock);
+	g_npu_dev = NULL;
+	mutex_unlock(&npu_device_lock);
+	cdev_del(npu_dev->cdev);
+
+	/* Stop IRQs and wake pending calls before draining the callers. */
+	npu_host_shutdown(npu_dev);
 	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
-	npu_update_power_vote(npu_dev, false, true);
+	down_write(&npu_file_lock);
+	list_for_each_entry_safe(client, next, &npu_dev->clients, node) {
+		list_del(&client->node);
+		npu_host_cleanup_networks(client);
+		WRITE_ONCE(client->npu_dev, NULL);
+		wake_up_interruptible(&client->wait);
+	}
+	up_write(&npu_file_lock);
 	npu_host_deinit(npu_dev);
-	arm_iommu_detach_device(&(npu_dev->pdev->dev));
-	arm_iommu_release_mapping(npu_dev->smmu_ctx.mmu_mapping);
 	npu_debugfs_deinit(npu_dev);
-	npu_cdsprm_cxlimit_deinit(npu_dev);
 	if (npu_dev->tcdev)
 		thermal_cooling_device_unregister(npu_dev->tcdev);
-	cdev_del(&npu_dev->cdev);
+	npu_update_power_vote(npu_dev, false, true);
+	npu_cdsprm_cxlimit_deinit(npu_dev);
+	arm_iommu_detach_device(&pdev->dev);
+	arm_iommu_release_mapping(npu_dev->smmu_ctx.mmu_mapping);
 	device_destroy(npu_dev->class, npu_dev->dev_num);
 	class_destroy(npu_dev->class);
 	unregister_chrdev_region(npu_dev->dev_num, 1);
 	platform_set_drvdata(pdev, NULL);
 	npu_mbox_deinit(npu_dev);
-
-	g_npu_dev = NULL;
 
 	return 0;
 }

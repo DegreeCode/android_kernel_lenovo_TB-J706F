@@ -46,7 +46,8 @@ static const struct npu_queue_tuple npu_q_setup[6] = {
 	{ 1024, IPC_QUEUE_CMD_HIGH_PRIORITY | TX_HDR_TYPE | RX_HDR_TYPE },
 	{ 4096, IPC_QUEUE_APPS_EXEC         | TX_HDR_TYPE | RX_HDR_TYPE },
 	{ 4096, IPC_QUEUE_DSP_EXEC          | TX_HDR_TYPE | RX_HDR_TYPE },
-	{ 4096, IPC_QUEUE_APPS_RSP          | TX_HDR_TYPE | RX_HDR_TYPE },
+	{ NPU_IPC_APPS_RSP_BYTES,
+	  IPC_QUEUE_APPS_RSP | TX_HDR_TYPE | RX_HDR_TYPE },
 	{ 4096, IPC_QUEUE_DSP_RSP           | TX_HDR_TYPE | RX_HDR_TYPE },
 	{ 1024, IPC_QUEUE_LOG               | TX_HDR_TYPE | RX_HDR_TYPE },
 };
@@ -59,9 +60,10 @@ static int npu_host_ipc_init_hfi(struct npu_device *npu_dev);
 static int npu_host_ipc_send_cmd_hfi(struct npu_device *npu_dev,
 		uint32_t q_idx, void *cmd_ptr);
 static int npu_host_ipc_read_msg_hfi(struct npu_device *npu_dev,
-		uint32_t q_idx, uint32_t *msg_ptr);
+		uint32_t q_idx, uint32_t *msg_ptr, size_t capacity);
 static int ipc_queue_read(struct npu_device *npu_dev, uint32_t target_que,
-				uint8_t *packet, uint8_t *is_tx_req_set);
+				uint8_t *packet, uint8_t *is_tx_req_set,
+				size_t capacity);
 static int ipc_queue_write(struct npu_device *npu_dev, uint32_t target_que,
 				uint8_t *packet, uint8_t *is_rx_req_set);
 
@@ -183,13 +185,13 @@ static int npu_host_ipc_send_cmd_hfi(struct npu_device *npu_dev,
 }
 
 static int npu_host_ipc_read_msg_hfi(struct npu_device *npu_dev,
-		uint32_t q_idx, uint32_t *msg_ptr)
+		uint32_t q_idx, uint32_t *msg_ptr, size_t capacity)
 {
 	int status = 0;
 	uint8_t is_tx_req_set;
 
 	status = ipc_queue_read(npu_dev, q_idx, (uint8_t *)msg_ptr,
-		&is_tx_req_set);
+		&is_tx_req_set, capacity);
 
 	if (status == 0) {
 		/* raise interrupt if qhdr_tx_req is set */
@@ -202,24 +204,30 @@ static int npu_host_ipc_read_msg_hfi(struct npu_device *npu_dev,
 
 static int ipc_queue_read(struct npu_device *npu_dev,
 			  uint32_t target_que, uint8_t *packet,
-			  uint8_t *is_tx_req_set)
+			  uint8_t *is_tx_req_set, size_t capacity)
 {
 	int status = 0;
 	struct hfi_queue_header queue;
 	uint32_t packet_size, new_read_idx, available;
+	uint32_t start = HFI_QUEUE_TABLE_SIZE;
+	unsigned int i;
 	size_t read_ptr;
 	size_t offset = 0;
 
 	offset = (size_t)IPC_ADDR + sizeof(struct hfi_queue_tbl_header) +
 		target_que * sizeof(struct hfi_queue_header);
 
-	if (!packet || !is_tx_req_set || target_que >= ARRAY_SIZE(npu_q_setup))
+	if (!packet || !is_tx_req_set || capacity < sizeof(packet_size) ||
+	    target_que >= ARRAY_SIZE(npu_q_setup))
 		return -EINVAL;
 
 	/* Read the queue */
-	MEMR(npu_dev, (void *)((size_t)offset), (uint8_t *)&queue,
-		HFI_QUEUE_HEADER_SIZE);
-	if (queue.qhdr_q_size > npu_q_setup[target_que].size ||
+	if (MEMR(npu_dev, (void *)offset, &queue, HFI_QUEUE_HEADER_SIZE))
+		return -EPROTO;
+	for (i = 0; i < target_que; i++)
+		start += npu_q_setup[i].size;
+	if (queue.qhdr_start_offset != start ||
+	    queue.qhdr_q_size != npu_q_setup[target_que].size ||
 	    queue.qhdr_read_idx >= queue.qhdr_q_size ||
 	    queue.qhdr_write_idx >= queue.qhdr_q_size)
 		return -EPROTO;
@@ -249,7 +257,8 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 		queue.qhdr_start_offset + queue.qhdr_read_idx);
 
 	/* Read packet size */
-	MEMR(npu_dev, (void *)((size_t)read_ptr), packet, 4);
+	if (MEMR(npu_dev, (void *)read_ptr, packet, sizeof(packet_size)))
+		goto malformed;
 	packet_size = *((uint32_t *)packet);
 
 	pr_debug("target_que: %d, packet_size: %d\n",
@@ -258,24 +267,34 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 
 	/* Bound both copies before a wrapped response reaches the parser. */
 	if (packet_size < sizeof(struct ipc_msg_header_pkt) ||
-	    packet_size > sizeof(uint32_t) * NPU_IPC_BUF_LENGTH ||
+	    packet_size > capacity ||
 	    packet_size > available)
 		goto malformed;
 	new_read_idx = queue.qhdr_read_idx + packet_size;
 
-	if (new_read_idx < (queue.qhdr_q_size)) {
-		MEMR(npu_dev, (void *)((size_t)read_ptr), packet, packet_size);
+	if (new_read_idx < queue.qhdr_q_size) {
+		if (MEMR(npu_dev, (void *)read_ptr, packet, packet_size))
+			goto malformed;
 	} else {
-		new_read_idx -= (queue.qhdr_q_size);
+		uint32_t tail = queue.qhdr_q_size - queue.qhdr_read_idx;
 
-		MEMR(npu_dev, (void *)((size_t)read_ptr), packet,
-			packet_size - new_read_idx);
-
-		MEMR(npu_dev, (void *)((size_t)IPC_ADDR +
-			queue.qhdr_start_offset),
-			(void *)((size_t)packet + (packet_size-new_read_idx)),
-			new_read_idx);
+		new_read_idx -= queue.qhdr_q_size;
+		if (MEMR(npu_dev, (void *)read_ptr, packet, tail))
+			goto malformed;
+		if (new_read_idx &&
+		    MEMR(npu_dev, (void *)((size_t)IPC_ADDR + start),
+			 packet + tail, new_read_idx))
+			goto malformed;
 	}
+
+	/* Reject a changed header before trusting any embedded lengths. */
+	if (*(uint32_t *)packet != packet_size)
+		goto malformed;
+	if (packet_size > sizeof(uint32_t) * NPU_IPC_BUF_LENGTH &&
+	    (target_que != IPC_QUEUE_APPS_RSP ||
+	     ((struct ipc_msg_header_pkt *)packet)->msg_type !=
+	     NPU_IPC_MSG_EXECUTE_V2_DONE))
+		goto malformed;
 
 	queue.qhdr_read_idx = new_read_idx;
 
@@ -334,8 +353,8 @@ static int ipc_queue_write(struct npu_device *npu_dev,
 	if ((packet == NULL) || (is_rx_req_set == NULL))
 		return -EINVAL;
 
-	MEMR(npu_dev, (void *)((size_t)offset), (uint8_t *)&queue,
-		HFI_QUEUE_HEADER_SIZE);
+	if (MEMR(npu_dev, (void *)offset, &queue, HFI_QUEUE_HEADER_SIZE))
+		return -EPROTO;
 	packet_size = (*(uint32_t *)packet);
 	if (packet_size == 0) {
 		/* assign failed status and return */
@@ -423,9 +442,9 @@ int npu_host_ipc_send_cmd(struct npu_device *npu_dev, uint32_t q_idx,
 }
 
 int npu_host_ipc_read_msg(struct npu_device *npu_dev, uint32_t q_idx,
-		      uint32_t *msg_ptr)
+		      uint32_t *msg_ptr, size_t capacity)
 {
-	return npu_host_ipc_read_msg_hfi(npu_dev, q_idx, msg_ptr);
+	return npu_host_ipc_read_msg_hfi(npu_dev, q_idx, msg_ptr, capacity);
 }
 
 int npu_host_ipc_pre_init(struct npu_device *npu_dev)

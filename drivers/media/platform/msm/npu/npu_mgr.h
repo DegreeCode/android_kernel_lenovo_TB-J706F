@@ -33,6 +33,7 @@
 #define FIRMWARE_VERSION 0x00001000
 #define MAX_LOADED_NETWORK 32
 #define NPU_IPC_BUF_LENGTH 512
+#define NPU_IPC_APPS_RSP_BYTES 4096
 
 #define FW_DBG_MODE_PAUSE        (1 << 0)
 #define FW_DBG_MODE_INC_TIMEOUT  (1 << 1)
@@ -57,6 +58,7 @@ struct npu_network {
 	void __user *stats_buf_u;
 	uint32_t stats_buf_size;
 	uint32_t trans_id;
+	uint32_t response;
 	atomic_t ref_cnt;
 	bool is_valid;
 	bool is_active;
@@ -75,6 +77,10 @@ enum fw_state {
 
 struct npu_host_ctx {
 	struct mutex lock;
+	/* One global SET at a time, including its firmware response. */
+	struct mutex dcvs_lock;
+	u32 generation;
+	bool stopping;
 	void *subsystem_handle;
 	struct npu_device *npu_dev;
 	enum fw_state fw_state;
@@ -107,6 +113,7 @@ struct npu_device;
  * -------------------------------------------------------------------------
  */
 int npu_host_init(struct npu_device *npu_dev);
+void npu_host_shutdown(struct npu_device *npu_dev);
 void npu_host_deinit(struct npu_device *npu_dev);
 
 /* Host Driver IPC Interface */
@@ -116,7 +123,7 @@ void npu_host_ipc_deinit(struct npu_device *npu_dev);
 int npu_host_ipc_send_cmd(struct npu_device *npu_dev, uint32_t queueIndex,
 	void *pCmd);
 int npu_host_ipc_read_msg(struct npu_device *npu_dev, uint32_t queueIndex,
-	uint32_t *pMsg);
+	uint32_t *pMsg, size_t capacity);
 
 int32_t npu_host_get_info(struct npu_device *npu_dev,
 	struct msm_npu_get_info_ioctl *get_info_ioctl);
