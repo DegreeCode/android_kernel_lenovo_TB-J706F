@@ -124,9 +124,8 @@ struct qpnp_qg {
 	unsigned long		batt_id_next_read;
 	struct qg_kernel_data	kdata;
 	struct qg_user_data	udata;
+	struct device		*charger_dev;
 	struct power_supply	*batt_psy;
-	struct power_supply	*usb_psy;
-	struct power_supply	*dc_psy;
 	struct power_supply	*parallel_psy;
 	struct qg_esr_data	esr_data[QG_MAX_ESR_COUNT];
 

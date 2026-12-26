@@ -25,6 +25,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/iio/consumer.h>
+#include "battery.h"
 
 #define MISC_CSIR_LSB_REG		0x9F1
 #define MISC_CSIR_MSB_REG		0x9F2
@@ -178,6 +179,9 @@ struct smb1390 {
 	/* mutexes */
 	spinlock_t		status_change_lock;
 	struct mutex		die_chan_lock;
+	/* Protect lookup and invalidation of the upstream supplies. */
+	struct mutex		supply_lock;
+	bool			detached;
 
 	/* votables */
 	struct votable		*disable_votable;
@@ -301,7 +305,7 @@ static int smb1390_masked_write(struct smb1390 *chip, int reg, int mask,
 	return rc;
 }
 
-static bool is_psy_voter_available(struct smb1390 *chip)
+static bool smb1390_get_supplies(struct smb1390 *chip)
 {
 	if (!chip->batt_psy) {
 		chip->batt_psy = power_supply_get_by_name("battery");
@@ -357,6 +361,16 @@ static bool is_psy_voter_available(struct smb1390 *chip)
 	}
 
 	return true;
+}
+
+static bool is_psy_voter_available(struct smb1390 *chip)
+{
+	bool ready;
+
+	mutex_lock(&chip->supply_lock);
+	ready = !READ_ONCE(chip->detached) && smb1390_get_supplies(chip);
+	mutex_unlock(&chip->supply_lock);
+	return ready;
 }
 
 static int smb1390_isns_mode_control(struct smb1390 *chip, enum isns_mode mode)
@@ -506,7 +520,7 @@ static irqreturn_t default_irq_handler(int irq, void *data)
 	if (!rc) {
 		if (chip->switcher_enabled != enable) {
 			chip->switcher_enabled = enable;
-			if (chip->fcc_votable)
+			if (!READ_ONCE(chip->detached) && chip->fcc_votable)
 				rerun_election(chip->fcc_votable);
 		}
 	}
@@ -864,7 +878,9 @@ static int smb1390_disable_vote_cb(struct votable *votable, void *data,
 	struct smb1390 *chip = data;
 	int rc = 0;
 
-	if (!is_psy_voter_available(chip) || chip->suspended)
+	/* Disable remains possible while the supplier is being removed. */
+	if (chip->suspended || (!(disable && READ_ONCE(chip->detached)) &&
+				!is_psy_voter_available(chip)))
 		return -EAGAIN;
 
 	if (is_cps_available(chip))
@@ -1026,7 +1042,7 @@ static int smb1390_notifier_cb(struct notifier_block *nb,
 				|| strcmp(psy->desc->name, "cp_slave") == 0) {
 		spin_lock_irqsave(&chip->status_change_lock, flags);
 
-		if (!chip->status_change_running) {
+		if (!chip->detached && !chip->status_change_running) {
 			chip->status_change_running = true;
 			pm_stay_awake(chip->dev);
 			schedule_work(&chip->status_change_work);
@@ -1255,7 +1271,7 @@ static void smb1390_taper_work(struct work_struct *work)
 		main_fcc_ua = 0;
 
 	chip->taper_entry_fv = get_effective_result(chip->fv_votable);
-	while (true) {
+	while (!READ_ONCE(chip->detached)) {
 		rc = power_supply_get_property(chip->batt_psy,
 					POWER_SUPPLY_PROP_CHARGE_TYPE, &pval);
 		if (rc < 0) {
@@ -1326,7 +1342,8 @@ static void smb1390_taper_work(struct work_struct *work)
 	}
 out:
 	smb1390_dbg(chip, PR_INFO, "taper work exit\n");
-	vote(chip->fcc_votable, CP_VOTER, false, 0);
+	if (chip->fcc_votable)
+		vote(chip->fcc_votable, CP_VOTER, false, 0);
 	chip->taper_work_running = false;
 }
 
@@ -2077,6 +2094,64 @@ static int smb1390_slave_probe(struct smb1390 *chip)
 	return rc;
 }
 
+#ifndef MODULE
+/* The master and the SMB5 supplier may bind in either order. */
+static DEFINE_MUTEX(master_lock);
+static struct smb1390 *cp_master;
+static bool charger_detached;
+
+void smb1390_set_charger_online(bool online)
+{
+	struct smb1390 *chip;
+	unsigned long flags;
+	int i;
+
+	mutex_lock(&master_lock);
+	charger_detached = !online;
+	chip = cp_master;
+	if (!chip || chip->detached == !online)
+		goto out;
+
+	spin_lock_irqsave(&chip->status_change_lock, flags);
+	WRITE_ONCE(chip->detached, !online);
+	spin_unlock_irqrestore(&chip->status_change_lock, flags);
+	if (online)
+		goto out;
+
+	/* Stop all users before SMB5 releases its supplies and votables. */
+	cancel_work_sync(&chip->status_change_work);
+	cancel_work_sync(&chip->taper_work);
+	if (vote(chip->disable_votable, SRC_VOTER, true, 0) < 0)
+		dev_err(chip->dev, "Unable to stop CP on charger detach\n");
+	for (i = 0; i < NUM_IRQS; i++)
+		if (chip->irqs[i] > 0)
+			synchronize_irq(chip->irqs[i]);
+	if (chip->status_change_running)
+		pm_relax(chip->dev);
+	chip->status_change_running = false;
+	chip->taper_work_running = false;
+	chip->batt_soc_validated = false;
+
+	mutex_lock(&chip->supply_lock);
+	if (chip->batt_psy)
+		power_supply_put(chip->batt_psy);
+	if (chip->usb_psy)
+		power_supply_put(chip->usb_psy);
+	if (chip->dc_psy)
+		power_supply_put(chip->dc_psy);
+	chip->batt_psy = NULL;
+	chip->usb_psy = NULL;
+	chip->dc_psy = NULL;
+	chip->fcc_votable = NULL;
+	chip->fcc_main_votable = NULL;
+	chip->fv_votable = NULL;
+	chip->usb_icl_votable = NULL;
+	mutex_unlock(&chip->supply_lock);
+out:
+	mutex_unlock(&master_lock);
+}
+#endif
+
 static int smb1390_probe(struct platform_device *pdev)
 {
 	struct smb1390 *chip;
@@ -2100,7 +2175,17 @@ static int smb1390_probe(struct platform_device *pdev)
 	chip->cp_role = (int)of_device_get_match_data(chip->dev);
 	switch (chip->cp_role) {
 	case CP_MASTER:
+		mutex_init(&chip->supply_lock);
+#ifndef MODULE
+		mutex_lock(&master_lock);
+		chip->detached = charger_detached;
+#endif
 		rc = smb1390_master_probe(chip);
+#ifndef MODULE
+		if (!rc)
+			cp_master = chip;
+		mutex_unlock(&master_lock);
+#endif
 		break;
 	case CP_SLAVE:
 		rc = smb1390_slave_probe(chip);
@@ -2136,6 +2221,12 @@ static int smb1390_remove(struct platform_device *pdev)
 		return 0;
 	}
 
+#ifndef MODULE
+	mutex_lock(&master_lock);
+	if (cp_master == chip)
+		cp_master = NULL;
+	mutex_unlock(&master_lock);
+#endif
 	power_supply_unreg_notifier(&chip->nb);
 
 	/* explicitly disable charging */

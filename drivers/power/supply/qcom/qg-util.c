@@ -263,50 +263,27 @@ int get_fifo_done_time(struct qpnp_qg *chip, bool rt, int *time_ms)
 	return 0;
 }
 
-static bool is_usb_available(struct qpnp_qg *chip)
+static bool qg_supply_present(const char *name)
 {
-	if (chip->usb_psy)
-		return true;
+	struct power_supply *psy = power_supply_get_by_name(name);
+	union power_supply_propval pval = {0};
+	int rc;
 
-	chip->usb_psy = power_supply_get_by_name("usb");
-	if (!chip->usb_psy)
+	if (!psy)
 		return false;
-
-	return true;
-}
-
-static bool is_dc_available(struct qpnp_qg *chip)
-{
-	if (chip->dc_psy)
-		return true;
-
-	chip->dc_psy = power_supply_get_by_name("dc");
-	if (!chip->dc_psy)
-		return false;
-
-	return true;
+	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &pval);
+	power_supply_put(psy);
+	return rc >= 0 && pval.intval;
 }
 
 bool is_usb_present(struct qpnp_qg *chip)
 {
-	union power_supply_propval pval = {0, };
-
-	if (is_usb_available(chip))
-		power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_PRESENT, &pval);
-
-	return pval.intval ? true : false;
+	return qg_supply_present("usb");
 }
 
 bool is_dc_present(struct qpnp_qg *chip)
 {
-	union power_supply_propval pval = {0, };
-
-	if (is_dc_available(chip))
-		power_supply_get_property(chip->dc_psy,
-			POWER_SUPPLY_PROP_PRESENT, &pval);
-
-	return pval.intval ? true : false;
+	return qg_supply_present("dc");
 }
 
 bool is_input_present(struct qpnp_qg *chip)

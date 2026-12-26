@@ -475,13 +475,19 @@ int pd_phy_signal(enum pd_sig_type sig)
 }
 EXPORT_SYMBOL(pd_phy_signal);
 
-int pd_phy_write(u16 hdr, const u8 *data, size_t data_len, enum pd_sop_type sop)
+static int pdphy_write(u16 hdr, const u8 *data, size_t data_len,
+		       enum pd_sop_type sop, bool *rx_pending)
 {
 	u8 val;
 	int ret;
 	size_t total_len = data_len + USB_PDPHY_MSG_HDR_LEN;
 	struct usb_pdphy *pdphy = __pdphy;
 	unsigned int msg_rx_cnt;
+
+	if (!pdphy) {
+		pr_err("%s: pdphy not found\n", __func__);
+		return -ENODEV;
+	}
 
 	dev_dbg(pdphy->dev, "%s: hdr %x frame sop_type %d\n",
 			__func__, hdr, sop);
@@ -490,12 +496,7 @@ int pd_phy_write(u16 hdr, const u8 *data, size_t data_len, enum pd_sop_type sop)
 		print_hex_dump_debug("tx data obj:", DUMP_PREFIX_NONE, 32, 4,
 				data, data_len, false);
 
-	if (!pdphy) {
-		pr_err("%s: pdphy not found\n", __func__);
-		return -ENODEV;
-	}
-
-	msg_rx_cnt = pdphy->msg_rx_cnt;
+	msg_rx_cnt = READ_ONCE(pdphy->msg_rx_cnt);
 
 	if (!pdphy->is_opened) {
 		dev_dbg(pdphy->dev, "%s: pdphy disabled\n", __func__);
@@ -509,7 +510,11 @@ int pd_phy_write(u16 hdr, const u8 *data, size_t data_len, enum pd_sop_type sop)
 	}
 
 	ret = pdphy_reg_read(pdphy, &val, USB_PDPHY_RX_ACKNOWLEDGE, 1);
-	if (ret || val) {
+	if (ret)
+		return ret;
+	if (val) {
+		if (rx_pending)
+			*rx_pending = true;
 		dev_err(pdphy->dev, "%s: RX message pending\n", __func__);
 		return -EBUSY;
 	}
@@ -548,7 +553,10 @@ int pd_phy_write(u16 hdr, const u8 *data, size_t data_len, enum pd_sop_type sop)
 	else
 		val |= TX_CONTROL_RETRY_COUNT(3);
 
-	if (msg_rx_cnt != pdphy->msg_rx_cnt) {
+	if (msg_rx_cnt != READ_ONCE(pdphy->msg_rx_cnt)) {
+		if (rx_pending)
+			*rx_pending = true;
+		pdphy->tx_status = -EBUSY;
 		dev_err(pdphy->dev, "%s: RX message arrived\n", __func__);
 		return -EBUSY;
 	}
@@ -570,7 +578,21 @@ int pd_phy_write(u16 hdr, const u8 *data, size_t data_len, enum pd_sop_type sop)
 
 	return pdphy->tx_status ? pdphy->tx_status : 0;
 }
+
+int pd_phy_write(u16 hdr, const u8 *data, size_t data_len, enum pd_sop_type sop)
+{
+	return pdphy_write(hdr, data, data_len, sop, NULL);
+}
 EXPORT_SYMBOL(pd_phy_write);
+
+#if IS_BUILTIN(CONFIG_QPNP_USB_PDPHY) && IS_BUILTIN(CONFIG_USB_PD_POLICY)
+/* Only a collision before TX_CONTROL is safe to retry as an unsent RDO. */
+int pd_phy_write_request(u16 hdr, const u8 *data, bool *rx_pending)
+{
+	*rx_pending = false;
+	return pdphy_write(hdr, data, sizeof(u32), SOP_MSG, rx_pending);
+}
+#endif
 
 void pd_phy_close(void)
 {
@@ -713,7 +735,7 @@ static irqreturn_t pdphy_msg_rx_irq(int irq, void *data)
 	int ret;
 	struct usb_pdphy *pdphy = data;
 
-	pdphy->msg_rx_cnt++;
+	WRITE_ONCE(pdphy->msg_rx_cnt, pdphy->msg_rx_cnt + 1);
 
 	ret = pdphy_reg_read(pdphy, &size, USB_PDPHY_RX_SIZE, 1);
 	if (ret)

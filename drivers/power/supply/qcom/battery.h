@@ -26,4 +26,9 @@ struct votable;
 int get_unforced_result(struct votable *votable);
 int qcom_batt_init(struct charger_param *param);
 void qcom_batt_deinit(void);
+#if IS_BUILTIN(CONFIG_SMB1390_CHARGE_PUMP_PSY) && !defined(MODULE)
+void smb1390_set_charger_online(bool online);
+#else
+static inline void smb1390_set_charger_online(bool online) {}
+#endif
 #endif /* __BATTERY_H */

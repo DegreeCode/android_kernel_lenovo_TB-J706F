@@ -240,7 +240,10 @@ struct smb5 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 	struct mutex		profile_lock;
-	/* Serialize retries with changes to the recharge threshold. */
+	/* Control requests from ThermalEngine and thermal core can overlap. */
+	struct mutex		level_lock;
+	int			level_requests[2];
+	struct power_supply_desc battery_desc;
 	/* Serialize recharge pulses and pending releases. */
 	struct mutex		recharge_lock;
 	int			applied_fv_uv;
@@ -979,14 +982,13 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 	return 0;
 }
 
-#define MIN_THERMAL_VOTE_UA	500000
 static int smb5_usb_set_prop(struct power_supply *psy,
 		enum power_supply_property psp,
 		const union power_supply_propval *val)
 {
 	struct smb5 *chip = power_supply_get_drvdata(psy);
 	struct smb_charger *chg = &chip->chg;
-	int icl, rc = 0;
+	int rc = 0;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PD_CURRENT_MAX:
@@ -1031,22 +1033,7 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		power_supply_changed(chg->usb_psy);
 		break;
 	case POWER_SUPPLY_PROP_THERM_ICL_LIMIT:
-		if (!is_client_vote_enabled(chg->usb_icl_votable,
-						THERMAL_THROTTLE_VOTER)) {
-			chg->init_thermal_ua = get_effective_result(
-							chg->usb_icl_votable);
-			icl = chg->init_thermal_ua + val->intval;
-		} else {
-			icl = get_client_vote(chg->usb_icl_votable,
-					THERMAL_THROTTLE_VOTER) + val->intval;
-		}
-
-		if (icl >= MIN_THERMAL_VOTE_UA)
-			rc = smblib_vote_icl_limit(chg, THERMAL_THROTTLE_VOTER,
-						   icl != chg->init_thermal_ua,
-						   icl);
-		else
-			rc = -EINVAL;
+		rc = smblib_adjust_thermal_icl(chg, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_LIMIT:
 		smblib_set_prop_usb_voltage_max_limit(chg, val);
@@ -1095,6 +1082,20 @@ static const struct power_supply_desc usb_psy_desc = {
 	.set_property = smb5_usb_set_prop,
 	.property_is_writeable = smb5_usb_prop_is_writeable,
 };
+
+/* Independent of PD_ACTIVE, including the first contract attempt. */
+int smblib_pd_reset_suspend(struct power_supply *psy, bool suspend)
+{
+	struct smb5 *chip;
+
+	if (!psy || psy->desc != &usb_psy_desc)
+		return -ENODEV;
+	chip = power_supply_get_drvdata(psy);
+	if (!chip || !(chip->chg.wa_flags & PEARL_POWER_WA))
+		return -EOPNOTSUPP;
+
+	return smblib_vote_icl_limit(&chip->chg, PD_RESET_VOTER, suspend, 0);
+}
 
 static int smb5_init_usb_psy(struct smb5 *chip)
 {
@@ -1435,12 +1436,15 @@ static int smb5_set_main_fv(struct smb5 *chip, int uv)
 
 	mutex_lock(&chip->recharge_lock);
 	rc = smb5_program_main_fv(chip, uv);
-	if (chip->applied_fv_uv != uv) {
-		/* Never replay the previous voltage's pulse at a new FV. */
-		if (!rc && chip->release_pending)
+	/*
+	 * A failed write does not invalidate the voltage owning a pending
+	 * pulse. A retry of that voltage must finish only its release.
+	 */
+	if (!rc && chip->applied_fv_uv != uv) {
+		if (chip->release_pending)
 			rc = smb5_release_recharge(chip);
-		/* A partial transition must also retry a pending release. */
-		chip->applied_fv_uv = rc ? 0 : uv;
+		if (!rc)
+			chip->applied_fv_uv = uv;
 	}
 	mutex_unlock(&chip->recharge_lock);
 	return rc;
@@ -1775,6 +1779,8 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_CHARGING_ENABLED,
 	POWER_SUPPLY_PROP_HAVE_EXFG,
 	POWER_SUPPLY_PROP_DEBUG_TEMP,
+	/* Optional trailing compatibility property, exposed only on Pearl. */
+	POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -1804,6 +1810,10 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_get_prop_batt_capacity(chg, val);
 		break;
+	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
+		if (!(chg->wa_flags & PEARL_POWER_WA))
+			return -EINVAL;
+		/* fall through */
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_get_prop_system_temp_level(chg, val);
 		break;
@@ -1976,6 +1986,30 @@ out:
 	return rc;
 }
 
+static int smb5_set_temp_level(struct smb_charger *chg, bool daemon,
+			       const union power_supply_propval *val)
+{
+	struct smb5 *chip = container_of(chg, struct smb5, chg);
+	union power_supply_propval limit;
+	int rc;
+
+	if (!(chg->wa_flags & PEARL_POWER_WA))
+		return daemon ? -EINVAL :
+			smblib_set_prop_system_temp_level(chg, val);
+	if (val->intval < 0 || val->intval > chg->thermal_levels)
+		return -EINVAL;
+
+	/* A daemon restart at zero must not undo an active kernel limit. */
+	mutex_lock(&chip->level_lock);
+	limit.intval = max(val->intval, chip->level_requests[!daemon]);
+	rc = smblib_set_prop_system_temp_level(chg, &limit);
+	/* Also retain pending reductions until the caller retries. */
+	if (!rc || val->intval > chip->level_requests[daemon])
+		chip->level_requests[daemon] = val->intval;
+	mutex_unlock(&chip->level_lock);
+	return rc;
+}
+
 static int smb5_batt_set_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		const union power_supply_propval *val)
@@ -1990,8 +2024,11 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
 		rc = smblib_set_prop_input_suspend(chg, val);
 		break;
+	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
+		rc = smb5_set_temp_level(chg, true, val);
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
-		rc = smblib_set_prop_system_temp_level(chg, val);
+		rc = smb5_set_temp_level(chg, false, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_set_prop_batt_capacity(chg, val);
@@ -2118,8 +2155,11 @@ static int smb5_init_batt_psy(struct smb5 *chip)
 
 	batt_cfg.drv_data = chg;
 	batt_cfg.of_node = chg->dev->of_node;
+	chip->battery_desc = batt_psy_desc;
+	if (!(chg->wa_flags & PEARL_POWER_WA))
+		chip->battery_desc.num_properties--;
 	chg->batt_psy = devm_power_supply_register(chg->dev,
-					   &batt_psy_desc,
+					   &chip->battery_desc,
 					   &batt_cfg);
 	if (IS_ERR(chg->batt_psy)) {
 		pr_err("Couldn't register battery power supply\n");
@@ -3844,6 +3884,7 @@ static int smb5_probe(struct platform_device *pdev)
 	mutex_init(&chg->adc_lock);
 	mutex_init(&chip->profile_lock);
 	mutex_init(&chip->recharge_lock);
+	mutex_init(&chip->level_lock);
 	chg->debug_temp = 250;
 
 	chg->regmap = dev_get_regmap(chg->dev->parent, NULL);
@@ -3978,6 +4019,9 @@ static int smb5_probe(struct platform_device *pdev)
 		goto cleanup;
 	}
 
+	if (chg->wa_flags & PEARL_POWER_WA)
+		smb1390_set_charger_online(true);
+
 	/* Register android dual-role class */
 	rc = smb5_init_dual_role_class(chip);
 	if (rc < 0) {
@@ -3985,6 +4029,11 @@ static int smb5_probe(struct platform_device *pdev)
 			rc);
 		goto cleanup;
 	}
+
+	/* Initial USB handling may immediately request a wake lock. */
+	rc = device_init_wakeup(chg->dev, true);
+	if (rc)
+		goto cleanup;
 
 	rc = smb5_determine_initial_status(chip);
 	if (rc < 0) {
@@ -4013,8 +4062,6 @@ static int smb5_probe(struct platform_device *pdev)
 		goto free_irq;
 	}
 
-	device_init_wakeup(chg->dev, true);
-
 	pr_info("QPNP SMB5 probed successfully\n");
 
 	return rc;
@@ -4022,7 +4069,10 @@ static int smb5_probe(struct platform_device *pdev)
 free_irq:
 	smb5_free_interrupts(chg);
 cleanup:
+	if (chg->wa_flags & PEARL_POWER_WA)
+		smb1390_set_charger_online(false);
 	smblib_deinit(chg);
+	device_init_wakeup(chg->dev, false);
 	platform_set_drvdata(pdev, NULL);
 
 	return rc;
@@ -4038,7 +4088,10 @@ static int smb5_remove(struct platform_device *pdev)
 				BC1P2_SRC_DETECT_BIT, BC1P2_SRC_DETECT_BIT);
 
 	smb5_free_interrupts(chg);
+	if (chg->wa_flags & PEARL_POWER_WA)
+		smb1390_set_charger_online(false);
 	smblib_deinit(chg);
+	device_init_wakeup(chg->dev, false);
 	platform_set_drvdata(pdev, NULL);
 	return 0;
 }

@@ -241,15 +241,25 @@ static void qg_notify_charger(struct qpnp_qg *chip)
 	pr_debug("Notified charger on float voltage and FCC\n");
 }
 
-static bool is_batt_available(struct qpnp_qg *chip)
+/* Only status work owns a battery supply reference. Reacquire after bind. */
+static bool qg_get_charger(struct qpnp_qg *chip)
 {
-	if (chip->batt_psy)
-		return true;
+	struct power_supply *psy = power_supply_get_by_name("battery");
 
-	chip->batt_psy = power_supply_get_by_name("battery");
-	if (!chip->batt_psy)
+	if (!psy)
 		return false;
+	if (READ_ONCE(psy->removing)) {
+		power_supply_put(psy);
+		return false;
+	}
 
+	/* Keep the device identity, never a callable stale supply pointer. */
+	if (chip->charger_dev != &psy->dev) {
+		put_device(chip->charger_dev);
+		chip->charger_dev = get_device(&psy->dev);
+		chip->charger_notified = false;
+	}
+	chip->batt_psy = psy;
 	return true;
 }
 
@@ -2485,9 +2495,6 @@ static int qg_battery_status_update(struct qpnp_qg *chip)
 	int rc;
 	union power_supply_propval prop = {0, };
 
-	if (!is_batt_available(chip))
-		return 0;
-
 	mutex_lock(&chip->data_lock);
 
 	rc = power_supply_get_property(chip->batt_psy,
@@ -2552,7 +2559,7 @@ static void qg_status_change_work(struct work_struct *work)
 	int rc = 0, batt_temp = 0;
 	bool input_present = false;
 
-	if (!is_batt_available(chip)) {
+	if (!qg_get_charger(chip)) {
 		pr_debug("batt-psy not available\n");
 		goto out;
 	}
@@ -2620,6 +2627,8 @@ static void qg_status_change_work(struct work_struct *work)
 		pr_err("Failed in charge_full_update, rc=%d\n", rc);
 
 	ttf_update(chip->ttf, input_present);
+	power_supply_put(chip->batt_psy);
+	chip->batt_psy = NULL;
 out:
 	pm_relax(chip->dev);
 }
@@ -2928,9 +2937,10 @@ static int qg_detect_battery_id(struct qpnp_qg *chip)
 	int rc, i;
 	u32 id;
 
-	for (i = 0; i < 3; i++) {
+	/* Complete transient retries before any SOC consumers can start. */
+	for (i = 0; i < 6; i++) {
 		if (i)
-			msleep(20);
+			msleep(i < 3 ? 20 : 100);
 		rc = qg_read_profile_id(chip, &id);
 		if (!rc) {
 			chip->batt_id_ohm = id;
@@ -2959,11 +2969,24 @@ static u32 qg_get_resistance_id(struct qpnp_qg *chip)
 	if (!chip->recovered_id_ohm &&
 	    time_after_eq(jiffies, chip->batt_id_next_read)) {
 		chip->batt_id_next_read = jiffies + HZ;
-		if (!qg_read_profile_id(chip, &id))
+		if (!qg_read_profile_id(chip, &id)) {
 			WRITE_ONCE(chip->recovered_id_ohm, id);
+			mutex_unlock(&chip->data_lock);
+			/* Restart JEITA after initial polling expires. */
+			if (!IS_ERR_OR_NULL(chip->qg_psy))
+				power_supply_changed(chip->qg_psy);
+			return id;
+		}
 	}
 	mutex_unlock(&chip->data_lock);
 	return READ_ONCE(chip->recovered_id_ohm);
+}
+
+static void qg_put_battery_data(void *data)
+{
+	struct qpnp_qg *chip = data;
+
+	of_node_put(chip->batt_node);
 }
 
 static int qg_load_battery_profile(struct qpnp_qg *chip)
@@ -2972,7 +2995,14 @@ static int qg_load_battery_profile(struct qpnp_qg *chip)
 	struct device_node *profile_node;
 	int rc, tuple_len, len, i, avail_age_level = 0;
 
-	chip->batt_node = of_find_node_by_name(node, "qcom,battery-data");
+	if (!chip->batt_node) {
+		const char *key = "qcom,battery-data";
+
+		if (of_find_property(node, key, NULL))
+			chip->batt_node = of_parse_phandle(node, key, 0);
+		else
+			chip->batt_node = of_find_node_by_name(NULL, key);
+	}
 	if (!chip->batt_node) {
 		pr_err("Batterydata not available\n");
 		return -ENXIO;
@@ -3002,8 +3032,8 @@ static int qg_load_battery_profile(struct qpnp_qg *chip)
 				chip->batt_id_ohm / 1000, NULL);
 	}
 
-	if (IS_ERR(profile_node)) {
-		rc = PTR_ERR(profile_node);
+	if (IS_ERR_OR_NULL(profile_node)) {
+		rc = profile_node ? PTR_ERR(profile_node) : -ENODATA;
 		pr_err("Failed to detect valid QG battery profile %d\n", rc);
 		return rc;
 	}
@@ -4611,6 +4641,10 @@ static int qpnp_qg_probe(struct platform_device *pdev)
 		return rc;
 	}
 
+	rc = devm_add_action_or_reset(chip->dev, qg_put_battery_data, chip);
+	if (rc)
+		return rc;
+
 	rc = qg_setup_battery(chip);
 	if (rc < 0) {
 		pr_err("Failed to setup battery, rc=%d\n", rc);
@@ -4708,13 +4742,13 @@ static int qpnp_qg_probe(struct platform_device *pdev)
 	rc = qg_request_irqs(chip);
 	if (rc < 0) {
 		pr_err("Failed to register QG interrupts, rc=%d\n", rc);
-		goto fail_votable;
+		goto fail_notifier;
 	}
 
 	rc = qg_post_init(chip);
 	if (rc < 0) {
 		pr_err("Failed in qg_post_init rc=%d\n", rc);
-		goto fail_votable;
+		goto fail_notifier;
 	}
 
 	qg_get_battery_capacity(chip, &soc);
@@ -4723,6 +4757,10 @@ static int qpnp_qg_probe(struct platform_device *pdev)
 
 	return rc;
 
+fail_notifier:
+	power_supply_unreg_notifier(&chip->nb);
+	cancel_work_sync(&chip->qg_status_change_work);
+	put_device(chip->charger_dev);
 fail_votable:
 	destroy_votable(chip->awake_votable);
 fail_device:
@@ -4736,12 +4774,14 @@ static int qpnp_qg_remove(struct platform_device *pdev)
 {
 	struct qpnp_qg *chip = platform_get_drvdata(pdev);
 
+	power_supply_unreg_notifier(&chip->nb);
+	cancel_work_sync(&chip->qg_status_change_work);
+	put_device(chip->charger_dev);
 	qg_batterydata_exit();
 	qg_soc_exit(chip);
 
 	cancel_delayed_work_sync(&chip->qg_sleep_exit_work);
 	cancel_work_sync(&chip->udata_work);
-	cancel_work_sync(&chip->qg_status_change_work);
 	device_destroy(chip->qg_class, chip->dev_no);
 	cdev_del(&chip->qg_cdev);
 	unregister_chrdev_region(chip->dev_no, 1);

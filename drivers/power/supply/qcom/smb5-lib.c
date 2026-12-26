@@ -1178,8 +1178,12 @@ static int smblib_notifier_call(struct notifier_block *nb,
 		power_supply_changed(chg->batt_psy);
 	}
 
-	if (chg->jeita_configured == JEITA_CFG_NONE)
-		schedule_work(&chg->jeita_update_work);
+	/* Retry after a late gauge ID or an exhausted register retry. */
+	if (READ_ONCE(chg->jeita_configured) == JEITA_CFG_NONE ||
+	    (ev == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, "bms") &&
+	     (READ_ONCE(chg->jeita_configured) == JEITA_CFG_FAILURE ||
+	      READ_ONCE(chg->jeita_arb_pending))))
+		schedule_delayed_work(&chg->jeita_update_work, 0);
 
 	if (chg->sec_pl_present && !chg->pl.psy
 		&& !strcmp(psy->desc->name, "parallel")) {
@@ -1826,23 +1830,29 @@ static int smblib_temp_change_irq_disable_vote_callback(struct votable *votable,
 				void *data, int disable, const char *client)
 {
 	struct smb_charger *chg = data;
+	struct smb_irq_info *info = &chg->irq_info[TEMP_CHANGE_IRQ];
+	int rc = 0;
 
-	if (!chg->irq_info[TEMP_CHANGE_IRQ].irq)
+	if (!info->irq)
 		return 0;
 
-	if (chg->irq_info[TEMP_CHANGE_IRQ].enabled && disable) {
-		if (chg->irq_info[TEMP_CHANGE_IRQ].wake)
-			disable_irq_wake(chg->irq_info[TEMP_CHANGE_IRQ].irq);
-		disable_irq_nosync(chg->irq_info[TEMP_CHANGE_IRQ].irq);
-	} else if (!chg->irq_info[TEMP_CHANGE_IRQ].enabled && !disable) {
-		enable_irq(chg->irq_info[TEMP_CHANGE_IRQ].irq);
-		if (chg->irq_info[TEMP_CHANGE_IRQ].wake)
-			enable_irq_wake(chg->irq_info[TEMP_CHANGE_IRQ].irq);
+	if (disable && info->wake_enabled) {
+		rc = disable_irq_wake(info->irq);
+		if (!rc)
+			info->wake_enabled = false;
+	}
+	if (disable && info->enabled)
+		disable_irq_nosync(info->irq);
+	else if (!disable && !info->enabled)
+		enable_irq(info->irq);
+	info->enabled = !disable;
+	if (!disable && info->wake && !info->wake_enabled) {
+		rc = enable_irq_wake(info->irq);
+		if (!rc)
+			info->wake_enabled = true;
 	}
 
-	chg->irq_info[TEMP_CHANGE_IRQ].enabled = !disable;
-
-	return 0;
+	return rc;
 }
 
 /*******************
@@ -2405,6 +2415,15 @@ int smblib_override_main(struct smb_charger *chg, bool fcc, int ua)
 	struct votable *v = fcc ? chg->fcc_main_votable : chg->usb_icl_votable;
 	int limit;
 
+	/* Once demoted, CC participates in the normal minimum election. */
+	if (!fcc && chg->thermal_cc_icl) {
+		int rc = vote(v, CC_MODE_VOTER, ua >= 0, ua);
+
+		if (!rc && ua < 0)
+			chg->thermal_cc_icl = false;
+		return rc;
+	}
+
 	if ((chg->wa_flags & PEARL_POWER_WA) && ua >= 0) {
 		/* A lower previous override is not itself a safety ceiling. */
 		limit = get_unforced_result(v);
@@ -2424,7 +2443,7 @@ static int smblib_vote_icl_locked(struct smb_charger *chg, const char *client,
 				  bool enabled, int ua)
 {
 	struct votable *icl = chg->usb_icl_votable;
-	int rc, limit;
+	int rc, limit, effective, retain = 0;
 
 	rc = vote(icl, client, enabled, ua);
 	if (rc < 0 || !(chg->wa_flags & PEARL_POWER_WA))
@@ -2432,12 +2451,49 @@ static int smblib_vote_icl_locked(struct smb_charger *chg, const char *client,
 
 	/* Withdraw an excessive override only after installing the cap. */
 	limit = get_unforced_result(icl);
-	if (limit < 0 || get_effective_result(icl) <= limit)
+	effective = get_effective_result(icl);
+	if (limit < 0 || effective <= limit)
 		return 0;
 	if (!is_override_vote_enabled(icl))
 		return -EBUSY;
 
-	return vote_override(icl, CC_MODE_VOTER, false, 0);
+	/*
+	 * Reversing a thermal delta must not raise ICL past the old CC
+	 * request. Keep it as a normal cap until CC release or unplug.
+	 */
+	if (!strcmp(client, THERMAL_THROTTLE_VOTER)) {
+		retain = vote(icl, CC_MODE_VOTER, true, effective);
+		if (!retain)
+			chg->thermal_cc_icl = true;
+	}
+	rc = vote_override(icl, CC_MODE_VOTER, false, 0);
+	return rc ?: retain;
+}
+
+#define MIN_THERMAL_VOTE_UA	500000
+int smblib_adjust_thermal_icl(struct smb_charger *chg, int delta)
+{
+	struct votable *v = chg->usb_icl_votable;
+	const char *client = THERMAL_THROTTLE_VOTER;
+	int base, rc;
+	s64 target;
+
+	mutex_lock(&chg->ps_change_lock);
+	base = get_client_vote(v, client);
+	if (base < 0) {
+		base = get_effective_result(v);
+		chg->init_thermal_ua = base;
+	}
+
+	target = (s64)base + delta;
+	if (base < 0 || target < MIN_THERMAL_VOTE_UA || target > INT_MAX)
+		rc = -EINVAL;
+	else
+		rc = smblib_vote_icl_locked(chg, client,
+					    target != chg->init_thermal_ua,
+					    target);
+	mutex_unlock(&chg->ps_change_lock);
+	return rc;
 }
 
 int smblib_vote_icl_limit(struct smb_charger *chg, const char *client,
@@ -2852,6 +2908,80 @@ int smblib_disable_hw_jeita(struct smb_charger *chg, bool disable)
 	return 0;
 }
 
+/*
+ * Cache snapshots without storing a driver pointer. Only Pearl publishes
+ * here. Reading hardwareinfo must not wake the PMIC or change its votes.
+ */
+struct smb5_thermal_report {
+	bool active, valid, suspend, disable, awake;
+	int die, conn, pump;
+	int die_rc, conn_rc, pump_rc, err;
+	unsigned int samples, failures, good, adc_ok;
+};
+
+static DEFINE_MUTEX(smb5_report_lock);
+static struct smb5_thermal_report thermal_report;
+
+ssize_t smb5_get_thermal_status(char *buf, size_t size)
+{
+	struct smb5_thermal_report r;
+
+	mutex_lock(&smb5_report_lock);
+	r = thermal_report;
+	mutex_unlock(&smb5_report_lock);
+	return scnprintf(buf, size,
+		"charger_thermal: active=%d valid=%d die=%d conn=%d pump=%d die_rc=%d conn_rc=%d pump_rc=%d samples=%u failures=%u suspend=%d disable=%d awake=%d err=%d good=%u adc_ok=%u\n",
+		r.active, r.valid, r.die, r.conn, r.pump, r.die_rc, r.conn_rc,
+		r.pump_rc, r.samples, r.failures, r.suspend, r.disable,
+		r.awake, r.err, r.good, r.adc_ok);
+}
+
+static void smblib_thermal_session(struct smb_charger *chg, bool active)
+{
+	if (!(chg->wa_flags & PEARL_POWER_WA))
+		return;
+
+	mutex_lock(&smb5_report_lock);
+	if (active && !thermal_report.active)
+		thermal_report.valid = false;
+	thermal_report.active = active;
+	if (!active)
+		thermal_report.awake = false;
+	mutex_unlock(&smb5_report_lock);
+}
+
+static void smblib_thermal_result(struct smb_charger *chg, int error)
+{
+	struct smb5_thermal_report *r = &thermal_report;
+	const char *client = SW_THERM_REGULATION_VOTER;
+	bool suspended, disabled, awake;
+
+	if (!(chg->wa_flags & PEARL_POWER_WA))
+		return;
+
+	suspended = is_client_vote_enabled(chg->usb_icl_votable, client);
+	disabled = is_client_vote_enabled(chg->smb_override_votable, client);
+	awake = is_client_vote_enabled(chg->awake_votable, client);
+	mutex_lock(&smb5_report_lock);
+	r->die = chg->die_temp;
+	r->conn = chg->connector_temp;
+	r->pump = chg->smb_temp;
+	r->die_rc = chg->die_rc;
+	r->conn_rc = chg->conn_rc;
+	r->pump_rc = chg->pump_rc;
+	r->samples++;
+	r->valid = !error;
+	r->failures += !!error;
+	r->good += !error;
+	if (!error && chg->conn_rc == IIO_VAL_INT && chg->die_rc == IIO_VAL_INT)
+		r->adc_ok++;
+	r->suspend = suspended;
+	r->disable = disabled;
+	r->awake = awake;
+	r->err = error;
+	mutex_unlock(&smb5_report_lock);
+}
+
 static int smblib_set_sw_thermal_regulation(struct smb_charger *chg,
 					    bool enable)
 {
@@ -2863,10 +2993,13 @@ static int smblib_set_sw_thermal_regulation(struct smb_charger *chg,
 	WRITE_ONCE(chg->thermal_regulation_active, enable);
 	if (!enable) {
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
+		chg->thermal_primed = false;
+		smblib_thermal_session(chg, false);
 		return vote(chg->awake_votable, SW_THERM_REGULATION_VOTER,
 			    false, 0);
 	}
 
+	smblib_thermal_session(chg, true);
 	rc = smblib_masked_write(chg, SNARL_BARK_BITE_WD_CFG_REG,
 				 SNARL_WDOG_TIMEOUT_MASK,
 				 SNARL_WDOG_TMOUT_62P5MS);
@@ -2880,18 +3013,27 @@ static int smblib_set_sw_thermal_regulation(struct smb_charger *chg,
 	return rc;
 }
 
+/* ADC5 stores the converted value and returns IIO_VAL_INT on success. */
 static int smblib_read_temperature(struct smb_charger *chg,
-				   struct iio_channel *chan, int *cached)
+				   struct iio_channel *chan, int *cached,
+				   int *raw_rc)
 {
 	int sample, rc;
 
-	if (!chan)
+	if (!chan) {
+		if (raw_rc)
+			*raw_rc = -ENODATA;
 		return 0;
+	}
 
 	rc = smblib_read_iio_channel(chg, chan, DIV_FACTOR_DECIDEGC, &sample);
-	if (!rc)
-		*cached = sample;
-	return rc;
+	if (raw_rc)
+		*raw_rc = rc;
+	if (rc < 0)
+		return rc;
+
+	WRITE_ONCE(*cached, sample);
+	return 0;
 }
 
 static int smblib_update_thermal_readings(struct smb_charger *chg)
@@ -2901,22 +3043,28 @@ static int smblib_update_thermal_readings(struct smb_charger *chg)
 
 	/* Keep each last good sample, but still collect new overheat events. */
 	rc = smblib_read_temperature(chg, chg->iio.die_temp_chan,
-				     &chg->die_temp);
+				     &chg->die_temp, &chg->die_rc);
 	tmp = smblib_read_temperature(chg, chg->iio.connector_temp_chan,
-				      &chg->connector_temp);
+				      &chg->connector_temp, &chg->conn_rc);
 	rc = rc ?: tmp;
 	tmp = smblib_read_temperature(chg, chg->iio.skin_temp_chan,
-				      &chg->skin_temp);
+				      &chg->skin_temp, NULL);
 	rc = rc ?: tmp;
 	if ((chg->wa_flags & PEARL_POWER_WA) &&
 	    (!chg->iio.connector_temp_chan || !chg->iio.die_temp_chan))
 		rc = rc ?: -ENODATA;
 
-	if (chg->sec_chg_selected == POWER_SUPPLY_CHARGER_SEC_CP &&
-	    is_cp_available(chg)) {
+	chg->pump_rc = -ENODATA;
+	if (chg->sec_chg_selected == POWER_SUPPLY_CHARGER_SEC_CP) {
+		/* An absent provider cannot confirm the pump is off. */
+		if (!is_cp_available(chg)) {
+			chg->pump_rc = -ENODEV;
+			return rc ?: -ENODEV;
+		}
 		tmp = power_supply_get_property(chg->cp_psy,
 						POWER_SUPPLY_PROP_CP_DIE_TEMP,
 						&pval);
+		chg->pump_rc = tmp;
 		/* A disabled SMB1390 cannot report a die temperature. */
 		if (tmp == -ENODATA) {
 			enum power_supply_property en;
@@ -2939,9 +3087,12 @@ static int smblib_update_thermal_readings(struct smb_charger *chg)
 		chg->smb_temp = -ENODATA;
 		return rc;
 	}
-	if (!tmp)
-		chg->smb_temp = pval.intval;
-	return rc ?: tmp;
+	if (tmp < 0)
+		return rc ?: tmp;
+
+	/* The pump getter may forward the positive ADC result as well. */
+	chg->smb_temp = pval.intval;
+	return rc;
 }
 
 static int smblib_apply_thermal_votes(struct smb_charger *chg, bool disable_smb,
@@ -3070,6 +3221,13 @@ out:
 		disable_smb |= is_client_vote_enabled(chg->smb_override_votable,
 						SW_THERM_REGULATION_VOTER);
 
+	/* Never infer a cold connector from a missing first sample. */
+	if (valid) {
+		chg->thermal_primed = true;
+	} else if (!chg->thermal_primed && (chg->wa_flags & PEARL_POWER_WA)) {
+		suspend_input = true;
+		disable_smb = true;
+	}
 	rc = smblib_apply_thermal_votes(chg, disable_smb, suspend_input);
 	if (!rc && valid)
 		chg->thermal_status = thermal_status;
@@ -4054,7 +4212,7 @@ int smblib_get_prop_die_health(struct smb_charger *chg)
 		return POWER_SUPPLY_HEALTH_UNKNOWN;
 
 	if (chg->wa_flags & SW_THERM_REGULATION_WA) {
-		if (chg->die_temp == -ENODATA)
+		if (READ_ONCE(chg->die_temp) == -ENODATA)
 			return POWER_SUPPLY_HEALTH_UNKNOWN;
 
 		if (chg->die_temp > DIE_TEMP_RST_THRESH)
@@ -4094,7 +4252,7 @@ static int smblib_get_typec_connector_temp_status(struct smb_charger *chg)
 	u8 stat;
 
 	if (chg->wa_flags & SW_THERM_REGULATION_WA) {
-		if (chg->connector_temp == -ENODATA)
+		if (READ_ONCE(chg->connector_temp) == -ENODATA)
 			return POWER_SUPPLY_HEALTH_UNKNOWN;
 
 		if (chg->connector_temp > CONNECTOR_TEMP_RST_THRESH)
@@ -4672,6 +4830,55 @@ int smblib_set_prop_ship_mode(struct smb_charger *chg,
 	return rc;
 }
 
+/*
+ * PM6150 MISC interrupt 4 is the SMB_EN pin. Recheck both the input
+ * and the line after a reset, even if no further SMB_EN edge arrives.
+ */
+#define SMB_EN_RT_STS_BIT	BIT(4)
+
+static void smblib_cp_reset_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					       cp_reset_work.work);
+	struct votable *v = chg->cp_disable_votable;
+	int rc, i, present;
+	u8 stat;
+
+	for (i = 0; i < 3; i++) {
+		if (i)
+			msleep(20);
+		mutex_lock(&chg->ps_change_lock);
+		if (READ_ONCE(chg->thermal_stopping) || chg->pd_hard_reset ||
+		    !chg->cp_reset_hold || !v) {
+			mutex_unlock(&chg->ps_change_lock);
+			return;
+		}
+		rc = smblib_is_input_present(chg, &present);
+		if (!rc && present) {
+			rc = smblib_read(chg, MISC_BASE + INT_RT_STS_OFFSET,
+					 &stat);
+			if (!rc && (stat & SMB_EN_RT_STS_BIT)) {
+				rc = vote(v, BOOST_BACK_VOTER, false, 0);
+				if (!rc)
+					WRITE_ONCE(chg->cp_reset_hold, false);
+				mutex_unlock(&chg->ps_change_lock);
+				if (!rc)
+					return;
+				continue;
+			}
+		}
+		mutex_unlock(&chg->ps_change_lock);
+	}
+}
+
+static void smblib_recheck_pump(struct smb_charger *chg)
+{
+	if (!READ_ONCE(chg->thermal_stopping) &&
+	    (chg->wa_flags & PEARL_POWER_WA) && READ_ONCE(chg->cp_reset_hold))
+		mod_delayed_work(system_wq, &chg->cp_reset_work,
+				 msecs_to_jiffies(2));
+}
+
 int smblib_set_prop_pd_in_hard_reset(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
@@ -4687,6 +4894,14 @@ int smblib_set_prop_pd_in_hard_reset(struct smb_charger *chg,
 	if (rc < 0)
 		smblib_err(chg, "Couldn't set EXIT_SNK_BASED_ON_CC rc=%d\n",
 				rc);
+	/* A real detach can occur in the middle of the VBUS reset. */
+	if (!reset && !READ_ONCE(chg->thermal_stopping) &&
+	    (chg->wa_flags & PEARL_POWER_WA)) {
+		mod_delayed_work(system_wq, &chg->thermal_attach_work,
+				 msecs_to_jiffies(50));
+		if (!rc)
+			smblib_recheck_pump(chg);
+	}
 	mutex_unlock(&chg->ps_change_lock);
 
 	return rc;
@@ -4738,92 +4953,66 @@ static int smblib_charge_inhibit_en(struct smb_charger *chg, bool enable)
 	return rc;
 }
 
+/* All threshold and arbitration transitions run on one work item. */
 static int smblib_soft_jeita_arb_wa(struct smb_charger *chg)
 {
 	union power_supply_propval pval;
-	int rc = 0;
-	bool soft_jeita;
+	bool soft;
+	int rc, index;
 
 	rc = smblib_get_prop_batt_health(chg, &pval);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't get battery health rc=%d\n", rc);
+	if (rc < 0)
 		return rc;
+
+	switch (pval.intval) {
+	case POWER_SUPPLY_HEALTH_WARM:
+	case POWER_SUPPLY_HEALTH_COOL:
+		soft = true;
+		break;
+	case POWER_SUPPLY_HEALTH_GOOD:
+		soft = false;
+		break;
+	case POWER_SUPPLY_HEALTH_OVERHEAT:
+	case POWER_SUPPLY_HEALTH_HOT:
+	case POWER_SUPPLY_HEALTH_COLD:
+	default:
+		/* Keep the last limits through hardware stops and faults. */
+		return 0;
 	}
 
-	/* Do nothing on entering hard JEITA condition */
-	if (pval.intval == POWER_SUPPLY_HEALTH_COLD ||
-		pval.intval == POWER_SUPPLY_HEALTH_HOT)
+	if (!chg->jeita_arb_pending &&
+	    (chg->jeita_status == pval.intval || (!soft && !chg->jeita_status)))
 		return 0;
 
-	if (chg->jeita_soft_fcc[0] < 0 || chg->jeita_soft_fcc[1] < 0 ||
-		chg->jeita_soft_fv[0] < 0 || chg->jeita_soft_fv[1] < 0)
-		return 0;
+	index = pval.intval == POWER_SUPPLY_HEALTH_WARM;
+	WRITE_ONCE(chg->jeita_arb_pending, true);
+	rc = vote(chg->chg_disable_votable, JEITA_ARB_VOTER, true, 0);
+	if (rc < 0)
+		return rc;
 
-	soft_jeita = (pval.intval == POWER_SUPPLY_HEALTH_COOL) ||
-			(pval.intval == POWER_SUPPLY_HEALTH_WARM);
+	rc = smblib_charge_inhibit_en(chg, soft);
+	if (rc < 0)
+		return rc;
+	rc = smblib_update_jeita(chg, soft ? chg->jeita_soft_hys_thlds :
+				 chg->jeita_soft_thlds, JEITA_SOFT);
+	if (rc < 0)
+		return rc;
 
-	/* Do nothing on entering soft JEITA from hard JEITA */
-	if (chg->jeita_arb_flag && soft_jeita)
-		return 0;
+	rc = smblib_vote_fcc_limit(chg, JEITA_ARB_VOTER, soft,
+				   soft ? chg->jeita_soft_fcc[index] : 0);
+	if (rc < 0)
+		return rc;
+	rc = vote(chg->fv_votable, JEITA_ARB_VOTER, soft,
+		  soft ? chg->jeita_soft_fv[index] : 0);
+	if (rc < 0)
+		return rc;
 
-	/* Do nothing, initial to health condition */
-	if (!chg->jeita_arb_flag && !soft_jeita)
-		return 0;
-
-	/* Entering soft JEITA from normal state */
-	if (!chg->jeita_arb_flag && soft_jeita) {
-		vote(chg->chg_disable_votable, JEITA_ARB_VOTER, true, 0);
-
-		rc = smblib_charge_inhibit_en(chg, true);
-		if (rc < 0)
-			smblib_err(chg, "Couldn't enable charge inhibit rc=%d\n",
-					rc);
-
-		rc = smblib_update_jeita(chg, chg->jeita_soft_hys_thlds,
-					JEITA_SOFT);
-		if (rc < 0)
-			smblib_err(chg,
-				"Couldn't configure Jeita soft threshold rc=%d\n",
-				rc);
-
-		if (pval.intval == POWER_SUPPLY_HEALTH_COOL) {
-			vote(chg->fcc_votable, JEITA_ARB_VOTER, true,
-						chg->jeita_soft_fcc[0]);
-			vote(chg->fv_votable, JEITA_ARB_VOTER, true,
-						chg->jeita_soft_fv[0]);
-		} else {
-			vote(chg->fcc_votable, JEITA_ARB_VOTER, true,
-						chg->jeita_soft_fcc[1]);
-			vote(chg->fv_votable, JEITA_ARB_VOTER, true,
-						chg->jeita_soft_fv[1]);
-		}
-
-		vote(chg->chg_disable_votable, JEITA_ARB_VOTER, false, 0);
-		chg->jeita_arb_flag = true;
-	} else if (chg->jeita_arb_flag && !soft_jeita) {
-		/* Exit to health state from soft JEITA */
-
-		vote(chg->chg_disable_votable, JEITA_ARB_VOTER, true, 0);
-
-		rc = smblib_charge_inhibit_en(chg, false);
-		if (rc < 0)
-			smblib_err(chg, "Couldn't disable charge inhibit rc=%d\n",
-					rc);
-
-		rc = smblib_update_jeita(chg, chg->jeita_soft_thlds,
-							JEITA_SOFT);
-		if (rc < 0)
-			smblib_err(chg, "Couldn't configure Jeita soft threshold rc=%d\n",
-				rc);
-
-		vote(chg->fcc_votable, JEITA_ARB_VOTER, false, 0);
-		vote(chg->fv_votable, JEITA_ARB_VOTER, false, 0);
-		vote(chg->chg_disable_votable, JEITA_ARB_VOTER, false, 0);
-		chg->jeita_arb_flag = false;
+	/* A failed transition stays stopped until all limits are accepted. */
+	rc = vote(chg->chg_disable_votable, JEITA_ARB_VOTER, false, 0);
+	if (!rc) {
+		chg->jeita_status = pval.intval;
+		WRITE_ONCE(chg->jeita_arb_pending, false);
 	}
-
-	smblib_dbg(chg, PR_MISC, "JEITA ARB status %d, soft JEITA status %d\n",
-			chg->jeita_arb_flag, soft_jeita);
 	return rc;
 }
 
@@ -5040,6 +5229,19 @@ irqreturn_t smb_en_irq_handler(int irq, void *data)
 			return IRQ_HANDLED;
 	}
 
+	if (chg->wa_flags & PEARL_POWER_WA) {
+		mutex_lock(&chg->ps_change_lock);
+		if (chg->pd_hard_reset) {
+			WRITE_ONCE(chg->cp_reset_hold, true);
+			vote(chg->cp_disable_votable, BOOST_BACK_VOTER,
+			     true, 0);
+		} else {
+			smblib_recheck_pump(chg);
+		}
+		mutex_unlock(&chg->ps_change_lock);
+		return IRQ_HANDLED;
+	}
+
 	if (READ_ONCE(chg->pd_hard_reset)) {
 		vote(chg->cp_disable_votable, BOOST_BACK_VOTER, true, 0);
 		return IRQ_HANDLED;
@@ -5130,20 +5332,8 @@ irqreturn_t batt_temp_changed_irq_handler(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
-	int rc;
 
-	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s\n", irq_data->name);
-
-	if (chg->jeita_configured != JEITA_CFG_COMPLETE)
-		return IRQ_HANDLED;
-
-	rc = smblib_soft_jeita_arb_wa(chg);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't fix soft jeita arb rc=%d\n",
-				rc);
-		return IRQ_HANDLED;
-	}
-
+	mod_delayed_work(system_wq, &chg->jeita_update_work, 0);
 	return IRQ_HANDLED;
 }
 
@@ -5404,6 +5594,36 @@ void smblib_usb_plugin_hard_reset_locked(struct smb_charger *chg)
 					vbus_rising ? "attached" : "detached");
 }
 
+/*
+ * Retry a failed plug read without replaying charger type detection.
+ * A delayed retry must resample the cable, not trust the original edge.
+ */
+static void smblib_thermal_attach_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					       thermal_attach_work.work);
+	union power_supply_propval val;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		if (i)
+			msleep(50);
+		mutex_lock(&chg->thermal_attach_lock);
+		if (chg->thermal_stopping || READ_ONCE(chg->pd_hard_reset)) {
+			mutex_unlock(&chg->thermal_attach_lock);
+			return;
+		}
+		if (!smblib_get_prop_usb_present(chg, &val)) {
+			if (!!val.intval != chg->thermal_regulation_active)
+				smblib_set_sw_thermal_regulation(chg,
+								 !!val.intval);
+			mutex_unlock(&chg->thermal_attach_lock);
+			return;
+		}
+		mutex_unlock(&chg->thermal_attach_lock);
+	}
+}
+
 #define PL_DELAY_MS	30000
 void smblib_usb_plugin_locked(struct smb_charger *chg)
 {
@@ -5414,7 +5634,14 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 	struct storm_watch *wdata;
 
 	rc = smblib_read(chg, USBIN_BASE + INT_RT_STS_OFFSET, &stat);
+	if (rc < 0 && (chg->wa_flags & PEARL_POWER_WA)) {
+		usleep_range(2000, 2200);
+		rc = smblib_read(chg, USBIN_BASE + INT_RT_STS_OFFSET, &stat);
+	}
 	if (rc < 0) {
+		if (chg->wa_flags & PEARL_POWER_WA)
+			mod_delayed_work(system_wq, &chg->thermal_attach_work,
+					 msecs_to_jiffies(50));
 		smblib_err(chg, "Couldn't read USB_INT_RT_STS rc=%d\n", rc);
 		return;
 	}
@@ -5424,6 +5651,7 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 						chg->chg_freq.freq_removal);
 
 	if (vbus_rising) {
+		smblib_recheck_pump(chg);
 #ifdef CONFIG_POGO_CHARGER
 		if(is_pogo_on()){
 			chg->real_charger_type =  POWER_SUPPLY_TYPE_POGO;
@@ -5541,12 +5769,14 @@ irqreturn_t usb_plugin_irq_handler(int irq, void *data)
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
 
-	smblib_err(chg, "usb_plugin_irq_handler!\n");
-
-	if (READ_ONCE(chg->pd_hard_reset))
-		smblib_usb_plugin_hard_reset_locked(chg);
-	else
-		smblib_usb_plugin_locked(chg);
+	mutex_lock(&chg->thermal_attach_lock);
+	if (!chg->thermal_stopping) {
+		if (READ_ONCE(chg->pd_hard_reset))
+			smblib_usb_plugin_hard_reset_locked(chg);
+		else
+			smblib_usb_plugin_locked(chg);
+	}
+	mutex_unlock(&chg->thermal_attach_lock);
 
 	return IRQ_HANDLED;
 }
@@ -6027,7 +6257,7 @@ static void smblib_reset_cc_votes(struct smb_charger *chg)
 	if (rc < 0)
 		smblib_err(chg, "Couldn't recalculate FCC rc=%d\n", rc);
 
-	rc = vote_override(chg->usb_icl_votable, CC_MODE_VOTER, false, 0);
+	rc = smblib_override_main(chg, false, -1);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't clear USB_ICL rc=%d\n", rc);
 	rc = smblib_vote_overheat_locked(chg, false);
@@ -6079,6 +6309,8 @@ static void typec_src_removal(struct smb_charger *chg)
 	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
 			is_flash_active(chg) ? SDP_CURRENT_UA : SDP_100_MA);
 	vote(chg->usb_icl_votable, PD_VOTER, false, 0);
+	if (chg->wa_flags & PEARL_POWER_WA)
+		smblib_vote_icl_limit(chg, PD_RESET_VOTER, false, 0);
 	vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 	vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
 	vote(chg->usb_icl_votable, SW_QC3_VOTER, false, 0);
@@ -6760,11 +6992,19 @@ irqreturn_t wdog_snarl_irq_handler(int irq, void *data)
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s\n", irq_data->name);
 
-	if (READ_ONCE(chg->thermal_regulation_active)) {
+	mutex_lock(&chg->thermal_attach_lock);
+	if (chg->thermal_stopping) {
+		mutex_unlock(&chg->thermal_attach_lock);
+		return IRQ_HANDLED;
+	}
+	if (chg->thermal_regulation_active) {
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
 		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, true, 0);
 		schedule_delayed_work(&chg->thermal_regulation_work, 0);
+	} else if (chg->wa_flags & PEARL_POWER_WA) {
+		schedule_delayed_work(&chg->thermal_attach_work, 0);
 	}
+	mutex_unlock(&chg->thermal_attach_lock);
 
 	power_supply_changed(chg->batt_psy);
 
@@ -7121,7 +7361,7 @@ static void smblib_thermal_regulation_work(struct work_struct *work)
 {
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 						thermal_regulation_work.work);
-	int rc;
+	int rc, sample_rc;
 
 	if (!READ_ONCE(chg->thermal_regulation_active)) {
 		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, false, 0);
@@ -7132,7 +7372,9 @@ static void smblib_thermal_regulation_work(struct work_struct *work)
 		smblib_err(chg, "Couldn't read current thermal values %d\n",
 					rc);
 
-	rc = smblib_process_thermal_readings(chg, !rc);
+	sample_rc = rc;
+	rc = smblib_process_thermal_readings(chg, !sample_rc);
+	smblib_thermal_result(chg, sample_rc ?: rc);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't run sw thermal regulation %d\n",
 					rc);
@@ -7389,8 +7631,9 @@ static void apsd_timer_cb(unsigned long data)
 #define SOFT_JEITA_HYSTERESIS_OFFSET	0x200
 static void jeita_update_work(struct work_struct *work)
 {
-	struct smb_charger *chg = container_of(work, struct smb_charger,
-						jeita_update_work);
+	struct smb_charger *chg = container_of(to_delayed_work(work),
+					       struct smb_charger,
+					       jeita_update_work);
 	struct device_node *node = chg->dev->of_node;
 	struct device_node *batt_node, *pnode;
 	union power_supply_propval val;
@@ -7399,31 +7642,34 @@ static void jeita_update_work(struct work_struct *work)
 	u16 addr;
 	u8 buff[2];
 
-	batt_node = of_find_node_by_name(node, "qcom,battery-data");
-	if (!batt_node) {
-		smblib_err(chg, "Batterydata not available\n");
-		goto out;
-	}
+	if (READ_ONCE(chg->jeita_configured) == JEITA_CFG_COMPLETE)
+		goto apply;
 
-	/* if BMS is not ready, defer the work */
-	if (!chg->bms_psy)
-		return;
+	/* The BMS may be registered after this charger. */
+	if (!READ_ONCE(chg->bms_psy))
+		goto retry;
 
 	rc = smblib_get_prop_from_bms(chg,
 			POWER_SUPPLY_PROP_RESISTANCE_ID, &val);
 	if (rc < 0) {
 		smblib_err(chg, "Failed to get batt-id rc=%d\n", rc);
-		goto out;
+		goto retry;
 	}
 
 	/* if BMS hasn't read out the batt_id yet, defer the work */
 	if (val.intval <= 0)
-		return;
+		goto retry;
 
+	batt_node = of_parse_phandle(node, "qcom,battery-data", 0);
+	if (!batt_node && !of_find_property(node, "qcom,battery-data", NULL))
+		batt_node = of_find_node_by_name(NULL, "qcom,battery-data");
+	if (!batt_node)
+		goto out;
 	pnode = of_batterydata_get_best_profile(batt_node,
 					val.intval / 1000, NULL);
-	if (IS_ERR(pnode)) {
-		rc = PTR_ERR(pnode);
+	of_node_put(batt_node);
+	if (IS_ERR_OR_NULL(pnode)) {
+		rc = pnode ? PTR_ERR(pnode) : -ENODATA;
 		smblib_err(chg, "Failed to detect valid battery profile %d\n",
 				rc);
 		goto out;
@@ -7535,18 +7781,23 @@ static void jeita_update_work(struct work_struct *work)
 	chg->jeita_soft_fv[0] = tmp[0];
 	chg->jeita_soft_fv[1] = tmp[1];
 
+	WRITE_ONCE(chg->jeita_configured, JEITA_CFG_COMPLETE);
+apply:
 	rc = smblib_soft_jeita_arb_wa(chg);
 	if (rc < 0) {
-		smblib_err(chg, "Couldn't fix soft jeita arb rc=%d\n",
-				rc);
-		goto out;
+		smblib_err(chg, "JEITA arbitration failed: %d\n", rc);
+		goto retry;
 	}
-
-	chg->jeita_configured = JEITA_CFG_COMPLETE;
+	chg->jeita_retries = 0;
 	return;
 
 out:
-	chg->jeita_configured = JEITA_CFG_FAILURE;
+	WRITE_ONCE(chg->jeita_configured, JEITA_CFG_FAILURE);
+retry:
+	if (chg->jeita_retries < 3) {
+		chg->jeita_retries++;
+		schedule_delayed_work(&chg->jeita_update_work, HZ);
+	}
 }
 
 static void smblib_lpd_ra_open_work(struct work_struct *work)
@@ -7983,15 +8234,28 @@ int smblib_init(struct smb_charger *chg)
 	union power_supply_propval prop_val;
 	int rc = 0;
 
+	chg->die_temp = -ENODATA;
+	chg->connector_temp = -ENODATA;
+	chg->skin_temp = -ENODATA;
+	chg->smb_temp = -ENODATA;
+	if (chg->wa_flags & PEARL_POWER_WA) {
+		mutex_lock(&smb5_report_lock);
+		memset(&thermal_report, 0, sizeof(thermal_report));
+		mutex_unlock(&smb5_report_lock);
+	}
 	mutex_init(&chg->smb_lock);
 	mutex_init(&chg->ps_change_lock);
+	mutex_init(&chg->thermal_attach_lock);
+	INIT_DELAYED_WORK(&chg->thermal_attach_work,
+			  smblib_thermal_attach_work);
+	INIT_DELAYED_WORK(&chg->cp_reset_work, smblib_cp_reset_work);
 	mutex_init(&chg->irq_status_lock);
 	mutex_init(&chg->dpdm_lock);
 	spin_lock_init(&chg->typec_pr_lock);
 	mutex_init(&chg->dcin_aicl_lock);
 	INIT_WORK(&chg->bms_update_work, bms_update_work);
 	INIT_WORK(&chg->pl_update_work, pl_update_work);
-	INIT_WORK(&chg->jeita_update_work, jeita_update_work);
+	INIT_DELAYED_WORK(&chg->jeita_update_work, jeita_update_work);
 	INIT_WORK(&chg->dcin_aicl_work, dcin_aicl_work);
 	INIT_DELAYED_WORK(&chg->clear_hdc_work, clear_hdc_work);
 	INIT_DELAYED_WORK(&chg->icl_change_work, smblib_icl_change_work);
@@ -8154,7 +8418,14 @@ int smblib_deinit(struct smb_charger *chg)
 		/* Stop new notifications and drain JEITA retries first. */
 		power_supply_unreg_notifier(&chg->nb);
 		qcom_step_chg_deinit();
-		WRITE_ONCE(chg->thermal_regulation_active, false);
+		mutex_lock(&chg->thermal_attach_lock);
+		mutex_lock(&chg->ps_change_lock);
+		WRITE_ONCE(chg->thermal_stopping, true);
+		mutex_unlock(&chg->ps_change_lock);
+		mutex_unlock(&chg->thermal_attach_lock);
+		cancel_delayed_work_sync(&chg->thermal_attach_work);
+		cancel_delayed_work_sync(&chg->cp_reset_work);
+		smblib_set_sw_thermal_regulation(chg, false);
 		alarm_cancel(&chg->dcin_aicl_alarm);
 		alarm_cancel(&chg->lpd_recheck_timer);
 		if (chg->uusb_moisture_protection_enabled) {
@@ -8167,7 +8438,7 @@ int smblib_deinit(struct smb_charger *chg)
 		}
 		del_timer_sync(&chg->apsd_timer);
 		cancel_work_sync(&chg->bms_update_work);
-		cancel_work_sync(&chg->jeita_update_work);
+		cancel_delayed_work_sync(&chg->jeita_update_work);
 		cancel_work_sync(&chg->pl_update_work);
 		cancel_work_sync(&chg->dcin_aicl_work);
 		cancel_delayed_work_sync(&chg->clear_hdc_work);

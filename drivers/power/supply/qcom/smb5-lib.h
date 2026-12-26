@@ -47,6 +47,7 @@ enum print_reason {
 #define TAPER_END_VOTER			"TAPER_END_VOTER"
 #define THERMAL_DAEMON_VOTER		"THERMAL_DAEMON_VOTER"
 #define DIE_TEMP_VOTER			"DIE_TEMP_VOTER"
+#define PD_RESET_VOTER			"PD_RESET_VOTER"
 #define BOOST_BACK_VOTER		"BOOST_BACK_VOTER"
 #define MICRO_USB_VOTER			"MICRO_USB_VOTER"
 #define DEBUG_BOARD_VOTER		"DEBUG_BOARD_VOTER"
@@ -458,7 +459,7 @@ struct smb_charger {
 	/* work */
 	struct work_struct	bms_update_work;
 	struct work_struct	pl_update_work;
-	struct work_struct	jeita_update_work;
+	struct delayed_work	jeita_update_work;
 	struct work_struct	moisture_protection_work;
 	struct work_struct	chg_termination_work;
 	struct work_struct	dcin_aicl_work;
@@ -471,6 +472,15 @@ struct smb_charger {
 	struct delayed_work	lpd_ra_open_work;
 	struct delayed_work	lpd_detach_work;
 	struct delayed_work	thermal_regulation_work;
+	struct delayed_work	thermal_attach_work;
+	struct delayed_work	cp_reset_work;
+	/* Serialize cable transitions and watchdog scheduling. */
+	struct mutex		thermal_attach_lock;
+	bool			thermal_stopping;
+	bool			thermal_primed;
+	int			die_rc;
+	int			conn_rc;
+	int			pump_rc;
 	struct delayed_work	usbov_dbc_work;
 	struct delayed_work	role_reversal_check;
 	struct delayed_work	pr_swap_detach_work;
@@ -498,6 +508,8 @@ struct smb_charger {
 	int			voltage_max_uv;
 	int			pd_active;
 	bool			pd_hard_reset;
+	bool			cp_reset_hold;
+	bool			thermal_cc_icl;
 	bool			pr_lock_in_progress;
 	bool			pr_swap_in_progress;
 	bool			early_usb_attach;
@@ -533,7 +545,8 @@ struct smb_charger {
 	int			usb_icl_change_irq_enabled;
 	u32			jeita_status;
 	u8			float_cfg;
-	bool			jeita_arb_flag;
+	bool			jeita_arb_pending;
+	unsigned int		jeita_retries;
 	bool			use_extcon;
 	bool			otg_present;
 	bool			hvdcp_disable;
@@ -719,6 +732,8 @@ int smblib_set_prop_batt_status(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 				const union power_supply_propval *val);
+int smblib_pd_reset_suspend(struct power_supply *psy, bool suspend);
+int smblib_adjust_thermal_icl(struct smb_charger *chg, int delta);
 int smblib_override_main(struct smb_charger *chg, bool fcc, int ua);
 int smblib_set_prop_input_current_limited(struct smb_charger *chg,
 				const union power_supply_propval *val);

@@ -16,6 +16,11 @@
 #include <linux/device.h>
 
 struct usbpd;
+struct power_supply;
+
+#if IS_BUILTIN(CONFIG_QPNP_SMB5) && IS_BUILTIN(CONFIG_USB_PD_POLICY)
+int smblib_pd_reset_suspend(struct power_supply *psy, bool suspend);
+#endif
 
 #if IS_ENABLED(CONFIG_USB_PD_POLICY)
 struct usbpd *usbpd_create(struct device *parent);
@@ -72,6 +77,9 @@ struct pd_phy_params {
 };
 
 #if IS_ENABLED(CONFIG_QPNP_USB_PDPHY)
+#if IS_BUILTIN(CONFIG_QPNP_USB_PDPHY) && IS_BUILTIN(CONFIG_USB_PD_POLICY)
+int pd_phy_write_request(u16 hdr, const u8 *data, bool *rx_pending);
+#endif
 int pd_phy_open(struct pd_phy_params *params);
 int pd_phy_signal(enum pd_sig_type sig);
 int pd_phy_write(u16 hdr, const u8 *data, size_t data_len,

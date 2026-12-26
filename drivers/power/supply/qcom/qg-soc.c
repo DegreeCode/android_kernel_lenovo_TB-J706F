@@ -134,6 +134,7 @@ exit_soc_scale:
 #define TCSS_ENTRY_COUNT		2
 static int qg_process_tcss_soc(struct qpnp_qg *chip, int sys_soc)
 {
+	struct power_supply *battery = NULL;
 	int rc, ibatt_diff = 0, ibat_inc_hyst = 0;
 	int qg_iterm_ua = (-1 * chip->dt.iterm_ma * 1000);
 	int soc_ibat, wt_ibat, wt_sys;
@@ -148,8 +149,12 @@ static int qg_process_tcss_soc(struct qpnp_qg *chip, int sys_soc)
 	if (chip->sys_soc >= QG_MAX_SOC && chip->soc_tcss >= QG_MAX_SOC)
 		goto exit_soc_scale;
 
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_HEALTH, &prop);
+	battery = power_supply_get_by_name("battery");
+	if (!battery)
+		goto exit_soc_scale;
+
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_HEALTH,
+				       &prop);
 	if (!rc && (prop.intval == POWER_SUPPLY_HEALTH_COOL ||
 			prop.intval == POWER_SUPPLY_HEALTH_WARM))
 		goto exit_soc_scale;
@@ -167,8 +172,8 @@ static int qg_process_tcss_soc(struct qpnp_qg *chip, int sys_soc)
 		chip->tcss_active = true;
 	}
 
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_INPUT_CURRENT_LIMITED, &prop);
+	rc = power_supply_get_property(
+		battery, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMITED, &prop);
 	if (!rc && prop.intval) {
 		qg_dbg(chip, QG_DEBUG_SOC,
 			"Input limited sys_soc=%d soc_tcss=%d\n",
@@ -215,11 +220,14 @@ static int qg_process_tcss_soc(struct qpnp_qg *chip, int sys_soc)
 			chip->soc_tcss_entry, sys_soc, soc_ibat,
 			wt_ibat, wt_sys, chip->soc_tcss);
 
+	power_supply_put(battery);
 	return chip->soc_tcss;
 
 exit_soc_scale:
 	chip->tcss_entry_count = 0;
 skip_entry_count:
+	if (battery)
+		power_supply_put(battery);
 	chip->tcss_active = false;
 	qg_dbg(chip, QG_DEBUG_SOC, "TCSS: Quit - enabled=%d sys_soc=%d tcss_entry_count=%d fifo_i_ua=%d\n",
 			chip->dt.tcss_enable, sys_soc, chip->tcss_entry_count,
