@@ -15,6 +15,7 @@
 
 #include <linux/kernel.h>
 #include <linux/thermal.h>
+#include <linux/mutex.h>
 #include <linux/interrupt.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -234,6 +235,28 @@ struct tsens_device {
 	int				tsens_reinit_cnt;
 	struct tsens_sensor		sensor[0];
 };
+
+/* Keep the exported tsens_device layout and its trailing sensor array. */
+struct tsens_controller {
+	struct list_head		recovery_list;
+	struct delayed_work		rearm;
+	unsigned int			attempts;
+	unsigned int			generation;
+	int				rearm_error;
+	unsigned long			recheck_after;
+	bool				registered;
+	bool				stopping;
+	bool				notifying;
+	struct tsens_device		tmdev;
+};
+
+static inline struct tsens_controller *tsens_controller(struct tsens_device *tm)
+{
+	return container_of(tm, struct tsens_controller, tmdev);
+}
+
+extern struct mutex tsens_reinit_lock;
+void tsens2xxx_rearm(struct work_struct *work);
 
 extern const struct tsens_data data_tsens2xxx, data_tsens23xx, data_tsens24xx;
 extern const struct tsens_data data_tsens14xx, data_tsens14xx_405,

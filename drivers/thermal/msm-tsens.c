@@ -25,6 +25,7 @@
 #include "qcom/qti_virtual_sensor.h"
 
 LIST_HEAD(tsens_device_list);
+DEFINE_MUTEX(tsens_reinit_lock);
 
 static int tsens_get_temp(void *data, int *temp)
 {
@@ -198,27 +199,30 @@ static int get_device_tree_data(struct platform_device *pdev,
 
 static int tsens_thermal_zone_register(struct tsens_device *tmdev)
 {
-	int i = 0, sensor_missing = 0;
+	int i, enabled, registered = 0;
 
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
 		tmdev->sensor[i].tmdev = tmdev;
 		tmdev->sensor[i].hw_id = i;
-		if (tmdev->ops->sensor_en(tmdev, i)) {
+		mutex_lock(&tsens_reinit_lock);
+		enabled = tmdev->ops->sensor_en(tmdev, i);
+		mutex_unlock(&tsens_reinit_lock);
+		if (enabled) {
 			tmdev->sensor[i].tzd =
 				devm_thermal_zone_of_sensor_register(
 				&tmdev->pdev->dev, i,
 				&tmdev->sensor[i], &tsens_tm_thermal_zone_ops);
-			if (IS_ERR(tmdev->sensor[i].tzd)) {
+			if (IS_ERR_OR_NULL(tmdev->sensor[i].tzd)) {
 				pr_debug("Error registering sensor:%d\n", i);
-				sensor_missing++;
 				continue;
 			}
+			registered++;
 		} else {
 			pr_debug("Sensor not enabled:%d\n", i);
 		}
 	}
 
-	if (sensor_missing == TSENS_MAX_SENSORS) {
+	if (!registered) {
 		pr_err("No TSENS sensors to register?\n");
 		return -ENODEV;
 	}
@@ -229,53 +233,77 @@ static int tsens_thermal_zone_register(struct tsens_device *tmdev)
 	return 0;
 }
 
+static void tsens_start(struct tsens_device *tmdev)
+{
+	struct tsens_controller *ctrl = tsens_controller(tmdev);
+
+	mutex_lock(&tsens_reinit_lock);
+	list_add_tail(&tmdev->list, &tsens_device_list);
+	ctrl->registered = true;
+	/* Probe reads can reset trips registered earlier. */
+	if (ctrl->attempts)
+		queue_delayed_work(tmdev->tsens_reinit_work, &ctrl->rearm, 0);
+	mutex_unlock(&tsens_reinit_lock);
+}
+
+/* Stop all producers before draining work, while devres still owns zones. */
+static void tsens_stop(struct tsens_device *tmdev)
+{
+	struct tsens_controller *ctrl = tsens_controller(tmdev);
+
+	mutex_lock(&tsens_reinit_lock);
+	ctrl->stopping = true;
+	ctrl->registered = false;
+	list_del_init(&tmdev->list);
+	list_del_init(&ctrl->recovery_list);
+	mutex_unlock(&tsens_reinit_lock);
+
+	cancel_delayed_work_sync(&ctrl->rearm);
+	destroy_workqueue(tmdev->tsens_reinit_work);
+}
+
 static int tsens_tm_remove(struct platform_device *pdev)
 {
+	tsens_stop(platform_get_drvdata(pdev));
 	platform_set_drvdata(pdev, NULL);
 
 	return 0;
 }
 
-static void tsens_therm_fwk_notify(struct work_struct *work)
+/* Registered before sensors so devres first drains IRQs and detaches zones. */
+static void tsens_free_logs(void *data)
 {
-	int i, rc, temp;
-	struct tsens_device *tmdev =
-		container_of(work, struct tsens_device, therm_fwk_notify);
+	struct tsens_device *tmdev = data;
 
-	TSENS_DBG(tmdev, "Controller %pK\n", &tmdev->phys_addr_tm);
-	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
-		if (IS_ERR_OR_NULL(tmdev->sensor[i].tzd))
-			continue;
-		if (tmdev->ops->sensor_en(tmdev, i)) {
-			rc = tsens_get_temp(&tmdev->sensor[i], &temp);
-			if (rc) {
-				pr_err("%s: Error:%d reading temp sensor:%d\n",
-					__func__, rc, i);
-				continue;
-			}
-			TSENS_DBG(tmdev, "Calling trip_temp for sensor %d\n",
-					i);
-			of_thermal_handle_trip(tmdev->sensor[i].tzd);
-		}
-	}
+	if (tmdev->ipc_log0)
+		ipc_log_context_destroy(tmdev->ipc_log0);
+	if (tmdev->ipc_log1)
+		ipc_log_context_destroy(tmdev->ipc_log1);
+	if (tmdev->ipc_log2)
+		ipc_log_context_destroy(tmdev->ipc_log2);
 }
 
 int tsens_tm_probe(struct platform_device *pdev)
 {
-	struct tsens_device *tmdev = NULL;
+	struct tsens_controller *ctrl;
+	struct tsens_device *tmdev;
 	int rc;
 	char tsens_name[40];
 
 	if (!(pdev->dev.of_node))
 		return -ENODEV;
 
-	tmdev = devm_kzalloc(&pdev->dev,
-			sizeof(struct tsens_device) +
+	ctrl = devm_kzalloc(&pdev->dev,
+			sizeof(*ctrl) +
 			TSENS_MAX_SENSORS *
 			sizeof(struct tsens_sensor),
 			GFP_KERNEL);
-	if (tmdev == NULL)
+	if (!ctrl)
 		return -ENOMEM;
+	tmdev = &ctrl->tmdev;
+	INIT_LIST_HEAD(&tmdev->list);
+	INIT_LIST_HEAD(&ctrl->recovery_list);
+	INIT_DELAYED_WORK(&ctrl->rearm, tsens2xxx_rearm);
 
 	rc = get_device_tree_data(pdev, tmdev);
 	if (rc) {
@@ -283,33 +311,34 @@ int tsens_tm_probe(struct platform_device *pdev)
 		return rc;
 	}
 
-	rc = tsens_init(tmdev);
-	if (rc) {
-		pr_err("Error initializing TSENS controller\n");
+	rc = devm_add_action_or_reset(&pdev->dev, tsens_free_logs, tmdev);
+	if (rc)
 		return rc;
-	}
 
 	snprintf(tsens_name, sizeof(tsens_name), "tsens_wq_%pa",
 		&tmdev->phys_addr_tm);
 
 	tmdev->tsens_reinit_work = alloc_workqueue(tsens_name,
 		WQ_HIGHPRI, 0);
-	if (!tmdev->tsens_reinit_work) {
-		rc = -ENOMEM;
-		return rc;
+	if (!tmdev->tsens_reinit_work)
+		return -ENOMEM;
+
+	rc = tsens_init(tmdev);
+	if (rc) {
+		pr_err("Error initializing TSENS controller\n");
+		goto stop;
 	}
-	INIT_WORK(&tmdev->therm_fwk_notify, tsens_therm_fwk_notify);
 
 	rc = tsens_thermal_zone_register(tmdev);
 	if (rc) {
 		pr_err("Error registering the thermal zone\n");
-		return rc;
+		goto stop;
 	}
 
 	rc = tsens_register_interrupts(tmdev);
 	if (rc < 0) {
 		pr_err("TSENS interrupt register failed:%d\n", rc);
-		return rc;
+		goto stop;
 	}
 
 	snprintf(tsens_name, sizeof(tsens_name), "tsens_%pa_0",
@@ -339,9 +368,12 @@ int tsens_tm_probe(struct platform_device *pdev)
 		pr_err("%s : unable to create IPC Logging 2 for tsens %pa",
 					__func__, &tmdev->phys_addr_tm);
 
-	list_add_tail(&tmdev->list, &tsens_device_list);
 	platform_set_drvdata(pdev, tmdev);
+	tsens_start(tmdev);
+	return 0;
 
+stop:
+	tsens_stop(tmdev);
 	return rc;
 }
 
