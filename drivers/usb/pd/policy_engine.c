@@ -498,12 +498,28 @@ struct usbpd {
 };
 
 /* Keep per-port recovery state private to the policy engine. */
+struct pd_sink_request {
+	u32			rdo;
+	int			uv;
+	int			ma;
+	u8			pdo;
+};
+
 struct usbpd_port {
 	struct usbpd		pd;
 	struct work_struct	sink_tx_work;
 	unsigned int		sink_limit_failures;
 	unsigned int		sink_response_timeouts;
+	unsigned int		sink_protocol_failures;
+	struct pd_sink_request	contract;
+	struct pd_sink_request	pending;
+	struct mutex		selection_lock;
+	struct completion	selection_done;
+	int			selection_result;
+	u16			selection_caps;
 	bool			retrying_caps;
+	bool			reset_assert_failed;
+	bool			refreshing_contract;
 };
 
 static inline struct usbpd_port *to_usbpd_port(struct usbpd *pd)
@@ -723,6 +739,39 @@ static struct usbpd_svid_handler *find_svid_handler(struct usbpd *pd, u16 svid)
 	return NULL;
 }
 
+/* Only the ordered state machine commits a new RDO to the port. */
+static void pd_set_request(struct usbpd *pd, const struct pd_sink_request *req)
+{
+	pd->requested_voltage = req->uv;
+	pd->requested_current = req->ma;
+	pd->requested_pdo = req->pdo;
+	pd->rdo = req->rdo;
+}
+
+/* Swap/status completions must never acknowledge a PDO selection. */
+static void pd_finish_selection(struct usbpd *pd, int result, bool sent_only)
+{
+	struct usbpd_port *port = to_usbpd_port(pd);
+
+	mutex_lock(&port->selection_lock);
+	/* A fresh sysfs write may race the return to READY. */
+	if (port->selection_result == -EINPROGRESS &&
+	    !(sent_only && pd->send_request)) {
+		if (!result && (pd->current_state != PE_SNK_READY ||
+				pd->current_pr != PR_SINK ||
+				pd->hard_reset_recvd ||
+				pd->src_cap_id != port->selection_caps ||
+				pd->rdo != port->pending.rdo ||
+				pd->selected_pdo != port->pending.pdo ||
+				pd->current_voltage != port->pending.uv))
+			result = -ECONNREFUSED;
+		WRITE_ONCE(pd->send_request, false);
+		port->selection_result = result;
+		complete(&port->selection_done);
+	}
+	mutex_unlock(&port->selection_lock);
+}
+
 /* Reset protocol layer */
 static inline void pd_reset_protocol(struct usbpd *pd)
 {
@@ -732,7 +781,10 @@ static inline void pd_reset_protocol(struct usbpd *pd)
 	 */
 	memset(pd->rx_msgid, -1, sizeof(pd->rx_msgid));
 	memset(pd->tx_msgid, 0, sizeof(pd->tx_msgid));
-	WRITE_ONCE(pd->send_request, false);
+	to_usbpd_port(pd)->refreshing_contract = false;
+	if (pd->current_pr == PR_SINK && pd->in_explicit_contract)
+		pd_set_request(pd, &to_usbpd_port(pd)->contract);
+	pd_finish_selection(pd, -ECONNREFUSED, false);
 	pd->send_get_status = false;
 	pd->send_pr_swap = false;
 	pd->send_dr_swap = false;
@@ -834,13 +886,14 @@ static int pd_send_ext_msg(struct usbpd *pd, u8 msg_type,
 	return 0;
 }
 
-static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
+static int pd_build_request(struct usbpd *pd, int pdo_pos, int uv, int ua,
+			    struct pd_sink_request *req)
 {
 	int curr;
 	int max_current;
 	bool mismatch = false;
 	u8 type;
-	u32 pdo = pd->received_pdos[pdo_pos - 1];
+	u32 pdo = READ_ONCE(pd->received_pdos[pdo_pos - 1]);
 
 	type = PD_SRC_PDO_TYPE(pdo);
 	if (type == PD_SRC_PDO_TYPE_FIXED) {
@@ -862,8 +915,8 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 			max_current = min_sink_current;
 		}
 
-		pd->requested_voltage = mv * 1000;
-		pd->rdo = PD_RDO_FIXED(pdo_pos, 0, mismatch, 1, 1, curr / 10,
+		req->uv = mv * 1000;
+		req->rdo = PD_RDO_FIXED(pdo_pos, 0, mismatch, 1, 1, curr / 10,
 				max_current / 10);
 
 		/* Limit only local current, leaving the RDO unchanged. */
@@ -891,18 +944,29 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 		}
 
 		curr = ua / 1000;
-		pd->requested_voltage = uv;
-		pd->rdo = PD_RDO_AUGMENTED(pdo_pos, mismatch, 1, 1,
+		req->uv = uv;
+		req->rdo = PD_RDO_AUGMENTED(pdo_pos, mismatch, 1, 1,
 				uv / 20000, ua / 50000);
 	} else {
 		usbpd_err(&pd->dev, "Only Fixed or Programmable PDOs supported\n");
 		return -ENOTSUPP;
 	}
 
-	pd->requested_current = curr;
-	pd->requested_pdo = pdo_pos;
+	req->ma = curr;
+	req->pdo = pdo_pos;
 
 	return 0;
+}
+
+static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
+{
+	struct pd_sink_request req;
+	int ret;
+
+	ret = pd_build_request(pd, pdo_pos, uv, ua, &req);
+	if (!ret)
+		pd_set_request(pd, &req);
+	return ret;
 }
 
 /* Return the PD activity to set, or a negative error for malformed caps. */
@@ -986,6 +1050,7 @@ static void phy_sig_received(struct usbpd *pd, enum pd_sig_type sig)
 
 	usbpd_err(&pd->dev, "hard reset received\n");
 
+	/* Keep the immediate assertion. The sink worker verifies it. */
 	power_supply_set_property(pd->usb_psy,
 			POWER_SUPPLY_PROP_PD_IN_HARD_RESET, &val);
 
@@ -1370,17 +1435,65 @@ static inline void rx_msg_cleanup(struct usbpd *pd)
 	spin_unlock_irqrestore(&pd->rx_lock, flags);
 }
 
+/* A failed recovery write must not start another reset recursively. */
+static int pd_recovery_write(struct usbpd *pd, enum power_supply_property prop,
+			     int value)
+{
+	union power_supply_propval val = { .intval = value };
+	int ret;
+
+	ret = power_supply_set_property(pd->usb_psy, prop, &val);
+	if (!ret || !pearl_fixed_pdo_limit)
+		return 0;
+
+	ret = power_supply_set_property(pd->usb_psy, prop, &val);
+	if (ret)
+		usbpd_err(&pd->dev, "PD recovery property %d failed: %d\n",
+				prop, ret);
+	return ret;
+}
+
+static void pd_assert_hard_reset(struct usbpd *pd)
+{
+	struct usbpd_port *port = to_usbpd_port(pd);
+	int ret;
+
+	ret = pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_IN_HARD_RESET, 1);
+	port->reset_assert_failed = ret && pd->current_pr == PR_SINK;
+	if (port->reset_assert_failed)
+		port->sink_limit_failures++;
+}
+
+static void pd_reset_sink_limits(struct usbpd *pd)
+{
+	int ret = 0;
+
+	if (pd->requested_current) {
+		pd->requested_current = 0;
+		ret = pd_recovery_write(pd,
+				POWER_SUPPLY_PROP_PD_CURRENT_MAX, 0);
+		/* There is no PD current vote before activation. */
+		if (ret == -EPERM)
+			ret = 0;
+	}
+	pd->requested_voltage = 5000000;
+	if ((pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_VOLTAGE_MIN,
+			       pd->requested_voltage) || ret) &&
+	    pd->current_pr == PR_SINK)
+		to_usbpd_port(pd)->sink_limit_failures++;
+	pd->selected_pdo = pd->requested_pdo = 0;
+	to_usbpd_port(pd)->refreshing_contract = false;
+}
+
 static void pd_disable_sink(struct usbpd *pd)
 {
-	union power_supply_propval val = {0};
-
 	/* Stop the timer retries but keep listening for a late source. */
 	pd->current_state = PE_SNK_WAIT_FOR_CAPABILITIES;
-	power_supply_set_property(pd->usb_psy,
-			POWER_SUPPLY_PROP_PD_IN_HARD_RESET, &val);
-	val.intval = POWER_SUPPLY_PD_INACTIVE;
-	power_supply_set_property(pd->usb_psy, POWER_SUPPLY_PROP_PD_ACTIVE,
-			&val);
+	pd->pd_connected = false;
+	pd_finish_selection(pd, -ECONNREFUSED, false);
+	pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_IN_HARD_RESET, 0);
+	pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_ACTIVE,
+			  POWER_SUPPLY_PD_INACTIVE);
 }
 
 static void pd_sink_limit_failed(struct usbpd *pd, int ret);
@@ -1622,22 +1735,10 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 			break;
 		}
 
-		val.intval = 1;
-		power_supply_set_property(pd->usb_psy,
-				POWER_SUPPLY_PROP_PD_IN_HARD_RESET, &val);
-
-		if (pd->current_pr == PR_SINK) {
-			if (pd->requested_current) {
-				val.intval = pd->requested_current = 0;
-				power_supply_set_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_CURRENT_MAX,
-						&val);
-			}
-
-			val.intval = pd->requested_voltage = 5000000;
-			power_supply_set_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_VOLTAGE_MIN, &val);
-		}
+		pd_finish_selection(pd, -ECONNREFUSED, false);
+		pd_assert_hard_reset(pd);
+		if (pd->current_pr == PR_SINK)
+			pd_reset_sink_limits(pd);
 
 		pd_send_hard_reset(pd);
 		pd->in_explicit_contract = false;
@@ -1720,9 +1821,29 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 		}
 
 		pd->current_voltage = pd->requested_voltage = 5000000;
-		val.intval = pd->requested_voltage; /* set max range to 5V */
-		power_supply_set_property(pd->usb_psy,
-				POWER_SUPPLY_PROP_PD_VOLTAGE_MAX, &val);
+		/* SMB5 uses this flag to force the PPS path back to 5 V. */
+		if (to_usbpd_port(pd)->reset_assert_failed)
+			pd_assert_hard_reset(pd);
+		ret = 0;
+		if (pearl_fixed_pdo_limit &&
+		    !to_usbpd_port(pd)->reset_assert_failed)
+			ret = pd_recovery_write(pd,
+					POWER_SUPPLY_PROP_PD_VOLTAGE_MIN,
+					pd->requested_voltage);
+		if (!ret && !to_usbpd_port(pd)->reset_assert_failed)
+			ret = pd_recovery_write(pd,
+					POWER_SUPPLY_PROP_PD_VOLTAGE_MAX,
+					pd->requested_voltage);
+		if (ret)
+			to_usbpd_port(pd)->sink_limit_failures++;
+		if (ret || to_usbpd_port(pd)->reset_assert_failed) {
+			if (to_usbpd_port(pd)->sink_limit_failures >=
+			    PEARL_MAX_LIMIT_FAILURES)
+				pd_disable_sink(pd);
+			else
+				usbpd_set_state(pd, PE_SNK_HARD_RESET);
+			break;
+		}
 
 		if (!pd->vbus_present) {
 			pd->current_state = PE_SNK_DISCOVERY;
@@ -1743,10 +1864,7 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 
 	case PE_SNK_EVALUATE_CAPABILITY:
 		/* New caps supersede a request waiting for SinkTxOk. */
-		if (READ_ONCE(pd->send_request)) {
-			WRITE_ONCE(pd->send_request, false);
-			complete(&pd->is_ready);
-		}
+		pd_finish_selection(pd, -ECONNREFUSED, false);
 
 		/* evaluate PDOs and select one */
 		ret = pd_eval_src_caps(pd);
@@ -1770,6 +1888,14 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 
 		to_usbpd_port(pd)->retrying_caps = false;
 		pd->hard_reset_count = 0;
+		/*
+		 * PD_ACTIVE reinstalls the initial 100 mA vote and 5 V
+		 * allowance. Only a sysfs selection leaves the old limits
+		 * intact and can safely resume that contract on rejection.
+		 */
+		to_usbpd_port(pd)->refreshing_contract =
+				pearl_fixed_pdo_limit &&
+				pd->in_explicit_contract;
 		val.intval = ret;
 		ret = power_supply_set_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_PD_ACTIVE, &val);
@@ -1791,6 +1917,13 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 
 		ret = pd_send_msg(pd, MSG_REQUEST, &pd->rdo, 1, SOP_MSG);
 		if (ret) {
+			if (to_usbpd_port(pd)->refreshing_contract) {
+				to_usbpd_port(pd)->sink_protocol_failures++;
+				usbpd_set_state(pd, PE_SNK_HARD_RESET);
+				break;
+			}
+			if (pearl_fixed_pdo_limit && !pd->in_explicit_contract)
+				to_usbpd_port(pd)->sink_protocol_failures++;
 			usbpd_set_state(pd, PE_SEND_SOFT_RESET);
 			break;
 		}
@@ -2581,15 +2714,51 @@ static inline bool is_sink_tx_ok(struct usbpd *pd)
  * may already have consumed the request when SinkTxOK arrives. Kicking it
  * twice would cancel the new sender response timer and fake a timeout.
  */
+static bool pd_sink_tx_pending(struct usbpd *pd)
+{
+	return pd->current_pr == PR_SINK && pd->current_state == PE_SNK_READY &&
+		!pd->hard_reset_recvd && !pd->sm_queued &&
+		READ_ONCE(pd->send_request) && is_sink_tx_ok(pd);
+}
+
 static void pd_sink_tx_work(struct work_struct *work)
 {
 	struct usbpd_port *port = container_of(work, struct usbpd_port,
 						sink_tx_work);
 	struct usbpd *pd = &port->pd;
 
-	if (pd->current_pr == PR_SINK && pd->current_state == PE_SNK_READY &&
-	    READ_ONCE(pd->send_request) && is_sink_tx_ok(pd))
+	if (pd_sink_tx_pending(pd))
 		kick_sm(pd, 0);
+}
+
+/* Publish the offered PDOs and their generation together to select_pdo. */
+static void pd_save_source_caps(struct usbpd *pd, const struct rx_msg *msg)
+{
+	struct usbpd_port *port = to_usbpd_port(pd);
+
+	mutex_lock(&port->selection_lock);
+	memset(pd->received_pdos, 0, sizeof(pd->received_pdos));
+	memcpy(pd->received_pdos, msg->payload,
+	       min_t(size_t, msg->data_len, sizeof(pd->received_pdos)));
+	pd->src_cap_id++;
+	mutex_unlock(&port->selection_lock);
+}
+
+/* Serialize the last cancellation check with a sysfs timeout. */
+static bool pd_claim_selection(struct usbpd *pd)
+{
+	struct usbpd_port *port = to_usbpd_port(pd);
+	bool claimed = false;
+
+	mutex_lock(&port->selection_lock);
+	if (pd_sink_tx_pending(pd) && port->selection_result == -EINPROGRESS &&
+	    port->selection_caps == pd->src_cap_id) {
+		WRITE_ONCE(pd->send_request, false);
+		pd_set_request(pd, &port->pending);
+		claimed = true;
+	}
+	mutex_unlock(&port->selection_lock);
+	return claimed;
 }
 
 /*
@@ -2711,23 +2880,25 @@ static void usbpd_sm(struct work_struct *w)
 		pd->hard_reset_count = 0;
 		port->sink_limit_failures = 0;
 		port->sink_response_timeouts = 0;
+		port->sink_protocol_failures = 0;
 		port->retrying_caps = false;
+		port->reset_assert_failed = false;
+		pd->rdo = 0;
 		pd->requested_voltage = 0;
 		pd->requested_current = 0;
 		pd->selected_pdo = pd->requested_pdo = 0;
 		pd->peer_usb_comm = pd->peer_pr_swap = pd->peer_dr_swap = false;
-		memset(&pd->received_pdos, 0, sizeof(pd->received_pdos));
+		mutex_lock(&port->selection_lock);
+		memset(pd->received_pdos, 0, sizeof(pd->received_pdos));
+		mutex_unlock(&port->selection_lock);
 		rx_msg_cleanup(pd);
 
-		power_supply_set_property(pd->usb_psy,
-				POWER_SUPPLY_PROP_PD_IN_HARD_RESET, &val);
-
+		pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_IN_HARD_RESET, 0);
 		power_supply_set_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_PD_USB_SUSPEND_SUPPORTED,
 				&val);
-
-		power_supply_set_property(pd->usb_psy,
-				POWER_SUPPLY_PROP_PD_ACTIVE, &val);
+		pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_ACTIVE,
+				  POWER_SUPPLY_PD_INACTIVE);
 
 		if (pd->vbus_enabled) {
 			regulator_disable(pd->vbus);
@@ -2780,17 +2951,10 @@ static void usbpd_sm(struct work_struct *w)
 	/* Hard reset? */
 	if (pd->hard_reset_recvd) {
 		pd->hard_reset_recvd = false;
-
-		if (pd->requested_current) {
-			val.intval = pd->requested_current = 0;
-			power_supply_set_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
-		}
-
-		pd->requested_voltage = 5000000;
-		val.intval = pd->requested_voltage;
-		power_supply_set_property(pd->usb_psy,
-				POWER_SUPPLY_PROP_PD_VOLTAGE_MIN, &val);
+		pd_finish_selection(pd, -ECONNREFUSED, false);
+		if (pearl_fixed_pdo_limit && pd->current_pr == PR_SINK)
+			pd_assert_hard_reset(pd);
+		pd_reset_sink_limits(pd);
 
 		pd->in_pr_swap = false;
 		val.intval = 0;
@@ -3108,24 +3272,21 @@ static void usbpd_sm(struct work_struct *w)
 		power_supply_set_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_PR_SWAP, &val);
 
-		/* Waiting for caps must not consume either request budget. */
+		/* Waiting for caps alone does not consume a request budget. */
 		if (port->sink_limit_failures >= PEARL_MAX_LIMIT_FAILURES ||
-		    port->sink_response_timeouts >= PD_SINK_MAX_HARD_RESETS) {
+		    port->sink_response_timeouts >= PD_SINK_MAX_HARD_RESETS ||
+		    port->sink_protocol_failures >= PD_SINK_MAX_HARD_RESETS) {
 			usbpd_err(&pd->dev, "Sink negotiation failed, disabling PD\n");
 			pd_disable_sink(pd);
 		} else if (IS_DATA(rx_msg, MSG_SOURCE_CAPABILITIES)) {
-			val.intval = 0;
-			power_supply_set_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_IN_HARD_RESET,
-					&val);
+			ret = pd_recovery_write(pd,
+					POWER_SUPPLY_PROP_PD_IN_HARD_RESET, 0);
+			if (ret) {
+				pd_sink_limit_failed(pd, ret);
+				break;
+			}
 
-			/* save the PDOs so userspace can further evaluate */
-			memset(&pd->received_pdos, 0,
-					sizeof(pd->received_pdos));
-			memcpy(&pd->received_pdos, rx_msg->payload,
-					min_t(size_t, rx_msg->data_len,
-						sizeof(pd->received_pdos)));
-			pd->src_cap_id++;
+			pd_save_source_caps(pd, rx_msg);
 
 			usbpd_set_state(pd, PE_SNK_EVALUATE_CAPABILITY);
 		} else if (pd->hard_reset_count < PD_SINK_MAX_HARD_RESETS) {
@@ -3144,17 +3305,32 @@ static void usbpd_sm(struct work_struct *w)
 				pd_sink_limit_failed(pd, ret);
 			else if (!pearl_fixed_pdo_limit)
 				pd->selected_pdo = pd->requested_pdo;
+		} else if (rx_msg && port->refreshing_contract) {
+			/* The PMIC no longer matches the previous contract. */
+			port->sink_protocol_failures++;
+			usbpd_set_state(pd, PE_SNK_HARD_RESET);
 		} else if (IS_CTRL(rx_msg, MSG_REJECT) ||
 				IS_CTRL(rx_msg, MSG_WAIT)) {
-			/* A new current can reuse the active PDO. */
-			if (pearl_fixed_pdo_limit)
+			if (pd->in_explicit_contract) {
+				/* Restore the last accepted PPS value. */
+				pd_set_request(pd, &port->contract);
+				if (port->contract.pdo)
+					pd->selected_pdo = port->contract.pdo;
 				pd->requested_pdo = 0;
-			if (pd->in_explicit_contract)
 				usbpd_set_state(pd, PE_SNK_READY);
-			else
+				pd_finish_selection(pd, -ECONNREFUSED, true);
+			} else {
+				/* Count refusals despite valid caps. */
+				pd->requested_pdo = 0;
+				pd->rdo = 0;
+				if (pearl_fixed_pdo_limit)
+					port->sink_protocol_failures++;
 				usbpd_set_state(pd,
 						PE_SNK_WAIT_FOR_CAPABILITIES);
+			}
 		} else if (rx_msg) {
+			if (pearl_fixed_pdo_limit && !pd->in_explicit_contract)
+				port->sink_protocol_failures++;
 			usbpd_err(&pd->dev, "Invalid response to sink request\n");
 			usbpd_set_state(pd, PE_SEND_SOFT_RESET);
 		} else {
@@ -3175,7 +3351,18 @@ static void usbpd_sm(struct work_struct *w)
 			pd->hard_reset_count = 0;
 			port->sink_limit_failures = 0;
 			port->sink_response_timeouts = 0;
+			port->sink_protocol_failures = 0;
+			port->refreshing_contract = false;
+			port->contract.rdo = pd->rdo;
+			port->contract.pdo = pd->selected_pdo;
+			port->contract.uv = pd->current_voltage;
+			port->contract.ma = pd->requested_current;
 			usbpd_set_state(pd, PE_SNK_READY);
+			pd_finish_selection(pd, 0, true);
+		} else if (rx_msg) {
+			if (pearl_fixed_pdo_limit)
+				port->sink_protocol_failures++;
+			usbpd_set_state(pd, PE_SNK_HARD_RESET);
 		} else {
 			pd_sink_response_timeout(pd);
 		}
@@ -3183,13 +3370,7 @@ static void usbpd_sm(struct work_struct *w)
 
 	case PE_SNK_READY:
 		if (IS_DATA(rx_msg, MSG_SOURCE_CAPABILITIES)) {
-			/* save the PDOs so userspace can further evaluate */
-			memset(&pd->received_pdos, 0,
-					sizeof(pd->received_pdos));
-			memcpy(&pd->received_pdos, rx_msg->payload,
-					min_t(size_t, rx_msg->data_len,
-						sizeof(pd->received_pdos)));
-			pd->src_cap_id++;
+			pd_save_source_caps(pd, rx_msg);
 
 			usbpd_set_state(pd, PE_SNK_EVALUATE_CAPABILITY);
 			break;
@@ -3388,8 +3569,8 @@ static void usbpd_sm(struct work_struct *w)
 					break;
 				}
 				kick_sm(pd, SENDER_RESPONSE_TIME);
-			} else if (READ_ONCE(pd->send_request)) {
-				WRITE_ONCE(pd->send_request, false);
+			} else if (READ_ONCE(pd->send_request) &&
+				   pd_claim_selection(pd)) {
 				usbpd_set_state(pd, PE_SNK_SELECT_CAPABILITY);
 			}
 
@@ -3567,8 +3748,6 @@ static void usbpd_sm(struct work_struct *w)
 	}
 
 sm_done:
-	kfree(rx_msg);
-
 	spin_lock_irqsave(&pd->rx_lock, flags);
 	ret = list_empty(&pd->rx_q);
 	spin_unlock_irqrestore(&pd->rx_lock, flags);
@@ -3576,7 +3755,11 @@ sm_done:
 	/* requeue if there are any new/pending RX messages */
 	if (!ret && !pd->sm_queued)
 		kick_sm(pd, 0);
+	else if (rx_msg && pd_sink_tx_pending(pd))
+		/* An incoming query consumed the wakeup for this request. */
+		queue_work(pd->wq, &port->sink_tx_work);
 
+	kfree(rx_msg);
 	if (!pd->sm_queued)
 		pm_relax(&pd->dev);
 }
@@ -4235,6 +4418,7 @@ static ssize_t select_pdo_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t size)
 {
 	struct usbpd *pd = dev_get_drvdata(dev);
+	struct usbpd_port *port = to_usbpd_port(pd);
 	int src_cap_id;
 	int pdo, uv = 0, ua = 0;
 	int ret;
@@ -4268,33 +4452,40 @@ static ssize_t select_pdo_store(struct device *dev,
 		goto out;
 	}
 
-	ret = pd_select_pdo(pd, pdo, uv, ua);
+	mutex_lock(&port->selection_lock);
+	if (port->selection_result == -EINPROGRESS ||
+	    pd->current_state != PE_SNK_READY || pd->current_pr != PR_SINK ||
+	    pd->hard_reset_recvd || src_cap_id != pd->src_cap_id) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	ret = pd_build_request(pd, pdo, uv, ua, &port->pending);
 	if (ret)
-		goto out;
+		goto unlock;
 
-	reinit_completion(&pd->is_ready);
+	port->selection_caps = src_cap_id;
+	reinit_completion(&port->selection_done);
+	port->selection_result = -EINPROGRESS;
 	WRITE_ONCE(pd->send_request, true);
-	queue_work(pd->wq, &to_usbpd_port(pd)->sink_tx_work);
+	mutex_unlock(&port->selection_lock);
+	queue_work(pd->wq, &port->sink_tx_work);
 
-	/* wait for operation to complete */
-	if (!wait_for_completion_timeout(&pd->is_ready,
-			msecs_to_jiffies(1000))) {
-		usbpd_err(&pd->dev, "select_pdo: request timed out\n");
+	wait_for_completion_timeout(&port->selection_done,
+				    msecs_to_jiffies(1000));
+	mutex_lock(&port->selection_lock);
+	ret = port->selection_result;
+	if (ret == -EINPROGRESS) {
+		/* An in-flight request owns the slot until its reply. */
+		if (pd->send_request) {
+			WRITE_ONCE(pd->send_request, false);
+			port->selection_result = -ETIMEDOUT;
+		}
 		ret = -ETIMEDOUT;
-		goto out;
 	}
-
-	/* determine if request was accepted/rejected */
-	if (pd->current_state != PE_SNK_READY || pd->src_cap_id != src_cap_id ||
-	    READ_ONCE(pd->send_request) || pd->requested_pdo != pdo ||
-	    pd->selected_pdo != pdo ||
-	    pd->current_voltage != pd->requested_voltage) {
-		usbpd_err(&pd->dev, "select_pdo: request rejected\n");
-		ret = -ECONNREFUSED;
-	}
-
+unlock:
+	mutex_unlock(&port->selection_lock);
 out:
-	WRITE_ONCE(pd->send_request, false);
 	mutex_unlock(&pd->swap_lock);
 	return ret ? ret : size;
 }
@@ -4323,8 +4514,12 @@ static ssize_t rdo_h_show(struct device *dev, struct device_attribute *attr,
 {
 	struct usbpd *pd = dev_get_drvdata(dev);
 	int pos = PD_RDO_OBJ_POS(pd->rdo);
-	int type = PD_SRC_PDO_TYPE(pd->received_pdos[pos - 1]);
-	int len;
+	int type, len;
+
+	/* Keep the zero-RDO readout after a reset or initial rejection. */
+	type = pos && pos <= PD_MAX_DATA_OBJ ?
+		PD_SRC_PDO_TYPE(pd->received_pdos[pos - 1]) :
+		PD_SRC_PDO_TYPE_FIXED;
 
 	len = scnprintf(buf, PAGE_SIZE, "Request Data Object\n"
 			"\tObj Pos:%d\n"
@@ -4677,6 +4872,8 @@ struct usbpd *usbpd_create(struct device *parent)
 		return ERR_PTR(-ENOMEM);
 
 	pd = &port->pd;
+	mutex_init(&port->selection_lock);
+	init_completion(&port->selection_done);
 	device_initialize(&pd->dev);
 	pd->dev.class = &usbpd_class;
 	pd->dev.parent = parent;
