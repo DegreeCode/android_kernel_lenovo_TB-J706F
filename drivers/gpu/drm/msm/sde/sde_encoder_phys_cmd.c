@@ -555,6 +555,7 @@ static int _sde_encoder_phys_cmd_handle_ppdone_timeout(
 			phys_enc->parent_ops.handle_frame_done(
 				phys_enc->parent,
 				phys_enc,
+				SDE_ENCODER_FRAME_EVENT_RETIRE_ERROR |
 				SDE_ENCODER_FRAME_EVENT_SIGNAL_RETIRE_FENCE);
 		atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
 	}
@@ -1411,6 +1412,18 @@ static int sde_encoder_phys_cmd_prepare_for_kickoff(
 	return ret;
 }
 
+/* Retire a timed out kickoff without consuming its PP_DONE. */
+static void sde_cmd_retire_timeout(struct sde_encoder_phys *phys, int ret)
+{
+	u32 event = SDE_ENCODER_FRAME_EVENT_SIGNAL_RETIRE_FENCE;
+
+	if (!atomic_add_unless(&phys->pending_retire_fence_cnt, -1, 0))
+		return;
+	if (ret)
+		event |= SDE_ENCODER_FRAME_EVENT_RETIRE_ERROR;
+	phys->parent_ops.handle_frame_done(phys->parent, phys, event);
+}
+
 static int _sde_encoder_phys_cmd_wait_for_ctl_start(
 		struct sde_encoder_phys *phys_enc)
 {
@@ -1455,12 +1468,7 @@ static int _sde_encoder_phys_cmd_wait_for_ctl_start(
 			 * updating pending_rd_ptr_cnt here may not cover all
 			 * cases. Hence signaling the retire fence.
 			 */
-			if (atomic_add_unless(
-			 &phys_enc->pending_retire_fence_cnt, -1, 0))
-				phys_enc->parent_ops.handle_frame_done(
-				 phys_enc->parent,
-				 phys_enc,
-				 SDE_ENCODER_FRAME_EVENT_SIGNAL_RETIRE_FENCE);
+			sde_cmd_retire_timeout(phys_enc, ret);
 			atomic_add_unless(
 				&phys_enc->pending_ctlstart_cnt, -1, 0);
 			atomic_inc_return(&phys_enc->ctlstart_timeout);

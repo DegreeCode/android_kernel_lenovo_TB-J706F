@@ -146,9 +146,12 @@ struct msm_kms {
 struct msm_kms_state {
 	struct drm_atomic_state base;
 	void *state;
+	struct list_head pending_fences;
 	/* Set by prepare_commit if this transaction cannot reach hardware. */
 	bool prepare_failed;
 	bool modeset_power;
+	/* Outputs for which this submission never reached hardware. */
+	u32 aborted_crtcs;
 };
 #define to_kms_state(x) container_of(x, struct msm_kms_state, base)
 
@@ -194,6 +197,7 @@ static inline int msm_mdss_disable(struct msm_mdss *mdss)
 
 #endif
 struct msm_kms *sde_kms_init(struct drm_device *dev);
+void sde_kms_fail_flip(struct msm_kms *kms, struct drm_crtc *crtc);
 int sde_kms_reserve_modeset_power(struct msm_kms *kms,
 				  struct drm_atomic_state *state);
 

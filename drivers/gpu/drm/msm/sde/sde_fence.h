@@ -61,6 +61,10 @@ enum sde_fence_event {
 	SDE_FENCE_ABORT
 };
 
+struct drm_atomic_state;
+struct drm_crtc;
+struct drm_connector_state;
+
 #if IS_ENABLED(CONFIG_SYNC_FILE)
 /**
  * sde_sync_get - Query sync fence object from a file handle
@@ -127,17 +131,13 @@ void sde_fence_deinit(struct sde_fence_context *fence);
  */
 void sde_fence_prepare(struct sde_fence_context *fence);
 void sde_fence_prepare_output(struct sde_fence_context *ctx, u32 delay);
-void sde_fence_cancel_pending(struct sde_fence_context *ctx);
-
-/**
- * sde_fence_create - create output fence object
- * @fence: Pointer fence container
- * @val: Pointer to output value variable, fence fd will be placed here
- * @offset: Fence signal commit offset, e.g., +1 to signal on next commit
- * Returns: Zero on success
- */
-int sde_fence_create(struct sde_fence_context *fence, uint64_t *val,
-							uint32_t offset);
+int sde_fence_queue_request(struct drm_atomic_state *state,
+			    struct sde_fence_context *ctx,
+			    struct drm_crtc *crtc,
+			    struct drm_connector_state *conn, u64 addr);
+void sde_fence_drop_requests(struct drm_atomic_state *state);
+int sde_fence_reserve_requests(struct drm_atomic_state *state);
+void sde_fence_finish_requests(struct drm_atomic_state *state, bool install);
 
 /**
  * sde_fence_signal - advance fence timeline to signal outstanding fences
@@ -221,22 +221,35 @@ static inline void sde_fence_prepare(struct sde_fence_context *fence)
 }
 
 static inline void sde_fence_prepare_output(struct sde_fence_context *ctx,
-					    u32 delay)
+					   u32 delay)
 {
 }
 
-static inline void sde_fence_cancel_pending(struct sde_fence_context *ctx)
+static inline int sde_fence_queue_request(struct drm_atomic_state *state,
+					  struct sde_fence_context *ctx,
+					  struct drm_crtc *crtc,
+					  struct drm_connector_state *conn,
+					  u64 addr)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void sde_fence_drop_requests(struct drm_atomic_state *state)
 {
 }
 
-static inline int sde_fence_create(struct sde_fence_context *fence,
-						uint64_t *val, uint32_t offset)
+static inline int sde_fence_reserve_requests(struct drm_atomic_state *state)
 {
 	return 0;
 }
 
+static inline void sde_fence_finish_requests(struct drm_atomic_state *state,
+					     bool install)
+{
+}
+
 static inline void sde_fence_timeline_status(struct sde_fence_context *ctx,
-					struct drm_mode_object *drm_obj);
+					struct drm_mode_object *drm_obj)
 {
 	/* do nothing */
 }

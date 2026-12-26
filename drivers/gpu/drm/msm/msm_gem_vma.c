@@ -47,13 +47,13 @@ static int smmu_aspace_map_vma(struct msm_gem_address_space *aspace,
 
 	ret = aspace->mmu->funcs->map_dma_buf(aspace->mmu, sgt,
 			DMA_BIDIRECTIONAL, flags);
-	if (!ret)
-		vma->iova = sg_dma_address(sgt->sgl);
+	/* On failure the caller discards the VMA without calling unmap. */
+	if (ret)
+		return ret;
 
-	/* Get a reference to the aspace to keep it around */
+	vma->iova = sg_dma_address(sgt->sgl);
 	kref_get(&aspace->kref);
-
-	return ret;
+	return 0;
 }
 
 static void smmu_aspace_destroy(struct msm_gem_address_space *aspace)

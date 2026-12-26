@@ -24,6 +24,7 @@
 #include "msm_gem.h"
 #include "msm_fence.h"
 #include "sde_trace.h"
+#include "sde_fence.h"
 #include "dsi_bridge_status.h"
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
@@ -202,8 +203,10 @@ static void msm_atomic_wait_for_commit_done(
 		if (!new_crtc_state->active)
 			continue;
 
-		if (drm_crtc_vblank_get(crtc))
+		if (drm_crtc_vblank_get(crtc)) {
+			sde_kms_fail_flip(kms, crtc);
 			continue;
+		}
 
 		kms->funcs->wait_for_crtc_commit_done(kms, crtc);
 
@@ -448,6 +451,8 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		struct drm_atomic_state *old_state)
 {
 	struct drm_crtc *crtc;
+	struct drm_encoder *enc;
+	struct msm_kms_state *state = to_kms_state(old_state);
 	struct drm_crtc_state *old_crtc_state;
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_connector *connector;
@@ -459,6 +464,7 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 	bool splash = false;
 
 	SDE_ATRACE_BEGIN("msm_enable");
+	state->aborted_crtcs = 0;
 	for_each_oldnew_crtc_in_state(old_state, crtc, old_crtc_state,
 			new_crtc_state, i) {
 		const struct drm_crtc_helper_funcs *funcs;
@@ -542,6 +548,19 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		kms->funcs->commit(kms, old_state);
 	}
 
+	/* A plane-only retry may not carry any connector state. */
+	for_each_new_crtc_in_state(old_state, crtc, new_crtc_state, i) {
+		if (!new_crtc_state->active ||
+		    (state->aborted_crtcs & drm_crtc_mask(crtc)))
+			continue;
+		drm_for_each_encoder(enc, dev) {
+			if (enc->crtc == crtc &&
+			    dsi_bridge_retry_restore(enc->bridge))
+				msm_notify_unblank(crtc, enc->bridge, false,
+						   MSM_DRM_EVENT_BLANK);
+		}
+	}
+
 	/* If no bridges were pre_enabled, skip iterating over them again */
 	if (bridge_enable_count == 0) {
 		SDE_ATRACE_END("msm_enable");
@@ -573,6 +592,13 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 
 		if (dsi_bridge_enable_failed(encoder->bridge))
 			continue;
+		crtc = new_conn_state->crtc;
+		if (state->aborted_crtcs & drm_crtc_mask(crtc)) {
+			/* Keep post-enable to balance the DSI clock vote. */
+			dsi_bridge_defer_restore(encoder->bridge);
+			drm_bridge_enable(encoder->bridge);
+			continue;
+		}
 		drm_bridge_enable(encoder->bridge);
 		if (dsi_bridge_enable_failed(encoder->bridge))
 			continue;
@@ -805,8 +831,11 @@ retry:
 	if (ret)
 		goto err_free;
 
-	/* A failed modeset must leave the old routing available for retry. */
-	ret = sde_kms_reserve_modeset_power(priv->kms, state);
+	/* Publish private fence descriptors only for accepted requests. */
+	ret = sde_fence_reserve_requests(state);
+	if (!ret)
+		ret = sde_kms_reserve_modeset_power(priv->kms, state);
+	sde_fence_finish_requests(state, !ret);
 	if (ret) {
 		end_atomic(priv, c->crtc_mask, c->plane_mask);
 		goto err_free;
@@ -872,12 +901,15 @@ struct drm_atomic_state *msm_atomic_state_alloc(struct drm_device *dev)
 		return NULL;
 	}
 
+	INIT_LIST_HEAD(&state->pending_fences);
 	return &state->base;
 }
 
 void msm_atomic_state_clear(struct drm_atomic_state *s)
 {
 	struct msm_kms_state *state = to_kms_state(s);
+
+	sde_fence_drop_requests(s);
 	drm_atomic_state_default_clear(&state->base);
 	kfree(state->state);
 	state->state = NULL;

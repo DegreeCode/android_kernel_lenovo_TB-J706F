@@ -518,72 +518,61 @@ error:
 /* Allocate memory for cmd dma tx buffer */
 static int dsi_host_alloc_cmd_tx_buffer(struct dsi_display *display)
 {
-	int rc = 0, cnt = 0;
-	struct dsi_display_ctrl *display_ctrl;
+	struct msm_gem_address_space *aspace;
+	struct drm_gem_object *obj;
+	struct dsi_ctrl *ctrl;
+	void *vaddr;
+	u64 iova;
+	int rc, i;
 
-	display->tx_cmd_buf = msm_gem_new(display->drm_dev,
-			SZ_4K,
-			MSM_BO_UNCACHED);
+	obj = msm_gem_new(display->drm_dev, SZ_4K, MSM_BO_UNCACHED);
+	if (IS_ERR_OR_NULL(obj))
+		return obj ? PTR_ERR(obj) : -ENOMEM;
 
-	if ((display->tx_cmd_buf) == NULL) {
-		pr_err("Failed to allocate cmd tx buf memory\n");
-		rc = -ENOMEM;
-		goto error;
+	aspace = msm_gem_smmu_address_space_get(display->drm_dev,
+						MSM_SMMU_DOMAIN_UNSECURE);
+	if (IS_ERR_OR_NULL(aspace)) {
+		rc = aspace ? PTR_ERR(aspace) : -EINVAL;
+		goto put_obj;
 	}
 
-	display->cmd_buffer_size = SZ_4K;
+	rc = msm_gem_get_iova(obj, aspace, &iova);
+	if (rc)
+		goto put_obj;
 
-	display->aspace = msm_gem_smmu_address_space_get(
-			display->drm_dev, MSM_SMMU_DOMAIN_UNSECURE);
-	if (!display->aspace) {
-		pr_err("failed to get aspace\n");
-		rc = -EINVAL;
-		goto free_gem;
-	}
-	/* register to aspace */
-	rc = msm_gem_address_space_register_cb(display->aspace,
-			dsi_display_aspace_cb_locked, (void *)display);
-	if (rc) {
-		pr_err("failed to register callback %d", rc);
-		goto free_gem;
-	}
-
-	rc = msm_gem_get_iova(display->tx_cmd_buf, display->aspace,
-				&(display->cmd_buffer_iova));
-	if (rc) {
-		pr_err("failed to get the iova rc %d\n", rc);
-		goto free_aspace_cb;
-	}
-
-	display->vaddr =
-		(void *) msm_gem_get_vaddr(display->tx_cmd_buf);
-	if (IS_ERR_OR_NULL(display->vaddr)) {
-		pr_err("failed to get va rc %d\n", rc);
-		rc = -EINVAL;
+	vaddr = msm_gem_get_vaddr(obj);
+	if (IS_ERR_OR_NULL(vaddr)) {
+		rc = vaddr ? PTR_ERR(vaddr) : -ENOMEM;
 		goto put_iova;
 	}
 
-	display_for_each_ctrl(cnt, display) {
-		display_ctrl = &display->ctrl[cnt];
-		display_ctrl->ctrl->cmd_buffer_size = SZ_4K;
-		display_ctrl->ctrl->cmd_buffer_iova =
-					display->cmd_buffer_iova;
-		display_ctrl->ctrl->vaddr = display->vaddr;
-		display_ctrl->ctrl->tx_cmd_buf = display->tx_cmd_buf;
+	/* Do not expose a half-mapped object to a detach callback. */
+	rc = msm_gem_address_space_register_cb(
+			aspace, dsi_display_aspace_cb_locked, display);
+	if (rc)
+		goto put_vaddr;
+
+	display->aspace = aspace;
+	display->cmd_buffer_size = SZ_4K;
+	display->cmd_buffer_iova = iova;
+	display->vaddr = vaddr;
+	display_for_each_ctrl(i, display) {
+		ctrl = display->ctrl[i].ctrl;
+		ctrl->cmd_buffer_size = SZ_4K;
+		ctrl->cmd_buffer_iova = iova;
+		ctrl->vaddr = vaddr;
+		ctrl->tx_cmd_buf = obj;
 	}
+	/* Callers check this pointer to decide whether to retry setup. */
+	display->tx_cmd_buf = obj;
+	return 0;
 
-	return rc;
-
+put_vaddr:
+	msm_gem_put_vaddr(obj);
 put_iova:
-	msm_gem_put_iova(display->tx_cmd_buf, display->aspace);
-free_aspace_cb:
-	msm_gem_address_space_unregister_cb(display->aspace,
-			dsi_display_aspace_cb_locked, display);
-free_gem:
-	mutex_lock(&display->drm_dev->struct_mutex);
-	msm_gem_free_object(display->tx_cmd_buf);
-	mutex_unlock(&display->drm_dev->struct_mutex);
-error:
+	msm_gem_put_iova(obj, aspace);
+put_obj:
+	drm_gem_object_unreference_unlocked(obj);
 	return rc;
 }
 
@@ -803,9 +792,8 @@ static int dsi_display_status_check_te(struct dsi_display *display)
 	int rc = 1;
 	int const esd_te_timeout = msecs_to_jiffies(3*20);
 
-	dsi_display_change_te_irq_status(display, true);
-
 	reinit_completion(&display->esd_te_gate);
+	dsi_display_change_te_irq_status(display, true);
 	if (!wait_for_completion_timeout(&display->esd_te_gate,
 				esd_te_timeout)) {
 		pr_err("TE check failed\n");
@@ -4146,7 +4134,7 @@ static void _dsi_display_calc_pipe_delay(struct dsi_display *display,
 static int _dsi_display_dyn_update_clks(struct dsi_display *display,
 					struct link_clk_freq *bkp_freq)
 {
-	int rc = 0, ret, i;
+	int rc = 0, ret, i, last_byte = -1, last_pix = -1;
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
 	struct dsi_clk_link_set *src, *shadow;
 
@@ -4173,18 +4161,20 @@ static int _dsi_display_dyn_update_clks(struct dsi_display *display,
 		ctrl = &display->ctrl[i];
 		if (!ctrl->ctrl)
 			continue;
+		last_byte = i;
 		rc = dsi_clk_set_byte_clk_rate(display->dsi_clk_handle,
 				ctrl->ctrl->clk_freq.byte_clk_rate,
 				ctrl->ctrl->clk_freq.byte_intf_clk_rate, i);
 		if (rc) {
 			pr_err("failed to set byte rate for index:%d\n", i);
-			goto recover_byte_clk;
+			goto recover_clks;
 		}
+		last_pix = i;
 		rc = dsi_clk_set_pixel_clk_rate(display->dsi_clk_handle,
 				   ctrl->ctrl->clk_freq.pix_clk_rate, i);
 		if (rc) {
 			pr_err("failed to set pix rate for index:%d\n", i);
-			goto recover_pix_clk;
+			goto recover_clks;
 		}
 	}
 
@@ -4202,7 +4192,7 @@ static int _dsi_display_dyn_update_clks(struct dsi_display *display,
 		rc = dsi_ctrl_wait4dynamic_refresh_done(ctrl->ctrl);
 		if (rc) {
 			pr_err("wait4dynamic refresh failed for dsi:%d\n", i);
-			goto recover_pix_clk;
+			goto recover_clks;
 		} else {
 			pr_info("dynamic refresh done on dsi: %s\n",
 				i ? "slave" : "master");
@@ -4215,23 +4205,17 @@ static int _dsi_display_dyn_update_clks(struct dsi_display *display,
 	}
 	goto restore_parent;
 
-recover_pix_clk:
-	display_for_each_ctrl(i, display) {
-		ctrl = &display->ctrl[i];
-		if (!ctrl->ctrl)
+recover_clks:
+	/* A failed byte update can follow a successful peer pixel update. */
+	for (i = last_byte; i >= 0; i--) {
+		if (!display->ctrl[i].ctrl)
 			continue;
-		dsi_clk_set_pixel_clk_rate(display->dsi_clk_handle,
-					   bkp_freq->pix_clk_rate, i);
-	}
-
-recover_byte_clk:
-	display_for_each_ctrl(i, display) {
-		ctrl = &display->ctrl[i];
-		if (!ctrl->ctrl)
-			continue;
+		if (i <= last_pix)
+			dsi_clk_set_pixel_clk_rate(display->dsi_clk_handle,
+						   bkp_freq[i].pix_clk_rate, i);
 		dsi_clk_set_byte_clk_rate(display->dsi_clk_handle,
-					  bkp_freq->byte_clk_rate,
-					  bkp_freq->byte_intf_clk_rate, i);
+					  bkp_freq[i].byte_clk_rate,
+					  bkp_freq[i].byte_intf_clk_rate, i);
 	}
 
 restore_parent:
@@ -4252,7 +4236,8 @@ static int dsi_display_dynamic_clk_switch_vid(struct dsi_display *display,
 	int rc = 0, mask, i;
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
 	struct dsi_dyn_clk_delay delay;
-	struct link_clk_freq bkp_freq;
+	struct link_clk_freq bkp_freq[MAX_DSI_CTRLS_PER_DISPLAY];
+	u64 old_bit_rate[MAX_DSI_CTRLS_PER_DISPLAY];
 	bool is_cphy;
 	struct dsi_dyn_clk_caps *dyn_clk_caps;
 
@@ -4287,10 +4272,12 @@ static int dsi_display_dynamic_clk_switch_vid(struct dsi_display *display,
 	}
 
 	/* back up existing rates to handle failure case */
-	bkp_freq.byte_clk_rate = m_ctrl->ctrl->clk_freq.byte_clk_rate;
-	bkp_freq.byte_intf_clk_rate = m_ctrl->ctrl->clk_freq.byte_intf_clk_rate;
-	bkp_freq.pix_clk_rate = m_ctrl->ctrl->clk_freq.pix_clk_rate;
-	bkp_freq.esc_clk_rate = m_ctrl->ctrl->clk_freq.esc_clk_rate;
+	display_for_each_ctrl(i, display) {
+		struct dsi_ctrl *dsi = display->ctrl[i].ctrl;
+
+		bkp_freq[i] = dsi->clk_freq;
+		old_bit_rate[i] = dsi->host_config.bit_clk_rate_hz;
+	}
 
 	rc = dsi_display_update_dsi_bitrate(display, mode->timing.clk_rate_hz);
 	if (rc) {
@@ -4314,18 +4301,34 @@ static int dsi_display_dynamic_clk_switch_vid(struct dsi_display *display,
 				false, is_cphy);
 	}
 
-	rc = _dsi_display_dyn_update_clks(display, &bkp_freq);
+	rc = _dsi_display_dyn_update_clks(display, bkp_freq);
 
 exit:
+	if (rc) {
+		display->config.bit_clk_rate_hz =
+			old_bit_rate[display->clk_master_idx];
+		display_for_each_ctrl(i, display) {
+			struct dsi_ctrl *dsi = display->ctrl[i].ctrl;
+
+			mutex_lock(&dsi->ctrl_lock);
+			dsi->clk_freq = bkp_freq[i];
+			dsi->host_config.bit_clk_rate_hz = old_bit_rate[i];
+			dsi_clk_set_link_frequencies(
+					display->dsi_clk_handle, bkp_freq[i],
+					dsi->cell_index);
+			mutex_unlock(&dsi->ctrl_lock);
+		}
+	}
 	dsi_display_mask_ctrl_error_interrupts(display, mask, false);
 
 	dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS,
 			     DSI_CLK_OFF);
 
-	/* store newly calculated phy timings in mode private info */
-	dsi_phy_dyn_refresh_cache_phy_timings(m_ctrl->phy,
-					      mode->priv_info->phy_timing_val,
-					      mode->priv_info->phy_timing_len);
+	/* Only a completed change supplies new timings. */
+	if (!rc)
+		dsi_phy_dyn_refresh_cache_phy_timings(
+				m_ctrl->phy, mode->priv_info->phy_timing_val,
+				mode->priv_info->phy_timing_len);
 
 	dsi_panel_release_panel_lock(display->panel);
 
@@ -4977,8 +4980,22 @@ static int dsi_display_force_update_dsi_clk(struct dsi_display *display)
 {
 	int rc = 0;
 
+	/*
+	 * A full modeset may have replaced the staged timings. Recompute
+	 * them only here, once the link is idle, never for cold startup.
+	 */
+	if (display->requested_clk_rate) {
+		rc = dsi_display_update_dsi_bitrate(
+				display, display->requested_clk_rate);
+		if (rc)
+			return -EAGAIN;
+	}
 	rc = dsi_display_link_clk_force_update_ctrl(display);
+	if (rc == -EINPROGRESS)
+		return -EAGAIN;
 
+	/* An attempted rate must not survive a later full modeset. */
+	display->requested_clk_rate = 0;
 	if (!rc) {
 		display->cached_clk_rate = display->config.bit_clk_rate_hz;
 		pr_info("dsi bit clk has been configured to %d\n",
@@ -5053,10 +5070,13 @@ static ssize_t sysfs_dynamic_dsi_clk_write(struct device *dev,
 	mutex_lock(&dsi_display_clk_mutex);
 
 	rc = dsi_display_dynamic_clk_configure_cmd(display, clk_rate);
-	if (rc)
+	if (rc) {
 		pr_err("Failed to configure dynamic clk\n");
-	else
+	} else {
+		if (atomic_read(&display->clkrate_change_pending))
+			display->requested_clk_rate = clk_rate;
 		rc = count;
+	}
 
 	mutex_unlock(&dsi_display_clk_mutex);
 	mutex_unlock(&display->display_lock);
@@ -5212,6 +5232,7 @@ static int dsi_display_bind(struct device *dev,
 
 	atomic_set(&display->clkrate_change_pending, 0);
 	display->cached_clk_rate = 0;
+	display->requested_clk_rate = 0;
 
 	memset(&info, 0x0, sizeof(info));
 
@@ -6851,10 +6872,15 @@ int dsi_display_set_mode(struct dsi_display *display,
 		goto error;
 	}
 
-	/* A full modeset replaced the staged controller frequencies. */
+	/* A newer explicit DRM clock request supersedes an older write. */
+	if (display->config.panel_mode != DSI_OP_CMD_MODE ||
+	    (adj_mode.dsi_mode_flags & (DSI_MODE_FLAG_DYN_CLK |
+				       DSI_MODE_FLAG_DMS)))
+		display->requested_clk_rate = 0;
 	if (!(adj_mode.dsi_mode_flags & (DSI_MODE_FLAG_SEAMLESS |
 	      DSI_MODE_FLAG_VRR | DSI_MODE_FLAG_DYN_CLK | DSI_MODE_FLAG_DMS)))
-		atomic_set(&display->clkrate_change_pending, 0);
+		atomic_set(&display->clkrate_change_pending,
+			   !!display->requested_clk_rate);
 
 	if (!display->panel->cur_mode) {
 		display->panel->cur_mode =

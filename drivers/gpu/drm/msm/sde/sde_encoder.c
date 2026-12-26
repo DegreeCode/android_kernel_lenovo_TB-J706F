@@ -3691,6 +3691,13 @@ static u32 sde_encoder_complete_phys(struct sde_encoder_virt *enc,
 	for (i = 0; i < enc->num_phys_encs; i++) {
 		if (enc->phys_encs[i] != phys)
 			continue;
+		/* A start timeout says nothing about DMA completion. */
+		if (event == SDE_ENCODER_FRAME_EVENT_ERROR &&
+		    phys->intf_mode == INTF_MODE_CMD) {
+			if (test_bit(i, enc->frame_busy_mask))
+				enc->frame_events |= event;
+			break;
+		}
 		if (!test_and_clear_bit(i, enc->frame_busy_mask))
 			break;
 		enc->frame_events |= event;

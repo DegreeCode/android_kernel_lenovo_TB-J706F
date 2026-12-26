@@ -177,6 +177,7 @@ struct dsi_bridge_state {
 	bool unblank_pending;
 	bool disable_clocks_failed;
 	bool restart_esd;
+	bool restore_pending;
 };
 
 static struct dsi_bridge_state *dsi_bridge_state(struct drm_bridge *bridge)
@@ -190,6 +191,7 @@ static void dsi_bridge_failed(struct drm_bridge *bridge, bool preparing)
 	struct dsi_bridge_state *state = dsi_bridge_state(bridge);
 	struct dsi_display *display = state->bridge.display;
 
+	state->restore_pending = false;
 	state->enable_failed = true;
 	state->prepare_failed = preparing;
 	if (!display || !display->panel)
@@ -244,6 +246,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	      DSI_MODE_FLAG_DYN_CLK | DSI_MODE_FLAG_DMS | DSI_MODE_FLAG_POMS)))
 		goto failed;
 
+	dsi_bridge_state(bridge)->restore_pending = false;
 	dsi_bridge_state(bridge)->prepare_failed = false;
 	dsi_bridge_state(bridge)->enable_failed = false;
 	atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
@@ -297,6 +300,27 @@ failed:
 	dsi_bridge_failed(bridge, true);
 }
 
+static void dsi_bridge_restore(struct drm_bridge *bridge)
+{
+	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+	struct dsi_display *display = c_bridge->display;
+	int rc;
+
+	if (display && display->drm_conn) {
+		/* Backlight retries must allow input wakeup. */
+		rc = sde_connector_helper_bridge_enable(display->drm_conn);
+		if (rc)
+			pr_err("[%d] backlight update failed, rc=%d\n",
+			       c_bridge->id, rc);
+		if (dsi_bridge_state(bridge)->restart_esd ||
+		    (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)) {
+			sde_connector_schedule_status_work(
+					display->drm_conn, true);
+			dsi_bridge_state(bridge)->restart_esd = false;
+		}
+	}
+}
+
 static void dsi_bridge_enable(struct drm_bridge *bridge)
 {
 	int rc = 0;
@@ -327,19 +351,9 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 		return;
 	}
 
-	if (display && display->drm_conn) {
-		/* Backlight retries must allow input wakeup. */
-		rc = sde_connector_helper_bridge_enable(display->drm_conn);
-		if (rc)
-			pr_err("[%d] backlight update failed, rc=%d\n",
-			       c_bridge->id, rc);
-		if (dsi_bridge_state(bridge)->restart_esd ||
-		    (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)) {
-			sde_connector_schedule_status_work(display->drm_conn,
-					true);
-			dsi_bridge_state(bridge)->restart_esd = false;
-		}
-	}
+	/* Post-enable balanced the command clocks even on a lost frame. */
+	if (!dsi_bridge_state(bridge)->restore_pending)
+		dsi_bridge_restore(bridge);
 }
 
 static void dsi_bridge_disable(struct drm_bridge *bridge)
@@ -353,6 +367,8 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 		pr_err("Invalid params\n");
 		return;
 	}
+
+	dsi_bridge_state(bridge)->restore_pending = false;
 
 	/* DMS reuses a running display that still needs teardown. */
 	if (dsi_bridge_prepare_failed(bridge) &&
@@ -663,6 +679,28 @@ bool dsi_bridge_enable_failed(struct drm_bridge *bridge)
 {
 	return bridge && bridge->funcs == &dsi_bridge_ops &&
 		dsi_bridge_state(bridge)->enable_failed;
+}
+
+void dsi_bridge_defer_restore(struct drm_bridge *bridge)
+{
+	if (bridge && bridge->funcs == &dsi_bridge_ops)
+		dsi_bridge_state(bridge)->restore_pending = true;
+}
+
+bool dsi_bridge_retry_restore(struct drm_bridge *bridge)
+{
+	struct dsi_bridge_state *state;
+
+	if (!bridge || bridge->funcs != &dsi_bridge_ops)
+		return false;
+
+	state = dsi_bridge_state(bridge);
+	if (!state->restore_pending || state->enable_failed)
+		return false;
+
+	state->restore_pending = false;
+	dsi_bridge_restore(bridge);
+	return true;
 }
 
 /* An active-to-active recovery no longer carries active_changed. */

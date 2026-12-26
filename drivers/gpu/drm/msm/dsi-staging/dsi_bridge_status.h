@@ -8,11 +8,22 @@ struct drm_bridge;
 
 /* DRM bridge callbacks return void. Check their result on the commit thread. */
 #ifdef CONFIG_DRM_MSM_DSI_STAGING
+void dsi_bridge_defer_restore(struct drm_bridge *bridge);
+bool dsi_bridge_retry_restore(struct drm_bridge *bridge);
 bool dsi_bridge_prepare_failed(struct drm_bridge *bridge);
 bool dsi_bridge_enable_failed(struct drm_bridge *bridge);
 bool dsi_bridge_unblank_pending(struct drm_bridge *bridge, bool request,
 				bool complete);
 #else
+static inline void dsi_bridge_defer_restore(struct drm_bridge *bridge)
+{
+}
+
+static inline bool dsi_bridge_retry_restore(struct drm_bridge *bridge)
+{
+	return false;
+}
+
 static inline bool dsi_bridge_prepare_failed(struct drm_bridge *bridge)
 {
 	return false;

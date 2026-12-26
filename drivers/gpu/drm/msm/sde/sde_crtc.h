@@ -597,8 +597,10 @@ int sde_crtc_post_init(struct drm_device *dev, struct drm_crtc *crtc);
  * sde_crtc_complete_flip - complete flip for clients
  * @crtc: Pointer to drm crtc object
  * @file: client to cancel's file handle
+ * @error: negative completion error, or zero
  */
-void sde_crtc_complete_flip(struct drm_crtc *crtc, struct drm_file *file);
+void sde_crtc_complete_flip(struct drm_crtc *crtc, struct drm_file *file,
+			    int error);
 
 /**
  * sde_crtc_register_custom_event - api for enabling/disabling crtc event

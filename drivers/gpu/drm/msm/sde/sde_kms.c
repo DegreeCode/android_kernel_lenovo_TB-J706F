@@ -27,6 +27,7 @@
 #include <linux/memblock.h>
 #include <linux/bootmem.h>
 
+#include <linux/delay.h>
 #include "msm_drv.h"
 #include "msm_mmu.h"
 #include "msm_gem.h"
@@ -1046,6 +1047,7 @@ static void sde_kms_commit(struct msm_kms *kms,
 {
 	struct sde_kms *sde_kms;
 	struct drm_crtc *crtc;
+	struct drm_encoder *enc;
 	struct drm_crtc_state *old_crtc_state;
 	int i;
 
@@ -1063,6 +1065,17 @@ static void sde_kms_commit(struct msm_kms *kms,
 		if (crtc->state->active) {
 			SDE_EVT32(DRMID(crtc));
 			sde_crtc_commit_kickoff(crtc, old_crtc_state);
+			if (!to_sde_crtc_state(crtc->state)->kickoff_aborted)
+				continue;
+			to_kms_state(old_state)->aborted_crtcs |=
+				drm_crtc_mask(crtc);
+
+			/* Drop failed routing, but never free live scanout. */
+			drm_for_each_encoder(enc, crtc->dev) {
+				if (enc->crtc == crtc &&
+				    dsi_bridge_prepare_failed(enc->bridge))
+					sde_kms_end_splash(sde_kms, enc, false);
+			}
 		}
 	}
 
@@ -1221,6 +1234,7 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 	struct drm_encoder *encoder;
 	struct drm_device *dev;
 	bool completed = false, skipped = false;
+	int status = 0;
 	int ret;
 
 	if (!kms || !crtc || !crtc->state) {
@@ -1245,6 +1259,7 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 
 	if (!sde_kms_power_resource_is_enabled(crtc->dev)) {
 		SDE_ERROR("power resource is not enabled\n");
+		sde_crtc_complete_flip(crtc, NULL, -EIO);
 		return;
 	}
 
@@ -1263,16 +1278,20 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 			skipped = true;
 		if (ret && ret != -EWOULDBLOCK) {
 			SDE_ERROR("wait for commit done returned %d\n", ret);
-			completed = false;
-			break;
+			if (!status)
+				status = ret;
+			continue;
 		}
-
-		sde_crtc_complete_flip(crtc, NULL);
 		completed = true;
 	}
 
+	/* Resolve the event once, after all encoders have reported. */
+	if (!completed && !status)
+		status = -ENODEV;
+	sde_crtc_complete_flip(crtc, NULL, status);
+
 	/* A skipped wait or encoder timeout must retain the boot scanout. */
-	if (completed && !skipped)
+	if (!status && !skipped)
 		sde_kms_release_splash_resource(to_sde_kms(kms), crtc);
 
 	SDE_ATRACE_END("sde_ksm_wait_for_commit_done");
@@ -2200,7 +2219,7 @@ static void sde_kms_preclose(struct msm_kms *kms, struct drm_file *file)
 
 	/* cancel pending flip event */
 	for (i = 0; i < priv->num_crtcs; i++)
-		sde_crtc_complete_flip(priv->crtcs[i], file);
+		sde_crtc_complete_flip(priv->crtcs[i], file, 0);
 
 	drm_modeset_acquire_init(&ctx, 0);
 retry:
@@ -3082,7 +3101,7 @@ end:
 	/* enable hot-plug polling */
 	drm_kms_helper_poll_enable(ddev);
 
-	return 0;
+	return ret;
 }
 
 static const struct msm_kms_funcs kms_funcs = {
@@ -3117,6 +3136,30 @@ static const struct msm_kms_funcs kms_funcs = {
 	.get_mixer_count = sde_kms_get_mixer_count,
 };
 
+void sde_kms_fail_flip(struct msm_kms *kms, struct drm_crtc *crtc)
+{
+	if (kms && kms->funcs == &kms_funcs)
+		sde_crtc_complete_flip(crtc, NULL, -EIO);
+}
+
+/* A failed vote has not swapped state or handed off any scanout. */
+static int sde_kms_vote_mode_power(struct msm_kms *kms,
+				   struct drm_atomic_state *state)
+{
+	struct sde_kms *sde = to_sde_kms(kms);
+	struct msm_drm_private *priv = state->dev->dev_private;
+	int rc;
+
+	rc = sde_power_resource_enable(&priv->phandle, sde->core_client, true);
+	if (rc && sde->suspend_state == state &&
+	    (rc == -EBUSY || rc == -EAGAIN || rc == -ETIMEDOUT || rc == -EIO)) {
+		usleep_range(1000, 2000);
+		rc = sde_power_resource_enable(&priv->phandle,
+					       sde->core_client, true);
+	}
+	return rc;
+}
+
 /*
  * Reserve power before publishing a mode change. A rejected transition
  * can then be resubmitted without an incorrect active state. Plane-only
@@ -3125,9 +3168,6 @@ static const struct msm_kms_funcs kms_funcs = {
 int sde_kms_reserve_modeset_power(struct msm_kms *kms,
 				  struct drm_atomic_state *state)
 {
-	struct msm_drm_private *priv = state->dev->dev_private;
-	struct drm_connector_state *conn_state;
-	struct drm_connector *conn;
 	struct drm_crtc_state *crtc_state;
 	struct drm_crtc *crtc;
 	int i, rc;
@@ -3140,23 +3180,13 @@ int sde_kms_reserve_modeset_power(struct msm_kms *kms,
 		if (!drm_atomic_crtc_needs_modeset(crtc_state))
 			continue;
 
-		rc = sde_power_resource_enable(&priv->phandle,
-					       to_sde_kms(kms)->core_client,
-					       true);
+		rc = sde_kms_vote_mode_power(kms, state);
 		if (rc)
-			goto cancel;
+			return rc;
 		to_kms_state(state)->modeset_power = true;
 		break;
 	}
 	return 0;
-
-cancel:
-	/* Private output properties may have returned fds before validation. */
-	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
-		sde_fence_cancel_pending(to_sde_crtc(crtc)->output_fence);
-	for_each_new_connector_in_state(state, conn, conn_state, i)
-		sde_fence_cancel_pending(to_sde_connector(conn)->retire_fence);
-	return rc;
 }
 
 /* the caller api needs to turn on clock before calling it */

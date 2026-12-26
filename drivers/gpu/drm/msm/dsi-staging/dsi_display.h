@@ -194,6 +194,7 @@ struct dsi_display_ext_bridge {
  * @misr_frame_count  Number of frames to accumulate the MISR value
  * @esd_trigger       field indicating ESD trigger through debugfs
  * @te_source         vsync source pin information
+ * @requested_clk_rate: sysfs bitrate awaiting the first hardware attempt
  */
 struct dsi_display {
 	struct platform_device *pdev;
@@ -281,6 +282,7 @@ struct dsi_display {
 	struct dsi_display_boot_param *boot_disp;
 
 	u32 te_source;
+	u32 requested_clk_rate;
 };
 
 int dsi_display_dev_probe(struct platform_device *pdev);

@@ -522,7 +522,11 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 		 * cancelled its notification. The worker has now drained.
 		 * Hand off that failure once, without starting another frame.
 		 */
-		if ((mode == SDE_MODE_DPMS_LP1 || mode == SDE_MODE_DPMS_LP2) &&
+		if ((mode == SDE_MODE_DPMS_LP1 || mode == SDE_MODE_DPMS_LP2 ||
+		     (mode == SDE_MODE_DPMS_OFF &&
+		      READ_ONCE(c_conn->dpms_mode) == DRM_MODE_DPMS_ON &&
+		      connector->state && connector->state->crtc &&
+		      connector->state->crtc->state->active)) &&
 		    c_conn->connector_type == DRM_MODE_CONNECTOR_DSI &&
 		    display && display->panel &&
 		    atomic_read(&display->panel->esd_recovery_pending))
@@ -1238,7 +1242,6 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 	struct sde_connector *c_conn;
 	struct sde_connector_state *c_state;
 	int idx, rc;
-	uint64_t fence_fd;
 
 	if (!connector || !state || !property) {
 		SDE_ERROR("invalid argument(s), conn %pK, state %pK, prp %pK\n",
@@ -1278,27 +1281,10 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 		}
 		break;
 	case CONNECTOR_PROP_RETIRE_FENCE:
-		if (!val)
-			goto end;
-
-		/*
-		 * update the the offset to a timeline for commit completion
-		 */
-		rc = sde_fence_create(c_conn->retire_fence, &fence_fd, 1);
-		if (rc) {
-			SDE_ERROR("fence create failed rc:%d\n", rc);
-			goto end;
-		}
-
-		rc = copy_to_user((uint64_t __user *)(uintptr_t)val, &fence_fd,
-			sizeof(uint64_t));
-		if (rc) {
-			SDE_ERROR("copy to user failed rc:%d\n", rc);
-			/* fence will be released with timeline update */
-			put_unused_fd(fence_fd);
-			rc = -EFAULT;
-			goto end;
-		}
+		if (val)
+			rc = sde_fence_queue_request(
+				state->state, c_conn->retire_fence,
+				NULL, state, val);
 		break;
 	case CONNECTOR_PROP_ROI_V1:
 		rc = _sde_connector_set_roi_v1(c_conn, c_state,

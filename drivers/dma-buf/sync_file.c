@@ -202,12 +202,9 @@ static struct dma_fence **get_fences(struct sync_file *sync_file,
 static void add_fence(struct dma_fence **fences,
 		      int *i, struct dma_fence *fence)
 {
-	fences[*i] = fence;
-
-	if (!dma_fence_is_signaled(fence)) {
-		dma_fence_get(fence);
-		(*i)++;
-	}
+	/* A completed error still contributes to an all-of result. */
+	if (dma_fence_get_status(fence) <= 0)
+		fences[(*i)++] = dma_fence_get(fence);
 }
 
 /**
@@ -262,10 +259,15 @@ static struct sync_file *sync_file_merge(const char *name, struct sync_file *a,
 
 			i_b++;
 		} else {
-			if (pt_a->seqno - pt_b->seqno <= INT_MAX)
-				add_fence(fences, &i, pt_a);
-			else
-				add_fence(fences, &i, pt_b);
+			struct dma_fence *last = pt_a;
+			struct dma_fence *first = pt_b;
+
+			if (pt_a->seqno - pt_b->seqno > INT_MAX)
+				swap(last, first);
+			if (last != first && dma_fence_get_status(first) < 0 &&
+			    dma_fence_get_status(last) > 0)
+				last = first;
+			add_fence(fences, &i, last);
 
 			i_a++;
 			i_b++;
@@ -284,13 +286,13 @@ static struct sync_file *sync_file_merge(const char *name, struct sync_file *a,
 	if (num_fences > i) {
 		nfences = krealloc(fences, i * sizeof(*fences),
 				  GFP_KERNEL);
-		if (!nfences)
-			goto err;
-
-		fences = nfences;
+		if (nfences)
+			fences = nfences;
 	}
 
 	if (sync_file_set_fence(sync_file, fences, i) < 0) {
+		while (i--)
+			dma_fence_put(fences[i]);
 		kfree(fences);
 		goto err;
 	}

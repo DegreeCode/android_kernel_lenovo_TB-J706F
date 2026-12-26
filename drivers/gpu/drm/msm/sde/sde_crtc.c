@@ -18,6 +18,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/sort.h>
+#include <linux/dma-fence.h>
 #include <linux/debugfs.h>
 #include <linux/ktime.h>
 #include <uapi/drm/sde_drm.h>
@@ -2886,6 +2887,29 @@ void sde_crtc_prepare_commit(struct drm_crtc *crtc,
 	SDE_ATRACE_END("sde_crtc_prepare_commit");
 }
 
+/* The standard DRM out-fence belongs to the pending vblank event. */
+static void sde_crtc_send_flip(struct drm_crtc *crtc,
+			       struct drm_pending_vblank_event *event,
+			       int error)
+{
+	if (error < 0 && event->base.fence)
+		dma_fence_set_error(event->base.fence, error);
+	drm_crtc_send_vblank_event(crtc, event);
+}
+
+/* The event has not moved to the IRQ path if no frame was triggered. */
+static void sde_crtc_finish_state_event(struct drm_crtc *crtc, int error)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (crtc->state->event) {
+		sde_crtc_send_flip(crtc, crtc->state->event, error);
+		crtc->state->event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
 /**
  *  sde_crtc_complete_flip - signal pending page_flip events
  * Any pending vblank events are added to the vblank_event_list
@@ -2896,9 +2920,10 @@ void sde_crtc_prepare_commit(struct drm_crtc *crtc,
  * if file!=NULL, this is preclose potential cancel-flip path
  * @crtc: Pointer to drm crtc structure
  * @file: Pointer to drm file
+ * @error: Failure to report on the standard DRM fence, or zero.
  */
-void sde_crtc_complete_flip(struct drm_crtc *crtc,
-		struct drm_file *file)
+void sde_crtc_complete_flip(struct drm_crtc *crtc, struct drm_file *file,
+			    int error)
 {
 	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
 	struct drm_device *dev = crtc->dev;
@@ -2920,7 +2945,7 @@ void sde_crtc_complete_flip(struct drm_crtc *crtc,
 		DRM_DEBUG_VBL("%s: send event: %pK\n",
 					sde_crtc->name, event);
 		SDE_EVT32_VERBOSE(DRMID(crtc));
-		drm_crtc_send_vblank_event(crtc, event);
+		sde_crtc_send_flip(crtc, event, error);
 	}
 
 end:
@@ -2992,6 +3017,8 @@ static void sde_crtc_frame_event_work(struct kthread_work *work)
 	struct sde_kms *sde_kms;
 	unsigned long flags;
 	bool in_clone_mode = false;
+	u32 retire_error = SDE_ENCODER_FRAME_EVENT_ERROR |
+		SDE_ENCODER_FRAME_EVENT_RETIRE_ERROR;
 
 	if (!work) {
 		SDE_ERROR("invalid work handle\n");
@@ -3058,7 +3085,7 @@ static void sde_crtc_frame_event_work(struct kthread_work *work)
 	if (fevent->event & SDE_ENCODER_FRAME_EVENT_SIGNAL_RETIRE_FENCE)
 		/* this api should be called without spin_lock */
 		_sde_crtc_retire_event(fevent->connector, fevent->ts,
-				(fevent->event & SDE_ENCODER_FRAME_EVENT_ERROR)
+				(fevent->event & retire_error)
 				? SDE_FENCE_SIGNAL_ERROR : SDE_FENCE_SIGNAL);
 
 	if (fevent->event & SDE_ENCODER_FRAME_EVENT_PANEL_DEAD)
@@ -4312,7 +4339,6 @@ void sde_crtc_abort_commit(struct drm_crtc *crtc, bool release_bw)
 {
 	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
 	struct sde_crtc_state *cstate = to_sde_crtc_state(crtc->state);
-	unsigned long flags;
 	ktime_t ts;
 	int i;
 
@@ -4331,12 +4357,7 @@ void sde_crtc_abort_commit(struct drm_crtc *crtc, bool release_bw)
 		_sde_crtc_retire_event(cstate->connectors[i], ts,
 				SDE_FENCE_ABORT);
 
-	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	if (crtc->state->event) {
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
-	}
-	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	sde_crtc_finish_state_event(crtc, -EBUSY);
 }
 
 #ifdef CONFIG_DRM_MSM_DSI_STAGING
@@ -4491,14 +4512,13 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 		sde_encoder_kickoff(encoder, false);
 	}
 
-	/* store the event after frame trigger */
-	if (sde_crtc->event) {
-		WARN_ON(sde_crtc->event);
-	} else {
-		spin_lock_irqsave(&dev->event_lock, flags);
-		sde_crtc->event = crtc->state->event;
-		spin_unlock_irqrestore(&dev->event_lock, flags);
-	}
+	/* A previous submission must never consume this flip's event. */
+	spin_lock_irqsave(&dev->event_lock, flags);
+	if (sde_crtc->event)
+		sde_crtc_send_flip(crtc, sde_crtc->event, -EIO);
+	sde_crtc->event = crtc->state->event;
+	crtc->state->event = NULL;
+	spin_unlock_irqrestore(&dev->event_lock, flags);
 
 	SDE_ATRACE_END("crtc_commit");
 }
@@ -4889,6 +4909,8 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 
 	if (!sde_kms_power_resource_is_enabled(crtc->dev)) {
 		SDE_ERROR("power resource is not enabled\n");
+		if (!crtc->state->active)
+			sde_crtc_finish_state_event(crtc, -EIO);
 		return;
 	}
 
@@ -5016,6 +5038,10 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 	cstate->bw_split_vote = false;
 
 	mutex_unlock(&sde_crtc->crtc_lock);
+
+	/* An active-to-off commit will have no subsequent kickoff. */
+	if (!crtc->state->active)
+		sde_crtc_finish_state_event(crtc, 0);
 }
 
 static void sde_crtc_enable(struct drm_crtc *crtc,
@@ -6016,7 +6042,6 @@ static int sde_crtc_atomic_set_property(struct drm_crtc *crtc,
 	struct sde_crtc *sde_crtc;
 	struct sde_crtc_state *cstate;
 	int idx, ret;
-	uint64_t fence_fd;
 
 	if (!crtc || !state || !property) {
 		SDE_ERROR("invalid argument(s)\n");
@@ -6073,23 +6098,10 @@ static int sde_crtc_atomic_set_property(struct drm_crtc *crtc,
 		cstate->bw_split_vote = true;
 		break;
 	case CRTC_PROP_OUTPUT_FENCE:
-		if (!val)
-			goto exit;
-
-		ret = sde_fence_create(sde_crtc->output_fence, &fence_fd, 1);
-		if (ret) {
-			SDE_ERROR("fence create failed rc:%d\n", ret);
-			goto exit;
-		}
-
-		ret = copy_to_user((uint64_t __user *)(uintptr_t)val, &fence_fd,
-				sizeof(uint64_t));
-		if (ret) {
-			SDE_ERROR("copy to user failed rc:%d\n", ret);
-			put_unused_fd(fence_fd);
-			ret = -EFAULT;
-			goto exit;
-		}
+		if (val)
+			ret = sde_fence_queue_request(
+				state->state, sde_crtc->output_fence,
+				crtc, NULL, val);
 		break;
 	default:
 		/* nothing to do */

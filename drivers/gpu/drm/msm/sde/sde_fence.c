@@ -12,6 +12,8 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/sync_file.h>
+#include <linux/file.h>
+#include <drm/drm_atomic.h>
 #include <linux/dma-fence.h>
 #include "msm_drv.h"
 #include "sde_kms.h"
@@ -188,73 +190,151 @@ static struct dma_fence_ops sde_fence_ops = {
 	.timeline_value_str = sde_fence_timeline_value_str,
 };
 
-/**
- * _sde_fence_create_fd - create fence object and return an fd for it
- * This function is NOT thread-safe.
- * @timeline: Timeline to associate with fence
- * @val: Timeline value at which to signal the fence
- * @submission: Commit owning the fence
- * Return: File descriptor on success, or error code on error
+/*
+ * A property can be set before validation or during a TEST_ONLY ioctl.
+ * Keep only a request until the complete routing and mode are known.
  */
-static int _sde_fence_create_fd(void *fence_ctx, uint32_t val, u32 submission)
-{
-	struct sde_fence *sde_fence;
-	struct sync_file *sync_file;
-	signed int fd = -EINVAL;
-	struct sde_fence_context *ctx = fence_ctx;
+struct sde_fence_request {
+	struct list_head node;
+	struct sde_fence_context *ctx;
+	struct drm_crtc *crtc;
+	struct drm_connector_state *conn;
+	u64 __user *ptr;
+	struct sde_fence *fence;
+	struct sync_file *file;
+};
 
-	if (!ctx) {
-		SDE_ERROR("invalid context\n");
-		goto exit;
+int sde_fence_queue_request(struct drm_atomic_state *state,
+			    struct sde_fence_context *ctx,
+			    struct drm_crtc *crtc,
+			    struct drm_connector_state *conn, u64 addr)
+{
+	struct sde_fence_request *req;
+	u64 __user *ptr = (u64 __user *)(uintptr_t)addr;
+	struct list_head *head;
+
+	if (!state || !ctx)
+		return -EINVAL;
+	if (put_user((u64)-1, ptr))
+		return -EFAULT;
+
+	head = &to_kms_state(state)->pending_fences;
+	list_for_each_entry(req, head, node) {
+		if (req->ptr == ptr)
+			return req->ctx == ctx ? 0 : -EINVAL;
 	}
 
-	sde_fence = kzalloc(sizeof(*sde_fence), GFP_KERNEL);
-	if (!sde_fence)
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+	req->ctx = ctx;
+	req->crtc = crtc;
+	req->conn = conn;
+	req->ptr = ptr;
+	list_add_tail(&req->node, head);
+
+	return 0;
+}
+
+/* Clearing an uncommitted state never needs to touch userspace. */
+void sde_fence_drop_requests(struct drm_atomic_state *state)
+{
+	struct list_head *head = &to_kms_state(state)->pending_fences;
+	struct sde_fence_request *req, *next;
+
+	list_for_each_entry_safe(req, next, head, node) {
+		list_del(&req->node);
+		kfree(req);
+	}
+}
+
+static int sde_fence_reserve_fd(struct sde_fence_request *req)
+{
+	struct sde_fence_context *ctx = req->ctx;
+	struct sde_fence *fc;
+	int fd;
+
+	fc = kzalloc(sizeof(*fc), GFP_KERNEL);
+	if (!fc)
 		return -ENOMEM;
 
-	sde_fence->ctx = fence_ctx;
-	sde_fence->submission = submission;
-	sde_fence->trigger = val;
-	sde_fence->delay = val - submission;
-	snprintf(sde_fence->name, SDE_FENCE_NAME_SIZE, "sde_fence:%s:%u",
-						sde_fence->ctx->name, val);
-	/*
-	 * A cancelled submission may finish before a delayed scanout.
-	 * Give independently signalled fences distinct DMA contexts so
-	 * sync_file_merge cannot drop an older, still live buffer.
-	 */
-	dma_fence_init(&sde_fence->base, &sde_fence_ops, &ctx->lock,
-		       dma_fence_context_alloc(1), val);
-	kref_get(&ctx->kref);
-
-	/* create fd */
 	fd = get_unused_fd_flags(0);
 	if (fd < 0) {
-		SDE_ERROR("failed to get_unused_fd_flags(), %s\n",
-							sde_fence->name);
-		dma_fence_put(&sde_fence->base);
-		goto exit;
+		kfree(fc);
+		return fd;
 	}
 
-	/* create fence */
-	sync_file = sync_file_create(&sde_fence->base);
-	if (sync_file == NULL) {
+	fc->fd = fd;
+	fc->ctx = ctx;
+	fc->submission = READ_ONCE(ctx->commit_count) + 1;
+	fc->trigger = fc->submission;
+	snprintf(fc->name, sizeof(fc->name), "sde_fence:%s:%u",
+		 ctx->name, fc->submission);
+	/* Aborts and delayed releases may complete out of order. */
+	dma_fence_init(&fc->base, &sde_fence_ops, &ctx->lock,
+		       dma_fence_context_alloc(1), fc->submission);
+	kref_get(&ctx->kref);
+	req->file = sync_file_create(&fc->base);
+	if (!req->file) {
 		put_unused_fd(fd);
-		fd = -EINVAL;
-		SDE_ERROR("couldn't create fence, %s\n", sde_fence->name);
-		dma_fence_put(&sde_fence->base);
-		goto exit;
+		dma_fence_put(&fc->base);
+		return -ENOMEM;
 	}
 
-	fd_install(fd, sync_file->file);
-	sde_fence->fd = fd;
+	req->fence = fc;
+	return put_user((u64)fd, req->ptr);
+}
 
-	spin_lock(&ctx->list_lock);
-	list_add_tail(&sde_fence->fence_list, &ctx->fence_list_head);
-	spin_unlock(&ctx->list_lock);
+int sde_fence_reserve_requests(struct drm_atomic_state *state)
+{
+	struct list_head *head = &to_kms_state(state)->pending_fences;
+	struct sde_fence_request *req;
+	struct drm_crtc_state *cs;
+	struct drm_crtc *crtc;
+	int ret;
 
-exit:
-	return fd;
+	list_for_each_entry(req, head, node) {
+		crtc = req->conn ? req->conn->crtc : req->crtc;
+		if (!crtc)
+			continue;
+		cs = drm_atomic_get_new_crtc_state(state, crtc);
+		if (!cs || !cs->active)
+			continue;
+		ret = sde_fence_reserve_fd(req);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Called in the submitting task before dispatch to a commit worker. */
+void sde_fence_finish_requests(struct drm_atomic_state *state, bool install)
+{
+	struct list_head *head = &to_kms_state(state)->pending_fences;
+	struct sde_fence_request *req;
+
+	list_for_each_entry(req, head, node) {
+		struct sde_fence_context *ctx = req->ctx;
+		struct sde_fence *fc = req->fence;
+
+		if (!fc)
+			continue;
+		if (!install) {
+			if (put_user((u64)-1, req->ptr))
+				SDE_DEBUG("could not reset fence pointer\n");
+			put_unused_fd(fc->fd);
+			fput(req->file->file);
+			dma_fence_put(&fc->base);
+			continue;
+		}
+
+		spin_lock(&ctx->list_lock);
+		list_add_tail(&fc->fence_list, &ctx->fence_list_head);
+		spin_unlock(&ctx->list_lock);
+		fd_install(fc->fd, req->file->file);
+	}
+
+	sde_fence_drop_requests(state);
 }
 
 struct sde_fence_context *sde_fence_init(const char *name, uint32_t drm_id)
@@ -364,9 +444,18 @@ static void sde_fence_collect(struct sde_fence_context *ctx,
 			 * the older buffer released by this frame. Remember it
 			 * until scanout or shutdown permits a safe release.
 			 */
-			if (event == SDE_FENCE_SIGNAL_ERROR &&
-			    fc->trigger - fc->delay == ctx->done_count)
-				fc->failed = true;
+			if (event == SDE_FENCE_SIGNAL_ERROR) {
+				s32 age = ctx->done_count -
+					(fc->trigger - fc->delay);
+
+				if (!age)
+					fc->failed = true;
+				/* Do not retire unconfirmed scanout. */
+				if (age > 0 && fc->delay) {
+					fc->trigger++;
+					continue;
+				}
+			}
 			if ((s32)(fc->trigger - ctx->done_count) > 0)
 				continue;
 		}
@@ -391,65 +480,6 @@ static void sde_fence_complete(struct list_head *ready, ktime_t ts)
 		spin_unlock_irqrestore(fc->base.lock, flags);
 		dma_fence_put(&fc->base);
 	}
-}
-
-/* Commit rejected before prepare: no frame was added to the timeline. */
-void sde_fence_cancel_pending(struct sde_fence_context *ctx)
-{
-	struct sde_fence *fc, *next;
-	unsigned long flags;
-	LIST_HEAD(ready);
-
-	spin_lock_irqsave(&ctx->lock, flags);
-	spin_lock(&ctx->list_lock);
-	list_for_each_entry_safe(fc, next, &ctx->fence_list_head, fence_list) {
-		if (fc->submission != ctx->commit_count + 1)
-			continue;
-		fc->failed = true;
-		list_move_tail(&fc->fence_list, &ready);
-	}
-	spin_unlock(&ctx->list_lock);
-	spin_unlock_irqrestore(&ctx->lock, flags);
-	sde_fence_complete(&ready, ktime_get());
-}
-
-int sde_fence_create(struct sde_fence_context *ctx, uint64_t *val,
-							uint32_t offset)
-{
-	u32 trigger_value, submission;
-	int fd, rc = -EINVAL;
-	unsigned long flags;
-
-	if (!ctx || !val) {
-		SDE_ERROR("invalid argument(s), fence %d, pval %d\n",
-				ctx != NULL, val != NULL);
-		return rc;
-	}
-
-	/*
-	 * Allow created fences to have a constant offset with respect
-	 * to the timeline. This allows us to delay the fence signalling
-	 * w.r.t. the commit completion (e.g., an offset of +1 would
-	 * cause fences returned during a particular commit to signal
-	 * after an additional delay of one commit, rather than at the
-	 * end of the current one.
-	 */
-	spin_lock_irqsave(&ctx->lock, flags);
-	submission = ctx->commit_count + 1;
-	trigger_value = ctx->commit_count + offset;
-
-	spin_unlock_irqrestore(&ctx->lock, flags);
-
-	fd = _sde_fence_create_fd(ctx, trigger_value, submission);
-	*val = fd;
-	SDE_DEBUG("fence_create::fd:%d trigger:%d commit:%d offset:%d\n",
-				fd, trigger_value, ctx->commit_count, offset);
-
-	SDE_EVT32(ctx->drm_id, trigger_value, fd);
-
-	rc = fd < 0 ? fd : 0;
-
-	return rc;
 }
 
 void sde_fence_signal(struct sde_fence_context *ctx, ktime_t ts,

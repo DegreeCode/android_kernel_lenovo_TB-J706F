@@ -152,10 +152,11 @@ int dsi_clk_set_byte_clk_rate(void *client, u64 byte_clk,
 
 	mngr = c->mngr;
 	rc = clk_set_rate(mngr->link_clks[index].hs_clks.byte_clk, byte_clk);
-	if (rc)
+	if (rc) {
 		pr_err("failed to set clk rate for byte clk, rc=%d\n", rc);
-	else
-		mngr->link_clks[index].freq.byte_clk_rate = byte_clk;
+		return rc;
+	}
+	mngr->link_clks[index].freq.byte_clk_rate = byte_clk;
 
 	if (mngr->link_clks[index].hs_clks.byte_intf_clk) {
 		rc = clk_set_rate(mngr->link_clks[index].hs_clks.byte_intf_clk,
@@ -1289,14 +1290,14 @@ int dsi_display_link_clk_force_update(void *client,
 
 	/*
 	 * When link_clk_state is DSI_CLK_OFF, don't change DSI clock rate
-	 * since it is possible to be overwritten, and return -EAGAIN to
+	 * since it is possible to be overwritten, and return -EINPROGRESS to
 	 * dynamic DSI writing interface to defer the reenabling to the next
 	 * drm commit.
 	 */
 	if (mngr->link_clk_state != DSI_CLK_ON ||
 	    mngr->core_clk_state != DSI_CLK_ON ||
 	    mngr->is_cont_splash_enabled) {
-		rc = -EAGAIN;
+		rc = -EINPROGRESS;
 		goto error;
 	}
 
@@ -1312,7 +1313,7 @@ int dsi_display_link_clk_force_update(void *client,
 		if (!running[i].byte_clk_rate || !running[i].pix_clk_rate ||
 		    !running[i].esc_clk_rate ||
 		    (hs->byte_intf_clk && !running[i].byte_intf_clk_rate)) {
-			rc = -EAGAIN;
+			rc = -EINPROGRESS;
 			goto error;
 		}
 	}
