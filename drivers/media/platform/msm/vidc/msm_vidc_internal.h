@@ -501,7 +501,6 @@ struct msm_vidc_inst {
 	struct work_struct batch_work;
 	bool decode_batching;
 	u32 max_filled_length;
-	bool operating_rate_set;
 };
 
 extern struct msm_vidc_drv *vidc_driver;

@@ -33,7 +33,8 @@ for tool in make gcc clang.real aarch64-linux-android-ld flex bison bc m4 dtc cp
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
 rel=$(realpath --relative-to="$out" "$src")
-export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost
+export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 export KBUILD_BUILD_TIMESTAMP='Mon Aug 28 13:45:16 CST 2023'
 kmake=(make -j"${JOBS:-4}" -C "$out" -I"$rel" -f "$rel/Makefile" KBUILD_SRC="$rel"
        ARCH=arm64 CC=clang.real CLANG_TRIPLE=aarch64-linux-gnu-

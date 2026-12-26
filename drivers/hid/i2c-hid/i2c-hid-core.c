@@ -594,23 +594,18 @@ if(ihid->hid->kbhwinforeg==0)
 			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_REMOVE);
 			printk("touchpad disable shortcutkey .\n");
 		}
-		if(hall_status==1)
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_ONLINE);
-			printk("touchpad hall enable .\n");	
-	
-			}
-		else
-			{
-		kobject_uevent(&ihid->hid->dev.kobj,KOBJ_OFFLINE);
-		printk("touchpad hall disable .\n");	
-
-			}
+		if (hall_status == 1) {
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_OFFLINE);
+			pr_info("touchpad hall disable .\n");
+		} else {
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_ONLINE);
+			pr_info("touchpad hall enable .\n");
+		}
 		if (kb_status == 2) {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_BIND);
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_UNBIND);
 			printk("keyboard disable\n");
 		} else {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_UNBIND);
+			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_BIND);
 			printk("keyboard enable\n");
 		}
 		if(ihid->hid->tpdhwinforeg==0)

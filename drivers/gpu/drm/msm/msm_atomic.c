@@ -405,6 +405,25 @@ void msm_atomic_helper_commit_modeset_disables(struct drm_device *dev,
 	msm_crtc_set_mode(dev, old_state);
 }
 
+static void msm_notify_unblank(struct drm_crtc *crtc, bool splash,
+			       unsigned long event)
+{
+	int blank = MSM_DRM_BLANK_UNBLANK;
+	struct msm_drm_notifier notifier_data = {
+		.id = drm_crtc_index(crtc),
+		.data = &blank,
+	};
+
+	/* Only the built-in display should wake the Pearl input devices. */
+	if (notifier_data.id != MSM_DRM_PRIMARY_DISPLAY ||
+	    (!splash && !crtc->state->active_changed))
+		return;
+
+	DRM_DEBUG_ATOMIC("Notify %sunblank\n",
+			 event == MSM_DRM_EARLY_EVENT_BLANK ? "early " : "");
+	msm_drm_notifier_call_chain(event, &notifier_data);
+}
+
 /**
  * msm_atomic_helper_commit_modeset_enables - modeset commit to enable outputs
  * @dev: DRM device
@@ -427,11 +446,10 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_connector *connector;
 	struct drm_connector_state *new_conn_state;
-	struct msm_drm_notifier notifier_data;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	int bridge_enable_count = 0;
-	int i, blank;
+	int i;
 	bool splash = false;
 
 	SDE_ATRACE_BEGIN("msm_enable");
@@ -495,16 +513,8 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		if (kms && kms->funcs && kms->funcs->check_for_splash)
 			splash = kms->funcs->check_for_splash(kms);
 
-		if (splash || (connector->state->crtc &&
-			connector->state->crtc->state->active_changed)) {
-			blank = MSM_DRM_BLANK_UNBLANK;
-			notifier_data.data = &blank;
-			notifier_data.id =
-				connector->state->crtc->index;
-			DRM_DEBUG_ATOMIC("Notify early unblank\n");
-			msm_drm_notifier_call_chain(MSM_DRM_EARLY_EVENT_BLANK,
-					    &notifier_data);
-		}
+		msm_notify_unblank(new_conn_state->crtc, splash,
+				   MSM_DRM_EARLY_EVENT_BLANK);
 		/*
 		 * Each encoder has at most one connector (since we always steal
 		 * it away), so we won't call enable hooks twice.
@@ -554,12 +564,8 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 
 		drm_bridge_enable(encoder->bridge);
 
-		if (splash || (connector->state->crtc &&
-			connector->state->crtc->state->active_changed)) {
-			DRM_DEBUG_ATOMIC("Notify unblank\n");
-			msm_drm_notifier_call_chain(MSM_DRM_EVENT_BLANK,
-					    &notifier_data);
-		}
+		msm_notify_unblank(new_conn_state->crtc, splash,
+				   MSM_DRM_EVENT_BLANK);
 	}
 	SDE_ATRACE_END("msm_enable");
 }

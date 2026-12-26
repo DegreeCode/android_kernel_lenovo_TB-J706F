@@ -87,6 +87,10 @@ static int start_usecase_streaming(struct dbmdx_private *p)
 
 	cur_usecase = p->va_ve_flags.cur_usecase;
 
+	/* Keep an idle DSP asleep when capture starts with the screen off. */
+	if (!cur_usecase && !READ_ONCE(p->screen_status))
+		return 0;
+
 	if (cur_usecase && cur_usecase->usecase_supports_i2s_buffering) {
 		p->lock(p);
 		dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);

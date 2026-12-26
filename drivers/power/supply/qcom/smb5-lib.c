@@ -5891,7 +5891,8 @@ static void typec_src_insertion(struct smb_charger *chg)
 	if (smblib_get_prop_typec_mode(chg) == POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
 		smblib_hvdcp_detect_enable(chg, false);
 	smblib_err(chg, "typec_src_insertion\n");
-	if (!chg->pd_active) {
+	if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_FLOAT &&
+	    !chg->pd_active) {
 		smblib_rerun_apsd_if_required(chg);
 		schedule_delayed_work(&chg->rerun_apsd_work,
 				      msecs_to_jiffies(15000));

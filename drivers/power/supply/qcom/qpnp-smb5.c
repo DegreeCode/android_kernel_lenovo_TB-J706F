@@ -2991,6 +2991,9 @@ static int smb5_init_hw(struct smb5 *chip)
 				rc);
 			return rc;
 		}
+	} else if (chip->dt.auto_recharge_vbat_mv == 4330) {
+		/* VBAT already matches the 4.4 V profile. */
+		chg->last_maint_fv_uv = 4400000;
 	}
 
 	rc = smblib_disable_hw_jeita(chg, true);

@@ -1925,25 +1925,27 @@ int goodix_ts_fb_notifier_callback(struct notifier_block *self,
 }
 #endif
 #if defined (CONFIG_DRM)
-int goodix_drm_notifier_callback(struct notifier_block *self,unsigned long event, void *data)
+int goodix_drm_notifier_callback(struct notifier_block *self,
+				 unsigned long event, void *data)
 {
-	 struct goodix_ts_core *core_data =container_of(self, struct goodix_ts_core, fb_notifier);
-     struct fb_event *fb_event = data;
-	 ts_info("goodix_drm_notifier_callback");
-     if (fb_event && fb_event->data && core_data) {
-		 int *blank = fb_event->data;
-		if (event == MSM_DRM_EARLY_EVENT_BLANK) {
-			if (*blank == MSM_DRM_BLANK_POWERDOWN)
-				  goodix_ts_suspend(core_data);
+	const struct msm_drm_notifier *ev = data;
+	struct goodix_ts_core *core_data;
+	const int *blank;
 
-        /* before fb blank */
-        } else if (event == MSM_DRM_EVENT_BLANK) {
-         if (*blank == MSM_DRM_BLANK_UNBLANK)
-                 goodix_ts_resume(core_data);
-     }
-   }
+	ts_info("goodix_drm_notifier_callback");
+	if (!ev || ev->id != MSM_DRM_PRIMARY_DISPLAY || !ev->data)
+		return 0;
 
-     return 0;
+	core_data = container_of(self, struct goodix_ts_core, fb_notifier);
+	blank = ev->data;
+	if (event == MSM_DRM_EARLY_EVENT_BLANK &&
+	    *blank == MSM_DRM_BLANK_POWERDOWN)
+		goodix_ts_suspend(core_data);
+	else if (event == MSM_DRM_EVENT_BLANK &&
+		 *blank == MSM_DRM_BLANK_UNBLANK)
+		goodix_ts_resume(core_data);
+
+	return 0;
 }
 #endif
 
