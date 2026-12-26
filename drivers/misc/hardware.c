@@ -173,19 +173,20 @@ enum SKU_INFO hwid_get_sku(void)
 static ssize_t hardwareinfo_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {
-	char temp_buffer[HARDWARE_MAX_ITEM_LONGTH];
 	int buf_size = 0;
 	struct hardware *h;
 
 	mutex_lock(&hardware_list_mutex);
 	list_for_each_entry(h, &hardware_list, node) {
-		memset(temp_buffer, 0, HARDWARE_MAX_ITEM_LONGTH);
-		sprintf(temp_buffer, "%s: %s\n", h->name, h->model);
-		strcat(buf, temp_buffer);
-		buf_size +=strlen(temp_buffer);
+		buf_size += scnprintf(buf + buf_size, PAGE_SIZE - buf_size,
+				      "%s: %s\n", h->name, h->model);
 	}
 	mutex_unlock(&hardware_list_mutex);
 
+#if defined(CONFIG_SND_SOC_AC108) && defined(CONFIG_SND_SOC)
+	/* Keep the codec lock separate from the list lock. */
+	buf_size += ac108_get_init_status(buf + buf_size, PAGE_SIZE - buf_size);
+#endif
 	return buf_size;
 }
 

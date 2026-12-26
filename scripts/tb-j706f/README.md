@@ -44,3 +44,33 @@ out-row/row-trees/ for the resulting files.
 The raw device tree payloads exclude kernel-specific RTIC data, partition
 padding and AVB metadata. These are build and comparison outputs only.
 Matching them does not establish binary identity or successful hardware boot.
+
+## Check AC108 initialization on ROW
+
+After boot, read the cached result without opening a microphone or
+sending a new I²C transaction.
+
+```sh
+adb shell 'grep "^ac108:" /sys/hwinfo/hardwareinfo'
+```
+
+The bound device also exposes a read-only `init_status` file under
+`/sys/bus/i2c/devices/3-0035/` where access permits.
+
+* `probe=verified`, `probe_err=0`, `probe_id=0x4a`, `probe_writes=36` and
+  `probe_checks=4` confirm initialization during probe. The driver checks
+  the format, TX slots, sample rate and ADC enables by masked readback.
+  A reset may return `probe_reset=-107` on this board. Programming can
+  proceed only after a 20 ms delay and a successful chip ID check.
+* `last` identifies the latest request. Check `stage`, `err`, `reg`, `reset`,
+  `id`, `writes`, `checks` and `attempts` for its final attempt. A later
+  success leaves the probe result intact. `successes` and `failures`
+  count completed initialization requests, including probe, once per
+  request. Compare the counts before and after a route change.
+* `ready` is the driver's current initialized flag. A stop or suspend
+  clears it without erasing the last result. `suspended` records the PM
+  state. A missing status line or `bound=0` cannot confirm a usable device.
+
+These checks cover control transfers and selected register fields.
+Microphone routing, captured audio quality and PLL lock require separate
+tests.

@@ -32,6 +32,7 @@
 #include <sound/tlv.h>
 #include <linux/regulator/consumer.h>
 #include <linux/io.h>
+#include <misc/hardware.h>
 
 #include "ac108.h"
 
@@ -100,6 +101,22 @@ static const struct {
 	[AC108_AVCC] = { "pm6150_l16", 3300000, 3300000 },
 };
 
+#define AC108_CHIP_ID	0x4a
+#define AC108_RESET_CMD	0x12
+
+/* One complete init request, including any bounded retries. */
+struct ac108_result {
+	const char *source;
+	const char *stage;
+	int error;
+	int reset_error;
+	u8 reg;
+	u8 chip_id;
+	u8 attempts;
+	u8 writes;
+	u8 checks;
+};
+
 struct ac108_priv {
 	struct i2c_client *i2c;
 	struct snd_soc_codec *codec;
@@ -108,6 +125,10 @@ struct ac108_priv {
 	bool initialized;
 	bool suspended;
 	bool debug_registered;
+	struct ac108_result probe;
+	struct ac108_result last;
+	unsigned int successes;
+	unsigned int failures;
 };
 
 static const struct regmap_config ac108_regmap_config = {
@@ -699,8 +720,11 @@ static int ac108_write(u8 reg, u8 value, struct i2c_client *client)
 		return 0;
 
 	ret = ret < 0 ? ret : -EIO;
-	dev_err(&client->dev, "write to register 0x%02x failed: %d\n",
-		reg, ret);
+	/* A reset NACK is checked against the chip ID after the settle time. */
+	if (reg != CHIP_AUDIO_RST || value != AC108_RESET_CMD ||
+	    ret != -ENOTCONN)
+		dev_err(&client->dev, "write to register 0x%02x failed: %d\n",
+			reg, ret);
 	return ret;
 }
 
@@ -831,17 +855,45 @@ static void ac108_hw_init(struct i2c_client *i2c)
 }
 #endif
 
-static int ac108_reset(struct ac108_priv *ac108)
+/*
+ * On Pearl the reset transfer can lose its ACK. Only tolerate that
+ * specific GENI result after the device answers with its expected ID.
+ * Stop and suspend also reset the part, but must not erase init history.
+ */
+static int ac108_reset(struct ac108_priv *ac108, struct ac108_result *result)
 {
+	u8 id = 0;
+	int ret;
+
 	ac108->initialized = false;
-	return ac108_write(CHIP_AUDIO_RST, 0x12, ac108->i2c);
+	ret = ac108_write(CHIP_AUDIO_RST, AC108_RESET_CMD, ac108->i2c);
+	if (result) {
+		result->stage = "reset";
+		result->reg = CHIP_AUDIO_RST;
+		result->reset_error = ret;
+	}
+	if (ret && ret != -ENOTCONN)
+		return ret;
+	if (!result && !ret)
+		return 0;
+
+	msleep(20);
+	ret = ac108_read(CHIP_AUDIO_RST, &id, ac108->i2c);
+	if (result) {
+		result->stage = "id";
+		result->chip_id = id;
+	}
+	if (ret)
+		return ret;
+	return id == AC108_CHIP_ID ? 0 : -ENODEV;
 }
 
-static int ac108_program(struct i2c_client *i2c)
+static int ac108_program(struct ac108_priv *ac108, struct ac108_result *r)
 {
 	static const struct {
 		u8 reg;
 		u8 value;
+		u8 verify_mask;
 	} init[] = {
 		{ 0x06, 0x01 }, { 0x07, 0x9b }, { 0x09, 0x81 },
 		{ 0x10, 0x4f }, { 0x12, 0x00 }, { 0x13, 0xa0 },
@@ -849,45 +901,81 @@ static int ac108_program(struct i2c_client *i2c)
 		{ 0x18, 0x01 }, { 0x20, 0x99 }, { 0x21, 0x93 },
 		{ 0x22, 0x93 }, { 0x30, 0x15 }, { 0x31, 0x00 },
 		{ 0x32, 0x00 }, { 0x33, 0x0f }, { 0x34, 0x1d },
-		{ 0x35, 0x33 }, { 0x36, 0x60 }, { 0x38, 0x01 },
-		{ 0x39, 0x03 }, { 0x3c, 0x08 }, { 0x60, 0x08 },
-		{ 0x61, 0x1f }, { 0x66, 0x0f }, { 0x90, 0x00 },
+		{ 0x35, 0x33, 0x77 }, { 0x36, 0x60 }, { 0x38, 0x01 },
+		{ 0x39, 0x03, 0xff }, { 0x3c, 0x08 }, { 0x60, 0x08, 0x0f },
+		{ 0x61, 0x1f, 0x1f }, { 0x66, 0x0f }, { 0x90, 0x00 },
 		{ 0x91, 0x00 }, { 0x92, 0x00 }, { 0x93, 0x00 },
 		{ 0xa0, 0x07 }, { 0xa7, 0x07 }, { 0xae, 0x07 },
 		{ 0xb4, 0x07 }, { 0xb5, 0x07 }, { 0xbb, 0x0f },
 	};
-	struct ac108_priv *ac108 = i2c_get_clientdata(i2c);
 	int i, ret;
+	u8 value;
 
-	ret = ac108_reset(ac108);
+	ret = ac108_reset(ac108, r);
 	if (ret)
 		return ret;
-	msleep(20);
 
+	r->stage = "write";
 	for (i = 0; i < ARRAY_SIZE(init); i++) {
-		ret = ac108_write(init[i].reg, init[i].value, i2c);
-		if (ret) {
-			ac108_reset(ac108);
-			return ret;
-		}
+		r->reg = init[i].reg;
+		ret = ac108_write(r->reg, init[i].value, ac108->i2c);
+		if (ret)
+			goto reset;
+		r->writes++;
 	}
 
+	/* Verify format, TX slots, sample rate and ADC enables. */
+	r->stage = "readback";
+	for (i = 0; i < ARRAY_SIZE(init); i++) {
+		if (!init[i].verify_mask)
+			continue;
+		r->reg = init[i].reg;
+		ret = ac108_read(r->reg, &value, ac108->i2c);
+		if (ret)
+			goto reset;
+		if ((value ^ init[i].value) & init[i].verify_mask) {
+			ret = -EIO;
+			goto reset;
+		}
+		r->checks++;
+	}
+
+	r->stage = "verified";
+	r->reg = 0;
 	ac108->initialized = true;
 	return 0;
+
+reset:
+	/* A cleanup reset never replaces the original error or register. */
+	ac108_reset(ac108, NULL);
+	return ret;
 }
 
-/* A cold ADC can NACK the first reset while the shared rails settle. */
-static int ac108_hw_init(struct i2c_client *i2c)
+static int ac108_hw_init(struct i2c_client *i2c, const char *source)
 {
+	struct ac108_priv *ac108 = i2c_get_clientdata(i2c);
+	struct ac108_result *r = &ac108->last;
 	int attempt, ret;
 
-	for (attempt = 0; attempt < 3; attempt++) {
-		if (attempt)
+	for (attempt = 1; attempt <= 3; attempt++) {
+		if (attempt > 1)
 			msleep(20);
-		ret = ac108_program(i2c);
-		if (!ret)
+		*r = (struct ac108_result) {
+			.source = source,
+			.attempts = attempt,
+		};
+		ret = ac108_program(ac108, r);
+		r->error = ret;
+		if (!ret) {
+			ac108->successes++;
+			return 0;
+		}
+		if (ret == -ENODEV)
 			break;
 	}
+	ac108->failures++;
+	dev_err_ratelimited(&i2c->dev, "%s: %s at 0x%02x failed: %d\n",
+			    source, r->stage, r->reg, ret);
 	return ret;
 }
 
@@ -927,7 +1015,7 @@ static void ac108_unwind(struct ac108_priv *ac108, unsigned long keep)
 }
 
 static int ac108_power_up(struct ac108_priv *ac108, unsigned long rails,
-			  bool initialize)
+			  const char *source)
 {
 	unsigned long before = ac108->enabled;
 	int i, ret;
@@ -936,14 +1024,23 @@ static int ac108_power_up(struct ac108_priv *ac108, unsigned long rails,
 		if (!(rails & BIT(i)))
 			continue;
 		ret = ac108_set_rail(ac108, i, true);
-		if (ret)
+		if (ret) {
+			if (source) {
+				ac108->last = (struct ac108_result) {
+					.source = source,
+					.stage = "power",
+					.error = ret,
+				};
+				ac108->failures++;
+			}
 			goto unwind;
+		}
 	}
 
-	if (initialize) {
+	if (source) {
 		if (before != ac108->enabled)
 			msleep(20);
-		ret = ac108_hw_init(ac108->i2c);
+		ret = ac108_hw_init(ac108->i2c, source);
 		if (ret)
 			goto unwind;
 	}
@@ -963,7 +1060,7 @@ void ac108_start(void)
 		ac108 = i2c_get_clientdata(i2c_clt[0]);
 		/* A route change can require an explicit reset. */
 		if (!ac108->suspended)
-			ac108_power_up(ac108, AC108_ALL_RAILS, true);
+			ac108_power_up(ac108, AC108_ALL_RAILS, "start");
 	}
 	mutex_unlock(&ac108_lock);
 }
@@ -976,7 +1073,7 @@ void ac108_stop(void)
 	if (i2c_clt[0]) {
 		ac108 = i2c_get_clientdata(i2c_clt[0]);
 		if (!ac108->suspended && ac108->enabled == AC108_ALL_RAILS)
-			ac108_reset(ac108);
+			ac108_reset(ac108, NULL);
 	}
 	mutex_unlock(&ac108_lock);
 }
@@ -1224,11 +1321,21 @@ static int ac108_hw_params(struct snd_pcm_substream *substream, struct snd_pcm_h
 	u16 channels;
 	u16 channels_en;
 	u16 sample_resolution;
-        AC108_DEBUG("\n--->%s\n",__FUNCTION__);
-	//AC108 hw init
-	for(i=0; i<(AC108_CHANNELS_MAX+3)/4; i++){	//(params_channels(params)+3)/4
-		ac108_hw_init(i2c_clt[i]);
+	int ret = 0;
+
+	mutex_lock(&ac108_lock);
+	for (i = 0; i < ARRAY_SIZE(i2c_clt); i++) {
+		if (!i2c_clt[i]) {
+			ret = -ENODEV;
+			break;
+		}
+		ret = ac108_hw_init(i2c_clt[i], "params");
+		if (ret)
+			break;
 	}
+	mutex_unlock(&ac108_lock);
+	if (ret)
+		return ret;
 
 	//AC108 set sample rate
 	for(i=0; i<ARRAY_SIZE(ac108_sample_rate); i++){
@@ -1565,6 +1672,71 @@ static struct attribute_group ac108_debug_attr_group = {
 };
 
 
+/* Keep failed I2C diagnostics even if probe has to release the client. */
+static struct ac108_result ac108_failed_probe;
+
+/* Snapshot only. Reading status must never start or wake the ADC. */
+ssize_t ac108_get_init_status(char *buf, size_t size)
+{
+	const struct ac108_result *p = &ac108_failed_probe;
+	const struct ac108_priv *ac108 = NULL;
+	const struct ac108_result *r;
+	ssize_t len = 0;
+
+	mutex_lock(&ac108_lock);
+	if (i2c_clt[0]) {
+		ac108 = i2c_get_clientdata(i2c_clt[0]);
+		p = &ac108->probe;
+	}
+	if (!p->stage)
+		goto out;
+
+	len = scnprintf(buf, size,
+			"ac108: probe=%s probe_err=%d probe_reg=0x%02x",
+			p->stage, p->error, p->reg);
+	len += scnprintf(buf + len, size - len,
+			 " probe_reset=%d probe_id=0x%02x probe_writes=%u",
+			 p->reset_error, p->chip_id, p->writes);
+	len += scnprintf(buf + len, size - len,
+			 " probe_checks=%u probe_attempts=%u",
+			 p->checks, p->attempts);
+	if (!ac108) {
+		len += scnprintf(buf + len, size - len, " bound=0\n");
+		goto out;
+	}
+
+	r = &ac108->last;
+	len += scnprintf(buf + len, size - len,
+			 " last=%s stage=%s err=%d reg=0x%02x reset=%d",
+			 r->source, r->stage, r->error, r->reg, r->reset_error);
+	len += scnprintf(buf + len, size - len,
+			 " id=0x%02x writes=%u checks=%u attempts=%u",
+			 r->chip_id, r->writes, r->checks, r->attempts);
+	len += scnprintf(buf + len, size - len,
+			 " successes=%u failures=%u ready=%u suspended=%u\n",
+			 ac108->successes, ac108->failures,
+			 ac108->initialized, ac108->suspended);
+out:
+	mutex_unlock(&ac108_lock);
+	return len;
+}
+
+static ssize_t init_status_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	return ac108_get_init_status(buf, PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(init_status);
+
+static struct attribute *ac108_status_attrs[] = {
+	&dev_attr_init_status.attr,
+	NULL,
+};
+
+static const struct attribute_group ac108_status_group = {
+	.attrs = ac108_status_attrs,
+};
+
 static int ac108_i2c_probe(struct i2c_client *i2c,
 			   const struct i2c_device_id *i2c_id)
 {
@@ -1578,6 +1750,9 @@ static int ac108_i2c_probe(struct i2c_client *i2c,
 
 	ac108->i2c = i2c;
 	i2c_set_clientdata(i2c, ac108);
+	ret = devm_device_add_group(dev, &ac108_status_group);
+	if (ret)
+		return ret;
 
 	mutex_lock(&ac108_lock);
 	if (i2c_clt[0]) {
@@ -1606,7 +1781,7 @@ static int ac108_i2c_probe(struct i2c_client *i2c,
 		}
 	}
 
-	ret = ac108_power_up(ac108, AC108_ALL_RAILS, false);
+	ret = ac108_power_up(ac108, AC108_ALL_RAILS, NULL);
 	if (ret)
 		goto out;
 
@@ -1616,9 +1791,10 @@ static int ac108_i2c_probe(struct i2c_client *i2c,
 	 * Only expose the register interface after a successful probe init.
 	 */
 	msleep(20);
-	ret = ac108_hw_init(i2c);
+	ret = ac108_hw_init(i2c, "probe");
+	ac108->probe = ac108->last;
 	if (ret == -ENOTCONN || ret == -ENXIO || ret == -EREMOTEIO) {
-		dev_warn(dev, "ADC not ready (%d), retry on route start\n", ret);
+		dev_warn(dev, "ADC not ready (%d), retry on start\n", ret);
 		i2c_clt[0] = i2c;
 		ret = 0;
 		goto out;
@@ -1630,13 +1806,23 @@ static int ac108_i2c_probe(struct i2c_client *i2c,
 
 	ret = sysfs_create_group(&dev->kobj, &ac108_debug_attr_group);
 	if (ret) {
-		ac108_reset(ac108);
+		ac108_reset(ac108, NULL);
 		ac108_unwind(ac108, 0);
 		goto out;
 	}
 	ac108->debug_registered = true;
 	i2c_clt[0] = i2c;
 out:
+	if (i2c_clt[0]) {
+		ac108_failed_probe.stage = NULL;
+	} else {
+		ac108_failed_probe = ac108->probe;
+		if (!ac108_failed_probe.stage)
+			ac108_failed_probe.stage = "power";
+		else if (!ac108_failed_probe.error)
+			ac108_failed_probe.stage = "sysfs";
+		ac108_failed_probe.error = ret;
+	}
 	mutex_unlock(&ac108_lock);
 	return ret;
 }
@@ -1664,7 +1850,7 @@ static int ac108_i2c_detect(struct i2c_client *client, struct i2c_board_info *in
 		return -ENODEV;
 	AC108_DEBUG("\nAC108_Chip_ID on I2C-%d:0x%02X\n", adapter->nr, ac108_chip_id);
 
-	if (ac108_chip_id == 0x4A) {
+	if (ac108_chip_id == AC108_CHIP_ID) {
 		if(client->addr == 0x35) {
 			strlcpy(info->type, "MicArray_0", I2C_NAME_SIZE);
 			return 0;
@@ -1783,7 +1969,7 @@ static int ac108_i2c_suspend(struct device *dev)
 	before = ac108->enabled;
 	initialized = ac108->initialized;
 	if (before == AC108_ALL_RAILS && initialized) {
-		ret = ac108_reset(ac108);
+		ret = ac108_reset(ac108, NULL);
 		if (ret)
 			goto restore;
 	}
@@ -1797,7 +1983,7 @@ static int ac108_i2c_suspend(struct device *dev)
 
 restore:
 	/* PM aborts on failure and won't resume this device for us. */
-	if (ac108_power_up(ac108, before, initialized))
+	if (ac108_power_up(ac108, before, initialized ? "restore" : NULL))
 		dev_err(dev, "failed to restore power after suspend error\n");
 out:
 	mutex_unlock(&ac108_lock);
@@ -1812,7 +1998,7 @@ static int ac108_i2c_resume(struct device *dev)
 	mutex_lock(&ac108_lock);
 	if (ac108->suspended || !ac108->initialized) {
 		ac108->suspended = false;
-		ret = ac108_power_up(ac108, AC108_ALL_RAILS, true);
+		ret = ac108_power_up(ac108, AC108_ALL_RAILS, "resume");
 	}
 	mutex_unlock(&ac108_lock);
 	return ret;
