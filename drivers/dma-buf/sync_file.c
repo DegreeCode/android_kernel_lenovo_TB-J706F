@@ -28,6 +28,9 @@
 
 static const struct file_operations sync_file_fops;
 
+/* Bit 0 is POLL_ENABLED. Only arrays created here wait for every child. */
+#define SYNC_FILE_MERGED_ARRAY 1
+
 static struct sync_file *sync_file_alloc(void)
 {
 	struct sync_file *sync_file;
@@ -176,6 +179,7 @@ static int sync_file_set_fence(struct sync_file *sync_file,
 			return -ENOMEM;
 
 		sync_file->fence = &array->base;
+		set_bit(SYNC_FILE_MERGED_ARRAY, &sync_file->flags);
 	}
 
 	return 0;
@@ -403,6 +407,36 @@ static int sync_fill_fence_info(struct dma_fence *fence,
 	return info->status;
 }
 
+static int sync_file_merge_status(int aggregate, int child)
+{
+	/* A merge waits for all children before reporting the first error. */
+	if (!aggregate || !child)
+		return 0;
+	return aggregate < 0 ? aggregate : child;
+}
+
+static int sync_file_summary(struct sync_file *sync_file,
+			     struct dma_fence **fences, int count)
+{
+	int i, status, result = 1;
+
+	/*
+	 * Before the first poll or wait, an array may have no callbacks
+	 * installed to count completions. Inspect the children directly
+	 * for merges. Other producers can supply signal-on-any arrays.
+	 */
+	if (!test_bit(SYNC_FILE_MERGED_ARRAY, &sync_file->flags))
+		return dma_fence_get_status(sync_file->fence);
+
+	for (i = 0; i < count; i++) {
+		status = dma_fence_get_status(fences[i]);
+		result = sync_file_merge_status(result, status);
+		if (!result)
+			break;
+	}
+	return result;
+}
+
 static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 				       unsigned long arg)
 {
@@ -427,7 +461,7 @@ static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 	 * info->num_fences.
 	 */
 	if (!info.num_fences) {
-		info.status = dma_fence_is_signaled(sync_file->fence);
+		info.status = sync_file_summary(sync_file, fences, num_fences);
 		goto no_fences;
 	} else {
 		info.status = 1;
@@ -443,7 +477,12 @@ static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 
 	for (i = 0; i < num_fences; i++) {
 		int status = sync_fill_fence_info(fences[i], &fence_info[i]);
-		info.status = info.status <= 0 ? info.status : status;
+
+		if (test_bit(SYNC_FILE_MERGED_ARRAY, &sync_file->flags))
+			info.status = sync_file_merge_status(info.status,
+							     status);
+		else if (info.status > 0)
+			info.status = status;
 	}
 
 	if (copy_to_user(u64_to_user_ptr(info.sync_fence_info), fence_info,
