@@ -22,6 +22,7 @@
 #include <linux/slab.h>
 #include <linux/pm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
@@ -30,6 +31,7 @@
 #define	LID_DEV_NAME	"hall_sensor"
 #define HALL_INPUT	"/dev/input/hall_dev"
 
+/* The ROW cover switch does not gate the power key or fingerprint IRQ. */
 bool hall_disable_fp_pk = false;
 #if IS_MODULE(CONFIG_GOODIX_FINGERPRINT) || \
 	IS_MODULE(CONFIG_INPUT_QPNP_POWER_ON)
@@ -48,31 +50,49 @@ static inline int goodix_tp_reset(void)
 struct hall_data {
 	int gpio;	/* device use gpio number */
 	int irq;	/* device request irq number */
-	int active_low;	/* gpio active high or low for valid value */
+	int active_high;	/* raw GPIO level when the lid is closed */
 	bool wakeup;	/* device can wakeup system or not */
 	struct input_dev *hall_dev;
 	struct regulator *vddio;
 	u32 min_uv;	/* device allow minimum voltage */
 	u32 max_uv;	/* device allow max voltage */
+	struct mutex report_lock;
+	int last_closed;
+	bool link_created;
 };
+
+static void hall_report_state(struct hall_data *data)
+{
+	int raw, closed;
+	char *envp[2] = { NULL, NULL };
+
+	/* Keep the GPIO read and both reports ordered with the IRQ thread. */
+	mutex_lock(&data->report_lock);
+	raw = gpio_get_value_cansleep(data->gpio);
+	if (raw < 0) {
+		dev_warn(&data->hall_dev->dev, "Lid read failed: %d\n", raw);
+		goto out;
+	}
+	closed = data->active_high ? !!raw : !raw;
+	if (closed == data->last_closed)
+		goto out;
+
+	input_report_switch(data->hall_dev, SW_LID, closed);
+	/* Only a confirmed closed-to-open transition needs a touch reset. */
+	if (data->last_closed == 1 && !closed && goodix_tp_reset())
+		dev_warn(&data->hall_dev->dev, "Touch reset failed on lid open\n");
+	data->last_closed = closed;
+	input_sync(data->hall_dev);
+
+	envp[0] = closed ? "HALL_STATUS=NEAR" : "HALL_STATUS=FAR";
+	kobject_uevent_env(&data->hall_dev->dev.kobj, KOBJ_CHANGE, envp);
+out:
+	mutex_unlock(&data->report_lock);
+}
 
 static irqreturn_t hall_interrupt_handler(int irq, void *dev)
 {
-	int value;
-	char *envp[2] = { NULL, NULL };
-	struct hall_data *data = dev;
-
-	value = (gpio_get_value_cansleep(data->gpio) ? 1 : 0) ^
-		data->active_low;
-	input_report_switch(data->hall_dev, SW_LID, !value);
-	hall_disable_fp_pk = false;
-	if (value && goodix_tp_reset())
-		dev_warn(&data->hall_dev->dev, "Touch reset failed on lid open\n");
-	input_sync(data->hall_dev);
-
-	envp[0] = value ? "HALL_STATUS=FAR" : "HALL_STATUS=NEAR";
-	kobject_uevent_env(&data->hall_dev->dev.kobj, KOBJ_CHANGE, envp);
-
+	hall_report_state(dev);
 	return IRQ_HANDLED;
 }
 
@@ -167,7 +187,7 @@ static int hall_parse_dt(struct device *dev, struct hall_data *data)
 		dev_err(dev, "hall gpio is not valid\n");
 		return data->gpio < 0 ? data->gpio : -EINVAL;
 	}
-	data->active_low = tmp & OF_GPIO_ACTIVE_LOW ? 0 : 1;
+	data->active_high = !(tmp & OF_GPIO_ACTIVE_LOW);
 
 	data->wakeup = of_property_read_bool(np, "linux,wakeup");
 
@@ -242,7 +262,13 @@ static int hall_driver_probe(struct platform_device *dev)
 			goto exit;
 		}
 	} else if (dev->dev.platform_data != NULL) {
-		memcpy(data, dev->dev.platform_data, sizeof(*data));
+		const struct hall_data *pdata = dev->dev.platform_data;
+
+		data->gpio = pdata->gpio;
+		data->active_high = pdata->active_high;
+		data->wakeup = pdata->wakeup;
+		data->min_uv = pdata->min_uv;
+		data->max_uv = pdata->max_uv;
 	} else {
 		dev_err(&dev->dev, "No valid platform data.\n");
 		err = -ENODEV;
@@ -275,6 +301,8 @@ static int hall_driver_probe(struct platform_device *dev)
 	if (err)
 		return err;
 
+	mutex_init(&data->report_lock);
+	data->last_closed = -1;
 	irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT;
 	err = devm_request_threaded_irq(&dev->dev, data->irq, NULL,
 					hall_interrupt_handler, irq_flags,
@@ -282,32 +310,43 @@ static int hall_driver_probe(struct platform_device *dev)
 	if (err)
 		return err;
 
+	/* An already closed lid may never generate an edge after power-up. */
+	hall_report_state(data);
+
 	if (data->wakeup) {
 		err = device_init_wakeup(&dev->dev, true);
 		if (!err)
 			err = enable_irq_wake(data->irq);
-		if (err) {
-			device_init_wakeup(&dev->dev, false);
-			return err;
-		}
-		err = devm_add_action_or_reset(&dev->dev, hall_disable_wake,
-					       &dev->dev);
 		if (err)
-			return err;
+			device_init_wakeup(&dev->dev, false);
+		else
+			err = devm_add_action_or_reset(&dev->dev,
+						       hall_disable_wake,
+						       &dev->dev);
+		if (err)
+			dev_warn(&dev->dev, "Lid wake unavailable: %d\n", err);
 	}
 
 	err = devm_device_add_group(&dev->dev, &hall_attribute_group);
 	if (err)
 		return err;
 
-	return sysfs_create_link(NULL, &dev->dev.kobj, "hall_sensor");
+	err = sysfs_create_link_nowarn(NULL, &dev->dev.kobj, "hall_sensor");
+	if (err)
+		dev_warn(&dev->dev, "Hall link unavailable: %d\n", err);
+	else
+		data->link_created = true;
+	return 0;
 exit:
 	return err;
 }
 
 static int hall_driver_remove(struct platform_device *dev)
 {
-	sysfs_remove_link(NULL, "hall_sensor");
+	struct hall_data *data = dev_get_drvdata(&dev->dev);
+
+	if (data->link_created)
+		sysfs_remove_link(NULL, "hall_sensor");
 	return 0;
 }
 

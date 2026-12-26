@@ -131,6 +131,8 @@ struct gf_dev {
 	signed pwr_gpio;
 	int irq;
 	int irq_enabled;
+	bool irq_wake_enabled;
+	bool info_registered;
 	int clk_enabled;
 #ifdef GF_FASYNC
 	struct fasync_struct *async;
@@ -139,6 +141,9 @@ struct gf_dev {
 	char device_available;
 	char fb_black;
 };
+
+int register_hardware_info(const char *name, const char *model);
+int unregister_hardware_info(const char *name);
 
 int gf_parse_dts(struct gf_dev* gf_dev);
 void gf_cleanup(struct gf_dev *gf_dev);

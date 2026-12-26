@@ -66,7 +66,6 @@
 #define	CLASS_NAME		    "goodix_fp"
 
 #define N_SPI_MINORS		32	/* ... up to 256 */
-extern int register_hardware_info(const char *name, const char *model);
 extern bool hall_disable_fp_pk;
 static int SPIDEV_MAJOR;
 
@@ -356,11 +355,10 @@ static int irq_setup(struct gf_dev *gf_dev)
 		return ret;
 
 	ret = enable_irq_wake(irq);
-	if (ret) {
-		free_irq(irq, gf_dev);
-		return ret;
-	}
+	if (ret)
+		pr_warn("Fingerprint wake unavailable: %d\n", ret);
 
+	gf_dev->irq_wake_enabled = !ret;
 	gf_dev->irq = irq;
 	gf_dev->irq_enabled = 1;
 	return 0;
@@ -373,7 +371,10 @@ static void gf_release_hw(struct gf_dev *gf_dev)
 		return;
 
 	WRITE_ONCE(gf_dev->device_available, 0);
-	disable_irq_wake(gf_dev->irq);
+	if (gf_dev->irq_wake_enabled) {
+		disable_irq_wake(gf_dev->irq);
+		gf_dev->irq_wake_enabled = false;
+	}
 	free_irq(gf_dev->irq, gf_dev);
 	gf_dev->irq_enabled = 0;
 	gf_dev->irq = -EINVAL;
@@ -576,7 +577,7 @@ static int gf_open(struct inode *inode, struct file *filp)
 	if (list_empty(&device_list) || gf_dev->devt != inode->i_rdev)
 		goto out;
 
-	/* Ordinary closes retain the GPIOs and IRQ for the HAL. */
+	/* Ordinary closes retain the GPIOs. The HAL re-enables the IRQ. */
 	if (gf_dev->irq < 0) {
 		status = gf_parse_dts(gf_dev);
 		if (status)
@@ -788,6 +789,10 @@ static int gf_probe(struct platform_device *pdev)
 
 	set_bit(minor, minors);
 	list_add(&gf_dev->device_entry, &device_list);
+	gf_dev->info_registered =
+		!register_hardware_info("fingerprint", "GF3626:kaier");
+	if (!gf_dev->info_registered)
+		pr_warn("Failed to register fingerprint hardware info\n");
 	mutex_unlock(&device_list_lock);
 	return 0;
 
@@ -814,6 +819,10 @@ static int gf_remove(struct platform_device *pdev)
 	struct gf_dev *gf_dev = &gf;
 
 	mutex_lock(&device_list_lock);
+	if (gf_dev->info_registered) {
+		unregister_hardware_info("fingerprint");
+		gf_dev->info_registered = false;
+	}
 	list_del(&gf_dev->device_entry);
 	device_destroy(gf_class, gf_dev->devt);
 	clear_bit(MINOR(gf_dev->devt), minors);
@@ -860,7 +869,7 @@ static int __init gf_init(void)
 	 */
 
 	BUILD_BUG_ON(N_SPI_MINORS > 256);
-	status = register_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME, &gf_fops);
+	status = register_chrdev(0, CHRD_DRIVER_NAME, &gf_fops);
 	if (status < 0) {
 		pr_warn("Failed to register char device!\n");
 		return status;
@@ -868,41 +877,48 @@ static int __init gf_init(void)
 	SPIDEV_MAJOR = status;
 	gf_class = class_create(THIS_MODULE, CLASS_NAME);
 	if (IS_ERR(gf_class)) {
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
 		pr_warn("Failed to create class.\n");
-		return PTR_ERR(gf_class);
+		status = PTR_ERR(gf_class);
+		goto unregister_chrdev;
 	}
+#ifdef GF_NETLINK_ENABLE
+	/* Probing can publish the device and start IRQ and FB callbacks. */
+	status = netlink_init();
+	if (status)
+		goto destroy_class;
+#endif
 #if defined(USE_PLATFORM_BUS)
 	status = platform_driver_register(&gf_driver);
 #elif defined(USE_SPI_BUS)
 	status = spi_register_driver(&gf_driver);
 #endif
-	if (status < 0) {
-		class_destroy(gf_class);
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
-		pr_warn("Failed to register SPI driver.\n");
-	}
-register_hardware_info("fingerprint", "GF3626:kaier");
+	if (!status)
+		return 0;
+
+	pr_warn("Failed to register fingerprint driver: %d\n", status);
 #ifdef GF_NETLINK_ENABLE
-	netlink_init();
+	netlink_exit();
+destroy_class:
 #endif
-	pr_info("status = 0x%x\n", status);
-	return 0;
+	class_destroy(gf_class);
+unregister_chrdev:
+	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
+	return status;
 }
 module_init(gf_init);
 
 static void __exit gf_exit(void)
 {
-#ifdef GF_NETLINK_ENABLE
-	netlink_exit();
-#endif
 #if defined(USE_PLATFORM_BUS)
 	platform_driver_unregister(&gf_driver);
 #elif defined(USE_SPI_BUS)
 	spi_unregister_driver(&gf_driver);
 #endif
+#ifdef GF_NETLINK_ENABLE
+	netlink_exit();
+#endif
 	class_destroy(gf_class);
-	unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
 }
 module_exit(gf_exit);
 
