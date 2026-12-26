@@ -60,6 +60,7 @@
 #define SYSMON_CDSP_QOS_FLAG_DISABLE	2
 #define QOS_LATENCY_DISABLE_VALUE	-1
 #define SYS_CLK_TICKS_PER_MS		19200
+#define CDSPRM_NPU_REPLY_MS 1000
 #define CDSPRM_MSG_QUEUE_DEPTH		50
 #define CDSP_THERMAL_MAX_STATE		10
 #define HVX_THERMAL_MAX_STATE		10
@@ -142,6 +143,7 @@ enum delay_state {
 };
 
 struct cdsprm_request {
+	u32 rpmsg_generation;
 	struct list_head node;
 	struct sysmon_msg msg;
 	bool busy;
@@ -160,6 +162,7 @@ struct cdsprm {
 	spinlock_t			l3_lock;
 	spinlock_t			list_lock;
 	struct mutex			rpmsg_lock;
+	u32				rpmsg_generation;
 	struct rpmsg_device		*rpmsgdev;
 	enum delay_state		dt_state;
 	unsigned long long		timestamp;
@@ -180,6 +183,8 @@ struct cdsprm {
 	enum cdsprm_npu_corner		allowed_npu_corner;
 	enum cdsprm_npu_corner		npu_corner_limit;
 	struct mutex			thermal_lock;
+	struct sysmon_thermal_msg	thermal_request;
+	bool				thermal_valid;
 	unsigned int			thermal_cdsp_level;
 	unsigned int			thermal_hvx_level;
 	struct thermal_cooling_device	*cdsp_tcdev;
@@ -187,17 +192,16 @@ struct cdsprm {
 	bool				qos_request;
 	bool				b_rpmsg_register;
 	bool				b_qosinitdone;
-	bool				b_applyingNpuLimit;
 	int				latency_request;
 	struct dentry			*debugfs_dir;
 	struct dentry			*debugfs_file;
 	int (*set_l3_freq)(unsigned int freq_khz);
 	int (*set_l3_freq_cached)(unsigned int freq_khz);
 	int (*set_corner_limit)(enum cdsprm_npu_corner);
-	int (*set_corner_limit_cached)(enum cdsprm_npu_corner);
 };
 
 static struct cdsprm gcdsprm;
+static DEFINE_MUTEX(npu_limit_lock);
 static LIST_HEAD(cdsprm_list);
 DECLARE_WAIT_QUEUE_HEAD(cdsprm_wq);
 
@@ -225,10 +229,12 @@ EXPORT_SYMBOL(cdsprm_register_cdspl3gov);
 int cdsprm_cxlimit_npu_limit_register(
 	const struct cdsprm_npu_limit_cbs *npu_limit_cb)
 {
-	if (!npu_limit_cb)
+	if (!npu_limit_cb || !npu_limit_cb->set_corner_limit)
 		return -EINVAL;
 
+	mutex_lock(&npu_limit_lock);
 	gcdsprm.set_corner_limit = npu_limit_cb->set_corner_limit;
+	mutex_unlock(&npu_limit_lock);
 
 	return 0;
 }
@@ -236,12 +242,13 @@ EXPORT_SYMBOL(cdsprm_cxlimit_npu_limit_register);
 
 int cdsprm_cxlimit_npu_limit_deregister(void)
 {
-	if (!gcdsprm.set_corner_limit)
-		return -EINVAL;
+	int ret;
 
+	mutex_lock(&npu_limit_lock);
+	ret = gcdsprm.set_corner_limit ? 0 : -EINVAL;
 	gcdsprm.set_corner_limit = NULL;
-
-	return 0;
+	mutex_unlock(&npu_limit_lock);
+	return ret;
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_npu_limit_deregister);
 
@@ -292,9 +299,14 @@ int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled)
 
 	gcdsprm.b_npu_enabled = b_enabled;
 
+	mutex_lock(&gcdsprm.rpmsg_lock);
 	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		if (gcdsprm.b_npu_enabled)
+		if (gcdsprm.b_npu_enabled) {
+			if (!gcdsprm.b_npu_activity_waiting)
+				reinit_completion(
+					&gcdsprm.npu_activity_complete);
 			gcdsprm.b_npu_activity_waiting++;
+		}
 		rpmsg_msg_tx.feature_id =
 			SYSMON_CDSP_FEATURE_NPU_ACTIVITY_TX;
 		rpmsg_msg_tx.fs.npu_activity.b_enabled =
@@ -307,9 +319,12 @@ int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled)
 			gcdsprm.b_npu_activity_waiting--;
 	}
 
+	mutex_unlock(&gcdsprm.rpmsg_lock);
 	if (gcdsprm.b_npu_enabled && !result) {
 		mutex_unlock(&gcdsprm.npu_activity_lock);
-		wait_for_completion(&gcdsprm.npu_activity_complete);
+		if (!wait_for_completion_timeout(&gcdsprm.npu_activity_complete,
+				msecs_to_jiffies(CDSPRM_NPU_REPLY_MS)))
+			result = -ETIMEDOUT;
 		mutex_lock(&gcdsprm.npu_activity_lock);
 		gcdsprm.b_npu_activity_waiting--;
 	}
@@ -322,49 +337,61 @@ EXPORT_SYMBOL(cdsprm_cxlimit_npu_activity_notify);
 enum cdsprm_npu_corner cdsprm_cxlimit_npu_corner_notify(
 				enum cdsprm_npu_corner corner)
 {
-	int result = -EINVAL;
-	enum cdsprm_npu_corner past_npu_corner;
-	enum cdsprm_npu_corner return_npu_corner = corner;
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	enum cdsprm_npu_corner previous, allowed;
+	struct sysmon_msg_tx msg = { };
+	u32 generation;
+	bool wait;
+	int ret;
 
-	if (gcdsprm.b_applyingNpuLimit || !gcdsprm.b_cx_limit_en)
+	if (!gcdsprm.b_cx_limit_en)
 		return corner;
 
 	mutex_lock(&gcdsprm.npu_activity_lock);
-	past_npu_corner = gcdsprm.npu_corner;
+	previous = gcdsprm.npu_corner;
 	gcdsprm.npu_corner = corner;
-
-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		if ((gcdsprm.npu_corner > past_npu_corner) ||
-			!gcdsprm.npu_corner)
-			gcdsprm.b_npu_corner_waiting++;
-		rpmsg_msg_tx.feature_id =
-			SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
-		rpmsg_msg_tx.fs.npu_corner.corner =
-			(unsigned int)gcdsprm.npu_corner;
-		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
-				&rpmsg_msg_tx,
-				sizeof(rpmsg_msg_tx));
-		if (((gcdsprm.npu_corner > past_npu_corner) ||
-			!gcdsprm.npu_corner) && result)
-			gcdsprm.b_npu_corner_waiting--;
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	if (!gcdsprm.rpmsgdev || !gcdsprm.cdsp_version) {
+		mutex_unlock(&gcdsprm.rpmsg_lock);
+		goto out;
 	}
 
-	if (((gcdsprm.npu_corner > past_npu_corner) ||
-		!gcdsprm.npu_corner) && !result) {
+	generation = gcdsprm.rpmsg_generation;
+	wait = corner > previous || !corner;
+	if (wait) {
+		reinit_completion(&gcdsprm.npu_corner_complete);
+		gcdsprm.b_npu_corner_waiting++;
+	}
+	msg.feature_id = SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
+	msg.fs.npu_corner.corner = corner;
+	msg.size = sizeof(msg);
+	ret = rpmsg_send(gcdsprm.rpmsgdev->ept, &msg, sizeof(msg));
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+
+	/*
+	 * dev_lock is held by the caller. Never wait forever for a peer
+	 * which may itself be waiting for the host to apply a limit.
+	 */
+	if (wait && !ret) {
 		mutex_unlock(&gcdsprm.npu_activity_lock);
-		wait_for_completion(&gcdsprm.npu_corner_complete);
+		if (!wait_for_completion_timeout(&gcdsprm.npu_corner_complete,
+				msecs_to_jiffies(CDSPRM_NPU_REPLY_MS)))
+			ret = -ETIMEDOUT;
 		mutex_lock(&gcdsprm.npu_activity_lock);
-		if (gcdsprm.allowed_npu_corner) {
-			return_npu_corner = gcdsprm.allowed_npu_corner;
-			gcdsprm.npu_corner = gcdsprm.allowed_npu_corner;
-		}
-		gcdsprm.b_npu_corner_waiting--;
 	}
+	if (wait)
+		gcdsprm.b_npu_corner_waiting--;
 
+	if (corner > previous) {
+		allowed = READ_ONCE(gcdsprm.allowed_npu_corner);
+		if (ret || generation != READ_ONCE(gcdsprm.rpmsg_generation))
+			corner = previous ?: CDSPRM_NPU_MIN_SVS;
+		else if (allowed && allowed < corner)
+			corner = allowed;
+		gcdsprm.npu_corner = corner;
+	}
+out:
 	mutex_unlock(&gcdsprm.npu_activity_lock);
-	return return_npu_corner;
+	return corner;
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_npu_corner_notify);
 
@@ -392,58 +419,57 @@ int cdsprm_cxlimit_camera_activity_notify(unsigned int b_enabled)
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_camera_activity_notify);
 
-static int cdsprm_thermal_cdsp_clk_limit(unsigned int level)
+static int cdsprm_set_thermal_level(bool hvx, unsigned long level)
 {
-	int result = -EINVAL;
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	struct sysmon_msg_tx msg = { };
+	struct sysmon_thermal_msg *req = &gcdsprm.thermal_request;
+	int ret = 0;
 
+	if (level > (hvx ? HVX_THERMAL_MAX_STATE : CDSP_THERMAL_MAX_STATE))
+		return -EINVAL;
+
+	/* Both limits share a packet. Keep both latest votes on failure. */
 	mutex_lock(&gcdsprm.thermal_lock);
+	if (hvx)
+		req->hvx_level = level;
+	else
+		req->cdsp_level = level;
 
-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		rpmsg_msg_tx.feature_id =
-			SYSMON_CDSP_FEATURE_THERMAL_LIMIT_TX;
-		rpmsg_msg_tx.fs.thermal.hvx_level =
-			gcdsprm.thermal_hvx_level;
-		rpmsg_msg_tx.fs.thermal.cdsp_level = level;
-		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
-					&rpmsg_msg_tx,
-					sizeof(rpmsg_msg_tx));
+	if (gcdsprm.thermal_valid &&
+	    req->hvx_level == gcdsprm.thermal_hvx_level &&
+	    req->cdsp_level == gcdsprm.thermal_cdsp_level)
+		goto out;
+
+	gcdsprm.thermal_valid = false;
+	if (!gcdsprm.rpmsgdev || !READ_ONCE(gcdsprm.cdsp_version)) {
+		ret = -ENOTCONN;
+		goto out;
 	}
 
-	if (result == 0)
-		gcdsprm.thermal_cdsp_level = level;
-
+	msg.feature_id = SYSMON_CDSP_FEATURE_THERMAL_LIMIT_TX;
+	msg.fs.thermal = *req;
+	msg.size = sizeof(msg);
+	ret = rpmsg_send(gcdsprm.rpmsgdev->ept, &msg, sizeof(msg));
+	if (!ret) {
+		WRITE_ONCE(gcdsprm.thermal_cdsp_level, req->cdsp_level);
+		WRITE_ONCE(gcdsprm.thermal_hvx_level, req->hvx_level);
+		gcdsprm.thermal_valid = true;
+	}
+out:
 	mutex_unlock(&gcdsprm.thermal_lock);
-
-	return result;
+	return ret;
 }
 
-static int cdsprm_thermal_hvx_instruction_limit(unsigned int level)
+static void cdsprm_replay_cooling(struct thermal_cooling_device *cdev)
 {
-	int result = -EINVAL;
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	if (!cdev)
+		return;
 
-	mutex_lock(&gcdsprm.thermal_lock);
-
-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		rpmsg_msg_tx.feature_id =
-			SYSMON_CDSP_FEATURE_THERMAL_LIMIT_TX;
-		rpmsg_msg_tx.fs.thermal.hvx_level = level;
-		rpmsg_msg_tx.fs.thermal.cdsp_level =
-				gcdsprm.thermal_cdsp_level;
-		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
-				&rpmsg_msg_tx,
-				sizeof(rpmsg_msg_tx));
-	}
-
-	if (result == 0)
-		gcdsprm.thermal_hvx_level = level;
-
-	mutex_unlock(&gcdsprm.thermal_lock);
-
-	return result;
+	/* Recompute votes so failed sends also get the core's delayed retry. */
+	mutex_lock(&cdev->lock);
+	cdev->updated = false;
+	mutex_unlock(&cdev->lock);
+	thermal_cdev_update(cdev);
 }
 
 /**
@@ -570,13 +596,11 @@ static void cdsprm_rpmsg_send_details(void)
 {
 	struct sysmon_msg_tx rpmsg_msg_tx;
 
-	if (!gcdsprm.cdsp_version)
-		return;
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	if (!gcdsprm.rpmsgdev || !READ_ONCE(gcdsprm.cdsp_version))
+		goto out;
 
 	if (gcdsprm.b_cx_limit_en) {
-		reinit_completion(&gcdsprm.npu_activity_complete);
-		reinit_completion(&gcdsprm.npu_corner_complete);
-
 		if (gcdsprm.npu_corner) {
 			rpmsg_msg_tx.feature_id =
 				SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
@@ -613,13 +637,13 @@ static void cdsprm_rpmsg_send_details(void)
 		}
 	}
 
-	if (gcdsprm.thermal_cdsp_level) {
-		cdsprm_thermal_cdsp_clk_limit(
-			gcdsprm.thermal_cdsp_level);
-	} else if (gcdsprm.thermal_hvx_level) {
-		cdsprm_thermal_hvx_instruction_limit(
-			gcdsprm.thermal_hvx_level);
-	}
+	mutex_lock(&gcdsprm.thermal_lock);
+	gcdsprm.thermal_valid = false;
+	mutex_unlock(&gcdsprm.thermal_lock);
+	cdsprm_replay_cooling(gcdsprm.cdsp_tcdev);
+	cdsprm_replay_cooling(gcdsprm.hvx_tcdev);
+out:
+	mutex_unlock(&gcdsprm.rpmsg_lock);
 }
 
 static struct cdsprm_request *get_next_request(void)
@@ -636,6 +660,43 @@ static struct cdsprm_request *get_next_request(void)
 	return req;
 }
 
+static void cdsprm_process_npu_limit(struct cdsprm_request *req)
+{
+	enum cdsprm_npu_corner corner = req->msg.fs.npu_limit.corner;
+	struct sysmon_msg_tx ack = { };
+	int ret = -ENOMSG;
+
+	/*
+	 * The NPU takes dev_lock to apply clocks. Its other users can be
+	 * waiting for a corner reply, so hold neither transport nor activity
+	 * locks across this callback. Deregistration waits on npu_limit_lock.
+	 */
+	mutex_lock(&npu_limit_lock);
+	if (!READ_ONCE(gcdsprm.rpmsgdev) ||
+	    req->rpmsg_generation != READ_ONCE(gcdsprm.rpmsg_generation))
+		goto out;
+	if (gcdsprm.set_corner_limit && corner <= CDSPRM_NPU_TURBO_L1) {
+		gcdsprm.npu_corner_limit = corner;
+		ret = gcdsprm.set_corner_limit(corner);
+	}
+
+	ack.feature_id = SYSMON_CDSP_FEATURE_NPU_LIMIT_TX;
+	ack.fs.npu_limit_ack.corner = ret ? CDSPRM_NPU_CLK_OFF : corner;
+	ack.size = sizeof(ack);
+
+	/* A delayed result belongs only to the original endpoint. */
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	if (gcdsprm.rpmsgdev &&
+	    req->rpmsg_generation == gcdsprm.rpmsg_generation) {
+		ret = rpmsg_send(gcdsprm.rpmsgdev->ept, &ack, sizeof(ack));
+		if (ret)
+			pr_err("NPU limit reply failed: %d\n", ret);
+	}
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+out:
+	mutex_unlock(&npu_limit_lock);
+}
+
 static int process_cdsp_request_thread(void *data)
 {
 	struct cdsprm_request *req = NULL;
@@ -643,12 +704,14 @@ static int process_cdsp_request_thread(void *data)
 	unsigned int l3_clock_khz;
 	unsigned long flags;
 	int result = 0;
-	struct sysmon_msg_tx rpmsg_msg_tx;
 
 	while (!kthread_should_stop()) {
 		result = wait_event_interruptible(cdsprm_wq,
-						(req = get_next_request()));
+					kthread_should_stop() ||
+					(req = get_next_request()));
 
+		if (kthread_should_stop())
+			break;
 		if (result)
 			continue;
 
@@ -672,49 +735,7 @@ static int process_cdsp_request_thread(void *data)
 			}
 		} else if (msg->feature_id ==
 				SYSMON_CDSP_FEATURE_NPU_LIMIT_RX) {
-			mutex_lock(&gcdsprm.npu_activity_lock);
-
-			gcdsprm.set_corner_limit_cached =
-						gcdsprm.set_corner_limit;
-
-			if (gcdsprm.set_corner_limit_cached) {
-				gcdsprm.npu_corner_limit =
-					msg->fs.npu_limit.corner;
-				gcdsprm.b_applyingNpuLimit = true;
-				result = gcdsprm.set_corner_limit_cached(
-						gcdsprm.npu_corner_limit);
-				gcdsprm.b_applyingNpuLimit = false;
-				pr_debug("Set NPU limit to %d\n",
-					msg->fs.npu_limit.corner);
-			} else {
-				result = -ENOMSG;
-				pr_debug("NPU limit not registered\n");
-			}
-
-			mutex_unlock(&gcdsprm.npu_activity_lock);
-			/*
-			 * Send Limit ack back to DSP
-			 */
-			rpmsg_msg_tx.feature_id =
-				SYSMON_CDSP_FEATURE_NPU_LIMIT_TX;
-
-			if (result == 0) {
-				rpmsg_msg_tx.fs.npu_limit_ack.corner =
-					msg->fs.npu_limit.corner;
-			} else {
-				rpmsg_msg_tx.fs.npu_limit_ack.corner =
-						CDSPRM_NPU_CLK_OFF;
-			}
-
-			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-			result = rpmsg_send(gcdsprm.rpmsgdev->ept,
-				&rpmsg_msg_tx,
-				sizeof(rpmsg_msg_tx));
-
-			if (result)
-				pr_err("rpmsg send failed %d\n", result);
-			else
-				pr_debug("NPU limit ack sent\n");
+			cdsprm_process_npu_limit(req);
 		} else if (msg->feature_id ==
 				SYSMON_CDSP_FEATURE_VERSION_RX) {
 			cdsprm_rpmsg_send_details();
@@ -727,14 +748,20 @@ static int process_cdsp_request_thread(void *data)
 		spin_unlock_irqrestore(&gcdsprm.list_lock, flags);
 	}
 
-	do_exit(0);
+	return 0;
 }
 
 static int cdsprm_rpmsg_probe(struct rpmsg_device *dev)
 {
-	/* Populate child nodes as platform devices */
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	mutex_lock(&gcdsprm.thermal_lock);
+	WRITE_ONCE(gcdsprm.rpmsg_generation, gcdsprm.rpmsg_generation + 1);
+	WRITE_ONCE(gcdsprm.rpmsgdev, dev);
+	mutex_unlock(&gcdsprm.thermal_lock);
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+
+	/* Child probes may apply a cooling vote immediately. */
 	of_platform_populate(dev->dev.of_node, NULL, NULL, &dev->dev);
-	gcdsprm.rpmsgdev = dev;
 	dev_dbg(&dev->dev, "rpmsg probe called for cdsp\n");
 
 	return 0;
@@ -742,8 +769,14 @@ static int cdsprm_rpmsg_probe(struct rpmsg_device *dev)
 
 static void cdsprm_rpmsg_remove(struct rpmsg_device *dev)
 {
-	gcdsprm.rpmsgdev = NULL;
-	gcdsprm.cdsp_version = 0;
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	mutex_lock(&gcdsprm.thermal_lock);
+	WRITE_ONCE(gcdsprm.rpmsg_generation, gcdsprm.rpmsg_generation + 1);
+	WRITE_ONCE(gcdsprm.rpmsgdev, NULL);
+	WRITE_ONCE(gcdsprm.cdsp_version, 0);
+	gcdsprm.thermal_valid = false;
+	mutex_unlock(&gcdsprm.thermal_lock);
+	mutex_unlock(&gcdsprm.rpmsg_lock);
 
 	if (gcdsprm.b_cx_limit_en) {
 		mutex_lock(&gcdsprm.npu_activity_lock);
@@ -751,11 +784,11 @@ static void cdsprm_rpmsg_remove(struct rpmsg_device *dev)
 		complete_all(&gcdsprm.npu_corner_complete);
 		mutex_unlock(&gcdsprm.npu_activity_lock);
 
-		gcdsprm.set_corner_limit_cached = gcdsprm.set_corner_limit;
-
-		if ((gcdsprm.npu_corner_limit < CDSPRM_NPU_TURBO_L1) &&
-			gcdsprm.set_corner_limit_cached)
-			gcdsprm.set_corner_limit_cached(CDSPRM_NPU_TURBO_L1);
+		mutex_lock(&npu_limit_lock);
+		if (gcdsprm.npu_corner_limit < CDSPRM_NPU_TURBO_L1 &&
+		    gcdsprm.set_corner_limit)
+			gcdsprm.set_corner_limit(CDSPRM_NPU_TURBO_L1);
+		mutex_unlock(&npu_limit_lock);
 	}
 }
 
@@ -764,6 +797,7 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 {
 	struct sysmon_msg *msg = (struct sysmon_msg *)data;
 	bool b_valid = false;
+	u32 generation = READ_ONCE(gcdsprm.rpmsg_generation);
 	struct cdsprm_request *req;
 	unsigned long flags;
 
@@ -787,7 +821,8 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 			b_valid = true;
 	} else if ((msg->feature_id == SYSMON_CDSP_FEATURE_NPU_CORNER_RX) &&
 			(gcdsprm.b_cx_limit_en)) {
-		gcdsprm.allowed_npu_corner = msg->fs.npu_corner.corner;
+		WRITE_ONCE(gcdsprm.allowed_npu_corner,
+			   msg->fs.npu_corner.corner);
 		dev_dbg(&dev->dev,
 			"Processing NPU corner request ack for %d\n",
 			gcdsprm.allowed_npu_corner);
@@ -795,6 +830,8 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 			complete(&gcdsprm.npu_corner_complete);
 	} else if ((msg->feature_id == SYSMON_CDSP_FEATURE_NPU_LIMIT_RX) &&
 			(gcdsprm.b_cx_limit_en)) {
+		if (dev != READ_ONCE(gcdsprm.rpmsgdev))
+			return -ENOTCONN;
 		dev_dbg(&dev->dev, "Processing NPU limit request for %d\n",
 			msg->fs.npu_limit.corner);
 		b_valid = true;
@@ -804,7 +841,7 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 		if (gcdsprm.b_npu_activity_waiting)
 			complete(&gcdsprm.npu_activity_complete);
 	} else if (msg->feature_id == SYSMON_CDSP_FEATURE_VERSION_RX) {
-		gcdsprm.cdsp_version = msg->fs.version.id;
+		WRITE_ONCE(gcdsprm.cdsp_version, msg->fs.version.id);
 		b_valid = true;
 		dev_dbg(&dev->dev, "Received CDSP version 0x%x\n",
 			gcdsprm.cdsp_version);
@@ -818,6 +855,7 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 
 		if (!gcdsprm.msg_queue[gcdsprm.msg_queue_idx].busy) {
 			req = &gcdsprm.msg_queue[gcdsprm.msg_queue_idx];
+			req->rpmsg_generation = generation;
 			req->busy = true;
 			req->msg = *msg;
 			if (gcdsprm.msg_queue_idx <
@@ -851,7 +889,7 @@ static int cdsp_get_max_state(struct thermal_cooling_device *cdev,
 static int cdsp_get_cur_state(struct thermal_cooling_device *cdev,
 				unsigned long *state)
 {
-	*state = gcdsprm.thermal_cdsp_level;
+	*state = READ_ONCE(gcdsprm.thermal_cdsp_level);
 
 	return 0;
 }
@@ -859,12 +897,7 @@ static int cdsp_get_cur_state(struct thermal_cooling_device *cdev,
 static int cdsp_set_cur_state(struct thermal_cooling_device *cdev,
 				unsigned long state)
 {
-	if (gcdsprm.thermal_cdsp_level == state)
-		return 0;
-
-	cdsprm_thermal_cdsp_clk_limit(state);
-
-	return 0;
+	return cdsprm_set_thermal_level(false, state);
 }
 
 static const struct thermal_cooling_device_ops cdsp_cooling_ops = {
@@ -884,7 +917,7 @@ static int hvx_get_max_state(struct thermal_cooling_device *cdev,
 static int hvx_get_cur_state(struct thermal_cooling_device *cdev,
 				unsigned long *state)
 {
-	*state = gcdsprm.thermal_hvx_level;
+	*state = READ_ONCE(gcdsprm.thermal_hvx_level);
 
 	return 0;
 }
@@ -892,12 +925,7 @@ static int hvx_get_cur_state(struct thermal_cooling_device *cdev,
 static int hvx_set_cur_state(struct thermal_cooling_device *cdev,
 				unsigned long state)
 {
-	if (gcdsprm.thermal_hvx_level == state)
-		return 0;
-
-	cdsprm_thermal_hvx_instruction_limit(state);
-
-	return 0;
+	return cdsprm_set_thermal_level(true, state);
 }
 
 static int cdsprm_compute_prio_read(void *data, u64 *val)
@@ -961,6 +989,7 @@ static int cdsp_rm_driver_probe(struct platform_device *pdev)
 						NULL, &cdsprm_debugfs_fops);
 			if (!gcdsprm.debugfs_file) {
 				debugfs_remove_recursive(gcdsprm.debugfs_dir);
+				gcdsprm.debugfs_dir = NULL;
 				dev_err(dev,
 					"Failed to create debugfs file\n");
 			}
@@ -976,10 +1005,15 @@ static int cdsp_rm_driver_probe(struct platform_device *pdev)
 							"cdsp", NULL,
 							&cdsp_cooling_ops);
 		if (IS_ERR(tcdev)) {
-			dev_err(dev,
-				"CDSP thermal driver reg failed\n");
+			dev_err(dev, "cdsp cooling registration failed: %ld\n",
+				PTR_ERR(tcdev));
+			debugfs_remove_recursive(gcdsprm.debugfs_dir);
+			gcdsprm.debugfs_dir = NULL;
+			return PTR_ERR(tcdev);
 		}
+		mutex_lock(&gcdsprm.rpmsg_lock);
 		gcdsprm.cdsp_tcdev = tcdev;
+		mutex_unlock(&gcdsprm.rpmsg_lock);
 		thermal_cdev_update(tcdev);
 	}
 
@@ -1004,10 +1038,13 @@ static int hvx_rm_driver_probe(struct platform_device *pdev)
 							"hvx", NULL,
 							&hvx_cooling_ops);
 		if (IS_ERR(tcdev)) {
-			dev_err(dev,
-				"HVX thermal driver reg failed\n");
+			dev_err(dev, "hvx cooling registration failed: %ld\n",
+				PTR_ERR(tcdev));
+			return PTR_ERR(tcdev);
 		}
+		mutex_lock(&gcdsprm.rpmsg_lock);
 		gcdsprm.hvx_tcdev = tcdev;
+		mutex_unlock(&gcdsprm.rpmsg_lock);
 		thermal_cdev_update(tcdev);
 	}
 
@@ -1043,8 +1080,24 @@ static const struct of_device_id cdsp_rm_match_table[] = {
 	{ },
 };
 
+static int cdsp_rm_driver_remove(struct platform_device *pdev)
+{
+	struct thermal_cooling_device *cdev;
+
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	cdev = gcdsprm.cdsp_tcdev;
+	gcdsprm.cdsp_tcdev = NULL;
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+	thermal_cooling_device_unregister(cdev);
+	gcdsprm.b_qosinitdone = false;
+	debugfs_remove_recursive(gcdsprm.debugfs_dir);
+	gcdsprm.debugfs_dir = NULL;
+	return 0;
+}
+
 static struct platform_driver cdsp_rm = {
 	.probe = cdsp_rm_driver_probe,
+	.remove = cdsp_rm_driver_remove,
 	.driver = {
 		.name = "msm_cdsp_rm",
 		.of_match_table = cdsp_rm_match_table,
@@ -1056,8 +1109,21 @@ static const struct of_device_id hvx_rm_match_table[] = {
 	{ },
 };
 
+static int hvx_rm_driver_remove(struct platform_device *pdev)
+{
+	struct thermal_cooling_device *cdev;
+
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	cdev = gcdsprm.hvx_tcdev;
+	gcdsprm.hvx_tcdev = NULL;
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+	thermal_cooling_device_unregister(cdev);
+	return 0;
+}
+
 static struct platform_driver hvx_rm = {
 	.probe = hvx_rm_driver_probe,
+	.remove = hvx_rm_driver_remove,
 	.driver = {
 		.name = "msm_hvx_rm",
 		.of_match_table = hvx_rm_match_table,
@@ -1072,6 +1138,7 @@ static int __init cdsprm_init(void)
 	mutex_init(&gcdsprm.rpmsg_lock);
 	mutex_init(&gcdsprm.npu_activity_lock);
 	mutex_init(&gcdsprm.thermal_lock);
+	gcdsprm.thermal_valid = true;
 	spin_lock_init(&gcdsprm.l3_lock);
 	spin_lock_init(&gcdsprm.list_lock);
 	init_completion(&gcdsprm.msg_avail);
@@ -1081,9 +1148,9 @@ static int __init cdsprm_init(void)
 	gcdsprm.cdsprm_wq_task = kthread_run(process_cdsp_request_thread,
 					NULL, "cdsprm-wq");
 
-	if (!gcdsprm.cdsprm_wq_task) {
+	if (IS_ERR(gcdsprm.cdsprm_wq_task)) {
 		pr_err("Failed to create kernel thread\n");
-		return -ENOMEM;
+		return PTR_ERR(gcdsprm.cdsprm_wq_task);
 	}
 
 	gcdsprm.delay_work_queue =
@@ -1109,7 +1176,7 @@ static int __init cdsprm_init(void)
 	if (err) {
 		pr_err("Failed to register hvxrm platform driver: %d\n",
 				err);
-		goto bail;
+		goto unregister_cdsp;
 	}
 
 	err = register_rpmsg_driver(&cdsprm_rpmsg_client);
@@ -1117,7 +1184,7 @@ static int __init cdsprm_init(void)
 	if (err) {
 		pr_err("Failed registering rpmsg driver with return %d\n",
 				err);
-		goto bail;
+		goto unregister_hvx;
 	}
 
 	gcdsprm.b_rpmsg_register = true;
@@ -1125,6 +1192,10 @@ static int __init cdsprm_init(void)
 	pr_debug("Init successful\n");
 
 	return 0;
+unregister_hvx:
+	platform_driver_unregister(&hvx_rm);
+unregister_cdsp:
+	platform_driver_unregister(&cdsp_rm);
 bail:
 	destroy_workqueue(gcdsprm.delay_work_queue);
 err_wq:
