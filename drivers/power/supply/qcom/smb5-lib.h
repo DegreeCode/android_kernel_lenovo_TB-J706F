@@ -139,6 +139,7 @@ enum {
 	CHG_TERMINATION_WA		= BIT(4),
 	USBIN_ADC_WA			= BIT(5),
 	SKIP_MISC_PBS_IRQ_WA		= BIT(6),
+	PEARL_POWER_WA			= BIT(7),
 };
 
 enum jeita_cfg_stat {

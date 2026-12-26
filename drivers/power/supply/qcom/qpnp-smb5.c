@@ -26,6 +26,7 @@
 #include <linux/regulator/machine.h>
 #include <linux/iio/consumer.h>
 #include <linux/pmic-voter.h>
+#include <soc/qcom/pearl.h>
 #include "smb5-reg.h"
 #include "smb5-lib.h"
 #include "schgm-flash.h"
@@ -237,6 +238,8 @@ struct smb5 {
 	struct smb_charger	chg;
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
+	struct mutex		profile_lock;
+	bool			fv_retry;
 };
 
 static int __debug_mask;
@@ -309,6 +312,8 @@ static int smb5_chg_config_init(struct smb5 *chip)
 		chg->param = smb5_pm8150b_params;
 		chg->name = "pm6150_charger";
 		chg->wa_flags |= SW_THERM_REGULATION_WA | CHG_TERMINATION_WA;
+		if (of_machine_is_pearl())
+			chg->wa_flags |= PEARL_POWER_WA;
 		if (pmic_rev_id->rev4 >= 2)
 			chg->uusb_moisture_protection_enabled = true;
 		chg->main_fcc_max = PM6150_MAX_FCC_UA;
@@ -1294,7 +1299,7 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 		val->intval = chg->thermal_overheat;
 		break;
 	case POWER_SUPPLY_PROP_MAX_FV:
-		val->intval = chip->dt.batt_profile_fv_uv;
+		val->intval = READ_ONCE(chip->dt.batt_profile_fv_uv);
 		break;
 	default:
 		pr_debug("get prop %d is not supported in usb-main\n", psp);
@@ -1303,6 +1308,33 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 	}
 	if (rc < 0)
 		pr_debug("Couldn't get prop %d rc = %d\n", psp, rc);
+
+	return rc;
+}
+
+static int smb5_set_profile_fv(struct smb5 *chip, int uv)
+{
+	struct smb_charger *chg = &chip->chg;
+	int rc;
+
+	if (!chg->fv_votable)
+		return -ENODEV;
+
+	mutex_lock(&chip->profile_lock);
+	rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, uv > 0, uv);
+	/*
+	 * The voter caches the result even if programming the PMIC failed.
+	 * On the next request reapply the effective vote, including any
+	 * lower thermal limit, before acknowledging the profile change.
+	 */
+	if (chg->wa_flags & PEARL_POWER_WA) {
+		if (!rc && chip->fv_retry)
+			rc = rerun_election(chg->fv_votable);
+		chip->fv_retry = rc < 0;
+	}
+	if (!rc)
+		WRITE_ONCE(chip->dt.batt_profile_fv_uv, uv);
+	mutex_unlock(&chip->profile_lock);
 
 	return rc;
 }
@@ -1395,12 +1427,7 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_thermal_overheat(chg, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_MAX_FV:
-		if (!chg->fv_votable)
-			return -ENODEV;
-		rc = vote(chg->fv_votable, BATT_PROFILE_VOTER,
-			  val->intval > 0, val->intval);
-		if (!rc)
-			chip->dt.batt_profile_fv_uv = val->intval;
+		rc = smb5_set_profile_fv(chip, val->intval);
 		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
@@ -2926,6 +2953,7 @@ static int smb5_init_hw(struct smb5 *chip)
 		return rc;
 	}
 
+	/* Keep the 768-minute cutoff. S630601 used a longer 1536 minutes. */
 	rc = smblib_write(chg, CHGR_FAST_CHARGE_SAFETY_TIMER_CFG_REG,
 					FAST_CHARGE_SAFETY_TIMER_768_MIN);
 	if (rc < 0) {
@@ -3034,7 +3062,11 @@ static int smb5_init_hw(struct smb5 *chip)
 		}
 	}
 	rc = smblib_masked_write(chg, DEBUG_ACCESS_SRN_CFG_REG,
-                       EN_DEBUG_ACCESS_SNK_BIT, EN_DEBUG_ACCESS_SNK_BIT);
+				 EN_DEBUG_ACCESS_SNK_BIT,
+				 EN_DEBUG_ACCESS_SNK_BIT);
+	if (!rc && (chg->wa_flags & PEARL_POWER_WA))
+		rc = smblib_masked_write(chg, DEBUG_ACCESS_SRN_CFG_REG,
+					 PEARL_DEBUG_ACCESS_CLEAR_MASK, 0);
 	if (rc < 0) {
 		dev_err(chg->dev,
 			"Couldn't configure DEBUG_ACCESS_SRN_CFG_REG rc=%d\n",
@@ -3055,6 +3087,14 @@ static int smb5_init_hw(struct smb5 *chip)
 			"Couldn't configure DCDC_AFVC_RESISTANCE_CFG rc=%d\n",
 			 rc);
 		return rc;
+	}
+	if (chg->wa_flags & PEARL_POWER_WA) {
+		/* The initial QC2 setting is separate from its design limit. */
+		rc = smblib_masked_write(chg, HVDCP_PULSE_COUNT_MAX_REG,
+					 HVDCP_PULSE_COUNT_MAX_QC2_MASK,
+					 HVDCP_PULSE_COUNT_MAX_QC2_5V);
+		if (rc < 0)
+			dev_err(chg->dev, "QC2 5V setup failed: %d\n", rc);
 	}
 	return rc;
 }
@@ -3108,6 +3148,9 @@ static int smb5_determine_initial_status(struct smb5 *chip)
 		smblib_suspend_on_debug_battery(chg);
 
 	usb_plugin_irq_handler(0, &irq_data);
+	/* Match ROW's one-time settling interval before sampling attach. */
+	if (chg->wa_flags & PEARL_POWER_WA)
+		msleep(300);
 	typec_attach_detach_irq_handler(0, &irq_data);
 	typec_state_change_irq_handler(0, &irq_data);
 	usb_source_change_irq_handler(0, &irq_data);
@@ -3650,6 +3693,7 @@ static int smb5_probe(struct platform_device *pdev)
 	chg->otg_present = false;
 	chg->main_fcc_max = -EINVAL;
 	mutex_init(&chg->adc_lock);
+	mutex_init(&chip->profile_lock);
 	chg->debug_temp = 250;
 
 	chg->regmap = dev_get_regmap(chg->dev->parent, NULL);

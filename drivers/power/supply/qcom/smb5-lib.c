@@ -3312,8 +3312,9 @@ int smblib_get_prop_usb_voltage_max_design(struct smb_charger *chg,
 		if (chg->qc2_unsupported_voltage == QC2_NON_COMPLIANT_9V) {
 			val->intval = MICRO_5V;
 			break;
-		} else if (chg->qc2_unsupported_voltage ==
-				QC2_NON_COMPLIANT_12V) {
+		}
+		if ((chg->wa_flags & PEARL_POWER_WA) ||
+		    chg->qc2_unsupported_voltage == QC2_NON_COMPLIANT_12V) {
 			val->intval = MICRO_9V;
 			break;
 		}
