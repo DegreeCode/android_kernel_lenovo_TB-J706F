@@ -70,8 +70,9 @@
 #define TSENS_TM_TRDY_FIRST_ROUND_COMPLETE_SHIFT	3
 #define TSENS_INIT_ID	0x5
 #define TSENS_RECOVERY_LOOP_COUNT 5
-#define TSENS_WRITE_RETRIES 100
-#define TSENS_SCM_ATTEMPTS 3
+#define TSENS_SCM_BUSY_RETRIES 2
+#define TSENS_SCM_BUSY_MS 30
+#define TSENS_SCM_MAX_BACKOFF 5
 #define TSENS_SCM_INTERVAL (5 * HZ)
 #define TSENS_REARM_ATTEMPTS 6
 #define TSENS_REARM_DELAY_MS 20
@@ -92,6 +93,39 @@ static void msm_tsens_convert_temp(int last_temp, int *temp)
 	}
 
 	*temp = last_temp * TSENS_TM_SCALE_DECI_MILLIDEG;
+}
+
+/* Quiesce only unmanaged lines. Do not acknowledge an active peer's IRQ. */
+static void tsens2xxx_quiesce(struct tsens_device *tmdev, u32 slots)
+{
+	void __iomem *base = tmdev->tsens_tm_addr;
+	void __iomem *mask_reg = TSENS_TM_UPPER_LOWER_INT_MASK(base);
+	void __iomem *clear = TSENS_TM_UPPER_LOWER_INT_CLEAR(base);
+	u32 mask, pending, bits = slots | (slots << 16);
+
+	if (!bits)
+		return;
+	mask = readl_relaxed(mask_reg);
+	if ((mask & bits) != bits)
+		writel_relaxed(mask | bits, mask_reg);
+	pending = readl_relaxed(TSENS_TM_UPPER_LOWER_INT_STATUS(base)) & bits;
+	if (pending) {
+		writel_relaxed(pending, clear);
+		writel_relaxed(0, clear);
+	}
+	/* Finish masking and acknowledgment before IRQ enable. */
+	mb();
+}
+
+static void tsens2xxx_mask_unused(struct tsens_device *tmdev, u32 srot)
+{
+	u32 active = TSENS_CTRL_SENSOR_EN_MASK(srot);
+	int i;
+
+	for (i = 0; i < TSENS_MAX_SENSORS; i++)
+		if (IS_ERR_OR_NULL(tmdev->sensor[i].tzd))
+			active &= ~BIT(i);
+	tsens2xxx_quiesce(tmdev, ~active & 0xffff);
 }
 
 static int __tsens2xxx_hw_init(struct tsens_device *tmdev, bool reset_trips)
@@ -152,6 +186,8 @@ static int __tsens2xxx_hw_init(struct tsens_device *tmdev, bool reset_trips)
 		int_mask_addr =
 			TSENS_TM_UPPER_LOWER_INT_MASK(tmdev->tsens_tm_addr);
 		writel_relaxed(TSENS_TM_UPPER_LOWER_INT_DISABLE, int_mask_addr);
+	} else if (tsens_controller(tmdev)->registered) {
+		tsens2xxx_mask_unused(tmdev, srot_val);
 	}
 
 	writel_relaxed(TSENS_TM_INT_ENABLE_ALL,
@@ -163,27 +199,15 @@ static int __tsens2xxx_hw_init(struct tsens_device *tmdev, bool reset_trips)
 	return 0;
 }
 
-/* The retry budget must not depend on whether TSENS_DBG evaluates its args. */
+/* A failed write is retried from work, never by sleeping under the lock. */
 static int tsens2xxx_sync_for_scm(struct tsens_device *tmdev)
 {
 	void __iomem *reg = TSENS_TM_INT_EN(tmdev->tsens_tm_addr);
-	int attempt;
 
-	for (attempt = 0; attempt < TSENS_WRITE_RETRIES; attempt++) {
-		writel_relaxed(TSENS_TM_CRITICAL_INT_EN, reg);
-		if ((readl_relaxed(reg) & TSENS_TM_INT_ENABLE_ALL) ==
-		    TSENS_TM_CRITICAL_INT_EN)
-			return 0;
-
-		if (attempt + 1 < TSENS_WRITE_RETRIES)
-			usleep_range(2000, 2200);
-	}
-
-	/* Do not leave only the critical interrupt enabled on timeout. */
-	writel_relaxed(TSENS_TM_INT_ENABLE_ALL, reg);
-	/* Complete the restore before releasing recovery ownership. */
-	mb();
-	pr_err_ratelimited("TSENS write timed out before SCM recovery\n");
+	writel_relaxed(TSENS_TM_CRITICAL_INT_EN, reg);
+	if ((readl_relaxed(reg) & TSENS_TM_INT_ENABLE_ALL) ==
+	    TSENS_TM_CRITICAL_INT_EN)
+		return 0;
 	return -ETIMEDOUT;
 }
 
@@ -224,25 +248,9 @@ static int tsens2xxx_verify_init(struct tsens_device *tmdev)
 	return rc ? rc : tsens2xxx_check_init(tmdev);
 }
 
-/* SCM resets the whole group. A disabled controller must take precedence. */
-static int tsens2xxx_restore_group(void)
-{
-	struct tsens_controller *ctrl;
-	int rc, err = 0;
-
-	/* A disabled peer must not prevent the others being restored. */
-	list_for_each_entry(ctrl, &tsens_recovery_group, recovery_list)
-		__tsens2xxx_hw_init(&ctrl->tmdev, true);
-	list_for_each_entry(ctrl, &tsens_recovery_group, recovery_list) {
-		rc = tsens2xxx_verify_init(&ctrl->tmdev);
-		if (rc == -ENODEV || !err)
-			err = rc;
-	}
-	return err;
-}
-
 /* Called under tsens_reinit_lock. Never publish partial sensor arrays. */
-static void tsens2xxx_request_rearm(struct tsens_controller *ctrl)
+static void tsens2xxx_request_rearm(struct tsens_controller *ctrl,
+				    unsigned long delay)
 {
 	if (ctrl->stopping)
 		return;
@@ -251,44 +259,81 @@ static void tsens2xxx_request_rearm(struct tsens_controller *ctrl)
 	ctrl->attempts = TSENS_REARM_ATTEMPTS;
 	if (ctrl->registered)
 		mod_delayed_work(ctrl->tmdev.tsens_reinit_work,
-				 &ctrl->rearm, 0);
+				 &ctrl->rearm, delay);
 }
 
-/* Compare the programmed window to the latest thermal framework request. */
-static int tsens2xxx_check_trips(struct tsens_device *tmdev)
+static void tsens2xxx_queue_check(struct tsens_controller *ctrl, u32 replay)
 {
-	void __iomem *base = tmdev->tsens_tm_addr;
-	unsigned long flags;
-	u32 mask, val, expected, high, low;
+	ctrl->replay |= replay;
+	if (!ctrl->attempts)
+		tsens2xxx_request_rearm(ctrl, 0);
+}
+
+/*
+ * Compare just this slot against the aggregate request. Repair from the
+ * cache without notifying governors or changing any other sensor's bits.
+ * The group mutex serializes this with SCM and both threaded IRQs.
+ */
+static int tsens2xxx_window(struct tsens_sensor *sensor, bool repair)
+{
+	struct tsens_context *state = &sensor->thr_state;
+	void __iomem *base = sensor->tmdev->tsens_tm_addr;
+	void __iomem *reg = TSENS_TM_SN_UPPER_LOWER_THRESHOLD(base) +
+			     sensor->hw_id * TSENS_TM_SN_ADDR_OFFSET;
+	void __iomem *mask_reg = TSENS_TM_UPPER_LOWER_INT_MASK(base);
+	u32 high = BIT(sensor->hw_id + 16), low = BIT(sensor->hw_id);
+	u32 expected = 0, fields = 0, value = 0;
+	u32 threshold, mask;
+
+	if (state->high_th_state) {
+		fields |= TSENS_TM_UPPER_THRESHOLD_MASK;
+		value |= TSENS_TM_UPPER_THRESHOLD_SET(
+			state->high_temp / TSENS_TM_SCALE_DECI_MILLIDEG) &
+			TSENS_TM_UPPER_THRESHOLD_MASK;
+	} else {
+		expected |= high;
+	}
+	if (state->low_th_state) {
+		fields |= TSENS_TM_LOWER_THRESHOLD_MASK;
+		value |= (state->low_temp / TSENS_TM_SCALE_DECI_MILLIDEG) &
+			 TSENS_TM_LOWER_THRESHOLD_MASK;
+	} else {
+		expected |= low;
+	}
+
+	threshold = readl_relaxed(reg);
+	mask = readl_relaxed(mask_reg);
+	if (repair && (threshold & fields) != value) {
+		writel_relaxed((threshold & ~fields) | value, reg);
+		/* Do not unmask a window with an unverified threshold. */
+		mb();
+		threshold = readl_relaxed(reg);
+	}
+	if ((threshold & fields) != value)
+		return -EIO;
+	if (repair && (mask & (high | low)) != expected) {
+		writel_relaxed((mask & ~(high | low)) | expected, mask_reg);
+		/* Check the final mask before handing off to the IRQ. */
+		mb();
+		mask = readl_relaxed(mask_reg);
+	}
+	return (mask & (high | low)) == expected ? 0 : -EIO;
+}
+
+static int tsens2xxx_check_trips(struct tsens_device *tmdev, bool repair)
+{
 	int i, rc = 0;
 
-	spin_lock_irqsave(&tmdev->tsens_upp_low_lock, flags);
-	mask = readl_relaxed(TSENS_TM_UPPER_LOWER_INT_MASK(base));
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
-		struct tsens_context *state = &tmdev->sensor[i].thr_state;
+		struct tsens_sensor *sensor = &tmdev->sensor[i];
 
-		if (IS_ERR_OR_NULL(tmdev->sensor[i].tzd))
+		if (IS_ERR_OR_NULL(sensor->tzd))
 			continue;
-		high = BIT(i + 16);
-		low = BIT(i);
-		expected = (state->high_th_state ? 0 : high) |
-			   (state->low_th_state ? 0 : low);
-		val = readl_relaxed(TSENS_TM_SN_UPPER_LOWER_THRESHOLD(base) +
-				    i * TSENS_TM_SN_ADDR_OFFSET);
-		if ((mask & (high | low)) != expected ||
-		    (state->high_th_state &&
-		     TSENS_TM_UPPER_THRESHOLD_VALUE(val) !=
-		     ((state->high_temp / TSENS_TM_SCALE_DECI_MILLIDEG) &
-		      TSENS_TM_CODE_BIT_MASK)) ||
-		    (state->low_th_state &&
-		     TSENS_TM_LOWER_THRESHOLD_VALUE(val) !=
-		     ((state->low_temp / TSENS_TM_SCALE_DECI_MILLIDEG) &
-		      TSENS_TM_CODE_BIT_MASK))) {
+		if (!tmdev->ops->sensor_en(tmdev, i))
+			continue;
+		if (tsens2xxx_window(sensor, repair))
 			rc = -EIO;
-			break;
-		}
 	}
-	spin_unlock_irqrestore(&tmdev->tsens_upp_low_lock, flags);
 	return rc;
 }
 
@@ -298,8 +343,8 @@ void tsens2xxx_start_locked(struct tsens_controller *ctrl)
 	struct tsens_device *tmdev = &ctrl->tmdev;
 
 	if (ctrl->attempts || tsens2xxx_check_init(tmdev) ||
-	    tsens2xxx_check_trips(tmdev))
-		tsens2xxx_request_rearm(ctrl);
+	    tsens2xxx_check_trips(tmdev, false))
+		tsens2xxx_request_rearm(ctrl, 0);
 }
 
 static bool tsens2xxx_can_recover(struct tsens_controller *ctrl)
@@ -309,65 +354,110 @@ static bool tsens2xxx_can_recover(struct tsens_controller *ctrl)
 	return !ctrl->cooldown || time_after_eq(jiffies, ctrl->recover_after);
 }
 
+/* Restore ready peers immediately, even if another controller stays off. */
+static int tsens2xxx_restore_group(void)
+{
+	struct tsens_controller *ctrl;
+	int rc, err = 0;
+
+	list_for_each_entry(ctrl, &tsens_recovery_group, recovery_list) {
+		struct tsens_device *tmdev = &ctrl->tmdev;
+
+		/* Never blanket-mask the live windows of a healthy peer. */
+		rc = __tsens2xxx_hw_init(tmdev, !ctrl->registered);
+		if (!rc)
+			rc = tsens2xxx_verify_init(tmdev);
+		if (rc != -ENODEV && ctrl->registered &&
+		    tsens2xxx_check_trips(tmdev, true))
+			rc = -EIO;
+		if (rc == -ENODEV || !err)
+			err = rc;
+	}
+	return err;
+}
+
+static void tsens2xxx_backoff(struct tsens_controller *ctrl)
+{
+	ctrl->busy_retries = 0;
+	ctrl->cooldown = true;
+	ctrl->recover_after = jiffies + (TSENS_SCM_INTERVAL << ctrl->backoff);
+	if (ctrl->backoff < TSENS_SCM_MAX_BACKOFF)
+		ctrl->backoff++;
+}
+
 /*
- * The group mutex covers the complete SCM transaction and all sensor MMIO.
- * Callbacks into the thermal framework must run outside it. Limit each
- * burst so a disabled peer cannot indefinitely block the critical IRQ.
+ * Only one non-retrying SCM call may block a critical IRQ. The SCM layer
+ * translates secure-world busy to -EBUSY. Restore INT_EN before waiting
+ * for the next work item, and leave unrelated controllers untouched.
  */
 static int tsens2xxx_recover_locked(struct tsens_controller *ctrl)
 {
 	struct tsens_device *tmdev = &ctrl->tmdev;
 	struct tsens_controller *iter;
-	int rc = 0, calls = 0;
+	struct scm_desc desc = { 0 };
+	unsigned long delay = 0;
+	bool called = false;
+	int rc, restore;
 
 	atomic_set_release(&in_tsens_reinit, 1);
-	if (tmdev->ops->dbg)
-		tmdev->ops->dbg(tmdev, 0, TSENS_DBG_LOG_BUS_ID_DATA, NULL);
-
-	while (calls < TSENS_SCM_ATTEMPTS) {
-		struct scm_desc desc = { 0 };
-
-		rc = tsens2xxx_sync_for_scm(tmdev);
-		if (rc)
-			break;
-
-		/* Even a failed call may have changed the entire group. */
-		calls++;
-		rc = scm_call2(SCM_SIP_FNID(SCM_SVC_TSENS, TSENS_INIT_ID),
-			       &desc);
-		if (rc || desc.ret[0]) {
-			pr_err_ratelimited("TSENS SCM error %d, firmware %llu\n",
-					   rc, (unsigned long long)desc.ret[0]);
-			if (rc >= 0)
-				rc = -EIO;
-			writel_relaxed(TSENS_TM_INT_ENABLE_ALL,
-				       TSENS_TM_INT_EN(tmdev->tsens_tm_addr));
-			/* Undo the pre-SCM mask before releasing the group. */
-			mb();
-			break;
-		}
-
-		rc = tsens2xxx_restore_group();
-		if (rc != -ENODEV || calls == TSENS_SCM_ATTEMPTS)
-			break;
-		usleep_range(2000, 2200);
+	rc = tsens2xxx_sync_for_scm(tmdev);
+	if (!rc) {
+		called = true;
+		rc = scm_call2_noretry(SCM_SIP_FNID(SCM_SVC_TSENS,
+						    TSENS_INIT_ID), &desc);
 	}
 
+	if (!called || rc == -EBUSY) {
+		writel_relaxed(TSENS_TM_INT_ENABLE_ALL,
+			       TSENS_TM_INT_EN(tmdev->tsens_tm_addr));
+		/* Do not retain critical-only mode across delayed work. */
+		mb();
+		if (ctrl->busy_retries < TSENS_SCM_BUSY_RETRIES) {
+			ctrl->busy_retries++;
+			delay = msecs_to_jiffies(TSENS_SCM_BUSY_MS);
+			ctrl->cooldown = true;
+			ctrl->recover_after = jiffies + delay;
+		} else {
+			tsens2xxx_backoff(ctrl);
+		}
+		ctrl->replay = 0xffff;
+		tsens2xxx_request_rearm(ctrl, delay);
+		goto done;
+	}
+
+	/* An error after entry to firmware may still have reset the group. */
+	restore = tsens2xxx_restore_group();
+	if (rc > 0 || (!rc && desc.ret[0]))
+		rc = -EIO;
+	if (!rc)
+		rc = restore;
 	if (!rc)
 		tmdev->tsens_reinit_cnt++;
-	else
-		pr_err_ratelimited("TSENS recovery failed after %d calls: %d\n",
-				   calls, rc);
 
 	list_for_each_entry(iter, &tsens_recovery_group, recovery_list) {
-		if (!calls && iter != ctrl)
-			continue;
-		iter->cooldown = true;
-		iter->recover_after = jiffies + TSENS_SCM_INTERVAL;
-		tsens2xxx_request_rearm(iter);
+		tsens2xxx_backoff(iter);
+		iter->replay = 0xffff;
+		tsens2xxx_request_rearm(iter, 0);
 	}
+done:
 	atomic_set_release(&in_tsens_reinit, 0);
+	if (rc)
+		pr_err_ratelimited("TSENS recovery: %d, firmware %llu\n",
+				   rc, (unsigned long long)desc.ret[0]);
 	return rc ? rc : -EAGAIN;
+}
+
+static bool tsens2xxx_controller_enabled(struct tsens_device *tmdev)
+{
+	return readl_relaxed(tmdev->tsens_srot_addr + 0x4) & TSENS_EN;
+}
+
+/* Mask this slot only. Preserve the aggregate request until it returns. */
+static void tsens2xxx_sensor_offline(struct tsens_sensor *sensor)
+{
+	tsens2xxx_quiesce(sensor->tmdev, BIT(sensor->hw_id));
+	tsens2xxx_queue_check(tsens_controller(sensor->tmdev),
+			      BIT(sensor->hw_id));
 }
 
 /* The IRQ holds the group mutex from the sample through acknowledgment. */
@@ -378,32 +468,30 @@ static int tsens2xxx_read_locked(struct tsens_sensor *sensor, int *temp)
 	void __iomem *sensor_addr = TSENS_TM_SN_STATUS(tmdev->tsens_tm_addr);
 	void __iomem *trdy = TSENS_TM_TRDY(tmdev->tsens_tm_addr);
 	unsigned int code;
-	int last_temp, last_temp2, last_temp3, count;
+	int last_temp, last_temp2, last_temp3, count, sample;
 
 	if (ctrl->stopping)
 		return -ENODEV;
+	if (!tsens2xxx_controller_enabled(tmdev))
+		goto not_ready;
 	code = readl_relaxed_no_log(trdy);
 	if (!(code & TSENS_TM_TRDY_FIRST_ROUND_COMPLETE)) {
+		if (ctrl->attempts)
+			goto not_ready;
 		for (count = 0; count < TSENS_RECOVERY_LOOP_COUNT; count++) {
 			udelay(500);
 			if (readl_relaxed_no_log(trdy) &
 			    TSENS_TM_TRDY_FIRST_ROUND_COMPLETE)
 				goto sensor_read;
 		}
-
-		/* Recheck just before starting an expensive group reset. */
-		if (readl_relaxed_no_log(trdy) &
-		    TSENS_TM_TRDY_FIRST_ROUND_COMPLETE)
-			goto sensor_read;
-		if (ctrl->notifying || !tsens2xxx_can_recover(ctrl)) {
-			if (!ctrl->attempts)
-				tsens2xxx_request_rearm(ctrl);
-			return -EAGAIN;
-		}
-		return tsens2xxx_recover_locked(ctrl);
+		if (!(readl_relaxed_no_log(trdy) &
+		      TSENS_TM_TRDY_FIRST_ROUND_COMPLETE))
+			goto not_ready;
 	}
 
 sensor_read:
+	if (!tmdev->ops->sensor_en(tmdev, sensor->hw_id))
+		goto offline;
 	tmdev->trdy_fail_ctr = 0;
 
 	code = readl_relaxed_no_log(sensor_addr +
@@ -411,7 +499,7 @@ sensor_read:
 	last_temp = code & TSENS_TM_SN_LAST_TEMP_MASK;
 
 	if (code & TSENS_TM_SN_STATUS_VALID_BIT) {
-		msm_tsens_convert_temp(last_temp, temp);
+		msm_tsens_convert_temp(last_temp, &sample);
 		goto dbg;
 	}
 
@@ -420,7 +508,7 @@ sensor_read:
 	last_temp2 = code & TSENS_TM_SN_LAST_TEMP_MASK;
 	if (code & TSENS_TM_SN_STATUS_VALID_BIT) {
 		last_temp = last_temp2;
-		msm_tsens_convert_temp(last_temp, temp);
+		msm_tsens_convert_temp(last_temp, &sample);
 		goto dbg;
 	}
 
@@ -430,7 +518,7 @@ sensor_read:
 	last_temp3 = code & TSENS_TM_SN_LAST_TEMP_MASK;
 	if (code & TSENS_TM_SN_STATUS_VALID_BIT) {
 		last_temp = last_temp3;
-		msm_tsens_convert_temp(last_temp, temp);
+		msm_tsens_convert_temp(last_temp, &sample);
 		goto dbg;
 	}
 
@@ -439,14 +527,29 @@ sensor_read:
 	else if (last_temp2 == last_temp3)
 		last_temp = last_temp3;
 
-	msm_tsens_convert_temp(last_temp, temp);
+	msm_tsens_convert_temp(last_temp, &sample);
 
 dbg:
+	if (!tsens2xxx_controller_enabled(tmdev))
+		goto not_ready;
+	if (!tmdev->ops->sensor_en(tmdev, sensor->hw_id))
+		goto offline;
+	*temp = sample;
 	if (tmdev->ops->dbg)
 		tmdev->ops->dbg(tmdev, (u32) sensor->hw_id,
 					TSENS_DBG_LOG_TEMP_READS, temp);
 
 	return 0;
+
+offline:
+	tsens2xxx_sensor_offline(sensor);
+	return -ENODATA;
+
+not_ready:
+	if (!ctrl->notifying && tsens2xxx_can_recover(ctrl))
+		return tsens2xxx_recover_locked(ctrl);
+	tsens2xxx_queue_check(ctrl, BIT(sensor->hw_id));
+	return -EAGAIN;
 }
 
 static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
@@ -461,7 +564,7 @@ static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
 	mutex_lock(&tsens_reinit_lock);
 	rc = tsens2xxx_read_locked(sensor, temp);
 	mutex_unlock(&tsens_reinit_lock);
-	return rc;
+	return rc == -ENODATA ? -EAGAIN : rc;
 }
 
 void tsens2xxx_rearm(struct work_struct *work)
@@ -484,32 +587,47 @@ void tsens2xxx_rearm(struct work_struct *work)
 		     TSENS_TM_TRDY_FIRST_ROUND_COMPLETE))
 		rc = -EAGAIN;
 	if (rc) {
-		/* Never reset the group solely for an IRQ readback error. */
-		if (ctrl->rearm_error && tsens2xxx_can_recover(ctrl)) {
+		if ((ctrl->busy_retries || ctrl->rearm_error) &&
+		    tsens2xxx_can_recover(ctrl)) {
 			tsens2xxx_recover_locked(ctrl);
 			goto out;
 		}
 		goto retry;
 	}
 
-	/* Thermal callbacks can take zone locks and read temperatures. */
+	ctrl->busy_retries = 0;
+	ctrl->backoff = 0;
 	generation = ctrl->generation;
 	ctrl->notifying = true;
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
 		struct tsens_sensor *sensor = &tmdev->sensor[i];
+		struct tsens_context *state = &sensor->thr_state;
+		bool replay = ctrl->replay & BIT(i);
 
+		ctrl->replay &= ~BIT(i);
 		if (IS_ERR_OR_NULL(sensor->tzd))
 			continue;
-		if (!tmdev->ops->sensor_en(tmdev, i)) {
-			rc = -ENODEV;
-			continue;
-		}
 		if (tsens2xxx_read_locked(sensor, &temp)) {
 			rc = -EAGAIN;
 			continue;
 		}
+		/*
+		 * Recheck the current window silently during control-register
+		 * repair. Only a reset, missed sample or actual crossing needs
+		 * a thermal update, which can emit userspace notifications.
+		 */
+		if (!replay && !(state->high_th_state &&
+				 temp >= state->high_temp) &&
+		    !(state->low_th_state && temp <= state->low_temp)) {
+			if (tsens2xxx_window(sensor, true))
+				rc = -EIO;
+			continue;
+		}
 		mutex_unlock(&tsens_reinit_lock);
-		of_thermal_handle_trip(sensor->tzd);
+		if (replay)
+			of_thermal_handle_trip(sensor->tzd);
+		else
+			of_thermal_handle_trip_temp(sensor->tzd, temp);
 		mutex_lock(&tsens_reinit_lock);
 		if (!ctrl->registered || generation != ctrl->generation)
 			break;
@@ -520,11 +638,12 @@ void tsens2xxx_rearm(struct work_struct *work)
 	irq_rc = tsens2xxx_check_init(tmdev);
 	if (irq_rc == -ENODEV)
 		rc = -ENODEV;
-	else if (!(readl_relaxed_no_log(TSENS_TM_TRDY(tmdev->tsens_tm_addr)) &
+	else if (ctrl->replay ||
+		 !(readl_relaxed_no_log(TSENS_TM_TRDY(tmdev->tsens_tm_addr)) &
 		   TSENS_TM_TRDY_FIRST_ROUND_COMPLETE))
 		rc = -EAGAIN;
 	else if (!rc)
-		rc = tsens2xxx_check_trips(tmdev) ?: irq_rc;
+		rc = tsens2xxx_check_trips(tmdev, false) ?: irq_rc;
 	if (!rc) {
 		ctrl->attempts = 0;
 		ctrl->rearm_error = 0;
@@ -548,187 +667,53 @@ out:
 	mutex_unlock(&tsens_reinit_lock);
 }
 
-static int tsens_tm_activate_trip_type(struct tsens_sensor *tm_sensor,
-			int trip, enum thermal_device_mode mode)
+static int tsens2xxx_set_trip_temp(struct tsens_sensor *sensor,
+				   int low_temp, int high_temp)
 {
-	struct tsens_device *tmdev = NULL;
-	unsigned int reg_cntl, mask;
-	int rc = 0;
-
-	/* clear the interrupt and unmask */
-	if (!tm_sensor || trip < 0)
-		return -EINVAL;
-
-	tmdev = tm_sensor->tmdev;
-	if (!tmdev)
-		return -EINVAL;
-
-
-	mask = (tm_sensor->hw_id);
-	switch (trip) {
-	case THERMAL_TRIP_CRITICAL:
-		tmdev->sensor[tm_sensor->hw_id].thr_state.crit_th_state = mode;
-		reg_cntl = readl_relaxed(TSENS_TM_CRITICAL_INT_MASK
-						(tmdev->tsens_tm_addr));
-		if (mode == THERMAL_DEVICE_DISABLED)
-			writel_relaxed(reg_cntl | (1 << mask),
-				(TSENS_TM_CRITICAL_INT_MASK
-				(tmdev->tsens_tm_addr)));
-		else
-			writel_relaxed(reg_cntl & ~(1 << mask),
-				(TSENS_TM_CRITICAL_INT_MASK
-				(tmdev->tsens_tm_addr)));
-		break;
-	case THERMAL_TRIP_CONFIGURABLE_HI:
-		tmdev->sensor[tm_sensor->hw_id].thr_state.high_th_state = mode;
-		reg_cntl = readl_relaxed(TSENS_TM_UPPER_LOWER_INT_MASK
-						(tmdev->tsens_tm_addr));
-		if (mode == THERMAL_DEVICE_DISABLED)
-			writel_relaxed(reg_cntl |
-				(TSENS_TM_UPPER_INT_SET(mask)),
-				(TSENS_TM_UPPER_LOWER_INT_MASK
-				(tmdev->tsens_tm_addr)));
-		else
-			writel_relaxed(reg_cntl &
-				~(TSENS_TM_UPPER_INT_SET(mask)),
-				(TSENS_TM_UPPER_LOWER_INT_MASK
-				(tmdev->tsens_tm_addr)));
-		break;
-	case THERMAL_TRIP_CONFIGURABLE_LOW:
-		tmdev->sensor[tm_sensor->hw_id].thr_state.low_th_state = mode;
-		reg_cntl = readl_relaxed(TSENS_TM_UPPER_LOWER_INT_MASK
-						(tmdev->tsens_tm_addr));
-		if (mode == THERMAL_DEVICE_DISABLED)
-			writel_relaxed(reg_cntl | (1 << mask),
-			(TSENS_TM_UPPER_LOWER_INT_MASK
-						(tmdev->tsens_tm_addr)));
-		else
-			writel_relaxed(reg_cntl & ~(1 << mask),
-			(TSENS_TM_UPPER_LOWER_INT_MASK
-						(tmdev->tsens_tm_addr)));
-		break;
-	default:
-		rc = -EINVAL;
-	}
-
-	/* Activate and enable the respective trip threshold setting */
-	mb();
-
-	return rc;
-}
-
-static int tsens2xxx_set_trip_temp(struct tsens_sensor *tm_sensor,
-						int low_temp, int high_temp)
-{
-	unsigned int reg_cntl;
-	unsigned long flags;
-	struct tsens_device *tmdev = NULL;
+	struct tsens_device *tmdev;
 	struct tsens_controller *ctrl;
+	struct tsens_context *state;
 	bool resetting;
 	int rc = 0;
 
-	if (!tm_sensor)
+	if (!sensor || !sensor->tmdev)
 		return -EINVAL;
-
-	tmdev = tm_sensor->tmdev;
-	if (!tmdev)
-		return -EINVAL;
-
-	pr_debug("%s: sensor:%d low_temp(mdegC):%d, high_temp(mdegC):%d\n",
-			__func__, tm_sensor->hw_id, low_temp, high_temp);
-
-	/*
-	 * Thermal core may issue set_trips after a failed temperature read.
-	 * Its previous window must not overwrite settings during SCM.
-	 */
+	tmdev = sensor->tmdev;
 	ctrl = tsens_controller(tmdev);
+	state = &sensor->thr_state;
 	resetting = atomic_read_acquire(&in_tsens_reinit);
 	mutex_lock(&tsens_reinit_lock);
 	if (ctrl->stopping) {
 		rc = -ENODEV;
 		goto out;
 	}
-	if (resetting || (ctrl->attempts && !ctrl->notifying &&
-	    !(readl_relaxed_no_log(TSENS_TM_TRDY(tmdev->tsens_tm_addr)) &
-	      TSENS_TM_TRDY_FIRST_ROUND_COMPLETE))) {
-		if (!ctrl->attempts || ctrl->notifying)
-			tsens2xxx_request_rearm(ctrl);
+
+	/* A disable request remains valid even when the last sample failed. */
+	if ((low_temp != INT_MIN || high_temp != INT_MAX) &&
+	    (resetting || (ctrl->attempts && !ctrl->notifying &&
+	     !(readl_relaxed_no_log(TSENS_TM_TRDY(tmdev->tsens_tm_addr)) &
+	       TSENS_TM_TRDY_FIRST_ROUND_COMPLETE)))) {
+		tsens2xxx_queue_check(ctrl, BIT(sensor->hw_id));
 		goto out;
 	}
-	spin_lock_irqsave(&tmdev->tsens_upp_low_lock, flags);
 
-	if (high_temp != INT_MAX) {
-		tmdev->sensor[tm_sensor->hw_id].thr_state.high_temp = high_temp;
-		reg_cntl = readl_relaxed((TSENS_TM_SN_UPPER_LOWER_THRESHOLD
-				(tmdev->tsens_tm_addr)) +
-				(tm_sensor->hw_id *
-				TSENS_TM_SN_ADDR_OFFSET));
-		high_temp /= TSENS_TM_SCALE_DECI_MILLIDEG;
-		high_temp = TSENS_TM_UPPER_THRESHOLD_SET(high_temp);
-		high_temp &= TSENS_TM_UPPER_THRESHOLD_MASK;
-		reg_cntl &= ~TSENS_TM_UPPER_THRESHOLD_MASK;
-		writel_relaxed(reg_cntl | high_temp,
-			(TSENS_TM_SN_UPPER_LOWER_THRESHOLD
-				(tmdev->tsens_tm_addr) +
-			(tm_sensor->hw_id * TSENS_TM_SN_ADDR_OFFSET)));
+	state->high_temp = high_temp;
+	state->low_temp = low_temp;
+	state->high_th_state = high_temp == INT_MAX ?
+		THERMAL_DEVICE_DISABLED : THERMAL_DEVICE_ENABLED;
+	state->low_th_state = low_temp == INT_MIN ?
+		THERMAL_DEVICE_DISABLED : THERMAL_DEVICE_ENABLED;
+	if (!tsens2xxx_controller_enabled(tmdev)) {
+		tsens2xxx_queue_check(ctrl, BIT(sensor->hw_id));
+		goto out;
 	}
-
-	if (low_temp != INT_MIN) {
-		tmdev->sensor[tm_sensor->hw_id].thr_state.low_temp = low_temp;
-		reg_cntl = readl_relaxed((TSENS_TM_SN_UPPER_LOWER_THRESHOLD
-				(tmdev->tsens_tm_addr)) +
-				(tm_sensor->hw_id *
-				TSENS_TM_SN_ADDR_OFFSET));
-		low_temp /= TSENS_TM_SCALE_DECI_MILLIDEG;
-		low_temp &= TSENS_TM_LOWER_THRESHOLD_MASK;
-		reg_cntl &= ~TSENS_TM_LOWER_THRESHOLD_MASK;
-		writel_relaxed(reg_cntl | low_temp,
-			(TSENS_TM_SN_UPPER_LOWER_THRESHOLD
-				(tmdev->tsens_tm_addr) +
-			(tm_sensor->hw_id * TSENS_TM_SN_ADDR_OFFSET)));
+	if (!tmdev->ops->sensor_en(tmdev, sensor->hw_id)) {
+		tsens2xxx_sensor_offline(sensor);
+		goto out;
 	}
-
-	/* Set trip temperature thresholds */
-	mb();
-
-	if (high_temp != INT_MAX) {
-		rc = tsens_tm_activate_trip_type(tm_sensor,
-				THERMAL_TRIP_CONFIGURABLE_HI,
-				THERMAL_DEVICE_ENABLED);
-		if (rc) {
-			pr_err("trip high enable error :%d\n", rc);
-			goto fail;
-		}
-	} else {
-		rc = tsens_tm_activate_trip_type(tm_sensor,
-				THERMAL_TRIP_CONFIGURABLE_HI,
-				THERMAL_DEVICE_DISABLED);
-		if (rc) {
-			pr_err("trip high disable error :%d\n", rc);
-			goto fail;
-		}
-	}
-
-	if (low_temp != INT_MIN) {
-		rc = tsens_tm_activate_trip_type(tm_sensor,
-				THERMAL_TRIP_CONFIGURABLE_LOW,
-				THERMAL_DEVICE_ENABLED);
-		if (rc) {
-			pr_err("trip low enable activation error :%d\n", rc);
-			goto fail;
-		}
-	} else {
-		rc = tsens_tm_activate_trip_type(tm_sensor,
-				THERMAL_TRIP_CONFIGURABLE_LOW,
-				THERMAL_DEVICE_DISABLED);
-		if (rc) {
-			pr_err("trip low disable error :%d\n", rc);
-			goto fail;
-		}
-	}
-
-fail:
-	spin_unlock_irqrestore(&tmdev->tsens_upp_low_lock, flags);
+	rc = tsens2xxx_window(sensor, true);
+	if (rc)
+		tsens2xxx_queue_check(ctrl, 0);
 out:
 	mutex_unlock(&tsens_reinit_lock);
 	return rc;
@@ -798,8 +783,7 @@ static irqreturn_t tsens_tm_critical_irq_thread(int irq, void *data)
 
 /*
  * The ONESHOT IRQ stays masked until SCM releases the group. Acknowledge
- * only asserted upper/lower lines, then replay every registered zone even
- * if another controller timed out before issuing the SCM call.
+ * only asserted upper/lower lines and replay the corresponding slots.
  */
 static void tsens2xxx_defer_irq_locked(struct tsens_device *tm)
 {
@@ -817,9 +801,8 @@ static void tsens2xxx_defer_irq_locked(struct tsens_device *tm)
 	/* Complete the acknowledgment before releasing the IRQ. */
 	mb();
 	spin_unlock_irqrestore(&tm->tsens_upp_low_lock, flags);
-	/* A persistent line must not keep resetting the retry budget. */
-	if (!ctrl->attempts || ctrl->notifying)
-		tsens2xxx_request_rearm(ctrl);
+	/* Only the acknowledged slots need a fresh thermal update. */
+	tsens2xxx_queue_check(ctrl, (pending >> 16) | (pending & 0xffff));
 }
 
 static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
@@ -842,14 +825,20 @@ static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
 		bool upper_thr = false, lower_thr = false;
 		int high_code, low_code, rc;
-		u32 int_mask, int_mask_val;
+		u32 int_mask, int_mask_val = 0;
 
 		if (IS_ERR_OR_NULL(tm->sensor[i].tzd))
 			continue;
 
 		rc = atomic_read_acquire(&in_tsens_reinit);
 		mutex_lock(&tsens_reinit_lock);
-		if (rc || tsens2xxx_read_locked(&tm->sensor[i], &temp)) {
+		if (!rc)
+			rc = tsens2xxx_read_locked(&tm->sensor[i], &temp);
+		if (rc == -ENODATA) {
+			mutex_unlock(&tsens_reinit_lock);
+			continue;
+		}
+		if (rc) {
 			tsens2xxx_defer_irq_locked(tm);
 			mutex_unlock(&tsens_reinit_lock);
 			break;
@@ -884,15 +873,7 @@ static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
 			writel_relaxed(0,
 				TSENS_TM_UPPER_LOWER_INT_CLEAR(
 					tm->tsens_tm_addr));
-			if (high_code > temp / TSENS_TM_SCALE_DECI_MILLIDEG) {
-				pr_debug("Re-arm high threshold\n");
-				rc = tsens_tm_activate_trip_type(
-					&tm->sensor[i],
-					THERMAL_TRIP_CONFIGURABLE_HI,
-					THERMAL_DEVICE_ENABLED);
-				if (rc)
-					pr_err("high rearm failed:%d\n", rc);
-			} else {
+			if (high_code <= temp / TSENS_TM_SCALE_DECI_MILLIDEG) {
 				upper_thr = true;
 				tm->sensor[i].thr_state.high_th_state =
 						THERMAL_DEVICE_DISABLED;
@@ -914,15 +895,7 @@ static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
 			writel_relaxed(0,
 				TSENS_TM_UPPER_LOWER_INT_CLEAR(
 					tm->tsens_tm_addr));
-			if (low_code < temp / TSENS_TM_SCALE_DECI_MILLIDEG) {
-				pr_debug("Re-arm low threshold\n");
-				rc = tsens_tm_activate_trip_type(
-					&tm->sensor[i],
-					THERMAL_TRIP_CONFIGURABLE_LOW,
-					THERMAL_DEVICE_ENABLED);
-				if (rc)
-					pr_err("low rearm failed:%d\n", rc);
-			} else {
+			if (low_code >= temp / TSENS_TM_SCALE_DECI_MILLIDEG) {
 				lower_thr = true;
 				tm->sensor[i].thr_state.low_th_state =
 						THERMAL_DEVICE_DISABLED;
@@ -931,6 +904,8 @@ static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
 		/* Complete the ACK before the next group reset. */
 		mb();
 		spin_unlock_irqrestore(&tm->tsens_upp_low_lock, flags);
+		if (int_mask_val && tsens2xxx_window(&tm->sensor[i], true))
+			tsens2xxx_queue_check(tsens_controller(tm), 0);
 		mutex_unlock(&tsens_reinit_lock);
 
 		if (upper_thr || lower_thr) {
@@ -979,7 +954,7 @@ static int tsens2xxx_hw_init(struct tsens_device *tmdev)
 	if (rc == -EIO) {
 		/* Keep zones available during IRQ repair. */
 		pr_err_ratelimited("TSENS probe IRQ readback failed\n");
-		tsens2xxx_request_rearm(tsens_controller(tmdev));
+		tsens2xxx_request_rearm(tsens_controller(tmdev), 0);
 		rc = 0;
 	}
 	if (!rc)

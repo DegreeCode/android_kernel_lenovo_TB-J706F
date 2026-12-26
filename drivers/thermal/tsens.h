@@ -244,6 +244,9 @@ struct tsens_controller {
 	unsigned int			generation;
 	int				rearm_error;
 	unsigned long			recover_after;
+	u32				replay;
+	unsigned int			busy_retries;
+	unsigned int			backoff;
 	bool				cooldown;
 	bool				registered;
 	bool				stopping;

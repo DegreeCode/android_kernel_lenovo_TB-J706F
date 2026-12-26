@@ -64,6 +64,7 @@ struct __thermal_bind_params {
  * @trip_low: last trip low value programmed in the sensor driver
  * @lock: mutex lock acquired before updating the trip temperatures
  * @first_tz: list head pointing the first thermal zone
+ * @update_on_disable: reprogram shared TSENS windows on zone disable
  */
 struct __sensor_param {
 	void *sensor_data;
@@ -71,6 +72,7 @@ struct __sensor_param {
 	int trip_high, trip_low;
 	struct mutex lock;
 	struct list_head first_tz;
+	bool update_on_disable;
 };
 
 /**
@@ -141,7 +143,7 @@ struct virtual_sensor {
 };
 
 static int of_thermal_aggregate_trip_types(struct thermal_zone_device *tz,
-		unsigned int trip_type_mask, int *low, int *high);
+		unsigned int trip_type_mask, int temp, int *low, int *high);
 
 /***   DT thermal zone device callbacks   ***/
 
@@ -212,15 +214,43 @@ static int of_thermal_set_trips(struct thermal_zone_device *tz,
 {
 	struct __thermal_zone *data = tz->devdata;
 	int high = INT_MAX, low = INT_MIN, ret = 0;
+	int temp = tz->temperature;
 
 	if (!data->senps || !data->senps->ops->set_trips)
 		return -EINVAL;
 
 	mutex_lock(&data->senps->lock);
-	if (data->mode == THERMAL_DEVICE_DISABLED)
-		goto set_trips_exit;
+	if (data->mode == THERMAL_DEVICE_DISABLED) {
+		struct __thermal_zone *sibling;
+		bool sampled = false;
+
+		if (!data->senps->update_on_disable)
+			goto set_trips_exit;
+		/* Only crossing zones cache the most recent IRQ sample. */
+		list_for_each_entry(sibling, &data->senps->first_tz, list) {
+			if (sibling->mode != THERMAL_DEVICE_ENABLED)
+				continue;
+			if (!sampled) {
+				ret = data->senps->ops->get_temp(
+					data->senps->sensor_data, &temp);
+				if (ret)
+					goto set_trips_exit;
+				sampled = true;
+			}
+			/*
+			 * Updating the window can make an already pending IRQ
+			 * look spurious. Let each active sibling evaluate that
+			 * crossing outside the zone and sensor locks.
+			 */
+			if (temp >= data->senps->trip_high ||
+			    temp <= data->senps->trip_low)
+				mod_delayed_work(system_freezable_wq,
+						 &sibling->tzd->poll_queue, 0);
+		}
+	}
+	/* With no enabled siblings, both limits stay disabled. */
 	of_thermal_aggregate_trip_types(tz, GENMASK(THERMAL_TRIP_CRITICAL, 0),
-					&low, &high);
+				       temp, &low, &high);
 	data->senps->trip_low = low;
 	data->senps->trip_high = high;
 	ret = data->senps->ops->set_trips(data->senps->sensor_data,
@@ -544,12 +574,11 @@ static int of_thermal_set_passive_delay(struct thermal_zone_device *tz,
 }
 
 static int of_thermal_aggregate_trip_types(struct thermal_zone_device *tz,
-		unsigned int trip_type_mask, int *low, int *high)
+		unsigned int trip_type_mask, int temp, int *low, int *high)
 {
 	int min = INT_MIN;
 	int max = INT_MAX;
 	int tt, th, trip;
-	int temp = tz->temperature;
 	struct thermal_zone_device *zone = NULL;
 	struct __thermal_zone *data = tz->devdata;
 	struct list_head *head;
@@ -642,8 +671,9 @@ int of_thermal_aggregate_trip(struct thermal_zone_device *tz,
 				int *low, int *high)
 {
 	if (type <= THERMAL_TRIP_CRITICAL)
-		return of_thermal_aggregate_trip_types(tz, BIT(type), low,
-						       high);
+		return of_thermal_aggregate_trip_types(tz, BIT(type),
+						       tz->temperature,
+						       low, high);
 
 	return -EINVAL;
 }
@@ -652,16 +682,22 @@ EXPORT_SYMBOL(of_thermal_aggregate_trip);
 static void handle_thermal_trip(struct thermal_zone_device *tz,
 		bool temp_valid, int trip_temp)
 {
-	struct thermal_zone_device *zone;
+	struct thermal_zone_device *zone, *fallback = tz;
 	struct __thermal_zone *data = tz->devdata;
 	struct list_head *head;
 	bool notify = false;
+
+	if (data->senps->update_on_disable &&
+	    data->mode == THERMAL_DEVICE_DISABLED)
+		fallback = NULL;
 
 	head = &data->senps->first_tz;
 	list_for_each_entry(data, head, list) {
 		zone = data->tzd;
 		if (data->mode == THERMAL_DEVICE_DISABLED)
 			continue;
+		if (!fallback)
+			fallback = zone;
 		if (!temp_valid) {
 			thermal_zone_device_update(zone,
 				THERMAL_EVENT_UNSPECIFIED);
@@ -678,9 +714,10 @@ static void handle_thermal_trip(struct thermal_zone_device *tz,
 	 * It is better to notify at least one thermal zone if trip is violated
 	 * for none.
 	 */
-	if (temp_valid && !notify)
-		thermal_zone_device_update_temp(tz, THERMAL_EVENT_UNSPECIFIED,
-				trip_temp);
+	if (temp_valid && !notify && fallback)
+		thermal_zone_device_update_temp(fallback,
+						THERMAL_EVENT_UNSPECIFIED,
+						trip_temp);
 }
 
 /*
@@ -835,6 +872,9 @@ thermal_zone_of_sensor_register(struct device *dev, int sensor_id, void *data,
 	sens_param->trip_low = INT_MIN;
 	mutex_init(&sens_param->lock);
 	sensor_np = of_node_get(dev->of_node);
+	sens_param->update_on_disable =
+		of_device_is_compatible(sensor_np, "qcom,tsens24xx") &&
+		of_property_read_bool(sensor_np, "tsens-reinit-wa");
 
 	for_each_available_child_of_node(np, child) {
 		struct of_phandle_args sensor_specs;
