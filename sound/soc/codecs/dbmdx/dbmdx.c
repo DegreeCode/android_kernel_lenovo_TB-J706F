@@ -43,6 +43,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/kthread.h>
+#include <linux/completion.h>
 #include <linux/version.h>
 
 #include "dbmdx-interface.h"
@@ -9054,8 +9055,8 @@ out_err:
 		p->va_fw = NULL;
 	}
 	if (p->va_ve_fw) {
-		release_firmware(p->va_fw);
-		p->va_fw = NULL;
+		release_firmware(p->va_ve_fw);
+		p->va_ve_fw = NULL;
 	}
 	if (p->va_preboot_fw) {
 		release_firmware(p->va_preboot_fw);
@@ -21139,10 +21140,14 @@ static irqreturn_t dbmdx_sv_interrupt_soft(int irq, void *dev)
 	return IRQ_HANDLED;
 }
 
-static int dbmdx_fw_load_thread(void *data)
-{
-	struct dbmdx_private *p = (struct dbmdx_private *)data;
+/* Keep the platform lifetime separate from the exported codec data. */
+struct dbmdx_platform {
+	struct dbmdx_private priv;
+	struct completion boot_done;
+};
 
+static int dbmdx_load_initial_fw(struct dbmdx_private *p)
+{
 	if (p->pdata->feature_va && p->pdata->feature_vqe &&
 	    p->pdata->feature_fw_overlay)
 		return dbmdx_request_and_load_fw(p, 1, 0, 1);
@@ -21158,6 +21163,16 @@ static int dbmdx_fw_load_thread(void *data)
 #endif
 
 	return -EINVAL;
+}
+
+static int dbmdx_fw_load_thread(void *data)
+{
+	struct dbmdx_platform *platform = data;
+	int ret;
+
+	ret = dbmdx_load_initial_fw(&platform->priv);
+	complete(&platform->boot_done);
+	return ret;
 }
 
 static int dbmdx_get_va_resources(struct dbmdx_private *p)
@@ -21261,9 +21276,31 @@ err:
 	return ret;
 }
 
+/* Stop producers and consumers before freeing the model and audio FIFOs. */
+static void dbmdx_quiesce_va(struct dbmdx_private *p)
+{
+	p->va_flags.irq_inuse = 0;
+	if (p->sv_irq != -1) {
+		irq_set_irq_wake(p->sv_irq, 0);
+		free_irq(p->sv_irq, p);
+	}
+	cancel_work_sync(&p->uevent_work);
+	p->va_flags.buffering = 0;
+#ifdef CONFIG_SND_SOC_DBMDX_SND_CAPTURE
+	p->va_flags.pcm_streaming_active = 0;
+	p->va_flags.pcm_worker_active = 0;
+	cancel_work_sync(&p->pcm_streaming_work);
+#endif
+	cancel_work_sync(&p->sv_work);
+	cancel_delayed_work_sync(&p->delayed_pm_work);
+}
+
 static void dbmdx_free_va_resources(struct dbmdx_private *p)
 {
 	dev_dbg(p->dev, "%s\n", __func__);
+	sysfs_remove_group(&p->dbmdx_dev->kobj,
+			   &dbmdx_va_attribute_group);
+	dbmdx_quiesce_va(p);
 	if (p->primary_amodel.amodel_buf)
 		vfree(p->primary_amodel.amodel_buf);
 	if (p->secondary_amodel.amodel_buf)
@@ -21274,17 +21311,10 @@ static void dbmdx_free_va_resources(struct dbmdx_private *p)
 #endif
 	kfifo_free(&p->pcm_kfifo);
 	kfifo_free(&p->detection_samples_kfifo);
-	p->va_flags.irq_inuse = 0;
-	if (p->sv_irq != -1) {
-		irq_set_irq_wake(p->sv_irq, 0);
-		free_irq(p->sv_irq, p);
-	}
 #ifdef CONFIG_OF
 	if (p->pdata->va_cfg_values)
 		kfree(p->pdata->va_cfg_value);
 #endif
-
-	sysfs_remove_group(&p->dev->kobj, &dbmdx_va_attribute_group);
 }
 
 static int dbmdx_get_vqe_resources(struct dbmdx_private *p)
@@ -21306,14 +21336,15 @@ static int dbmdx_get_vqe_resources(struct dbmdx_private *p)
 
 static void dbmdx_free_vqe_resources(struct dbmdx_private *p)
 {
-	sysfs_remove_group(&p->dev->kobj, &dbmdx_vqe_attribute_group);
+	sysfs_remove_group(&p->dbmdx_dev->kobj,
+			   &dbmdx_vqe_attribute_group);
+
 #ifdef CONFIG_OF
 	if (p->pdata->vqe_cfg_values)
 		kfree(p->pdata->vqe_cfg_value);
 	if (p->pdata->vqe_modes_values)
 		kfree(p->pdata->vqe_modes_value);
 #endif
-
 }
 
 #ifdef DBMDX_VA_VE_SUPPORT
@@ -21449,16 +21480,19 @@ static int dbmdx_get_va_ve_chip_va_ve_resources(struct dbmdx_private *p)
 static void dbmdx_free_va_ve_common_resources(struct dbmdx_private *p)
 {
 	dev_dbg(p->dev, "%s\n", __func__);
+	sysfs_remove_group(&p->dbmdx_dev->kobj,
+			   &dbmdx_va_ve_common_attribute_group);
 
 	if (p->external_usecase_loaded)
 		free_external_usecase_memory(&config_usecase_external);
-
-	sysfs_remove_group(&p->dev->kobj, &dbmdx_va_ve_common_attribute_group);
 }
 
 static void dbmdx_free_va_ve_chip_va_resources(struct dbmdx_private *p)
 {
 	dev_dbg(p->dev, "%s\n", __func__);
+	sysfs_remove_group(&p->dbmdx_dev->kobj,
+			   &dbmdx_va_ve_chip_va_attribute_group);
+	dbmdx_quiesce_va(p);
 
 	if (p->primary_amodel.amodel_buf)
 		vfree(p->primary_amodel.amodel_buf);
@@ -21470,26 +21504,18 @@ static void dbmdx_free_va_ve_chip_va_resources(struct dbmdx_private *p)
 #endif
 	kfifo_free(&p->pcm_kfifo);
 	kfifo_free(&p->detection_samples_kfifo);
-	p->va_flags.irq_inuse = 0;
-	if (p->sv_irq != -1) {
-		irq_set_irq_wake(p->sv_irq, 0);
-		free_irq(p->sv_irq, p);
-	}
-
-	sysfs_remove_group(&p->dev->kobj, &dbmdx_va_ve_chip_va_attribute_group);
 }
 
 static void dbmdx_free_va_ve_chip_va_ve_resources(struct dbmdx_private *p)
 {
 	dev_dbg(p->dev, "%s\n", __func__);
+	sysfs_remove_group(&p->dbmdx_dev->kobj,
+			   &dbmdx_va_ve_chip_va_ve_attribute_group);
 
 #ifdef CONFIG_OF
 	if (p->pdata->va_ve_cfg_values)
 		kfree(p->pdata->va_ve_cfg_value);
 #endif
-
-	sysfs_remove_group(&p->dev->kobj,
-		&dbmdx_va_ve_chip_va_ve_attribute_group);
 }
 #endif /* DBMDX_VA_VE_SUPPORT */
 
@@ -21498,11 +21524,14 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 #ifdef CONFIG_OF
 	struct device_node *np = p->dev->of_node;
 #endif
+	struct dbmdx_platform *platform =
+		container_of(p, struct dbmdx_platform, priv);
 	struct task_struct *boot_thread;
 	int ret = 0;
 	int fclk;
 
-	dbmdx_data = p;
+	if (cmpxchg(&dbmdx_data, NULL, p))
+		return -EBUSY;
 	dev_set_drvdata(p->dev, p);
 
 #ifdef CONFIG_OF
@@ -21514,7 +21543,9 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 #endif
 
 	/* enable constant clock */
-	p->clk_enable(p, DBMDX_CLK_CONSTANT);
+	ret = p->clk_enable(p, DBMDX_CLK_CONSTANT);
+	if (ret)
+		goto err;
 
 	/* enable regulator if defined */
 	if (p->vregulator) {
@@ -21530,29 +21561,32 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 	mutex_init(&p->p_lock);
 
 	/* set clock rates */
-	if (p->clk_set_rate(p, DBMDX_CLK_MASTER) < 0) {
+	ret = p->clk_set_rate(p, DBMDX_CLK_MASTER);
+	if (ret < 0) {
 		dev_err(p->dev,
 			"%s: could not set rate for master clock\n",
 			__func__);
-		goto err_clk_off;
+		goto err_regulator_off;
 	}
 
 #ifdef DBMDX_VA_VE_SUPPORT
 	if (p->pdata->va_ve_separate_clocks) {
-		if (p->clk_set_rate(p, DBMDX_CLK_MASTER_VA_VE)) {
+		ret = p->clk_set_rate(p, DBMDX_CLK_MASTER_VA_VE);
+		if (ret < 0) {
 			dev_err(p->dev,
 			"%s: could not set rate for master_va_ve clock\n",
 			__func__);
-			goto err_clk_off;
+			goto err_regulator_off;
 		}
 	}
 #endif
 
-	if (p->clk_set_rate(p, DBMDX_CLK_CONSTANT) < 0) {
+	ret = p->clk_set_rate(p, DBMDX_CLK_CONSTANT);
+	if (ret < 0) {
 		dev_err(p->dev,
 			"%s: could not set rate for constant clock\n",
 			__func__);
-		goto err_clk_off;
+		goto err_regulator_off;
 	}
 	fclk = p->clk_get_rate(p, DBMDX_CLK_MASTER);
 
@@ -21573,12 +21607,14 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 
 	p->ns_class = class_create(THIS_MODULE, "voicep");
 	if (IS_ERR(p->ns_class)) {
+		ret = PTR_ERR(p->ns_class);
 		dev_err(p->dev, "%s: failed to create class\n", __func__);
-		goto err_clk_off;
+		goto err_regulator_off;
 	}
 
 	p->dbmdx_dev = device_create(p->ns_class, NULL, 0, p, "dbmdx");
 	if (IS_ERR(p->dbmdx_dev)) {
+		ret = PTR_ERR(p->dbmdx_dev);
 		dev_err(p->dev, "%s: could not create device\n", __func__);
 		goto err_class_destroy;
 	}
@@ -21714,30 +21750,28 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 		goto err_free_dais;
 	}
 #endif
-	boot_thread = kthread_run(dbmdx_fw_load_thread,
-				  (void *)p,
-				  "dbmdx probe thread");
-	if (IS_ERR_OR_NULL(boot_thread)) {
-		dev_err(p->dev,
-			"%s: Cannot create DBMDX boot thread\n", __func__);
-		ret = -EIO;
-#ifndef ALSA_SOC_INTERFACE_NOT_SUPPORTED
-		goto err_codec_unregister;
-#else
-		goto err_deregister_cdev;
-#endif
-	}
-
 	ret = customer_dbmdx_common_probe(p);
-	if (ret < 0) {
-		dev_err(p->dev, "%s: custom COMMON_PROBE error\n",
-			__func__);
-		ret = -EIO;
-#ifndef ALSA_SOC_INTERFACE_NOT_SUPPORTED
-		goto err_codec_unregister;
-#else
-		goto err_deregister_cdev;
+	if (ret < 0)
+		goto err_unregister_main;
+
+#ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
+	ret = dbmdx_snd_init(p);
+	if (ret) {
+		dev_err(p->dev, "I2S capture registration failed: %d\n", ret);
+		goto err_unregister_main;
+	}
 #endif
+
+	/* No failing probe step may release state under the firmware thread. */
+	init_completion(&platform->boot_done);
+	boot_thread = kthread_run(dbmdx_fw_load_thread, platform,
+				  "dbmdx probe thread");
+	if (IS_ERR(boot_thread)) {
+		ret = PTR_ERR(boot_thread);
+#ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
+		dbmdx_snd_deinit(p);
+#endif
+		goto err_unregister_main;
 	}
 
 	dev_info(p->dev, "%s: registered DBMDX codec driver version = %s\n",
@@ -21745,8 +21779,8 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 
 	return 0;
 
+err_unregister_main:
 #ifndef ALSA_SOC_INTERFACE_NOT_SUPPORTED
-err_codec_unregister:
 	snd_soc_unregister_codec(p->dev);
 err_free_dais:
 	devm_kfree(p->dev, p->dais);
@@ -21760,12 +21794,11 @@ err_free_resources:
 		dbmdx_free_vqe_resources(p);
 #ifdef DBMDX_VA_VE_SUPPORT
 	if (p->pdata->feature_va_ve) {
-		dbmdx_free_va_ve_common_resources(p);
 		if (p->va_chip_enabled)
 			dbmdx_free_va_ve_chip_va_resources(p);
 		if (p->va_ve_chip_enabled)
 			dbmdx_free_va_ve_chip_va_ve_resources(p);
-
+		dbmdx_free_va_ve_common_resources(p);
 	}
 #endif
 err_chip_remove:
@@ -21780,23 +21813,40 @@ err_chip_remove:
 	}
 #endif
 err_sysfs_remove_group:
-	sysfs_remove_group(&p->dev->kobj, &dbmdx_common_attribute_group);
-err_class_destroy:
-	class_destroy(p->ns_class);
+	sysfs_remove_group(&p->dbmdx_dev->kobj, &dbmdx_common_attribute_group);
 err_device_unregister:
 	device_unregister(p->dbmdx_dev);
+err_class_destroy:
+	class_destroy(p->ns_class);
+err_regulator_off:
+	if (p->vregulator)
+		regulator_disable(p->vregulator);
 err_clk_off:
-	/* disable constant clock */
 	p->clk_disable(p, DBMDX_CLK_CONSTANT);
-#ifdef CONFIG_OF
 err:
-#endif
+	dbmdx_data = NULL;
+	dev_set_drvdata(p->dev, NULL);
 	return ret;
 }
 
 static void dbmdx_common_remove(struct dbmdx_private *p)
 {
+	struct dbmdx_platform *platform =
+		container_of(p, struct dbmdx_platform, priv);
 	int i;
+
+	wait_for_completion(&platform->boot_done);
+#ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
+	dbmdx_snd_deinit(p);
+#endif
+#ifndef ALSA_SOC_INTERFACE_NOT_SUPPORTED
+	snd_soc_unregister_codec(p->dev);
+#endif
+	dbmdx_deregister_cdev(p);
+	sysfs_remove_group(&p->dbmdx_dev->kobj, &dbmdx_common_attribute_group);
+	dbmdx_data = NULL;
+	p->device_ready = false;
+	cancel_delayed_work_sync(&p->delayed_pm_work);
 
 	if (p->pdata->feature_va) {
 		dbmdx_free_va_resources(p);
@@ -21804,7 +21854,6 @@ static void dbmdx_common_remove(struct dbmdx_private *p)
 	}
 #ifdef DBMDX_VA_VE_SUPPORT
 	else if (p->pdata->feature_va_ve) {
-		dbmdx_free_va_ve_common_resources(p);
 		if (p->va_chip_enabled) {
 			dbmdx_free_va_ve_chip_va_resources(p);
 			dbmdx_va_chip_remove(p);
@@ -21813,7 +21862,7 @@ static void dbmdx_common_remove(struct dbmdx_private *p)
 			dbmdx_free_va_ve_chip_va_ve_resources(p);
 			dbmdx_va_ve_chip_remove(p);
 		}
-
+		dbmdx_free_va_ve_common_resources(p);
 	}
 #endif
 	if (p->pdata->feature_vqe)
@@ -21827,22 +21876,30 @@ static void dbmdx_common_remove(struct dbmdx_private *p)
 #endif
 #endif
 
-	flush_workqueue(p->dbmdx_workq);
 	destroy_workqueue(p->dbmdx_workq);
-#ifndef ALSA_SOC_INTERFACE_NOT_SUPPORTED
-	snd_soc_unregister_codec(p->dev);
+	release_firmware(p->va_fw);
+	release_firmware(p->va_preboot_fw);
+	release_firmware(p->vqe_fw);
+	release_firmware(p->vqe_non_overlay_fw);
+#ifdef DBMDX_VA_VE_SUPPORT
+	release_firmware(p->va_ve_fw);
+	release_firmware(p->va_ve_preboot_fw);
 #endif
-	dbmdx_deregister_cdev(p);
-	sysfs_remove_group(&p->dev->kobj, &dbmdx_common_attribute_group);
 	device_unregister(p->dbmdx_dev);
 	class_destroy(p->ns_class);
-	/* disable constant clock */
+	if (p->vregulator)
+		regulator_disable(p->vregulator);
 	p->clk_disable(p, DBMDX_CLK_CONSTANT);
 	for (i = 0; i < DBMDX_NR_OF_CLKS; i++)
 		if (p->clocks[i])
 			clk_put(p->clocks[i]);
-	devm_kfree(p->dev, p->dais);
-	kfree(p);
+	dev_set_drvdata(p->dev, NULL);
+	kfree(p->interface_types);
+	kfree(p->interfaces);
+#ifdef CONFIG_OF
+	kfree(p->pdata);
+#endif
+	kfree(platform);
 }
 
 static int dbmdx_va_chip_probe(struct dbmdx_private *p)
@@ -23668,6 +23725,7 @@ static int dbmdx_interface_probe_single(struct dbmdx_private *p)
 	p->interfaces = kzalloc(sizeof(struct chip_interface *), GFP_KERNEL);
 
 	if (!(p->interfaces)) {
+		ret = -ENOMEM;
 		dev_err(p->dev, "%s: no memory for interfaces\n", __func__);
 		goto out;
 	}
@@ -23676,6 +23734,7 @@ static int dbmdx_interface_probe_single(struct dbmdx_private *p)
 				GFP_KERNEL);
 
 	if (!(p->interface_types)) {
+		ret = -ENOMEM;
 		dev_err(p->dev, "%s: no memory for interface types\n",
 			__func__);
 		goto out;
@@ -24489,6 +24548,7 @@ static int dbmdx_interface_probe_single(struct dbmdx_private *p)
 	p->interfaces = kzalloc(sizeof(struct chip_interface *), GFP_KERNEL);
 
 	if (!(p->interfaces)) {
+		ret = -ENOMEM;
 		dev_err(p->dev, "%s: no memory for interfaces\n", __func__);
 		goto out;
 	}
@@ -24497,6 +24557,7 @@ static int dbmdx_interface_probe_single(struct dbmdx_private *p)
 				GFP_KERNEL);
 
 	if (!(p->interface_types)) {
+		ret = -ENOMEM;
 		dev_err(p->dev, "%s: no memory for interface types\n",
 			__func__);
 		goto out;
@@ -24618,18 +24679,21 @@ static int dbmdx_interface_probe(struct dbmdx_private *p)
 static int dbmdx_platform_probe(struct platform_device *pdev)
 {
 	struct dbmdx_platform_data *pdata;
+	struct dbmdx_platform *platform;
 	struct dbmdx_private *p;
 	int ret = 0;
+	int i;
 
 	dev_info(&pdev->dev, "%s: DBMDX codec driver version = %s\n",
 		__func__, DRIVER_VERSION);
 
-	p = kzalloc(sizeof(*p), GFP_KERNEL);
-	if (p == NULL) {
+	platform = kzalloc(sizeof(*platform), GFP_KERNEL);
+	if (!platform) {
 		ret = -ENOMEM;
 		goto out;
 	}
 
+	p = &platform->priv;
 	p->dev = &pdev->dev;
 
 
@@ -24717,7 +24781,7 @@ static int dbmdx_platform_probe(struct platform_device *pdev)
 		dev_err(p->dev, "%s: Could not create workqueue\n",
 			__func__);
 		ret = -EIO;
-		goto out_err_free_pdata;
+		goto out_err_free_interfaces;
 	}
 
 	/* set helper functions */
@@ -24761,21 +24825,24 @@ static int dbmdx_platform_probe(struct platform_device *pdev)
 #endif
 #endif
 
-#if defined(CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE)
-	dbmdx_snd_init(p);
-#endif
-
 	dev_info(p->dev, "%s: successfully probed\n", __func__);
 	return 0;
 
 out_err_destroy_workqueue:
+	cancel_delayed_work_sync(&p->delayed_pm_work);
 	destroy_workqueue(p->dbmdx_workq);
+out_err_free_interfaces:
+	kfree(p->interface_types);
+	kfree(p->interfaces);
 out_err_free_pdata:
+	for (i = 0; i < DBMDX_NR_OF_CLKS; i++)
+		if (p->clocks[i])
+			clk_put(p->clocks[i]);
 #ifdef CONFIG_OF
 	kfree(pdata);
 #endif
 out_err_free_private:
-	kfree(p);
+	kfree(platform);
 out:
 	return ret;
 }
@@ -24785,9 +24852,6 @@ static int dbmdx_platform_remove(struct platform_device *pdev)
 	struct dbmdx_private *p = dev_get_drvdata(&pdev->dev);
 
 	dbmdx_common_remove(p);
-#if defined(CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE)
-	dbmdx_snd_deinit(p);
-#endif
 
 	return 0;
 }

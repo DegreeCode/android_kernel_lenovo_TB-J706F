@@ -39,6 +39,7 @@ struct snd_dbmdx_runtime_data {
 };
 
 struct snd_dbmdx_runtime_data g_runtime_data;
+static DEFINE_SPINLOCK(dbmdx_pcm_lock);
 
 static DECLARE_WAIT_QUEUE_HEAD(dbmdx_wq);
 
@@ -249,70 +250,45 @@ out:
 static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,
 			     struct snd_soc_dai *dai)
 {
-	struct snd_soc_pcm_runtime *rtd = substream->private_data;
-	struct dbmdx_private *p = snd_soc_codec_get_drvdata(rtd->codec);
 	struct snd_dbmdx_runtime_data *prtd = &g_runtime_data;
-	int ret = 0;
-	int num_of_active_cmds;
-
-	if (!p || !p->device_ready) {
-		pr_err("%s: device not ready\n", __func__);
-		return -EAGAIN;
-	}
+	struct delayed_work *work;
+	struct dbmdx_private *p;
+	unsigned long flags;
+	int pending, ret = 0;
 
 	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
 		return 0;
 
-	if (p->pdata->alsa_streaming_options &
-			DBMDX_ALSA_STREAMING_DISABLED)
-		return -EINVAL;
-
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
-		num_of_active_cmds =
-				atomic_read(&prtd->number_of_cmds_in_progress);
-		dev_dbg(p->dev,	"%s: Number of active commands=%d\n", __func__,
-			num_of_active_cmds);
-
-		atomic_inc(&prtd->number_of_cmds_in_progress);
-		ret = queue_delayed_work(prtd->dbmdx_pcm_workq,
-					&prtd->pcm_start_capture_work,
-				msecs_to_jiffies(num_of_active_cmds*100));
-		if (!ret) {
-			dev_warn(p->dev,
-				"%s: Start command is already pending\n",
-				__func__);
-			atomic_dec(&prtd->number_of_cmds_in_progress);
-		} else {
-			dev_dbg(p->dev,	"%s: Start has been scheduled\n",
-				__func__);
-		}
+		work = &prtd->pcm_start_capture_work;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
-		num_of_active_cmds =
-				atomic_read(&prtd->number_of_cmds_in_progress);
-		dev_dbg(p->dev,	"%s: Number of active commands=%d\n", __func__,
-			num_of_active_cmds);
-		atomic_inc(&prtd->number_of_cmds_in_progress);
-		ret = queue_delayed_work(prtd->dbmdx_pcm_workq,
-					&prtd->pcm_stop_capture_work,
-				msecs_to_jiffies(num_of_active_cmds*100));
-		if (!ret) {
-			dev_dbg(p->dev,	"%s: Stop command is already pending\n",
-				__func__);
-			atomic_dec(&prtd->number_of_cmds_in_progress);
-		} else {
-			dev_dbg(p->dev,	"%s: Stop has been scheduled\n",
-				__func__);
-		}
+		work = &prtd->pcm_stop_capture_work;
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	return 0;
-}
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	p = prtd->p;
+	if (!prtd->dbmdx_pcm_workq || !p || !p->device_ready) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (p->pdata->alsa_streaming_options & DBMDX_ALSA_STREAMING_DISABLED) {
+		ret = -EINVAL;
+		goto out;
+	}
 
+	pending = atomic_inc_return(&prtd->number_of_cmds_in_progress) - 1;
+	if (!queue_delayed_work(prtd->dbmdx_pcm_workq, work,
+				msecs_to_jiffies(pending * 100)))
+		atomic_dec(&prtd->number_of_cmds_in_progress);
+out:
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+	return ret;
+}
 
 static struct snd_soc_codec_driver soc_codec_dev_dbmdx = {
 	.probe   = dbmdx_dev_probe,
@@ -353,40 +329,69 @@ static struct snd_soc_dai_driver dbmdx_codec_dai = {
 int dbmdx_snd_init(struct dbmdx_private *p)
 {
 	struct snd_dbmdx_runtime_data *prtd = &g_runtime_data;
-	/* DBMDX snd codec registration */
-	prtd->p = p;
+	struct workqueue_struct *wq;
+	unsigned long flags;
+	int ret;
 
+	wq = create_workqueue("dbmdx-pcm-wq");
+	if (!wq)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	if (prtd->p) {
+		spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+		destroy_workqueue(wq);
+		return -EBUSY;
+	}
+	prtd->p = p;
+	prtd->capture_in_progress = 0;
 	atomic_set(&prtd->command_in_progress, 0);
 	atomic_set(&prtd->number_of_cmds_in_progress, 0);
-
 	INIT_DELAYED_WORK(&prtd->pcm_start_capture_work,
-		dbmdx_pcm_start_capture_work);
+			  dbmdx_pcm_start_capture_work);
 	INIT_DELAYED_WORK(&prtd->pcm_stop_capture_work,
-		dbmdx_pcm_stop_capture_work);
-	prtd->dbmdx_pcm_workq = create_workqueue("dbmdx-pcm-wq");
-	if (!prtd->dbmdx_pcm_workq) {
-		pr_err("%s: Could not create pcm workqueue\n", __func__);
-		return -EIO;
-	}
+			  dbmdx_pcm_stop_capture_work);
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
-	return snd_soc_register_codec(p->dev, &soc_codec_dev_dbmdx,
-			&dbmdx_codec_dai, 1);
+	ret = snd_soc_register_codec(p->dev, &soc_codec_dev_dbmdx,
+				     &dbmdx_codec_dai, 1);
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	if (ret)
+		prtd->p = NULL;
+	else
+		prtd->dbmdx_pcm_workq = wq;
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+	if (ret)
+		destroy_workqueue(wq);
+	return ret;
 }
 
 void dbmdx_snd_deinit(struct dbmdx_private *p)
 {
 	struct snd_dbmdx_runtime_data *prtd = &g_runtime_data;
+	struct workqueue_struct *wq;
+	unsigned long flags;
 
-	flush_delayed_work(&prtd->pcm_start_capture_work);
-	flush_delayed_work(&prtd->pcm_stop_capture_work);
-	queue_delayed_work(prtd->dbmdx_pcm_workq,
-		&prtd->pcm_stop_capture_work,
-		msecs_to_jiffies(0));
-	flush_delayed_work(&prtd->pcm_stop_capture_work);
-	flush_workqueue(prtd->dbmdx_pcm_workq);
-	usleep_range(10000, 11000);
-	destroy_workqueue(prtd->dbmdx_pcm_workq);
+	/* Close the trigger path before draining any delayed commands. */
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	wq = prtd->dbmdx_pcm_workq;
+	if (!wq || prtd->p != p) {
+		spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+		return;
+	}
+	prtd->dbmdx_pcm_workq = NULL;
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
-	/*DBMDX snd codec unregister */
+	/* Both codecs share dev. ASoC unregisters the newest codec first. */
 	snd_soc_unregister_codec(p->dev);
+	cancel_delayed_work_sync(&prtd->pcm_start_capture_work);
+	cancel_delayed_work_sync(&prtd->pcm_stop_capture_work);
+	if (prtd->capture_in_progress) {
+		stop_usecase_streaming(p);
+		prtd->capture_in_progress = 0;
+	}
+	destroy_workqueue(wq);
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	prtd->p = NULL;
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 }

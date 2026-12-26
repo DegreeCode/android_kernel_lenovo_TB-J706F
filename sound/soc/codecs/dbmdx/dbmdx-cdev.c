@@ -18,37 +18,52 @@
 #include <linux/fs.h>
 #include <linux/cdev.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/kfifo.h>
 #include <linux/delay.h>
 
 #include "dbmdx-interface.h"
 
+/* One recorder, with a shared exclusive open across the two minors. */
+static DEFINE_MUTEX(record_lock);
 static struct dbmdx_private *dbmdx_p;
+static struct cdev *record_cdev;
+static struct file *record_file;
 
-static atomic_t cdev_opened = ATOMIC_INIT(0);
-
-/* Access to the audio buffer is controlled through "audio_owner". Either the
- * character device or the ALSA-capture device can be opened.
- */
 static int dbmdx_record_open(struct inode *inode, struct file *file)
 {
-	file->private_data = dbmdx_p;
+	int ret = 0;
 
-	if (!atomic_add_unless(&cdev_opened, 1, 1))
-		return -EBUSY;
+	mutex_lock(&record_lock);
+	if (!dbmdx_p || inode->i_cdev != record_cdev)
+		ret = -ENODEV;
+	else if (record_file)
+		ret = -EBUSY;
+	else {
+		record_file = file;
+		file->private_data = dbmdx_p;
+	}
+	mutex_unlock(&record_lock);
 
-	return 0;
+	return ret;
 }
 
 static int dbmdx_record_release(struct inode *inode, struct file *file)
 {
-	dbmdx_p->lock(dbmdx_p);
-	dbmdx_p->va_flags.buffering = 0;
-	dbmdx_p->unlock(dbmdx_p);
+	struct dbmdx_private *p;
 
-	flush_work(&dbmdx_p->sv_work);
+	mutex_lock(&record_lock);
+	if (record_file == file) {
+		p = dbmdx_p;
+		p->lock(p);
+		p->va_flags.buffering = 0;
+		p->unlock(p);
 
-	atomic_dec(&cdev_opened);
+		flush_work(&p->sv_work);
+		record_file = NULL;
+		file->private_data = NULL;
+	}
+	mutex_unlock(&record_lock);
 
 	return 0;
 }
@@ -88,13 +103,6 @@ static ssize_t dbmdx_record_read(struct file *file, char __user *buf,
 
 	return count_want - not_copied;
 }
-
-static const struct file_operations dbmdx_cdev_fops = {
-	.owner   = THIS_MODULE,
-	.open    = dbmdx_record_open,
-	.release = dbmdx_record_release,
-	.read    = dbmdx_record_read,
-};
 
 /*
  * read out of the kfifo as much as was requested and block until all
@@ -148,82 +156,110 @@ static ssize_t dbmdx_record_read_blocking(struct file *file, char __user *buf,
 	return count_want - not_copied;
 }
 
-static const struct file_operations dbmdx_cdev_block_fops = {
+/* Drain any active FIFO access before the driver can free its buffers. */
+static ssize_t dbmdx_cdev_read(struct file *file, char __user *buf,
+			       size_t count, loff_t *pos)
+{
+	ssize_t ret;
+
+	mutex_lock(&record_lock);
+	if (record_file != file)
+		ret = -ENODEV;
+	else if (iminor(file_inode(file)))
+		ret = dbmdx_record_read_blocking(file, buf, count, pos);
+	else
+		ret = dbmdx_record_read(file, buf, count, pos);
+	mutex_unlock(&record_lock);
+	return ret;
+}
+
+static const struct file_operations dbmdx_cdev_fops = {
 	.owner   = THIS_MODULE,
 	.open    = dbmdx_record_open,
 	.release = dbmdx_record_release,
-	.read    = dbmdx_record_read_blocking,
+	.read    = dbmdx_cdev_read,
 };
 
 int dbmdx_register_cdev(struct dbmdx_private *p)
 {
+	struct cdev *cdev;
 	int ret;
 
-	dbmdx_p = p;
+	mutex_lock(&record_lock);
+	if (dbmdx_p) {
+		ret = -EBUSY;
+		goto out;
+	}
 
 	ret = alloc_chrdev_region(&p->record_chrdev, 0, 2, "dbmdx");
-	if (ret) {
-		dev_err(p->dbmdx_dev, "failed to allocate character device\n");
-		return -EINVAL;
+	if (ret)
+		goto out;
+
+	/* An inode may retain this cdev after the platform has gone away. */
+	cdev = cdev_alloc();
+	if (!cdev) {
+		ret = -ENOMEM;
+		goto free_region;
 	}
-
-	cdev_init(&p->record_cdev, &dbmdx_cdev_fops);
-	cdev_init(&p->record_cdev_block, &dbmdx_cdev_block_fops);
-
-	p->record_cdev.owner = THIS_MODULE;
-	p->record_cdev_block.owner = THIS_MODULE;
-
-	ret = cdev_add(&p->record_cdev, p->record_chrdev, 1);
+	cdev->owner = THIS_MODULE;
+	cdev->ops = &dbmdx_cdev_fops;
+	ret = cdev_add(cdev, p->record_chrdev, 2);
 	if (ret) {
-		dev_err(p->dbmdx_dev, "failed to add character device\n");
-		unregister_chrdev_region(p->record_chrdev, 1);
-		return -EINVAL;
-	}
-
-	ret = cdev_add(&p->record_cdev_block, p->record_chrdev + 1, 1);
-	if (ret) {
-		dev_err(p->dbmdx_dev,
-			"failed to add blocking character device\n");
-		unregister_chrdev_region(p->record_chrdev, 1);
-		return -EINVAL;
+		kobject_put(&cdev->kobj);
+		goto free_region;
 	}
 
 	p->record_dev = device_create(p->ns_class, &platform_bus,
-				      MKDEV(MAJOR(p->record_chrdev), 0),
-				      p, "dbmdx-%d", 0);
+				      p->record_chrdev, p, "dbmdx-0");
 	if (IS_ERR(p->record_dev)) {
-		dev_err(p->dev, "could not create device\n");
-		unregister_chrdev_region(p->record_chrdev, 1);
-		cdev_del(&p->record_cdev);
-		return -EINVAL;
+		ret = PTR_ERR(p->record_dev);
+		goto del_cdev;
 	}
 
 	p->record_dev_block = device_create(p->ns_class, &platform_bus,
-					    MKDEV(MAJOR(p->record_chrdev), 1),
-					    p, "dbmdx-%d", 1);
+					    p->record_chrdev + 1, p, "dbmdx-1");
 	if (IS_ERR(p->record_dev_block)) {
-		dev_err(p->dev, "could not create device\n");
-		unregister_chrdev_region(p->record_chrdev, 1);
-		cdev_del(&p->record_cdev_block);
-		return -EINVAL;
+		ret = PTR_ERR(p->record_dev_block);
+		device_unregister(p->record_dev);
+		goto del_cdev;
 	}
 
-	return 0;
+	record_cdev = cdev;
+	dbmdx_p = p;
+	goto out;
+
+del_cdev:
+	p->record_dev = NULL;
+	p->record_dev_block = NULL;
+	cdev_del(cdev);
+free_region:
+	unregister_chrdev_region(p->record_chrdev, 2);
+out:
+	mutex_unlock(&record_lock);
+	return ret;
 }
 EXPORT_SYMBOL(dbmdx_register_cdev);
 
 void dbmdx_deregister_cdev(struct dbmdx_private *p)
 {
-	if (p->record_dev) {
-		device_unregister(p->record_dev);
-		cdev_del(&p->record_cdev);
-	}
-	if (p->record_dev_block) {
-		device_unregister(p->record_dev_block);
-		cdev_del(&p->record_cdev_block);
-	}
-	unregister_chrdev_region(p->record_chrdev, 2);
+	mutex_lock(&record_lock);
+	if (dbmdx_p != p)
+		goto out;
 
+	/* Invalidate old descriptors even if a later probe reuses p. */
 	dbmdx_p = NULL;
+	if (record_file) {
+		record_file->private_data = NULL;
+		record_file = NULL;
+	}
+	device_unregister(p->record_dev_block);
+	device_unregister(p->record_dev);
+	p->record_dev_block = NULL;
+	p->record_dev = NULL;
+	cdev_del(record_cdev);
+	record_cdev = NULL;
+	unregister_chrdev_region(p->record_chrdev, 2);
+out:
+	mutex_unlock(&record_lock);
 }
 EXPORT_SYMBOL(dbmdx_deregister_cdev);
