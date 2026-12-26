@@ -1364,10 +1364,10 @@ void hidinput_hid_event(struct hid_device *hid, struct hid_field *field, struct 
 	    usage->usage_index < field->maxusage &&
 	    value == field->value[usage->usage_index])
 		return;
-	/* KEY_COFFEE is handled normally even during keyboard wake. */
+	/* Cover status (ID 6) must not consume the next physical wake. */
 	if (hid->bus == BUS_I2C && hid->connection_work.func &&
 	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
-	    usage->code != KEY_COFFEE) {
+	    field->report->id != 0x06 && usage->code != KEY_COFFEE) {
 		input_report_key(input, KEY_POWER, 1);
 		input_sync(input);
 		input_report_key(input, KEY_POWER, 0);

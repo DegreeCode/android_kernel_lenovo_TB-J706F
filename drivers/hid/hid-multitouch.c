@@ -1053,7 +1053,9 @@ static void mt_report(struct hid_device *hid, struct hid_report *report)
 	struct mt_device *td = hid_get_drvdata(hid);
 	struct hid_field *field = report->field[0];
 
+	/* A cover status frame is not a physical touchpad gesture. */
 	if (hid->bus == BUS_I2C && hid->connection_work.func &&
+	    report->id != 0x06 &&
 	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
 	    field && field->hidinput && field->hidinput->input) {
 		struct input_dev *input = field->hidinput->input;
@@ -1391,14 +1393,14 @@ printk(" hid mt_probe");
 
 	ret = hid_parse(hdev);
 	if (ret != 0)
-		return ret;
+		goto restore_quirks;
 
 	if (mtclass->quirks & MT_QUIRK_FIX_CONST_CONTACT_ID)
 		mt_fix_const_fields(hdev, HID_DG_CONTACTID);
 
 	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
 	if (ret)
-		return ret;
+		goto restore_quirks;
 
 	ret = sysfs_create_group(&hdev->dev.kobj, &mt_attribute_group);
 	if (ret)
@@ -1413,6 +1415,12 @@ printk(" hid mt_probe");
 	td->fields = NULL;
 
 	return 0;
+
+restore_quirks:
+	/* A subsequent probe must still be able to read feature reports. */
+	del_timer_sync(&td->release_timer);
+	hdev->quirks = td->initial_quirks;
+	return ret;
 }
 
 #ifdef CONFIG_PM
