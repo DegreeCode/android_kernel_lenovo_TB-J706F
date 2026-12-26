@@ -30,47 +30,17 @@
 
 struct snd_dbmdx_runtime_data {
 	struct dbmdx_private *p;
-	struct delayed_work pcm_start_capture_work;
-	struct delayed_work pcm_stop_capture_work;
-	struct workqueue_struct	*dbmdx_pcm_workq;
-	unsigned int capture_in_progress;
-	atomic_t command_in_progress;
-	atomic_t number_of_cmds_in_progress;
+	struct delayed_work capture_work;
+	struct workqueue_struct *dbmdx_pcm_workq;
+	bool capture_in_progress;
+	bool capture_requested;
+	bool stop_pending;
+	bool stop_retried;
+	bool running;
 };
 
-struct snd_dbmdx_runtime_data g_runtime_data;
+static struct snd_dbmdx_runtime_data g_runtime_data;
 static DEFINE_SPINLOCK(dbmdx_pcm_lock);
-
-static DECLARE_WAIT_QUEUE_HEAD(dbmdx_wq);
-
-int pcm_command_in_progress(struct snd_dbmdx_runtime_data *prtd,
-	bool is_command_in_progress)
-{
-	if (is_command_in_progress) {
-		if (!atomic_add_unless(&prtd->command_in_progress, 1, 1))
-			return -EBUSY;
-	} else {
-		atomic_set(&prtd->command_in_progress, 0);
-		atomic_dec(&prtd->number_of_cmds_in_progress);
-		wake_up_interruptible(&dbmdx_wq);
-	}
-
-	return 0;
-}
-
-void wait_for_pcm_commands(struct snd_dbmdx_runtime_data *prtd)
-{
-	int ret;
-
-	while (1) {
-		wait_event_interruptible(dbmdx_wq,
-			!(atomic_read(&prtd->command_in_progress)));
-
-		ret = pcm_command_in_progress(prtd, 1);
-		if (!ret)
-			break;
-	}
-}
 
 static int start_usecase_streaming(struct dbmdx_private *p)
 {
@@ -190,85 +160,72 @@ static int stop_usecase_streaming(struct dbmdx_private *p)
 	return ret;
 }
 
-static void  dbmdx_pcm_start_capture_work(struct work_struct *work)
+/*
+ * A single work item serializes DSP transitions. Keep an explicit stop
+ * across a rapid restart of an active stream. If the first start has not
+ * run yet, only the final requested state needs to reach the DSP.
+ */
+static void dbmdx_pcm_capture_work(struct work_struct *work)
 {
-	int ret;
-	struct snd_dbmdx_runtime_data *prtd = container_of(
-			work, struct snd_dbmdx_runtime_data,
-			pcm_start_capture_work.work);
-	struct dbmdx_private *p = prtd->p;
+	struct snd_dbmdx_runtime_data *prtd =
+		container_of(work, struct snd_dbmdx_runtime_data,
+			     capture_work.work);
+	unsigned long flags;
+	bool start, stop;
+	int ret = 0;
 
-	pr_debug("%s:\n", __func__);
-
-	wait_for_pcm_commands(prtd);
-
-	if (prtd->capture_in_progress) {
-		pr_debug("%s:Capture is already in progress\n", __func__);
-		goto out;
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	if (!prtd->dbmdx_pcm_workq) {
+		spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+		return;
 	}
+	prtd->running = true;
+	start = prtd->capture_requested;
+	stop = prtd->stop_pending && prtd->capture_in_progress;
+	prtd->stop_pending = false;
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
-	prtd->capture_in_progress = 1;
-	ret = start_usecase_streaming(p);
-	if (ret < 0) {
-		prtd->capture_in_progress = 0;
-		pr_err("%s: failed to start capture device\n", __func__);
-		goto out;
+	if (stop) {
+		ret = stop_usecase_streaming(prtd->p);
+		if (!ret)
+			prtd->capture_in_progress = false;
+	} else if (start && !prtd->capture_in_progress) {
+		ret = start_usecase_streaming(prtd->p);
+		if (!ret)
+			prtd->capture_in_progress = true;
 	}
+	if (ret)
+		dev_err(prtd->p->dev, "capture %s failed: %d\n",
+			stop ? "stop" : "start", ret);
 
-out:
-	pcm_command_in_progress(prtd, 0);
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	prtd->running = false;
+	if (prtd->dbmdx_pcm_workq && stop) {
+		if (ret)
+			prtd->stop_pending = true;
+		/* Retry a failed stop once before resuming a restart. */
+		if (prtd->capture_requested && (!ret || !prtd->stop_retried)) {
+			prtd->stop_retried = !!ret;
+			queue_delayed_work(prtd->dbmdx_pcm_workq,
+					   &prtd->capture_work,
+					   msecs_to_jiffies(100));
+		}
+	}
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 }
-
-static void dbmdx_pcm_stop_capture_work(struct work_struct *work)
-{
-	int ret;
-	struct snd_dbmdx_runtime_data *prtd = container_of(
-			work, struct snd_dbmdx_runtime_data,
-			pcm_stop_capture_work.work);
-	struct dbmdx_private *p = prtd->p;
-
-	pr_debug("%s:\n", __func__);
-
-	wait_for_pcm_commands(prtd);
-
-	if (!(prtd->capture_in_progress)) {
-		pr_debug("%s:Capture is not in progress\n", __func__);
-		goto out;
-	}
-
-	ret = stop_usecase_streaming(p);
-
-	if (ret < 0)
-		pr_err("%s: failed to stop pcm streaming\n", __func__);
-
-	prtd->capture_in_progress = 0;
-out:
-	pcm_command_in_progress(prtd, 0);
-}
-
 
 static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,
 			     struct snd_soc_dai *dai)
 {
 	struct snd_dbmdx_runtime_data *prtd = &g_runtime_data;
-	struct delayed_work *work;
 	struct dbmdx_private *p;
 	unsigned long flags;
-	int pending, ret = 0;
+	int ret = 0;
 
 	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
 		return 0;
-
-	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
-		work = &prtd->pcm_start_capture_work;
-		break;
-	case SNDRV_PCM_TRIGGER_STOP:
-		work = &prtd->pcm_stop_capture_work;
-		break;
-	default:
+	if (cmd != SNDRV_PCM_TRIGGER_START && cmd != SNDRV_PCM_TRIGGER_STOP)
 		return -EINVAL;
-	}
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
 	p = prtd->p;
@@ -281,10 +238,13 @@ static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,
 		goto out;
 	}
 
-	pending = atomic_inc_return(&prtd->number_of_cmds_in_progress) - 1;
-	if (!queue_delayed_work(prtd->dbmdx_pcm_workq, work,
-				msecs_to_jiffies(pending * 100)))
-		atomic_dec(&prtd->number_of_cmds_in_progress);
+	prtd->capture_requested = cmd == SNDRV_PCM_TRIGGER_START;
+	prtd->stop_retried = false;
+	if (!prtd->capture_requested)
+		prtd->stop_pending = true;
+	/* An already pending worker will observe the new request. */
+	queue_delayed_work(prtd->dbmdx_pcm_workq, &prtd->capture_work,
+			   prtd->running ? msecs_to_jiffies(100) : 0);
 out:
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 	return ret;
@@ -344,13 +304,12 @@ int dbmdx_snd_init(struct dbmdx_private *p)
 		return -EBUSY;
 	}
 	prtd->p = p;
-	prtd->capture_in_progress = 0;
-	atomic_set(&prtd->command_in_progress, 0);
-	atomic_set(&prtd->number_of_cmds_in_progress, 0);
-	INIT_DELAYED_WORK(&prtd->pcm_start_capture_work,
-			  dbmdx_pcm_start_capture_work);
-	INIT_DELAYED_WORK(&prtd->pcm_stop_capture_work,
-			  dbmdx_pcm_stop_capture_work);
+	prtd->capture_in_progress = false;
+	prtd->capture_requested = false;
+	prtd->stop_pending = false;
+	prtd->stop_retried = false;
+	prtd->running = false;
+	INIT_DELAYED_WORK(&prtd->capture_work, dbmdx_pcm_capture_work);
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
 	ret = snd_soc_register_codec(p->dev, &soc_codec_dev_dbmdx,
@@ -380,15 +339,17 @@ void dbmdx_snd_deinit(struct dbmdx_private *p)
 		return;
 	}
 	prtd->dbmdx_pcm_workq = NULL;
+	prtd->capture_requested = false;
+	prtd->stop_pending = false;
+	prtd->stop_retried = false;
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
 	/* Both codecs share dev. ASoC unregisters the newest codec first. */
 	snd_soc_unregister_codec(p->dev);
-	cancel_delayed_work_sync(&prtd->pcm_start_capture_work);
-	cancel_delayed_work_sync(&prtd->pcm_stop_capture_work);
+	cancel_delayed_work_sync(&prtd->capture_work);
 	if (prtd->capture_in_progress) {
 		stop_usecase_streaming(p);
-		prtd->capture_in_progress = 0;
+		prtd->capture_in_progress = false;
 	}
 	destroy_workqueue(wq);
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);

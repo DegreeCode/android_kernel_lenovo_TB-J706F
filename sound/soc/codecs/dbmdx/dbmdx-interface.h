@@ -897,6 +897,7 @@ struct chip_interface {
  */
 int dbmdx_register_cdev(struct dbmdx_private *p);
 void dbmdx_deregister_cdev(struct dbmdx_private *p);
+void dbmdx_reset_detection_fifo(struct dbmdx_private *p, unsigned int size);
 void stream_set_position(struct snd_pcm_substream *substream,
 				u32 position);
 u32 stream_get_position(struct snd_pcm_substream *substream);

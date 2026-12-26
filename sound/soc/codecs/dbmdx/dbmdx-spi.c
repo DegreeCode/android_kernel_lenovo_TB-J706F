@@ -1124,20 +1124,21 @@ int spi_common_probe(struct spi_device *client)
 	if (!np) {
 		dev_err(p->dev, "%s: no devicetree entry\n", __func__);
 		ret = -EINVAL;
-		goto out_err_kfree;
+		goto free_private;
 	}
 
-	pdata = kzalloc(sizeof(struct dbmdx_spi_data), GFP_KERNEL);
+	pdata = kzalloc(sizeof(*pdata), GFP_KERNEL);
 	if (!pdata) {
 		ret = -ENOMEM;
-		goto out_err_kfree;
+		goto free_private;
 	}
 #else
 	pdata = dev_get_platdata(&client->dev);
 	if (pdata == NULL) {
 		dev_err(p->dev, "%s: dbmdx, no platform data found\n",
 			__func__);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto free_private;
 	}
 #endif
 
@@ -1220,13 +1221,14 @@ int spi_common_probe(struct spi_device *client)
 
 	p->pdata = pdata;
 
+	ret = -ENOMEM;
 	pdata->send = kmalloc(MAX_SPI_WRITE_CHUNK_SIZE, GFP_KERNEL | GFP_DMA);
 	if (!pdata->send)
-		goto out_err_mem_free;
+		goto free_pdata;
 
 	pdata->recv = kmalloc(MAX_SPI_READ_CHUNK_SIZE, GFP_KERNEL | GFP_DMA);
 	if (!pdata->recv)
-		goto out_err_mem_free1;
+		goto free_send;
 
 #ifdef CONFIG_PM_WAKELOCKS
 	wakeup_source_init(&p->ps_nosuspend_wl, "dbmdx_nosuspend_wakelock_spi");
@@ -1264,16 +1266,16 @@ int spi_common_probe(struct spi_device *client)
 	spi_set_drvdata(client,  &p->chip);
 
 	dev_info(&client->dev, "%s: successfully probed\n", __func__);
-	ret = 0;
-	goto out;
-out_err_mem_free1:
+	return 0;
+
+free_send:
 	kfree(pdata->send);
+free_pdata:
 #ifdef CONFIG_OF
-out_err_kfree:
+	kfree(pdata);
 #endif
-out_err_mem_free:
+free_private:
 	kfree(p);
-out:
 	return ret;
 }
 
@@ -1282,14 +1284,16 @@ int spi_common_remove(struct spi_device *client)
 	struct chip_interface *ci = spi_get_drvdata(client);
 	struct dbmdx_spi_private *p = (struct dbmdx_spi_private *)ci->pdata;
 
+	spi_set_drvdata(client, NULL);
 #ifdef CONFIG_PM_WAKELOCKS
 	wakeup_source_trash(&p->ps_nosuspend_wl);
 #endif
-	kfree(p->pdata->send);
 	kfree(p->pdata->recv);
+	kfree(p->pdata->send);
+#ifdef CONFIG_OF
+	kfree(p->pdata);
+#endif
 	kfree(p);
-
-	spi_set_drvdata(client, NULL);
 
 	return 0;
 }

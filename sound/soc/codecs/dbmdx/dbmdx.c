@@ -2560,12 +2560,8 @@ static int dbmdx_update_microphone_mode(struct dbmdx_private *p,
 		break;
 	}
 
-	if (new_detection_kfifo_size != p->detection_samples_kfifo_buf_size) {
-		p->detection_samples_kfifo_buf_size = new_detection_kfifo_size;
-		kfifo_init(&p->detection_samples_kfifo,
-			p->detection_samples_kfifo_buf,
-			new_detection_kfifo_size);
-	}
+	if (new_detection_kfifo_size != p->detection_samples_kfifo_buf_size)
+		dbmdx_reset_detection_fifo(p, new_detection_kfifo_size);
 
 out:
 	return ret;
@@ -19935,7 +19931,7 @@ static int dbmdx_process_detection_irq(struct dbmdx_private *p,
 				DBMDX_ALSA_STREAMING_DISABLED) ||
 		!p->va_ve_flags.cur_usecase->usecase_supports_i2s_buffering)) {
 		/* flush fifo */
-		kfifo_reset(&p->detection_samples_kfifo);
+		dbmdx_reset_detection_fifo(p, 0);
 
 		p->va_flags.buffering_paused = 0;
 		p->va_flags.buffering = 1;
@@ -20133,7 +20129,7 @@ static void dbmdx_sv_work(struct work_struct *work)
 	p->lock(p);
 
 	/* flush fifo */
-	kfifo_reset(&p->detection_samples_kfifo);
+	dbmdx_reset_detection_fifo(p, 0);
 
 #ifdef DBMDX_VA_VE_SUPPORT
 	if (p->mics_connected_to_va_ve_chip)
@@ -20247,6 +20243,7 @@ static void dbmdx_sv_work(struct work_struct *work)
 
 		nr_samples_in_fw = nr_samples;
 
+		kfifo_space = kfifo_avail(&p->detection_samples_kfifo);
 		p->unlock(p);
 
 		/* Now fill the kfifo. The user can access the data in
@@ -20260,8 +20257,6 @@ static void dbmdx_sv_work(struct work_struct *work)
 			/* limit transaction size (no software flow control ) */
 			if (bytes_to_read > p->rxsize && p->rxsize)
 				bytes_to_read = p->rxsize;
-
-			kfifo_space = kfifo_avail(&p->detection_samples_kfifo);
 
 			if (p->detection_achannel_op ==
 				AUDIO_CHANNEL_OP_DUPLICATE_1_TO_2)
@@ -21666,6 +21661,8 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 #ifdef CONFIG_OF
 	/* reset */
 	p->pdata->gpio_reset = of_get_named_gpio(np, "reset-gpio", 0);
+	if (p->pdata->gpio_reset == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 #endif
 	if (!gpio_is_valid(p->pdata->gpio_reset)) {
 		dev_err(p->dev, "%s: reset gpio invalid\n", __func__);
@@ -21678,12 +21675,18 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 		dev_err(p->dev, "%s: error requesting reset gpio\n", __func__);
 		goto err;
 	}
-	gpio_direction_output(p->pdata->gpio_reset, 0);
+	ret = gpio_direction_output(p->pdata->gpio_reset, 0);
+	if (ret)
+		goto err_free_reset;
 	gpio_set_value(p->pdata->gpio_reset, 0);
 
 	/* sv */
 #ifdef CONFIG_OF
 	p->pdata->gpio_sv = of_get_named_gpio(np, "sv-gpio", 0);
+	if (p->pdata->gpio_sv == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto err_free_reset;
+	}
 #endif
 	if (!gpio_is_valid(p->pdata->gpio_sv)) {
 		p->pdata->gpio_sv = -1;
@@ -21696,7 +21699,9 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 				__func__);
 			goto err_free_reset;
 		}
-		gpio_direction_input(p->pdata->gpio_sv);
+		ret = gpio_direction_input(p->pdata->gpio_sv);
+		if (ret)
+			goto err_free_sv;
 
 		/* interrupt gpio */
 		p->sv_irq = ret = gpio_to_irq(p->pdata->gpio_sv);
@@ -21709,6 +21714,10 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 	/* d2 strap 1 - only on some boards */
 #ifdef CONFIG_OF
 	p->pdata->gpio_d2strap1 = of_get_named_gpio(np, "d2-strap1", 0);
+	if (p->pdata->gpio_d2strap1 == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto err_free_sv;
+	}
 #endif
 	if (gpio_is_valid(p->pdata->gpio_d2strap1)) {
 		dev_info(p->dev,
@@ -21755,6 +21764,10 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 	/* wakeup */
 #ifdef CONFIG_OF
 	p->pdata->gpio_wakeup = of_get_named_gpio(np, "wakeup-gpio", 0);
+	if (p->pdata->gpio_wakeup == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto err_free_strap;
+	}
 #endif
 	if (!gpio_is_valid(p->pdata->gpio_wakeup)) {
 		dev_info(p->dev, "%s: wakeup gpio not specified\n", __func__);
@@ -21767,7 +21780,11 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 			goto err_free_strap;
 		}
 		/* keep the wakeup pin high */
-		gpio_direction_output(p->pdata->gpio_wakeup, 1);
+		ret = gpio_direction_output(p->pdata->gpio_wakeup, 1);
+		if (ret) {
+			gpio_free(p->pdata->gpio_wakeup);
+			goto err_free_strap;
+		}
 	}
 
 
@@ -21853,6 +21870,8 @@ static int dbmdx_va_ve_chip_probe(struct dbmdx_private *p)
 						"reset-va_ve-gpio", 0);
 #endif
 	if (!(p->pdata->reset_gpio_shared)) {
+		if (p->pdata->gpio_reset_va_ve == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		if (!gpio_is_valid(p->pdata->gpio_reset_va_ve)) {
 			dev_err(p->dev, "%s: reset va_ve gpio invalid\n",
 				__func__);
@@ -21870,7 +21889,9 @@ static int dbmdx_va_ve_chip_probe(struct dbmdx_private *p)
 			goto err;
 		}
 
-		gpio_direction_output(p->pdata->gpio_reset_va_ve, 0);
+		ret = gpio_direction_output(p->pdata->gpio_reset_va_ve, 0);
+		if (ret)
+			goto err_gpio_free;
 		gpio_set_value(p->pdata->gpio_reset_va_ve, 0);
 	}
 
@@ -21879,6 +21900,10 @@ static int dbmdx_va_ve_chip_probe(struct dbmdx_private *p)
 #ifdef CONFIG_OF
 	p->pdata->gpio_wakeup_va_ve = of_get_named_gpio(np,
 						"wakeup-va_ve-gpio", 0);
+	if (p->pdata->gpio_wakeup_va_ve == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto err_gpio_free;
+	}
 #endif
 	if (!gpio_is_valid(p->pdata->gpio_wakeup_va_ve)) {
 		dev_info(p->dev, "%s: wakeup va_ve gpio not specified\n",
@@ -21894,7 +21919,11 @@ static int dbmdx_va_ve_chip_probe(struct dbmdx_private *p)
 			goto err_gpio_free;
 		}
 		/* keep the wakeup pin high */
-		gpio_direction_output(p->pdata->gpio_wakeup_va_ve, 1);
+		ret = gpio_direction_output(p->pdata->gpio_wakeup_va_ve, 1);
+		if (ret) {
+			gpio_free(p->pdata->gpio_wakeup_va_ve);
+			goto err_gpio_free;
+		}
 	}
 
 	return 0;

@@ -31,6 +31,28 @@ static struct dbmdx_private *dbmdx_p;
 static struct cdev *record_cdev;
 static struct file *record_file;
 
+/*
+ * One producer and one reader may run in parallel. A reset or resize
+ * changes both indices and must exclude the reader as well. Writers hold
+ * p_lock, so they cannot take record_lock (release waits for sv_work).
+ */
+static DEFINE_MUTEX(fifo_lock);
+static unsigned long fifo_generation;
+
+void dbmdx_reset_detection_fifo(struct dbmdx_private *p, unsigned int size)
+{
+	mutex_lock(&fifo_lock);
+	if (size) {
+		p->detection_samples_kfifo_buf_size = size;
+		kfifo_init(&p->detection_samples_kfifo,
+			   p->detection_samples_kfifo_buf, size);
+	} else {
+		kfifo_reset(&p->detection_samples_kfifo);
+	}
+	fifo_generation++;
+	mutex_unlock(&fifo_lock);
+}
+
 static int dbmdx_record_open(struct inode *inode, struct file *file)
 {
 	int ret = 0;
@@ -76,6 +98,7 @@ static ssize_t dbmdx_cdev_read(struct file *file, char __user *buf,
 	bool blocking = iminor(file_inode(file)) &&
 			!(file->f_flags & O_NONBLOCK);
 	ktime_t deadline = blocking ? ktime_add_ms(ktime_get(), 50) : 0;
+	unsigned long generation = 0;
 	ssize_t total = 0;
 	int ret = 0;
 
@@ -84,6 +107,7 @@ static ssize_t dbmdx_cdev_read(struct file *file, char __user *buf,
 		struct dbmdx_private *p;
 		struct kfifo *fifo;
 		unsigned int copied;
+		bool buffering, empty;
 		s64 remaining;
 
 		if (record_file != file) {
@@ -95,23 +119,32 @@ static ssize_t dbmdx_cdev_read(struct file *file, char __user *buf,
 
 		p = file->private_data;
 		fifo = &p->detection_samples_kfifo;
+		mutex_lock(&fifo_lock);
+		/* Keep separate detections in separate reads. */
+		if (total && generation != fifo_generation) {
+			mutex_unlock(&fifo_lock);
+			break;
+		}
+		generation = fifo_generation;
 		if (!kfifo_is_empty(fifo)) {
 			ret = kfifo_to_user(fifo, buf + total,
 					    count - total, &copied);
 			total += copied;
-			if (ret) {
-				ret = -EIO;
-				break;
-			}
 		}
-		if (!blocking || total == count ||
-		    !READ_ONCE(p->va_flags.buffering))
+		buffering = READ_ONCE(p->va_flags.buffering);
+		empty = kfifo_is_empty(fifo);
+		mutex_unlock(&fifo_lock);
+		if (ret) {
+			ret = -EIO;
+			break;
+		}
+		if (!blocking || total == count || (!buffering && empty))
 			break;
 
 		remaining = ktime_us_delta(deadline, ktime_get());
 		if (remaining <= 0)
 			break;
-		if (!kfifo_is_empty(fifo))
+		if (!empty)
 			continue;
 
 		/*
