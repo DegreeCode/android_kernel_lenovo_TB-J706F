@@ -990,7 +990,11 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 	pl_dbg(chip, PR_PARALLEL,
 		"cp_fcc_ua=%d total_fcc_ua=%d forced_main_fcc=%d\n",
 		cp_fcc_ua, total_fcc_ua, forced_main_fcc);
-	if (cp_fcc_ua > 0 && chip->cp_master_psy) {
+	if (cp_fcc_ua <= 0) {
+		if (chip->cp_disable_votable)
+			cp_rc = vote(chip->cp_disable_votable, FCC_VOTER,
+				     true, 0);
+	} else if (chip->cp_master_psy) {
 		cp_rc = power_supply_get_property(chip->cp_master_psy,
 				POWER_SUPPLY_PROP_MIN_ICL, &pval);
 		if (cp_rc < 0) {

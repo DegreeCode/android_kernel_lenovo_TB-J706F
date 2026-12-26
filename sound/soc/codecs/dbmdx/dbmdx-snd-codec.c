@@ -15,7 +15,6 @@
 
 #define DEBUG
 #include <linux/workqueue.h>
-#include <misc/hardware.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -75,18 +74,26 @@ void dbmdx_pcm_firmware_change(struct dbmdx_private *p, bool ready)
 
 	if (!ready) {
 		r->generation++;
+		/* An independent reset gets its own replay. */
+		if (current_work() != &r->capture_work.work)
+			r->replayed = false;
 		r->resetting = true;
 		r->capture_in_progress = false;
 		r->stop_pending = false;
 		r->stop_retried = false;
 	} else if (r->resetting) {
 		r->resetting = false;
-		/* Allow only one replay if that replay also resets the DSP. */
-		if (r->capture_requested && !r->replayed) {
-			r->replayed = true;
-			queue_delayed_work(r->dbmdx_pcm_workq, &r->capture_work,
-					   msecs_to_jiffies(100));
+		if (!r->capture_requested)
+			goto out;
+		if (r->replayed) {
+			/* Don't loop if loading the usecase keeps resetting. */
+			if (!delayed_work_pending(&r->capture_work))
+				r->capture_requested = false;
+			goto out;
 		}
+		r->replayed = true;
+		queue_delayed_work(r->dbmdx_pcm_workq, &r->capture_work,
+				   msecs_to_jiffies(100));
 	}
 out:
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
@@ -266,27 +273,6 @@ static void dbmdx_pcm_capture_work(struct work_struct *work)
 	}
 out:
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
-}
-
-/* Read cached transition results only. Do not wake or read the DSP. */
-ssize_t dbmdx_get_capture_status(char *buf, size_t size)
-{
-	struct snd_dbmdx_runtime_data *r = &g_runtime_data;
-	unsigned long flags;
-	ssize_t len;
-	bool ready;
-
-	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
-	ready = r->dbmdx_pcm_workq && r->p && !r->resetting &&
-		READ_ONCE(r->p->device_ready);
-	len = scnprintf(buf, size,
-			"dbmdx: ready=%u requested=%u active=%u running=%u stop_pending=%u starts=%u stops=%u start_failures=%u stop_failures=%u skipped=%u last_err=%d last_usecase=0x%x\n",
-			ready, r->capture_requested, r->capture_in_progress,
-			r->running, r->stop_pending, r->starts, r->stops,
-			r->start_failures, r->stop_failures,
-			r->skipped, r->last_err, r->last_usecase);
-	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
-	return len;
 }
 
 static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,

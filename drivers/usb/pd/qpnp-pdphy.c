@@ -114,6 +114,7 @@ struct usb_pdphy {
 	int tx_status;
 	u8 frame_filter_val;
 	bool in_test_data_mode;
+	bool rx_busy;
 
 	enum data_role data_role;
 	enum power_role power_role;
@@ -496,7 +497,8 @@ static int pdphy_write(u16 hdr, const u8 *data, size_t data_len,
 		print_hex_dump_debug("tx data obj:", DUMP_PREFIX_NONE, 32, 4,
 				data, data_len, false);
 
-	msg_rx_cnt = READ_ONCE(pdphy->msg_rx_cnt);
+	/* A new IRQ count also publishes the RX busy flag. */
+	msg_rx_cnt = smp_load_acquire(&pdphy->msg_rx_cnt);
 
 	if (!pdphy->is_opened) {
 		dev_dbg(pdphy->dev, "%s: pdphy disabled\n", __func__);
@@ -512,12 +514,21 @@ static int pdphy_write(u16 hdr, const u8 *data, size_t data_len,
 	ret = pdphy_reg_read(pdphy, &val, USB_PDPHY_RX_ACKNOWLEDGE, 1);
 	if (ret)
 		return ret;
-	if (val) {
+	/* RX ownership may already be back with HW during notification. */
+	if (val || (rx_pending && smp_load_acquire(&pdphy->rx_busy))) {
 		if (rx_pending)
 			*rx_pending = true;
 		dev_err(pdphy->dev, "%s: RX message pending\n", __func__);
 		return -EBUSY;
 	}
+
+#if IS_BUILTIN(CONFIG_QPNP_USB_PDPHY) && IS_BUILTIN(CONFIG_USB_PD_POLICY)
+	/* An entire IRQ may have run since the policy queue was checked. */
+	if (rx_pending && usbpd_rx_pending(pdphy->usbpd)) {
+		*rx_pending = true;
+		return -EBUSY;
+	}
+#endif
 
 	pdphy->tx_status = -EINPROGRESS;
 
@@ -730,45 +741,51 @@ static int pd_phy_bist_mode(u8 bist_mode)
 
 static irqreturn_t pdphy_msg_rx_irq(int irq, void *data)
 {
-	u8 size, rx_status, frame_type;
+	u8 size, rx_status, frame_type = 0;
 	u8 buf[32];
-	int ret;
+	int ret, len = 0;
 	struct usb_pdphy *pdphy = data;
 
-	WRITE_ONCE(pdphy->msg_rx_cnt, pdphy->msg_rx_cnt + 1);
+	WRITE_ONCE(pdphy->rx_busy, true);
+	/* Publish RX ownership before TX can observe the new count. */
+	smp_store_release(&pdphy->msg_rx_cnt, pdphy->msg_rx_cnt + 1);
 
 	ret = pdphy_reg_read(pdphy, &size, USB_PDPHY_RX_SIZE, 1);
 	if (ret)
-		goto done;
+		goto ack;
 
 	if (!size || size > 31) {
 		dev_err(pdphy->dev, "%s: invalid size %d\n", __func__, size);
-		goto done;
+		goto ack;
 	}
 
 	ret = pdphy_reg_read(pdphy, &rx_status, USB_PDPHY_RX_STATUS, 1);
 	if (ret)
-		goto done;
+		goto ack;
 
 	frame_type = rx_status & RX_FRAME_TYPE;
-	if (frame_type == SOPII_MSG) {
+	if (frame_type > SOPI_MSG) {
 		dev_err(pdphy->dev, "%s:unsupported frame type %d\n",
 			__func__, frame_type);
-		goto done;
+		goto ack;
 	}
 
 	ret = pdphy_reg_read(pdphy, buf, USB_PDPHY_RX_BUFFER, size + 1);
+	if (!ret)
+		len = size + 1;
+
+ack:
+	/* Give the buffer back on malformed frames and read failures too. */
+	ret = pdphy_reg_write(pdphy, USB_PDPHY_RX_ACKNOWLEDGE, 0);
 	if (ret)
+		ret = pdphy_reg_write(pdphy, USB_PDPHY_RX_ACKNOWLEDGE, 0);
+	if (ret || !len)
 		goto done;
 
-	/* ack to change ownership of rx buffer back to PDPHY RX HW */
-	pdphy_reg_write(pdphy, USB_PDPHY_RX_ACKNOWLEDGE, 0);
-
-	if (((buf[0] & 0xf) == PD_MSG_BIST) && !(buf[1] & 0x80) && size >= 5) {
+	if (len >= 6 && (buf[0] & 0xf) == PD_MSG_BIST && !(buf[1] & 0x80)) {
 		u8 mode = buf[5] >> 4; /* [31:28] of 1st data object */
 
 		pd_phy_bist_mode(mode);
-		pdphy_reg_write(pdphy, USB_PDPHY_RX_ACKNOWLEDGE, 0);
 
 		if (mode == PD_BIST_TEST_DATA_MODE) {
 			pdphy->in_test_data_mode = true;
@@ -778,12 +795,14 @@ static irqreturn_t pdphy_msg_rx_irq(int irq, void *data)
 	}
 
 	if (pdphy->msg_rx_cb)
-		pdphy->msg_rx_cb(pdphy->usbpd, frame_type, buf, size + 1);
+		pdphy->msg_rx_cb(pdphy->usbpd, frame_type, buf, len);
 
-	print_hex_dump_debug("rx msg:", DUMP_PREFIX_NONE, 32, 4, buf, size + 1,
-		false);
-	pdphy->rx_bytes += size + 1;
+	print_hex_dump_debug("rx msg:", DUMP_PREFIX_NONE, 32, 4, buf, len,
+			     false);
+	pdphy->rx_bytes += len;
 done:
+	/* The queue update must be visible to the next request. */
+	smp_store_release(&pdphy->rx_busy, false);
 	return IRQ_HANDLED;
 }
 

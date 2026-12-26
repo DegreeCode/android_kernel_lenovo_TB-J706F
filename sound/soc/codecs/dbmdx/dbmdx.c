@@ -7219,16 +7219,14 @@ int dbmdx_va_usecase_update(struct dbmdx_private *p,
 	flush_work(&p->sv_work);
 
 	p->lock(p);
+	/* A redundant IDLE must leave the pending sleep transition alone. */
+	if (!usecase && p->va_ve_flags.idle_usecase_active) {
+		p->unlock(p);
+		return 0;
+	}
 
 	dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
-
-	p->unlock(p);
-
-	/* IDLE Usecase */
-	if (usecase == NULL) {
-
-		p->lock(p);
-
+	if (!usecase) {
 		ret = dbmdx_va_ve_send_idle_usecase_config(p, true);
 
 		p->unlock(p);
@@ -7239,10 +7237,7 @@ int dbmdx_va_usecase_update(struct dbmdx_private *p,
 		}
 
 		goto out;
-
 	}
-
-	p->lock(p);
 
 	ret = dbmdx_va_ve_send_idle_usecase_config(p, false);
 

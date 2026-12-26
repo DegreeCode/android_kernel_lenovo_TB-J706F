@@ -112,7 +112,6 @@
 
 #define CP_MASTER		0
 #define CP_SLAVE		1
-#define THERMAL_SUSPEND_DECIDEGC	1400
 #define MAX_ILIM_UA			3200000
 #define MAX_ILIM_DUAL_CP_UA		6400000
 #define CC_MODE_TAPER_DELTA_UA		200000
@@ -179,6 +178,7 @@ struct smb1390 {
 	/* mutexes */
 	spinlock_t		status_change_lock;
 	struct mutex		die_chan_lock;
+	bool			pin_restore_pending;
 	/* Protect lookup and invalidation of the upstream supplies. */
 	struct mutex		supply_lock;
 	bool			detached;
@@ -435,9 +435,9 @@ static bool is_cps_available(struct smb1390 *chip)
 	return true;
 }
 
-static void cp_toggle_switcher(struct smb1390 *chip)
+static int cp_toggle_switcher(struct smb1390 *chip)
 {
-	int rc;
+	int rc, ret;
 
 	/*
 	 * Disable ILIM detection before toggling the switcher
@@ -447,19 +447,20 @@ static void cp_toggle_switcher(struct smb1390 *chip)
 	rc = regmap_update_bits(chip->regmap, CORE_FTRIM_DIS_REG,
 			TR_DIS_ILIM_DET_BIT, TR_DIS_ILIM_DET_BIT);
 	if (rc < 0)
-		pr_err("Couldn't disable ILIM rc=%d\n", rc);
+		return rc;
 
-	vote(chip->disable_votable, SWITCHER_TOGGLE_VOTER, true, 0);
+	rc = vote(chip->disable_votable, SWITCHER_TOGGLE_VOTER, true, 0);
+	if (!rc)
+		usleep_range(20, 30);
 
-	/* Delay for toggling switcher */
-	usleep_range(20, 30);
+	ret = vote(chip->disable_votable, SWITCHER_TOGGLE_VOTER, false, 0);
+	rc = rc ?: ret;
 
-	vote(chip->disable_votable, SWITCHER_TOGGLE_VOTER, false, 0);
-
-	rc = regmap_update_bits(chip->regmap, CORE_FTRIM_DIS_REG,
-			TR_DIS_ILIM_DET_BIT, 0);
-	if (rc < 0)
-		pr_err("Couldn't enable ILIM rc=%d\n", rc);
+	ret = regmap_update_bits(chip->regmap, CORE_FTRIM_DIS_REG,
+				 TR_DIS_ILIM_DET_BIT, 0);
+	if (ret < 0)
+		pr_err("Couldn't enable ILIM rc=%d\n", ret);
+	return rc ?: ret;
 }
 
 static int smb1390_get_cp_en_status(struct smb1390 *chip, int id, bool *enable)
@@ -574,36 +575,66 @@ static const struct smb_irq smb_irqs[] = {
 	},
 };
 
+static int smb1390_set_isns_mode(struct smb1390 *chip, bool slave,
+				 enum isns_mode mode)
+{
+	union power_supply_propval val = { .intval = mode };
+
+	if (!slave)
+		return smb1390_isns_mode_control(chip, mode);
+
+	return power_supply_set_property(chip->cps_psy,
+					 POWER_SUPPLY_PROP_CURRENT_CAPABILITY,
+					 &val);
+}
+
+static int smb1390_restore_temp_pin(struct smb1390 *chip, bool slave)
+{
+	int rc, ret;
+
+	/* Restore both ends even after a partial mode write or ADC error. */
+	rc = smb1390_set_isns_mode(chip, slave, ISNS_MODE_OFF);
+	if (chip->cps_psy) {
+		ret = smb1390_set_isns_mode(chip, !slave, ISNS_MODE_OFF);
+		rc = rc ?: ret;
+	}
+	chip->pin_restore_pending = !!rc;
+	return rc;
+}
+
 static int smb1390_get_die_temp(struct smb1390 *chip,
 			union power_supply_propval *val)
 {
 	int die_temp_deciC = 0;
-	int rc = 0;
+	int rc;
 	bool enable;
 
-	/*
-	 * If SMB1390 chip is not enabled, adc channel read may render
-	 * erroneous value. Return error to signify, adc read is not admissible
-	 */
+	mutex_lock(&chip->die_chan_lock);
+	if (chip->pin_restore_pending) {
+		rc = smb1390_restore_temp_pin(chip, false);
+		if (rc)
+			goto out;
+	}
+
+	/* The ADC is unreliable when the pump is disabled. */
 	rc = smb1390_get_cp_en_status(chip, SMB_PIN_EN, &enable);
 	if (rc < 0) {
 		pr_err("Couldn't get SMB_PIN enable status, rc=%d\n", rc);
-		return rc;
+		goto out;
+	}
+	if (!enable) {
+		rc = -ENODATA;
+		goto out;
 	}
 
-	if (!enable)
-		return -ENODATA;
-
-	mutex_lock(&chip->die_chan_lock);
 	rc = iio_read_channel_processed(chip->iio.die_temp_chan,
-			&die_temp_deciC);
-	mutex_unlock(&chip->die_chan_lock);
-
+					&die_temp_deciC);
 	if (rc < 0)
 		pr_err("Couldn't read die chan, rc = %d\n", rc);
 	else
 		val->intval = die_temp_deciC / 100;
-
+out:
+	mutex_unlock(&chip->die_chan_lock);
 	return rc;
 }
 
@@ -613,153 +644,41 @@ static int smb1390_get_isns(int temp)
 	return ((1496 * 1000 - div_s64((s64)temp * 3560, 1000)) * 2);
 }
 
-static int smb1390_get_isns_master(struct smb1390 *chip,
-			union power_supply_propval *val)
+static int smb1390_read_isns(struct smb1390 *chip, bool slave,
+			     union power_supply_propval *val)
 {
-	int temp = 0;
-	int rc;
+	bool dual = is_cps_available(chip);
 	bool enable;
+	int temp, rc, ret;
 
-	/*
-	 * If SMB1390 chip is not enabled, adc channel read may render
-	 * erroneous value. Return error to signify, adc read is not admissible
-	 */
-	rc = smb1390_get_cp_en_status(chip, SMB_PIN_EN, &enable);
-	if (rc < 0) {
-		pr_err("Couldn't get SMB_PIN enable status, rc=%d\n", rc);
-		return rc;
-	}
-
-	if (!enable)
-		return -ENODATA;
-
-	/*
-	 * Since master and slave share temp_pin line
-	 * which is re-used to measure isns, configure the
-	 * master as follows:
-	 * 1. Put slave in standby mode
-	 * 2. Configure master to provide current reading
-	 * 3. Read current value
-	 * 4. Configure master back to report temperature
-	 */
-	mutex_lock(&chip->die_chan_lock);
-	if (is_cps_available(chip)) {
-		val->intval = ISNS_MODE_STANDBY;
-		rc = power_supply_set_property(chip->cps_psy,
-				POWER_SUPPLY_PROP_CURRENT_CAPABILITY, val);
-		if (rc < 0) {
-			pr_err("Couldn't change slave charging state rc=%d\n",
-				rc);
-			goto unlock;
-		}
-	}
-
-	rc = smb1390_isns_mode_control(chip, ISNS_MODE_ACTIVE);
-	if (rc < 0) {
-		pr_err("Failed to set master in Active mode, rc=%d\n", rc);
-		goto unlock;
-	}
-
-	rc = iio_read_channel_processed(chip->iio.die_temp_chan,
-			&temp);
-	if (rc < 0) {
-		pr_err("Couldn't read die_temp chan for isns, rc = %d\n", rc);
-		goto unlock;
-	}
-
-	rc = smb1390_isns_mode_control(chip, ISNS_MODE_OFF);
-	if (rc < 0)
-		pr_err("Couldn't set master to off mode, rc = %d\n", rc);
-
-	if (is_cps_available(chip)) {
-		val->intval = ISNS_MODE_OFF;
-		rc = power_supply_set_property(chip->cps_psy,
-				POWER_SUPPLY_PROP_CURRENT_CAPABILITY, val);
-		if (rc < 0)
-			pr_err("Couldn't change slave charging state rc=%d\n",
-				rc);
-	}
-
-unlock:
-	mutex_unlock(&chip->die_chan_lock);
-
-	if (rc >= 0)
-		val->intval = smb1390_get_isns(temp);
-
-	return rc;
-}
-
-static int smb1390_get_isns_slave(struct smb1390 *chip,
-			union power_supply_propval *val)
-{
-	int temp = 0;
-	int rc;
-	bool enable;
-
-	if (!is_cps_available(chip)) {
+	if (slave && !dual) {
 		val->intval = 0;
 		return 0;
 	}
-	/*
-	 * If SMB1390 chip is not enabled, adc channel read may render
-	 * erroneous value. Return error to signify, adc read is not admissible
-	 */
-	rc = smb1390_get_cp_en_status(chip, SMB_PIN_EN, &enable);
-	if (rc < 0) {
-		pr_err("Couldn't get SMB_PIN enable status, rc=%d\n", rc);
-		return rc;
-	}
 
+	rc = smb1390_get_cp_en_status(chip, SMB_PIN_EN, &enable);
+	if (rc < 0)
+		return rc;
 	if (!enable)
 		return -ENODATA;
 
-	/*
-	 * Since master and slave share temp_pin line
-	 * which is re-used to measure isns, configure the
-	 * slave as follows:
-	 * 1. Put slave in standby mode
-	 * 2. Configure slave to in Active mode to provide current reading
-	 * 3. Read current value
-	 */
+	/* Only one pump may drive the shared temperature pin at a time. */
 	mutex_lock(&chip->die_chan_lock);
-	rc = smb1390_isns_mode_control(chip, ISNS_MODE_STANDBY);
-	if (rc < 0)
-		goto unlock;
-
-	val->intval = ISNS_MODE_ACTIVE;
-	rc = power_supply_set_property(chip->cps_psy,
-			POWER_SUPPLY_PROP_CURRENT_CAPABILITY, val);
-	if (rc < 0) {
-		pr_err("Couldn't change slave charging state rc=%d\n",
-			rc);
-		goto unlock;
+	if (dual)
+		rc = smb1390_set_isns_mode(chip, !slave, ISNS_MODE_STANDBY);
+	if (!rc)
+		rc = smb1390_set_isns_mode(chip, slave, ISNS_MODE_ACTIVE);
+	if (!rc) {
+		rc = iio_read_channel_processed(chip->iio.die_temp_chan, &temp);
+		if (rc >= 0) {
+			val->intval = smb1390_get_isns(temp);
+			rc = 0;
+		}
 	}
 
-	rc = iio_read_channel_processed(chip->iio.die_temp_chan,
-			&temp);
-	if (rc < 0) {
-		pr_err("Couldn't read die chan for isns, rc = %d\n", rc);
-		goto unlock;
-	}
-
-	val->intval = ISNS_MODE_OFF;
-	rc = power_supply_set_property(chip->cps_psy,
-			POWER_SUPPLY_PROP_CURRENT_CAPABILITY, val);
-	if (rc < 0)
-		pr_err("Couldn't change slave charging state rc=%d\n",
-			rc);
-
-	rc = smb1390_isns_mode_control(chip, ISNS_MODE_OFF);
-	if (rc < 0)
-		pr_err("Couldn't set CORE_ATEST1_SEL_REG, rc = %d\n", rc);
-
-
-unlock:
+	ret = smb1390_restore_temp_pin(chip, slave);
+	rc = rc ?: ret;
 	mutex_unlock(&chip->die_chan_lock);
-
-	if (rc >= 0)
-		val->intval = smb1390_get_isns(temp);
-
 	return rc;
 }
 
@@ -787,26 +706,20 @@ static int smb1390_get_cp_ilim(struct smb1390 *chip,
 	return rc;
 }
 
-static int smb1390_is_batt_soc_valid(struct smb1390 *chip)
+static bool smb1390_is_batt_soc_valid(struct smb1390 *chip)
 {
+	union power_supply_propval pval;
 	int rc;
-	union power_supply_propval pval = {0, };
 
 	if (!chip->batt_psy)
-		goto out;
-
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_CAPACITY, &pval);
-	if (rc < 0) {
-		pr_err("Couldn't get CAPACITY rc=%d\n", rc);
-		goto out;
-	}
-
-	if (pval.intval >= chip->max_cutoff_soc)
 		return false;
 
-out:
-	return true;
+	rc = power_supply_get_property(chip->batt_psy,
+				       POWER_SUPPLY_PROP_CAPACITY, &pval);
+	if (rc < 0)
+		return false;
+
+	return pval.intval >= 0 && pval.intval < chip->max_cutoff_soc;
 }
 
 static int smb1390_triple_init_hw(struct smb1390 *chip)
@@ -876,16 +789,18 @@ static int smb1390_disable_vote_cb(struct votable *votable, void *data,
 				  int disable, const char *client)
 {
 	struct smb1390 *chip = data;
-	int rc = 0;
+	int rc, slave_rc = 0;
 
-	/* Disable remains possible while the supplier is being removed. */
-	if (chip->suspended || (!(disable && READ_ONCE(chip->detached)) &&
-				!is_psy_voter_available(chip)))
+	/* Missing suppliers must never prevent a hardware disable. */
+	if (chip->suspended || (!is_psy_voter_available(chip) && !disable))
 		return -EAGAIN;
 
-	if (is_cps_available(chip))
-		vote(chip->slave_disable_votable, MAIN_DISABLE_VOTER,
-					disable ? true : false, 0);
+	if (is_cps_available(chip)) {
+		slave_rc = vote(chip->slave_disable_votable, MAIN_DISABLE_VOTER,
+				disable, 0);
+		if (slave_rc < 0 && !disable)
+			return slave_rc;
+	}
 
 	rc = smb1390_masked_write(chip, CORE_CONTROL1_REG, CMD_EN_SWITCHER_BIT,
 				  disable ? 0 : CMD_EN_SWITCHER_BIT);
@@ -902,7 +817,7 @@ static int smb1390_disable_vote_cb(struct votable *votable, void *data,
 		power_supply_changed(chip->cp_master_psy);
 
 	chip->disabled = disable;
-	return rc;
+	return slave_rc;
 }
 
 static int smb1390_slave_disable_vote_cb(struct votable *votable, void *data,
@@ -971,12 +886,14 @@ static int smb1390_ilim_vote_cb(struct votable *votable, void *data,
 	if (ilim_uA < chip->min_ilim_ua) {
 		smb1390_dbg(chip, PR_INFO, "ILIM %duA is too low to allow charging\n",
 			ilim_uA);
-		vote(chip->disable_votable, ILIM_VOTER, true, 0);
+		rc = vote(chip->disable_votable, ILIM_VOTER, true, 0);
 	} else {
 		/* Disable Slave CP if ILIM is < 2 * min ILIM */
 		if (is_cps_available(chip)) {
-			vote(chip->slave_disable_votable, ILIM_VOTER,
-				(ilim_uA < (2 * chip->min_ilim_ua)), 0);
+			rc = vote(chip->slave_disable_votable, ILIM_VOTER,
+				  ilim_uA < 2 * chip->min_ilim_ua, 0);
+			if (rc < 0)
+				return rc;
 
 			if (get_effective_result(chip->slave_disable_votable)
 									== 0)
@@ -991,8 +908,7 @@ static int smb1390_ilim_vote_cb(struct votable *votable, void *data,
 					POWER_SUPPLY_PROP_INPUT_CURRENT_MAX,
 					&pval);
 			if (rc < 0)
-				pr_err("Couldn't change slave ilim  rc=%d\n",
-					rc);
+				return rc;
 		}
 
 		rc = smb1390_set_ilim(chip,
@@ -1004,7 +920,7 @@ static int smb1390_ilim_vote_cb(struct votable *votable, void *data,
 
 		smb1390_dbg(chip, PR_INFO, "ILIM set to %duA slave_enabled = %d\n",
 						ilim_uA, slave_enabled);
-		vote(chip->disable_votable, ILIM_VOTER, false, 0);
+		rc = vote(chip->disable_votable, ILIM_VOTER, false, 0);
 	}
 
 	return rc;
@@ -1118,14 +1034,6 @@ static void smb1390_status_change_work(struct work_struct *work)
 	if (!is_psy_voter_available(chip))
 		goto out;
 
-	/*
-	 * If batt soc is not valid upon bootup, but becomes
-	 * valid due to the battery discharging later, remove
-	 * vote from SOC_LEVEL_VOTER.
-	 */
-	if (smb1390_is_batt_soc_valid(chip))
-		vote(chip->disable_votable, SOC_LEVEL_VOTER, false, 0);
-
 	rc = power_supply_get_property(chip->usb_psy,
 			POWER_SUPPLY_PROP_SMB_EN_MODE, &pval);
 	if (rc < 0) {
@@ -1147,14 +1055,19 @@ static void smb1390_status_change_work(struct work_struct *work)
 		if (pval.intval != POWER_SUPPLY_CP_HVDCP3)
 			vote(chip->slave_disable_votable, SRC_VOTER, false, 0);
 
-		/* Check for SOC threshold only once before enabling CP */
-		vote(chip->disable_votable, SRC_VOTER, false, 0);
+		/* Keep the pump off until a valid starting SOC is available. */
 		if (!chip->batt_soc_validated) {
-			vote(chip->disable_votable, SOC_LEVEL_VOTER,
-				smb1390_is_batt_soc_valid(chip) ?
-				false : true, 0);
-			chip->batt_soc_validated = true;
+			bool valid = smb1390_is_batt_soc_valid(chip);
+
+			rc = vote(chip->disable_votable, SOC_LEVEL_VOTER,
+				  !valid, 0);
+			if (rc < 0)
+				goto out;
+			chip->batt_soc_validated = valid;
 		}
+		rc = vote(chip->disable_votable, SRC_VOTER, false, 0);
+		if (rc < 0)
+			goto out;
 
 		if (pval.intval == POWER_SUPPLY_CP_WIRELESS) {
 			vote(chip->ilim_votable, ICL_VOTER, false, 0);
@@ -1448,32 +1361,17 @@ static int smb1390_get_prop(struct power_supply *psy,
 			val->intval = enable;
 		break;
 	case POWER_SUPPLY_PROP_CP_DIE_TEMP:
-		/*
-		 * Add a filter to the die temp value read:
-		 * If temp > THERMAL_SUSPEND_DECIDEGC then
-		 *	- treat it as an error and report last valid
-		 *	  cached temperature.
-		 *	- return -ENODATA if the cached value is
-		 *	  invalid.
-		 */
-
 		rc = smb1390_get_die_temp(chip, val);
-		if (rc >= 0) {
-			if (val->intval <= THERMAL_SUSPEND_DECIDEGC)
-				chip->die_temp = val->intval;
-			else if (chip->die_temp == -ENODATA)
-				rc = -ENODATA;
-			else
-				val->intval = chip->die_temp;
-		}
+		if (rc >= 0)
+			chip->die_temp = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CP_ISNS:
-		rc = smb1390_get_isns_master(chip, val);
+		rc = smb1390_read_isns(chip, false, val);
 		if (!rc)
 			chip->cp_isns_master = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CP_ISNS_SLAVE:
-		rc = smb1390_get_isns_slave(chip, val);
+		rc = smb1390_read_isns(chip, true, val);
 		if (!rc)
 			chip->cp_isns_slave = val->intval;
 		break;
@@ -1529,19 +1427,20 @@ static int smb1390_set_prop(struct power_supply *psy,
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CP_ENABLE:
-		vote(chip->disable_votable, USER_VOTER, !val->intval, 0);
+		rc = vote(chip->disable_votable, USER_VOTER, !val->intval, 0);
 		break;
 	case POWER_SUPPLY_PROP_CP_TOGGLE_SWITCHER:
 		if (val->intval)
-			cp_toggle_switcher(chip);
+			rc = cp_toggle_switcher(chip);
 		break;
 	case POWER_SUPPLY_PROP_CP_IRQ_STATUS:
 		chip->irq_status = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CP_ILIM:
-		if (chip->ilim_votable)
-			vote_override(chip->ilim_votable, CC_MODE_VOTER,
-					(val->intval > 0), val->intval);
+		if (!chip->ilim_votable)
+			return -ENODEV;
+		rc = vote_override(chip->ilim_votable, CC_MODE_VOTER,
+				   val->intval > 0, val->intval);
 		break;
 	default:
 		smb1390_dbg(chip, PR_MISC, "charge pump power supply set prop %d not supported\n",
@@ -1688,7 +1587,7 @@ static int smb1390_create_votables(struct smb1390 *chip)
 	vote(chip->disable_votable, USER_VOTER, true, 0);
 	/* keep charge pump disabled if SOC is above threshold */
 	vote(chip->disable_votable, SOC_LEVEL_VOTER,
-			smb1390_is_batt_soc_valid(chip) ? false : true, 0);
+			!smb1390_is_batt_soc_valid(chip), 0);
 
 	/*
 	 * In case SMB1390 probe happens after FCC value has been configured,
@@ -2024,8 +1923,9 @@ static int smb1390_cp_slave_set_prop(struct power_supply *psy,
 		rc = smb1390_set_ilim(chip, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_CAPABILITY:
-		chip->current_capability = (enum isns_mode)val->intval;
 		rc = smb1390_isns_mode_control(chip, val->intval);
+		if (!rc)
+			chip->current_capability = val->intval;
 		break;
 	default:
 		smb1390_dbg(chip, PR_MISC, "SMB 1390 slave power supply set prop %d not supported\n",
@@ -2033,8 +1933,8 @@ static int smb1390_cp_slave_set_prop(struct power_supply *psy,
 		return -EINVAL;
 	}
 
-	return 0;
-};
+	return rc;
+}
 
 static const struct power_supply_desc cps_psy_desc = {
 	.name = "cp_slave",

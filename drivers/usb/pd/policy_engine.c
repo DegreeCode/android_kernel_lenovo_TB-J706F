@@ -231,6 +231,7 @@ static void *usbpd_ipc_log;
 #define RESET_CLEAR_RETRY_MS	50
 #define RESET_VBUS_SETTLE_MS	25
 #define RESET_VBUS_RECHECKS	3
+#define RESET_VBUS_RETRY_MS	1000
 #define RX_DEFER_MS		10
 #define SENDER_RESPONSE_TIME	26
 #define SINK_WAIT_CAP_TIME	500
@@ -518,7 +519,7 @@ struct usbpd_port {
 	bool			reset_hold;
 	bool			reset_vote_dirty;
 	unsigned int		vote_retries;
-	atomic_t		vbus_rechecks;
+	unsigned int		vbus_rechecks;
 	bool			alert_status;
 	bool			phy_rx_pending;
 	/* Serialize PMIC hard reset transitions. */
@@ -1082,8 +1083,6 @@ static int pd_eval_src_caps(struct usbpd *pd)
 	return pps_found ? POWER_SUPPLY_PD_PPS_ACTIVE : POWER_SUPPLY_PD_ACTIVE;
 }
 
-static void pd_hold_input(struct usbpd *pd, bool suspend);
-
 static void pd_send_hard_reset(struct usbpd *pd)
 {
 	struct usbpd_port *port = to_usbpd_port(pd);
@@ -1093,17 +1092,11 @@ static void pd_send_hard_reset(struct usbpd *pd)
 	usbpd_dbg(&pd->dev, "send hard reset");
 	pd->hard_reset_count++;
 	ret = pd_phy_signal(HARD_RESET_SIG);
-	if (pearl_fixed_pdo_limit && pd->current_pr == PR_SINK) {
-		WRITE_ONCE(port->check_reset_vbus, true);
-		atomic_set(&port->vbus_rechecks, 0);
-	}
 	if (ret) {
 		usbpd_err(&pd->dev, "Hard reset signal failed: %d\n", ret);
-		if (port->check_reset_vbus) {
-			if (pd->pd_connected || pd->in_explicit_contract)
-				port->require_vbus_drop = true;
-			pd_hold_input(pd, true);
-		}
+		if (port->check_reset_vbus &&
+		    (pd->pd_connected || pd->in_explicit_contract))
+			port->require_vbus_drop = true;
 	} else {
 		port->require_vbus_drop = false;
 	}
@@ -1200,6 +1193,9 @@ static void pd_hold_input(struct usbpd *pd, bool suspend)
 		goto out;
 	if (port->stopping && suspend)
 		goto out;
+	if (!suspend && !port->stopping &&
+	    (port->check_reset_vbus || pd->hard_reset_recvd))
+		goto out;
 
 	cancel_delayed_work(&port->reset_vote_work);
 	port->reset_hold = suspend;
@@ -1286,7 +1282,7 @@ static void phy_sig_received(struct usbpd *pd, enum pd_sig_type sig)
  * Recheck on the ordered queue after any running SM exits. The last RX
  * check in the SM alone cannot cover arrivals just before its return.
  */
-static bool pd_rx_pending(struct usbpd *pd)
+bool usbpd_rx_pending(struct usbpd *pd)
 {
 	unsigned long flags;
 	bool pending;
@@ -1302,7 +1298,7 @@ static void pd_rx_work(struct work_struct *work)
 	struct usbpd_port *port = container_of(work, struct usbpd_port,
 						rx_work);
 
-	if (pd_rx_pending(&port->pd))
+	if (usbpd_rx_pending(&port->pd))
 		kick_sm(&port->pd, 0);
 }
 
@@ -1546,6 +1542,21 @@ static void phy_msg_received(struct usbpd *pd, enum pd_sop_type sop,
 	pd_queue_rx(pd, rx_msg);
 }
 
+static int disable_vbus(struct usbpd *pd)
+{
+	int ret;
+
+	if (!pd->vbus_enabled)
+		return 0;
+
+	ret = regulator_disable(pd->vbus);
+	if (ret)
+		usbpd_err(&pd->dev, "Unable to disable VBUS: %d\n", ret);
+	else
+		pd->vbus_enabled = false;
+	return ret;
+}
+
 static void phy_shutdown(struct usbpd *pd)
 {
 	usbpd_dbg(&pd->dev, "shutdown");
@@ -1555,10 +1566,7 @@ static void phy_shutdown(struct usbpd *pd)
 		pd->vconn_enabled = false;
 	}
 
-	if (pd->vbus_enabled) {
-		regulator_disable(pd->vbus);
-		pd->vbus_enabled = false;
-	}
+	disable_vbus(pd);
 }
 
 static enum hrtimer_restart pd_timeout(struct hrtimer *timer)
@@ -1697,15 +1705,20 @@ static void pd_assert_hard_reset(struct usbpd *pd)
 
 static void pd_reset_sink_limits(struct usbpd *pd)
 {
+	struct usbpd_port *port = to_usbpd_port(pd);
 	int ret = 0;
+
+	if (pearl_fixed_pdo_limit && pd->current_pr == PR_SINK) {
+		WRITE_ONCE(port->check_reset_vbus, true);
+		port->vbus_rechecks = 0;
+		pd_hold_input(pd, true);
+	}
 
 	if (pd->requested_current || pd->in_explicit_contract) {
 		ret = pd_recovery_write(pd,
 				POWER_SUPPLY_PROP_PD_CURRENT_MAX, 0);
 		if (!ret)
 			pd->requested_current = 0;
-		else if (pd->current_pr == PR_SINK)
-			pd_hold_input(pd, true);
 		/* There is no PD current vote before activation. */
 		if (ret == -EPERM)
 			ret = 0;
@@ -1714,9 +1727,9 @@ static void pd_reset_sink_limits(struct usbpd *pd)
 	if ((pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_VOLTAGE_MIN,
 			       pd->requested_voltage) || ret) &&
 	    pd->current_pr == PR_SINK)
-		to_usbpd_port(pd)->sink_limit_failures++;
+		port->sink_limit_failures++;
 	pd->selected_pdo = pd->requested_pdo = 0;
-	to_usbpd_port(pd)->refreshing_contract = false;
+	port->refreshing_contract = false;
 }
 
 static void pd_disable_sink(struct usbpd *pd)
@@ -1733,8 +1746,7 @@ static void pd_disable_sink(struct usbpd *pd)
 	pd_finish_selection(pd, -ECONNREFUSED, false);
 	pd_reset_flag(pd, false, true);
 	if (!pd_recovery_write(pd, POWER_SUPPLY_PROP_PD_ACTIVE,
-			       POWER_SUPPLY_PD_INACTIVE) &&
-	    !to_usbpd_port(pd)->check_reset_vbus)
+			       POWER_SUPPLY_PD_INACTIVE))
 		pd_hold_input(pd, false);
 }
 
@@ -1743,7 +1755,7 @@ static bool pd_defer_request(struct usbpd *pd)
 {
 	struct usbpd_port *port = to_usbpd_port(pd);
 	ktime_t now = ktime_get();
-	bool pending = pd_rx_pending(pd);
+	bool pending = usbpd_rx_pending(pd);
 
 	if (!pending && !port->phy_rx_pending)
 		return false;
@@ -1794,31 +1806,57 @@ static bool pd_response_pending(struct usbpd *pd)
 	return true;
 }
 
-/* A failed signal may not have reached the source. Check the actual rail. */
-static bool pd_reset_vbus_ok(struct usbpd *pd)
+/* A reset dip is not a disconnect. Confirm both the rail and CC state. */
+static int pd_check_reset_vbus(struct usbpd *pd)
 {
 	struct usbpd_port *port = to_usbpd_port(pd);
 	union power_supply_propval val;
+	bool present = false;
+	int i;
 
-	if (!port->check_reset_vbus)
-		return true;
+	for (i = 0; i < 2; i++) {
+		if (i)
+			usleep_range(5000, 6000);
+		if (power_supply_get_property(pd->usb_psy,
+					      POWER_SUPPLY_PROP_PRESENT, &val))
+			return -EAGAIN;
+		if (i && present != !!val.intval)
+			return -EAGAIN;
+		present = !!val.intval;
+		if (power_supply_get_property(pd->usb_psy,
+					      POWER_SUPPLY_PROP_VOLTAGE_NOW,
+					      &val) || val.intval < 0)
+			return -EAGAIN;
+		if (val.intval > 5500000)
+			return -ERANGE;
+		if (present ? val.intval < 4750000 : val.intval > 800000)
+			return -EAGAIN;
+	}
+
+	if (!present)
+		port->require_vbus_drop = false;
+	else if (port->require_vbus_drop)
+		return -ERANGE;
 
 	if (power_supply_get_property(pd->usb_psy,
-				      POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) ||
-	    val.intval < 0 || val.intval > 5500000)
-		return false;
+				      POWER_SUPPLY_PROP_TYPEC_MODE, &val))
+		return -EAGAIN;
+	if (present) {
+		if (val.intval < POWER_SUPPLY_TYPEC_SOURCE_DEFAULT ||
+		    val.intval > POWER_SUPPLY_TYPEC_SOURCE_HIGH)
+			return -EAGAIN;
+	} else if (val.intval != POWER_SUPPLY_TYPEC_NONE &&
+		   port->vbus_rechecks <= RESET_VBUS_RECHECKS) {
+		/* Allow the source its full recovery time at vSafe0V. */
+		return -ENOLINK;
+	}
 
-	/* A 5 V adapter without a PD exchange need not drop VBUS. */
-	if (val.intval > 800000 &&
-	    (val.intval < 4750000 || port->require_vbus_drop))
-		return false;
-
-	pd->vbus_present = val.intval > 800000;
-	port->require_vbus_drop = false;
+	pd->typec_mode = val.intval;
+	pd->vbus_present = present;
+	pd->current_pr = present ? PR_SINK : PR_NONE;
 	WRITE_ONCE(port->check_reset_vbus, false);
 	port->reset_attempts = 0;
-	atomic_set(&port->vbus_rechecks, 0);
-	return true;
+	return 0;
 }
 
 static void pd_sink_limit_failed(struct usbpd *pd, int ret);
@@ -2042,12 +2080,15 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 
 	case PE_PRS_SRC_SNK_TRANSITION_TO_OFF:
 		val.intval = pd->in_pr_swap = true;
-		power_supply_set_property(pd->usb_psy,
+		ret = power_supply_set_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_PR_SWAP, &val);
 		pd->in_explicit_contract = false;
 
 		/* lock in current mode */
-		set_power_role(pd, pd->current_pr);
+		if (ret || set_power_role(pd, pd->current_pr)) {
+			usbpd_set_state(pd, PE_ERROR_RECOVERY);
+			break;
+		}
 
 		kick_sm(pd, SRC_TRANSITION_TIME);
 		break;
@@ -2258,7 +2299,7 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 		if (pd->hard_reset_recvd)
 			break;
 		if ((ret == -EAGAIN || ret == -EBUSY) &&
-		    (pd_rx_pending(pd) || port->phy_rx_pending)) {
+		    (usbpd_rx_pending(pd) || port->phy_rx_pending)) {
 			if (pd_defer_request(pd))
 				break;
 
@@ -3012,11 +3053,15 @@ static int enable_vbus(struct usbpd *pd)
 	while (count--) {
 		ret = power_supply_get_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
-		if (ret || val.intval <= 800000)
+		if (ret)
+			return ret;
+		if (val.intval >= 0 && val.intval <= 800000)
 			break;
 		usleep_range(20000, 30000);
 	}
 
+	if (count < 0)
+		return -ETIMEDOUT;
 	if (count < 99)
 		msleep(100);	/* need to wait an additional tCCDebounce */
 
@@ -3030,10 +3075,11 @@ enable_reg:
 		}
 	}
 	ret = regulator_enable(pd->vbus);
-	if (ret)
+	if (ret) {
 		usbpd_err(&pd->dev, "Unable to enable vbus (%d)\n", ret);
-	else
-		pd->vbus_enabled = true;
+		return ret;
+	}
+	pd->vbus_enabled = true;
 
 	count = 10;
 	/*
@@ -3043,15 +3089,12 @@ enable_reg:
 	while (count--) {
 		ret = power_supply_get_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
-		if (ret || val.intval >= 4750000) /*vsafe5Vmin*/
-			break;
-		usleep_range(10000, 12000); /* Delay between two reads */
+		if (!ret && val.intval >= 4750000 && val.intval <= 5500000)
+			return 0;
+		usleep_range(10000, 12000);
 	}
 
-	if (ret)
-		msleep(100); /* Delay to wait for VBUS ramp up if read fails */
-
-	return ret;
+	return ret ?: -ETIMEDOUT;
 }
 
 /* For PD 3.0, check SinkTxOk before allowing initiating AMS */
@@ -3205,6 +3248,7 @@ static void usbpd_sm(struct work_struct *w)
 	struct rx_msg *rx_msg = NULL;
 	unsigned long flags;
 	s64 dr_swap_delta;
+	bool recheck_cc = false;
 
 	if (READ_ONCE(port->stopping))
 		return;
@@ -3222,9 +3266,44 @@ static void usbpd_sm(struct work_struct *w)
 	}
 	spin_unlock_irqrestore(&pd->rx_lock, flags);
 
+	/* A cached PR_NONE must pass the same checks as normal recovery. */
+	if ((port->check_reset_vbus || port->reset_hold) &&
+	    (pd->current_pr == PR_NONE ||
+	     (pd->current_state == PE_SNK_TRANSITION_TO_DEFAULT &&
+	      !pd->hard_reset_recvd))) {
+		ret = pd_check_reset_vbus(pd);
+		if (ret) {
+			if (port->vbus_rechecks < RESET_VBUS_RECHECKS) {
+				port->vbus_rechecks++;
+				kick_sm(pd, RESET_VBUS_SETTLE_MS);
+			} else if (ret == -ENOLINK) {
+				port->vbus_rechecks++;
+				kick_sm(pd, SNK_HARD_RESET_VBUS_ON_TIME);
+			} else if (ret == -ERANGE &&
+				   pd->current_pr == PR_SINK &&
+				   port->reset_attempts <
+				   PD_SINK_MAX_HARD_RESETS) {
+				usbpd_set_state(pd, PE_SNK_HARD_RESET);
+			} else {
+				/* Retry without keeping the system awake. */
+				hrtimer_start(&pd->timer,
+					      ms_to_ktime(RESET_VBUS_RETRY_MS),
+					      HRTIMER_MODE_REL);
+			}
+			goto sm_done;
+		}
+		if (pd->current_pr == PR_SINK)
+			pd->current_state = PE_SNK_TRANSITION_TO_DEFAULT;
+		else if (pd->typec_mode != POWER_SUPPLY_TYPEC_NONE) {
+			/* Replay the suppressed CC change after disconnect. */
+			pd->typec_mode = POWER_SUPPLY_TYPEC_NONE;
+			recheck_cc = true;
+		}
+	}
+
 	/* Disconnect? */
 	if (pd->current_pr == PR_NONE) {
-		if (pd->current_state == PE_UNKNOWN &&
+		if (!recheck_cc && pd->current_state == PE_UNKNOWN &&
 				pd->current_dr == DR_NONE)
 			goto sm_done;
 
@@ -3251,10 +3330,6 @@ static void usbpd_sm(struct work_struct *w)
 		port->sink_protocol_failures = 0;
 		port->retrying_caps = false;
 		port->reset_assert_failed = false;
-		WRITE_ONCE(port->check_reset_vbus, false);
-		atomic_set(&port->vbus_rechecks, 0);
-		port->require_vbus_drop = false;
-		port->reset_attempts = 0;
 		port->rx_collisions = 0;
 		pd->rdo = 0;
 		pd->requested_voltage = 0;
@@ -3274,10 +3349,7 @@ static void usbpd_sm(struct work_struct *w)
 				  POWER_SUPPLY_PD_INACTIVE);
 		pd_hold_input(pd, false);
 
-		if (pd->vbus_enabled) {
-			regulator_disable(pd->vbus);
-			pd->vbus_enabled = false;
-		}
+		disable_vbus(pd);
 
 		reset_vdm_state(pd);
 		if (pd->current_dr == DR_UFP)
@@ -3296,8 +3368,10 @@ static void usbpd_sm(struct work_struct *w)
 		power_supply_set_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_PR_SWAP, &val);
 
-		/* set due to dual_role class "mode" change */
-		if (pd->forced_pr != POWER_SUPPLY_TYPEC_PR_NONE)
+		/* Never advertise a sink while we still drive VBUS. */
+		if (pd->vbus_enabled)
+			val.intval = POWER_SUPPLY_TYPEC_PR_NONE;
+		else if (pd->forced_pr != POWER_SUPPLY_TYPEC_PR_NONE)
 			val.intval = pd->forced_pr;
 		else /* Set CC back to DRP toggle */
 			val.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
@@ -3308,6 +3382,8 @@ static void usbpd_sm(struct work_struct *w)
 
 		pd->current_state = PE_UNKNOWN;
 		pd_reset_protocol(pd);
+		if (recheck_cc)
+			power_supply_changed(pd->usb_psy);
 
 		kobject_uevent(&pd->dev.kobj, KOBJ_CHANGE);
 		dual_role_instance_changed(pd->dual_role);
@@ -3327,11 +3403,8 @@ static void usbpd_sm(struct work_struct *w)
 		pd->hard_reset_recvd = false;
 		port->require_vbus_drop = false;
 		pd_finish_selection(pd, -ECONNREFUSED, false);
-		if (pearl_fixed_pdo_limit && pd->current_pr == PR_SINK) {
-			WRITE_ONCE(port->check_reset_vbus, true);
-			atomic_set(&port->vbus_rechecks, 0);
+		if (pearl_fixed_pdo_limit && pd->current_pr == PR_SINK)
 			pd_assert_hard_reset(pd);
-		}
 		pd_reset_sink_limits(pd);
 
 		pd->in_pr_swap = false;
@@ -3418,9 +3491,9 @@ static void usbpd_sm(struct work_struct *w)
 				else
 					pd->vconn_enabled = true;
 			}
-			enable_vbus(pd);
-
-			usbpd_set_state(pd, PE_SRC_STARTUP);
+			ret = enable_vbus(pd);
+			usbpd_set_state(pd, ret ? PE_ERROR_RECOVERY :
+					PE_SRC_STARTUP);
 		}
 		break;
 
@@ -3796,14 +3869,14 @@ static void usbpd_sm(struct work_struct *w)
 			ret = pd_send_msg(pd, MSG_SINK_CAPABILITIES,
 					pd->sink_caps, pd->num_sink_caps,
 					SOP_MSG);
-			if (ret && !(ret == -EBUSY && pd_rx_pending(pd)))
+			if (ret && !(ret == -EBUSY && usbpd_rx_pending(pd)))
 				usbpd_set_state(pd, PE_SEND_SOFT_RESET);
 			break;
 		} else if (IS_CTRL(rx_msg, MSG_GET_SOURCE_CAP)) {
 			ret = pd_send_msg(pd, MSG_SOURCE_CAPABILITIES,
 					default_src_caps,
 					ARRAY_SIZE(default_src_caps), SOP_MSG);
-			if (ret && !(ret == -EBUSY && pd_rx_pending(pd)))
+			if (ret && !(ret == -EBUSY && usbpd_rx_pending(pd)))
 				usbpd_set_state(pd, PE_SEND_SOFT_RESET);
 			break;
 		} else if (IS_CTRL(rx_msg, MSG_DR_SWAP)) {
@@ -4028,18 +4101,6 @@ static void usbpd_sm(struct work_struct *w)
 		break;
 
 	case PE_SNK_TRANSITION_TO_DEFAULT:
-		if (!pd_reset_vbus_ok(pd)) {
-			pd_hold_input(pd, true);
-			if (atomic_add_unless(&port->vbus_rechecks, 1,
-					      RESET_VBUS_RECHECKS)) {
-				kick_sm(pd, RESET_VBUS_SETTLE_MS);
-			} else if (port->reset_attempts <
-				   PD_SINK_MAX_HARD_RESETS) {
-				usbpd_set_state(pd, PE_SNK_HARD_RESET);
-			}
-			/* On exhaustion keep the hold until a VBUS edge. */
-			break;
-		}
 		usbpd_set_state(pd, PE_SNK_STARTUP);
 		break;
 
@@ -4090,15 +4151,13 @@ static void usbpd_sm(struct work_struct *w)
 		break;
 
 	case PE_PRS_SRC_SNK_TRANSITION_TO_OFF:
-		if (pd->vbus_enabled) {
-			regulator_disable(pd->vbus);
-			pd->vbus_enabled = false;
-		}
-
 		/* PE_PRS_SRC_SNK_Assert_Rd */
+		if (disable_vbus(pd) || set_power_role(pd, PR_SINK) ||
+		    pd_phy_update_roles(pd->current_dr, PR_SINK)) {
+			usbpd_set_state(pd, PE_ERROR_RECOVERY);
+			break;
+		}
 		pd->current_pr = PR_SINK;
-		set_power_role(pd, pd->current_pr);
-		pd_phy_update_roles(pd->current_dr, pd->current_pr);
 
 		/* allow time for Vbus discharge, must be < tSrcSwapStdby */
 		msleep(500);
@@ -4137,15 +4196,18 @@ static void usbpd_sm(struct work_struct *w)
 
 		/* PE_PRS_SNK_SRC_Assert_Rp */
 		pd->current_pr = PR_SRC;
-		set_power_role(pd, pd->current_pr);
+		if (set_power_role(pd, pd->current_pr)) {
+			usbpd_set_state(pd, PE_ERROR_RECOVERY);
+			break;
+		}
 		pd->current_state = PE_PRS_SNK_SRC_SOURCE_ON;
 
 		/* fall-through */
 
 	case PE_PRS_SNK_SRC_SOURCE_ON:
-		enable_vbus(pd);
-
-		ret = pd_send_msg(pd, MSG_PS_RDY, NULL, 0, SOP_MSG);
+		ret = enable_vbus(pd);
+		if (!ret)
+			ret = pd_send_msg(pd, MSG_PS_RDY, NULL, 0, SOP_MSG);
 		if (ret) {
 			usbpd_set_state(pd, PE_ERROR_RECOVERY);
 			break;
@@ -4236,13 +4298,6 @@ static int psy_changed(struct notifier_block *nb, unsigned long evt, void *ptr)
 
 	/* The PMIC can clear PE_START before a late contract is reset. */
 	resetting = READ_ONCE(to_usbpd_port(pd)->check_reset_vbus);
-	if (resetting && !typec_mode && !pd->in_pr_swap) {
-		pd->vbus_present = false;
-		pd->typec_mode = POWER_SUPPLY_TYPEC_NONE;
-		pd->current_pr = PR_NONE;
-		kick_sm(pd, 0);
-		return 0;
-	}
 	if (resetting || pd->current_state == PE_SNK_DISCOVERY)
 		goto read_present;
 
@@ -4288,15 +4343,11 @@ read_present:
 	vbus_edge = pd->vbus_present != !!val.intval;
 	pd->vbus_present = val.intval;
 
-	/*
-	 * Only an actual edge replenishes the settling budget. Other PMIC
-	 * events can be a consequence of applying the reset hold itself.
-	 */
-	if (typec_mode && resetting && vbus_edge &&
-	    pd->current_state == PE_SNK_TRANSITION_TO_DEFAULT) {
-		atomic_set(&to_usbpd_port(pd)->vbus_rechecks, 0);
-		pd->typec_mode = typec_mode;
-		kick_sm(pd, 0);
+	/* Only the policy worker may resolve a reset into a disconnect. */
+	if (resetting) {
+		if (vbus_edge &&
+		    pd->current_state == PE_SNK_TRANSITION_TO_DEFAULT)
+			kick_sm(pd, 0);
 		return 0;
 	}
 
@@ -4306,7 +4357,7 @@ read_present:
 	 *   - when in PE_SNK_DISCOVERY, notify when VBUS rises
 	 */
 	if (typec_mode &&
-	    ((!resetting && !pd->vbus_present &&
+	    ((!pd->vbus_present &&
 	      pd->current_state == PE_SNK_TRANSITION_TO_DEFAULT) ||
 	     (pd->vbus_present && pd->current_state == PE_SNK_DISCOVERY))) {
 		usbpd_dbg(&pd->dev, "hard reset: typec mode:%d present:%d\n",

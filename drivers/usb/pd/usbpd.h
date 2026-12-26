@@ -24,6 +24,7 @@ int smblib_pd_reset_suspend(struct power_supply *psy, bool suspend);
 
 #if IS_ENABLED(CONFIG_USB_PD_POLICY)
 struct usbpd *usbpd_create(struct device *parent);
+bool usbpd_rx_pending(struct usbpd *pd);
 void usbpd_destroy(struct usbpd *pd);
 #else
 static inline struct usbpd *usbpd_create(struct device *parent)

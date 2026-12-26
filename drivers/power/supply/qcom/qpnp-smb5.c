@@ -240,13 +240,8 @@ struct smb5 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 	struct mutex		profile_lock;
-	/* Control requests from ThermalEngine and thermal core can overlap. */
-	struct mutex		level_lock;
-	int			level_requests[2];
-	struct power_supply_desc battery_desc;
 	/* Serialize recharge pulses and pending releases. */
 	struct mutex		recharge_lock;
-	int			applied_fv_uv;
 	bool			release_pending;
 	bool			retry_stop;
 	int			maintenance_fv_uv;
@@ -846,8 +841,14 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TYPEC_MODE:
 		if (chg->connector_type == POWER_SUPPLY_CONNECTOR_MICRO_USB)
 			val->intval = POWER_SUPPLY_TYPEC_NONE;
-		else
+		else if (chg->wa_flags & PEARL_POWER_WA) {
+			rc = smblib_get_prop_typec_mode(chg);
+			if (rc < 0)
+				return rc;
+			val->intval = rc;
+		} else {
 			val->intval = chg->typec_mode;
+		}
 		break;
 	case POWER_SUPPLY_PROP_TYPEC_POWER_ROLE:
 		if (chg->connector_type == POWER_SUPPLY_CONNECTOR_MICRO_USB)
@@ -1422,10 +1423,16 @@ static int smb5_program_main_fv(struct smb5 *chip, int uv)
 
 static int smb5_release_recharge(struct smb5 *chip)
 {
+	struct smb_charger *chg = &chip->chg;
 	int rc;
 
-	rc = vote(chip->chg.chg_disable_votable, FORCE_RECHARGE_VOTER,
-		  false, 0);
+	/* Thermal votes can re-enter the FV callback holding this lock. */
+	rc = smblib_check_thermal_sample(chg);
+	if (rc == -EAGAIN && READ_ONCE(chg->thermal_regulation_active))
+		schedule_delayed_work(&chg->thermal_regulation_work, HZ);
+	if (!rc)
+		rc = vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER,
+			  false, 0);
 	chip->release_pending = rc < 0;
 	return rc;
 }
@@ -1436,16 +1443,9 @@ static int smb5_set_main_fv(struct smb5 *chip, int uv)
 
 	mutex_lock(&chip->recharge_lock);
 	rc = smb5_program_main_fv(chip, uv);
-	/*
-	 * A failed write does not invalidate the voltage owning a pending
-	 * pulse. A retry of that voltage must finish only its release.
-	 */
-	if (!rc && chip->applied_fv_uv != uv) {
-		if (chip->release_pending)
-			rc = smb5_release_recharge(chip);
-		if (!rc)
-			chip->applied_fv_uv = uv;
-	}
+	/* Only a complete FV/threshold update may finish a pending pulse. */
+	if (!rc && chip->release_pending)
+		rc = smb5_release_recharge(chip);
 	mutex_unlock(&chip->recharge_lock);
 	return rc;
 }
@@ -1779,8 +1779,6 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_CHARGING_ENABLED,
 	POWER_SUPPLY_PROP_HAVE_EXFG,
 	POWER_SUPPLY_PROP_DEBUG_TEMP,
-	/* Optional trailing compatibility property, exposed only on Pearl. */
-	POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -1810,10 +1808,6 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_get_prop_batt_capacity(chg, val);
 		break;
-	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
-		if (!(chg->wa_flags & PEARL_POWER_WA))
-			return -EINVAL;
-		/* fall through */
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_get_prop_system_temp_level(chg, val);
 		break;
@@ -1986,30 +1980,6 @@ out:
 	return rc;
 }
 
-static int smb5_set_temp_level(struct smb_charger *chg, bool daemon,
-			       const union power_supply_propval *val)
-{
-	struct smb5 *chip = container_of(chg, struct smb5, chg);
-	union power_supply_propval limit;
-	int rc;
-
-	if (!(chg->wa_flags & PEARL_POWER_WA))
-		return daemon ? -EINVAL :
-			smblib_set_prop_system_temp_level(chg, val);
-	if (val->intval < 0 || val->intval > chg->thermal_levels)
-		return -EINVAL;
-
-	/* A daemon restart at zero must not undo an active kernel limit. */
-	mutex_lock(&chip->level_lock);
-	limit.intval = max(val->intval, chip->level_requests[!daemon]);
-	rc = smblib_set_prop_system_temp_level(chg, &limit);
-	/* Also retain pending reductions until the caller retries. */
-	if (!rc || val->intval > chip->level_requests[daemon])
-		chip->level_requests[daemon] = val->intval;
-	mutex_unlock(&chip->level_lock);
-	return rc;
-}
-
 static int smb5_batt_set_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		const union power_supply_propval *val)
@@ -2024,11 +1994,8 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
 		rc = smblib_set_prop_input_suspend(chg, val);
 		break;
-	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
-		rc = smb5_set_temp_level(chg, true, val);
-		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
-		rc = smb5_set_temp_level(chg, false, val);
+		rc = smblib_set_prop_system_temp_level(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_set_prop_batt_capacity(chg, val);
@@ -2098,8 +2065,11 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		chg->fcc_stepper_enable = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-		vote(chg->chg_disable_votable, USER_VOTER,
-				!val->intval, 0);
+		if (val->intval)
+			rc = smblib_check_thermal_resume(chg);
+		if (!rc)
+			rc = vote(chg->chg_disable_votable, USER_VOTER,
+				  !val->intval, 0);
 		break;
 	case POWER_SUPPLY_PROP_DEBUG_TEMP:
 		chg->debug_temp = val->intval;
@@ -2119,7 +2089,6 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
-	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
 	case POWER_SUPPLY_PROP_CAPACITY:
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 	case POWER_SUPPLY_PROP_DP_DM:
@@ -2155,12 +2124,8 @@ static int smb5_init_batt_psy(struct smb5 *chip)
 
 	batt_cfg.drv_data = chg;
 	batt_cfg.of_node = chg->dev->of_node;
-	chip->battery_desc = batt_psy_desc;
-	if (!(chg->wa_flags & PEARL_POWER_WA))
-		chip->battery_desc.num_properties--;
-	chg->batt_psy = devm_power_supply_register(chg->dev,
-					   &chip->battery_desc,
-					   &batt_cfg);
+	chg->batt_psy = devm_power_supply_register(chg->dev, &batt_psy_desc,
+						   &batt_cfg);
 	if (IS_ERR(chg->batt_psy)) {
 		pr_err("Couldn't register battery power supply\n");
 		return PTR_ERR(chg->batt_psy);
@@ -3884,7 +3849,6 @@ static int smb5_probe(struct platform_device *pdev)
 	mutex_init(&chg->adc_lock);
 	mutex_init(&chip->profile_lock);
 	mutex_init(&chip->recharge_lock);
-	mutex_init(&chip->level_lock);
 	chg->debug_temp = 250;
 
 	chg->regmap = dev_get_regmap(chg->dev->parent, NULL);

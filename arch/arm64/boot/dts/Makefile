@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
+
+# Direct qcom/*.dtb targets bypass the qcom subdirectory makefile.
+$(obj)/qcom/sm6150% $(obj)/qcom/sdmmagpie% $(obj)/qcom/pearl%: dtc_cpp_flags += -DTB_J706F_S630601
+
 dts-dirs += actions
 dts-dirs += al
 dts-dirs += allwinner

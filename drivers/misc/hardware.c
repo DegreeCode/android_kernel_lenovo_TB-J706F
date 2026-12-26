@@ -122,18 +122,18 @@ static struct smem_nv * smem_read_nv(void)
 int register_hardware_info(const char *name, const char *model)
 {
 	struct hardware *h;
-	h = kzalloc(sizeof(*h), GFP_KERNEL);
-	if (h == NULL) {
-		pr_info("failed to alloc struct hardware\n");
-		return -1;
-	}
 
-	if (strlen(name) > HARDWARE_MAX_ITEM_LONGTH || strlen(model) > HARDWARE_MAX_ITEM_LONGTH) {
-		pr_info("name or model length is high %d\n", HARDWARE_MAX_ITEM_LONGTH);
-		return -1;
+	h = kzalloc(sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return -ENOMEM;
+
+	if (strlen(name) >= HARDWARE_MAX_ITEM_LONGTH ||
+	    strlen(model) >= HARDWARE_MAX_ITEM_LONGTH) {
+		kfree(h);
+		return -EINVAL;
 	}
-	strcpy(h->name, name);
-        strcpy(h->model, model);
+	strlcpy(h->name, name, sizeof(h->name));
+	strlcpy(h->model, model, sizeof(h->model));
 
 	mutex_lock(&hardware_list_mutex);
 	list_add_tail(&h->node, &hardware_list);
@@ -183,21 +183,6 @@ static ssize_t hardwareinfo_show(struct kobject *kobj,
 	}
 	mutex_unlock(&hardware_list_mutex);
 
-#if defined(CONFIG_SND_SOC_AC108) && defined(CONFIG_SND_SOC)
-	/* Keep the codec lock separate from the list lock. */
-	buf_size += ac108_get_init_status(buf + buf_size, PAGE_SIZE - buf_size);
-#endif
-#ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
-	buf_size += dbmdx_get_capture_status(buf + buf_size,
-					     PAGE_SIZE - buf_size);
-#endif
-#ifdef CONFIG_QPNP_SMB5
-	buf_size += smb5_get_thermal_status(buf + buf_size,
-					    PAGE_SIZE - buf_size);
-#endif
-#ifdef CONFIG_SUSPEND
-	buf_size += hwinfo_sleep_status(buf + buf_size, PAGE_SIZE - buf_size);
-#endif
 	return buf_size;
 }
 

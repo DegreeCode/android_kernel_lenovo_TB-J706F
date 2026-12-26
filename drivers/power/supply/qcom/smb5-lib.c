@@ -49,7 +49,6 @@
 	|| typec_mode == POWER_SUPPLY_TYPEC_SOURCE_HIGH)	\
 	&& (!chg->typec_legacy || chg->typec_legacy_use_rp_icl))
 static void update_sw_icl_max(struct smb_charger *chg, int pst);
-static int smblib_get_prop_typec_mode(struct smb_charger *chg);
 
 extern int boost_en;
 extern int typec_det;
@@ -2366,6 +2365,12 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 {
 	int rc;
 
+	if (!val->intval) {
+		rc = smblib_check_thermal_resume(chg);
+		if (rc < 0)
+			return rc;
+	}
+
 	/* vote 0mA when suspended */
 	rc = smblib_vote_icl_limit(chg, USER_VOTER, !!val->intval, 0);
 	if (rc < 0) {
@@ -2555,6 +2560,13 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 	if (level < 0 || chg->thermal_levels <= 0 ||
 	    level > chg->thermal_levels)
 		return -EINVAL;
+
+	if (level < chg->thermal_levels &&
+	    READ_ONCE(chg->system_temp_level) == chg->thermal_levels) {
+		rc = smblib_check_thermal_resume(chg);
+		if (rc < 0)
+			return rc;
+	}
 
 	mutex_lock(&chg->ps_change_lock);
 	if (level < chg->thermal_levels) {
@@ -2922,20 +2934,6 @@ struct smb5_thermal_report {
 static DEFINE_MUTEX(smb5_report_lock);
 static struct smb5_thermal_report thermal_report;
 
-ssize_t smb5_get_thermal_status(char *buf, size_t size)
-{
-	struct smb5_thermal_report r;
-
-	mutex_lock(&smb5_report_lock);
-	r = thermal_report;
-	mutex_unlock(&smb5_report_lock);
-	return scnprintf(buf, size,
-		"charger_thermal: active=%d valid=%d die=%d conn=%d pump=%d die_rc=%d conn_rc=%d pump_rc=%d samples=%u failures=%u suspend=%d disable=%d awake=%d err=%d good=%u adc_ok=%u\n",
-		r.active, r.valid, r.die, r.conn, r.pump, r.die_rc, r.conn_rc,
-		r.pump_rc, r.samples, r.failures, r.suspend, r.disable,
-		r.awake, r.err, r.good, r.adc_ok);
-}
-
 static void smblib_thermal_session(struct smb_charger *chg, bool active)
 {
 	if (!(chg->wa_flags & PEARL_POWER_WA))
@@ -2993,7 +2991,8 @@ static int smblib_set_sw_thermal_regulation(struct smb_charger *chg,
 	WRITE_ONCE(chg->thermal_regulation_active, enable);
 	if (!enable) {
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
-		chg->thermal_primed = false;
+		WRITE_ONCE(chg->thermal_sample_time, 0);
+		chg->thermal_failures = 0;
 		smblib_thermal_session(chg, false);
 		return vote(chg->awake_votable, SW_THERM_REGULATION_VOTER,
 			    false, 0);
@@ -3137,8 +3136,9 @@ static int smblib_apply_thermal_votes(struct smb_charger *chg, bool disable_smb,
 #define SKIN_TEMP_REG_H_THRESH		550
 #define SKIN_TEMP_REG_L_THRESH		500
 
-#define THERM_REG_RECHECK_DELAY_1S	1000	/* 1 sec */
-#define THERM_REG_RECHECK_DELAY_8S	8000	/* 8 sec */
+#define THERMAL_MAX_FAILURES		3
+#define THERMAL_MAX_AGE_MS		10000
+
 static int smblib_process_thermal_readings(struct smb_charger *chg,
 					   bool valid)
 {
@@ -3221,16 +3221,25 @@ out:
 		disable_smb |= is_client_vote_enabled(chg->smb_override_votable,
 						SW_THERM_REGULATION_VOTER);
 
-	/* Never infer a cold connector from a missing first sample. */
+	/* Missing or repeatedly failing sensors must not imply a cool input. */
 	if (valid) {
-		chg->thermal_primed = true;
-	} else if (!chg->thermal_primed && (chg->wa_flags & PEARL_POWER_WA)) {
-		suspend_input = true;
-		disable_smb = true;
+		chg->thermal_failures = 0;
+	} else if (chg->wa_flags & PEARL_POWER_WA) {
+		if (chg->thermal_failures < THERMAL_MAX_FAILURES)
+			chg->thermal_failures++;
+		if (!chg->thermal_sample_time ||
+		    chg->thermal_failures >= THERMAL_MAX_FAILURES) {
+			suspend_input = true;
+			disable_smb = true;
+		}
 	}
 	rc = smblib_apply_thermal_votes(chg, disable_smb, suspend_input);
-	if (!rc && valid)
+	if (rc < 0) {
+		WRITE_ONCE(chg->thermal_sample_time, 0);
+	} else if (valid) {
+		WRITE_ONCE(chg->thermal_sample_time, ktime_get_boottime());
 		chg->thermal_status = thermal_status;
+	}
 	if (rc < 0 || !valid || suspend_input)
 		goto retry;
 
@@ -3866,7 +3875,7 @@ static int smblib_get_prop_ufp_mode(struct smb_charger *chg)
 	rc = smblib_read(chg, TYPE_C_SNK_STATUS_REG, &stat);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read TYPE_C_STATUS_1 rc=%d\n", rc);
-		return POWER_SUPPLY_TYPEC_NONE;
+		return rc;
 	}
 	smblib_dbg(chg, PR_REGISTER, "TYPE_C_STATUS_1 = 0x%02x\n", stat);
 
@@ -3902,7 +3911,7 @@ static int smblib_get_prop_dfp_mode(struct smb_charger *chg)
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read TYPE_C_SRC_STATUS_REG rc=%d\n",
 				rc);
-		return POWER_SUPPLY_TYPEC_NONE;
+		return rc;
 	}
 	smblib_dbg(chg, PR_REGISTER, "TYPE_C_SRC_STATUS_REG = 0x%02x\n", stat);
 
@@ -3922,7 +3931,7 @@ static int smblib_get_prop_dfp_mode(struct smb_charger *chg)
 	return POWER_SUPPLY_TYPEC_NONE;
 }
 
-static int smblib_get_prop_typec_mode(struct smb_charger *chg)
+int smblib_get_prop_typec_mode(struct smb_charger *chg)
 {
 	int rc;
 	u8 stat;
@@ -3931,7 +3940,7 @@ static int smblib_get_prop_typec_mode(struct smb_charger *chg)
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read TYPE_C_MISC_STATUS_REG rc=%d\n",
 				rc);
-		return 0;
+		return rc;
 	}
 	smblib_dbg(chg, PR_REGISTER, "TYPE_C_MISC_STATUS_REG = 0x%02x\n", stat);
 
@@ -4029,6 +4038,7 @@ int smblib_get_prop_usb_current_now(struct smb_charger *chg,
 {
 	union power_supply_propval pval = {0, };
 	int rc = 0, buck_scale = 1, boost_scale = 1;
+	int mode;
 
 	if (chg->iio.usbin_i_chan) {
 		rc = iio_read_channel_processed(chg->iio.usbin_i_chan,
@@ -4055,8 +4065,11 @@ int smblib_get_prop_usb_current_now(struct smb_charger *chg,
 			break;
 		}
 
-		if (chg->otg_present || smblib_get_prop_dfp_mode(chg) !=
-				POWER_SUPPLY_TYPEC_NONE) {
+		mode = chg->otg_present ? POWER_SUPPLY_TYPEC_SINK :
+			smblib_get_prop_dfp_mode(chg);
+		if (mode < 0)
+			return mode;
+		if (mode != POWER_SUPPLY_TYPEC_NONE) {
 			val->intval = DIV_ROUND_CLOSEST(val->intval * 100,
 								boost_scale);
 			return rc;
@@ -4408,6 +4421,8 @@ static int smblib_handle_usb_current(struct smb_charger *chg,
 				 * based of Rp.
 				 */
 				typec_mode = smblib_get_prop_typec_mode(chg);
+				if (typec_mode < 0)
+					return typec_mode;
 				rp_ua = get_rp_based_dcp_current(chg,
 								typec_mode);
 				rc = vote(chg->usb_icl_votable,
@@ -4566,7 +4581,7 @@ int smblib_set_prop_typec_power_role(struct smb_charger *chg,
 {
 	int rc = 0;
 	u8 power_role;
-	enum power_supply_typec_mode typec_mode;
+	int typec_mode;
 	bool snk_attached = false, src_attached = false, is_pr_lock = false;
 
 	if (chg->connector_type == POWER_SUPPLY_CONNECTOR_MICRO_USB)
@@ -4582,6 +4597,8 @@ int smblib_set_prop_typec_power_role(struct smb_charger *chg,
 	}
 
 	typec_mode = smblib_get_prop_typec_mode(chg);
+	if (typec_mode < 0)
+		return typec_mode;
 	if (typec_mode >= POWER_SUPPLY_TYPEC_SINK &&
 			typec_mode <= POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER)
 		snk_attached = true;
@@ -5077,6 +5094,8 @@ int smblib_get_charge_current(struct smb_charger *chg,
 	}
 
 	typec_source_rd = smblib_get_prop_ufp_mode(chg);
+	if (typec_source_rd < 0)
+		return typec_source_rd;
 
 	/* QC 2.0/3.0 adapter */
 	if (apsd_result->bit & (QC_3P0_BIT | QC_2P0_BIT)) {
@@ -5900,6 +5919,8 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 
 	/* TypeC rp med or high, use rp value */
 	typec_mode = smblib_get_prop_typec_mode(chg);
+	if (typec_mode < 0)
+		return;
 	if (typec_rp_med_high(chg, typec_mode)) {
 		rp_ua = get_rp_based_dcp_current(chg, typec_mode);
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, rp_ua);
@@ -6138,7 +6159,9 @@ static bool smblib_src_lpd(struct smb_charger *chg)
 		power_supply_changed(chg->usb_psy);
 	} else {
 		chg->lpd_reason = LPD_NONE;
-		chg->typec_mode = smblib_get_prop_typec_mode(chg);
+		rc = smblib_get_prop_typec_mode(chg);
+		if (rc >= 0)
+			chg->typec_mode = rc;
 	}
 
 	return lpd_flag;
@@ -6197,11 +6220,12 @@ static void typec_src_insertion(struct smb_charger *chg)
 	chg->ok_to_pd = (!(chg->typec_legacy || *chg->pd_disabled)
 			|| chg->early_usb_attach) && !chg->pd_not_supported;
 
-	/* allow apsd proceed to detect QC2/3 */
-	if (!chg->ok_to_pd)
-		smblib_hvdcp_detect_enable(chg, true);
-	if (smblib_get_prop_typec_mode(chg) == POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
+	/* Allow QC detection only after ruling out a debug accessory. */
+	rc = smblib_get_prop_typec_mode(chg);
+	if (rc < 0 || rc == POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
 		smblib_hvdcp_detect_enable(chg, false);
+	else if (!chg->ok_to_pd)
+		smblib_hvdcp_detect_enable(chg, true);
 	smblib_err(chg, "typec_src_insertion\n");
 	if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_FLOAT &&
 	    !chg->pd_active) {
@@ -6309,8 +6333,6 @@ static void typec_src_removal(struct smb_charger *chg)
 	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
 			is_flash_active(chg) ? SDP_CURRENT_UA : SDP_100_MA);
 	vote(chg->usb_icl_votable, PD_VOTER, false, 0);
-	if (chg->wa_flags & PEARL_POWER_WA)
-		smblib_vote_icl_limit(chg, PD_RESET_VOTER, false, 0);
 	vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 	vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
 	vote(chg->usb_icl_votable, SW_QC3_VOTER, false, 0);
@@ -6517,6 +6539,8 @@ irqreturn_t typec_state_change_irq_handler(int irq, void *data)
 	}
 
 	typec_mode = smblib_get_prop_typec_mode(chg);
+	if (typec_mode < 0)
+		return IRQ_HANDLED;
 	if (chg->sink_src_mode != UNATTACHED_MODE
 			&& (typec_mode != chg->typec_mode))
 		smblib_handle_rp_change(chg, typec_mode);
@@ -6592,8 +6616,10 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 			return IRQ_HANDLED;
 		}
 
-		if (smblib_get_prop_dfp_mode(chg) ==
-				POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER) {
+		rc = smblib_get_prop_dfp_mode(chg);
+		if (rc < 0)
+			return IRQ_HANDLED;
+		if (rc == POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER) {
 			chg->sink_src_mode = AUDIO_ACCESS_MODE;
 			typec_ra_ra_insertion(chg);
 		} else if (stat & SNK_SRC_MODE_BIT) {
@@ -7357,27 +7383,68 @@ static void smblib_pl_enable_work(struct work_struct *work)
 	vote(chg->awake_votable, PL_DELAY_VOTER, false, 0);
 }
 
+static int smblib_check_thermal(struct smb_charger *chg)
+{
+	int rc, sample_rc;
+
+	sample_rc = smblib_update_thermal_readings(chg);
+	rc = smblib_process_thermal_readings(chg, !sample_rc);
+	smblib_thermal_result(chg, sample_rc ?: rc);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't run sw thermal regulation %d\n", rc);
+
+	/* On ADC failure the thermal votes protect the input until retry. */
+	return rc;
+}
+
+int smblib_check_thermal_sample(struct smb_charger *chg)
+{
+	ktime_t last;
+
+	if (!(chg->wa_flags & PEARL_POWER_WA) ||
+	    !(chg->wa_flags & SW_THERM_REGULATION_WA))
+		return 0;
+	if (READ_ONCE(chg->thermal_stopping))
+		return -ENODEV;
+
+	last = READ_ONCE(chg->thermal_sample_time);
+	if (!last || ktime_after(ktime_get_boottime(),
+				 ktime_add_ms(last, THERMAL_MAX_AGE_MS)))
+		return -EAGAIN;
+	return 0;
+}
+
+int smblib_check_thermal_resume(struct smb_charger *chg)
+{
+	int rc;
+
+	mutex_lock(&chg->thermal_attach_lock);
+	rc = smblib_check_thermal_sample(chg);
+	if (rc == -EAGAIN) {
+		/* Serialize with the watchdog poll and fail closed on error. */
+		cancel_delayed_work_sync(&chg->thermal_regulation_work);
+		WRITE_ONCE(chg->thermal_sample_time, 0);
+		rc = smblib_check_thermal(chg);
+	}
+	mutex_unlock(&chg->thermal_attach_lock);
+	return rc;
+}
+
 static void smblib_thermal_regulation_work(struct work_struct *work)
 {
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 						thermal_regulation_work.work);
-	int rc, sample_rc;
 
 	if (!READ_ONCE(chg->thermal_regulation_active)) {
 		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, false, 0);
 		return;
 	}
-	rc = smblib_update_thermal_readings(chg);
-	if (rc < 0)
-		smblib_err(chg, "Couldn't read current thermal values %d\n",
-					rc);
-
-	sample_rc = rc;
-	rc = smblib_process_thermal_readings(chg, !sample_rc);
-	smblib_thermal_result(chg, sample_rc ?: rc);
-	if (rc < 0)
-		smblib_err(chg, "Couldn't run sw thermal regulation %d\n",
-					rc);
+	/* Retry a deferred recharge only after refreshing the sample. */
+	if (!smblib_check_thermal(chg) && (chg->wa_flags & PEARL_POWER_WA) &&
+	    !smblib_check_thermal_sample(chg) &&
+	    is_client_vote_enabled(chg->chg_disable_votable,
+				   FORCE_RECHARGE_VOTER))
+		rerun_election(chg->fv_votable);
 }
 
 #define MOISTURE_PROTECTION_CHECK_DELAY_MS 300000		/* 5 mins */

@@ -477,7 +477,8 @@ struct smb_charger {
 	/* Serialize cable transitions and watchdog scheduling. */
 	struct mutex		thermal_attach_lock;
 	bool			thermal_stopping;
-	bool			thermal_primed;
+	ktime_t			thermal_sample_time;
+	u8			thermal_failures;
 	int			die_rc;
 	int			conn_rc;
 	int			pump_rc;
@@ -724,6 +725,8 @@ int smblib_get_prop_input_current_limited(struct smb_charger *chg,
 				union power_supply_propval *val);
 int smblib_get_prop_batt_iterm(struct smb_charger *chg,
 				union power_supply_propval *val);
+int smblib_check_thermal_sample(struct smb_charger *chg);
+int smblib_check_thermal_resume(struct smb_charger *chg);
 int smblib_set_prop_input_suspend(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_set_prop_batt_capacity(struct smb_charger *chg,
@@ -773,6 +776,7 @@ int smblib_get_prop_low_power(struct smb_charger *chg,
 				union power_supply_propval *val);
 int smblib_get_prop_usb_current_now(struct smb_charger *chg,
 				union power_supply_propval *val);
+int smblib_get_prop_typec_mode(struct smb_charger *chg);
 int smblib_get_prop_typec_cc_orientation(struct smb_charger *chg,
 				union power_supply_propval *val);
 int smblib_get_prop_typec_select_rp(struct smb_charger *chg,

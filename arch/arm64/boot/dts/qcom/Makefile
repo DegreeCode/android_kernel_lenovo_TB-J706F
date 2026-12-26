@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
+
+# Pearl uses the ROW JEITA limits and PD sink capabilities.
+$(obj)/sm6150% $(obj)/sdmmagpie% $(obj)/pearl%: dtc_cpp_flags += -DTB_J706F_S630601
+
 ifeq ($(TARGET_BOARD_TYPE),auto)
 ifeq ($(CONFIG_BUILD_ARM64_DT_OVERLAY),y)
 	dtbo-$(CONFIG_ARCH_SM8150) += \
