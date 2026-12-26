@@ -74,6 +74,9 @@ The bound device also exposes a read-only `init_status` file under
   `suspend_err` for the last outcome of each, and `stop_failures` and
   `suspend_failures` for cumulative errors. A successful restore after
   a failed suspend does not mean the device entered suspend.
+* `unwinds`, `unwind_failures` and `unwind_err` describe rollback of
+  regulator votes. The first error in the last rollback is separate from
+  the initialization error, including on a failed probe.
 
 These checks cover control transfers and selected register fields.
 Microphone routing, captured audio quality and PLL lock require separate

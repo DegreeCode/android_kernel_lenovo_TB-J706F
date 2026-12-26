@@ -136,6 +136,7 @@ struct ac108_priv {
 	struct ac108_result last;
 	struct ac108_outcome stop;
 	struct ac108_outcome suspend;
+	struct ac108_outcome unwind;
 	unsigned int successes;
 	unsigned int failures;
 };
@@ -1016,11 +1017,21 @@ static int ac108_set_rail(struct ac108_priv *ac108, int rail, bool enable)
 
 static void ac108_unwind(struct ac108_priv *ac108, unsigned long keep)
 {
-	int i;
+	struct ac108_outcome *out = &ac108->unwind;
+	int i, ret;
 
-	for (i = AC108_NUM_RAILS - 1; i >= 0; i--)
-		if (!(keep & BIT(i)))
-			ac108_set_rail(ac108, i, false);
+	/* Record rollback independently of the original power/init error. */
+	out->count++;
+	out->error = 0;
+	for (i = AC108_NUM_RAILS - 1; i >= 0; i--) {
+		if (keep & BIT(i))
+			continue;
+		ret = ac108_set_rail(ac108, i, false);
+		if (ret && !out->error)
+			out->error = ret;
+	}
+	if (out->error)
+		out->failures++;
 }
 
 static int ac108_power_up(struct ac108_priv *ac108, unsigned long rails,
@@ -1695,6 +1706,7 @@ static struct attribute_group ac108_debug_attr_group = {
 
 /* Keep failed I2C diagnostics even if probe has to release the client. */
 static struct ac108_result ac108_failed_probe;
+static int ac108_failed_unwind;
 
 /* Snapshot only. Reading status must never start or wake the ADC. */
 ssize_t ac108_get_init_status(char *buf, size_t size)
@@ -1722,7 +1734,9 @@ ssize_t ac108_get_init_status(char *buf, size_t size)
 			 " probe_checks=%u probe_attempts=%u",
 			 p->checks, p->attempts);
 	if (!ac108) {
-		len += scnprintf(buf + len, size - len, " bound=0\n");
+		len += scnprintf(buf + len, size - len,
+				 " bound=0 unwind_err=%d\n",
+				 ac108_failed_unwind);
 		goto out;
 	}
 
@@ -1742,9 +1756,13 @@ ssize_t ac108_get_init_status(char *buf, size_t size)
 			 ac108->stop.count, ac108->stop.failures,
 			 ac108->stop.error);
 	len += scnprintf(buf + len, size - len,
-			 " suspends=%u suspend_failures=%u suspend_err=%d\n",
+			 " suspends=%u suspend_failures=%u suspend_err=%d",
 			 ac108->suspend.count, ac108->suspend.failures,
 			 ac108->suspend.error);
+	len += scnprintf(buf + len, size - len,
+			 " unwinds=%u unwind_failures=%u unwind_err=%d\n",
+			 ac108->unwind.count, ac108->unwind.failures,
+			 ac108->unwind.error);
 out:
 	mutex_unlock(&ac108_lock);
 	return len;
@@ -1846,6 +1864,7 @@ out:
 		ac108_failed_probe.stage = NULL;
 	} else {
 		ac108_failed_probe = ac108->probe;
+		ac108_failed_unwind = ac108->unwind.error;
 		if (!ac108_failed_probe.stage)
 			ac108_failed_probe.stage = "power";
 		else if (!ac108_failed_probe.error)
