@@ -163,6 +163,8 @@ struct npu_reg {
  * @dcvs_mode - dcvs mode from sysfs to turn on dcvs mode
  *              settings from user driver
  * @devbw - bw device
+ * @pending_pwrlevel - Highest corner held after a partial rate change,
+ *                     or NPU_PWRLEVEL_OFF when no retry is needed
  */
 struct npu_pwrctrl {
 	int32_t pwr_vote_num;
@@ -182,6 +184,7 @@ struct npu_pwrctrl {
 	uint32_t perf_mode_override;
 	uint32_t dcvs_mode;
 	uint32_t cur_dcvs_activity;
+	uint32_t pending_pwrlevel;
 };
 
 /**

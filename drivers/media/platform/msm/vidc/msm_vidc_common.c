@@ -4085,11 +4085,11 @@ exit:
 	return rc;
 }
 
-int msm_vidc_send_pending_eos_buffers(struct msm_vidc_inst *inst)
+static int send_eos_buffers(struct msm_vidc_inst *inst, struct eos_buf *new_buf)
 {
 	struct vidc_frame_data data = {0};
 	struct hfi_device *hdev;
-	struct eos_buf *binfo = NULL, *temp = NULL;
+	struct eos_buf *binfo;
 	int rc = 0;
 
 	if (!inst || !inst->core || !inst->core->device) {
@@ -4097,8 +4097,12 @@ int msm_vidc_send_pending_eos_buffers(struct msm_vidc_inst *inst)
 		return -EINVAL;
 	}
 
+	hdev = inst->core->device;
 	mutex_lock(&inst->eosbufs.lock);
-	list_for_each_entry_safe(binfo, temp, &inst->eosbufs.list, list) {
+	if (new_buf)
+		list_add_tail(&new_buf->list, &inst->eosbufs.list);
+
+	list_for_each_entry(binfo, &inst->eosbufs.list, list) {
 		if (binfo->is_queued)
 			continue;
 
@@ -4113,15 +4117,26 @@ int msm_vidc_send_pending_eos_buffers(struct msm_vidc_inst *inst)
 		data.extradata_size = 0;
 		dprintk(VIDC_DBG, "Queueing EOS buffer 0x%x\n",
 				data.device_addr);
-		hdev = inst->core->device;
-
-		rc = call_hfi_op(hdev, session_etb, inst->session,
-				&data);
+		if (!hdev->session_etb) {
+			rc = -EOPNOTSUPP;
+			break;
+		}
+		rc = hdev->session_etb(inst->session, &data);
+		if (rc)
+			break;
 		binfo->is_queued = 1;
 	}
+	/* Stop at the first error. The new tail is still caller-owned. */
+	if (rc && new_buf)
+		list_del(&new_buf->list);
 	mutex_unlock(&inst->eosbufs.lock);
 
 	return rc;
+}
+
+int msm_vidc_send_pending_eos_buffers(struct msm_vidc_inst *inst)
+{
+	return send_eos_buffers(inst, NULL);
 }
 
 int msm_vidc_comm_cmd(void *instance, union msm_v4l2_cmd *cmd)
@@ -4194,14 +4209,11 @@ int msm_vidc_comm_cmd(void *instance, union msm_v4l2_cmd *cmd)
 			break;
 		}
 
-		mutex_lock(&inst->eosbufs.lock);
-		list_add_tail(&binfo->list, &inst->eosbufs.list);
-		mutex_unlock(&inst->eosbufs.lock);
-		rc = msm_vidc_send_pending_eos_buffers(inst);
+		rc = send_eos_buffers(inst, binfo);
 		if (rc) {
 			dprintk(VIDC_ERR,
 				"Failed pending_eos_buffers sending\n");
-			list_del(&binfo->list);
+			msm_comm_smem_free(inst, &binfo->smem);
 			kfree(binfo);
 			break;
 		}

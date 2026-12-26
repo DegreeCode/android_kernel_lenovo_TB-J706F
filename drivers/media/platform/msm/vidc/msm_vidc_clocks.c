@@ -1540,7 +1540,7 @@ static u32 get_core_load(struct msm_vidc_core *core,
 
 	mutex_lock(&core->lock);
 	list_for_each_entry(inst, &core->instances, list) {
-		u32 cycles, lp_cycles;
+		u32 cycles;
 
 		real_time_mode = inst->flags & VIDC_REALTIME ? true : false;
 		if (!(inst->clk_data.core_id & core_id))
@@ -1548,10 +1548,9 @@ static u32 get_core_load(struct msm_vidc_core *core,
 		if (real_time_mode != real_time)
 			continue;
 		if (inst->session_type == MSM_VIDC_DECODER) {
-			cycles = lp_cycles = inst->clk_data.entry->vpp_cycles;
+			cycles = inst->clk_data.entry->vpp_cycles;
 		} else if (inst->session_type == MSM_VIDC_ENCODER) {
-			lp_mode |= inst->flags & VIDC_LOW_POWER;
-			cycles = lp_mode ?
+			cycles = (lp_mode || (inst->flags & VIDC_LOW_POWER)) ?
 				inst->clk_data.entry->low_power_cycles :
 				inst->clk_data.entry->vpp_cycles;
 		} else {
@@ -1728,6 +1727,10 @@ void msm_vidc_init_core_clk_ops(struct msm_vidc_core *core)
 void msm_print_core_status(struct msm_vidc_core *core, u32 core_id)
 {
 	struct msm_vidc_inst *inst = NULL;
+
+	if (!(READ_ONCE(msm_vidc_debug) & VIDC_PROF) ||
+	    READ_ONCE(msm_vidc_debug_out) != VIDC_OUT_PRINTK)
+		return;
 
 	dprintk(VIDC_PROF, "Instances running on core %u", core_id);
 	mutex_lock(&core->lock);

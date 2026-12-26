@@ -745,6 +745,7 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	struct npu_pwrlevel *pwrlevel;
 	int i, ret = 0;
 	uint32_t pwr_level_to_set, pwr_level_to_cdsprm, pwr_level_idx;
+	uint32_t held_level, pending;
 
 	/* get power level to set */
 	pwr_level_to_set = npu_calc_power_level(npu_dev);
@@ -757,16 +758,26 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 		return 0;
 	}
 
-	/* notify cxlimit to get allowed power level */
-	if ((pwr_level_to_set > pwr->active_pwrlevel) && notify_cxlimit)
+	/*
+	 * A partially programmed clock set can still need the higher corner.
+	 * Keep that vote until every rate has been successfully applied.
+	 */
+	held_level = pwr->active_pwrlevel;
+	pending = READ_ONCE(pwr->pending_pwrlevel);
+	if (pending != NPU_PWRLEVEL_OFF)
+		held_level = max(held_level, pending);
+
+	if (pwr_level_to_set > held_level && notify_cxlimit) {
 		pwr_level_to_set = npu_notify_cdsprm_cxlimit_corner(
 					npu_dev, pwr_level_to_cdsprm);
+		pwr_level_to_set = min(pwr_level_to_set, pwr_level_to_cdsprm);
+	}
 
 	pwr_level_to_set = min(pwr_level_to_set,
 		npu_dev->pwrctrl.cdsprm_pwrlevel);
 
-	/* if the same as current, dont do anything */
-	if (pwr_level_to_set == pwr->active_pwrlevel) {
+	if (pwr_level_to_set == pwr->active_pwrlevel &&
+	    pending == NPU_PWRLEVEL_OFF) {
 		pr_debug("power level %d doesn't change\n", pwr_level_to_set);
 		return 0;
 	}
@@ -795,18 +806,23 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 			pr_debug("clk_set_rate %s to %ld failed with %d\n",
 				npu_dev->core_clks[i].clk_name,
 				pwrlevel->clk_freq[i], ret);
-			break;
+			WRITE_ONCE(pwr->pending_pwrlevel,
+				   max(held_level, pwr_level_to_set));
+			return ret;
 		}
 	}
 
-	if ((pwr_level_to_cdsprm < pwr->active_pwrlevel) && notify_cxlimit) {
+	if (pwr_level_to_cdsprm < held_level && notify_cxlimit) {
 		npu_notify_cdsprm_cxlimit_corner(npu_dev,
 			pwr_level_to_cdsprm);
 		pr_debug("Notify cdsprm(post) %d\n", pwr_level_to_cdsprm);
 	}
 
 	pwr->active_pwrlevel = pwr_level_to_set;
-	return ret;
+	/* A CDSP limit callback cannot release a pending host vote. */
+	if (notify_cxlimit)
+		WRITE_ONCE(pwr->pending_pwrlevel, NPU_PWRLEVEL_OFF);
+	return 0;
 }
 
 int npu_set_uc_power_level(struct npu_device *npu_dev,
@@ -932,6 +948,7 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 
 	pwrlevel_to_set = pwr->active_pwrlevel;
 	if (!post_pil) {
+		WRITE_ONCE(pwr->pending_pwrlevel, NPU_PWRLEVEL_OFF);
 		pwrlevel_to_set = npu_notify_cdsprm_cxlimit_corner(
 			npu_dev, pwrlevel_to_set);
 		pr_debug("Notify cdsprm %d\n", pwrlevel_to_set);
@@ -971,6 +988,10 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 			pr_err("clk_set_rate %s to %ld failed\n",
 				core_clks[i].clk_name,
 				pwrlevel->clk_freq[i]);
+			if (READ_ONCE(pwr->pending_pwrlevel) ==
+			    NPU_PWRLEVEL_OFF)
+				WRITE_ONCE(pwr->pending_pwrlevel,
+					   pwrlevel_to_set);
 			rc = 0;
 		}
 	}
@@ -1638,7 +1659,6 @@ static int npu_set_fw_state(struct npu_client *client, uint32_t enable)
 
 	if (host_ctx->network_num > 0) {
 		pr_err("Need to unload network first\n");
-		mutex_unlock(&npu_dev->dev_lock);
 		return -EINVAL;
 	}
 

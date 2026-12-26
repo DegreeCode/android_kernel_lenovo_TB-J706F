@@ -16,6 +16,9 @@
  * Includes
  * -------------------------------------------------------------------------
  */
+#include <linux/delay.h>
+#include <linux/ktime.h>
+
 #include "npu_hw_access.h"
 #include "npu_mgr.h"
 #include "npu_firmware.h"
@@ -32,8 +35,8 @@
 #define LOG_MSG_TOTAL_SIZE_INDEX 0
 #define LOG_MSG_MSG_ID_INDEX     1
 
-#define NPU_FW_TIMEOUT_POLL_INTERVAL_MS  10
 #define NPU_FW_TIMEOUT_MS                1000
+#define NPU_FW_POLL_US                   100
 
 /* -------------------------------------------------------------------------
  * File Scope Function Prototypes
@@ -43,7 +46,7 @@ static void host_irq_wq(struct work_struct *work);
 static void fw_deinit_wq(struct work_struct *work);
 static void turn_off_fw_logging(struct npu_device *npu_dev);
 static int wait_for_status_ready(struct npu_device *npu_dev,
-	uint32_t status_reg, uint32_t status_bits, bool poll);
+	uint32_t status_reg, uint32_t status_bits);
 static struct npu_network *alloc_network(struct npu_host_ctx *ctx,
 	struct npu_client *client);
 static struct npu_network *get_network_by_hdl(struct npu_host_ctx *ctx,
@@ -158,7 +161,7 @@ retry:
 	pr_debug("waiting for status ready from fw\n");
 
 	if (wait_for_status_ready(npu_dev, REG_NPU_FW_CTRL_STATUS,
-		FW_CTRL_STATUS_MAIN_THREAD_READY_VAL, true)) {
+		FW_CTRL_STATUS_MAIN_THREAD_READY_VAL)) {
 		ret = -EPERM;
 		need_retry = true;
 		goto wait_fw_ready_fail;
@@ -255,7 +258,7 @@ void fw_deinit(struct npu_device *npu_dev, bool ssr, bool fw_alive)
 			pr_debug("waiting for shutdown status from fw\n");
 			if (wait_for_status_ready(npu_dev,
 				REG_NPU_FW_CTRL_STATUS,
-				FW_CTRL_STATUS_SHUTDOWN_DONE_VAL, true)) {
+				FW_CTRL_STATUS_SHUTDOWN_DONE_VAL)) {
 				pr_err("wait for fw shutdown timedout\n");
 				ret = -ETIMEDOUT;
 			}
@@ -470,44 +473,38 @@ static void turn_off_fw_logging(struct npu_device *npu_dev)
 }
 
 static int wait_for_status_ready(struct npu_device *npu_dev,
-	uint32_t status_reg, uint32_t status_bits, bool poll)
+	uint32_t status_reg, uint32_t status_bits)
 {
-	uint32_t ctrl_sts = 0;
-	uint32_t wait_cnt = 0, max_wait_ms;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
-
-	max_wait_ms = (host_ctx->fw_dbg_mode & FW_DBG_MODE_INC_TIMEOUT) ?
+	u32 max_wait_ms = (host_ctx->fw_dbg_mode & FW_DBG_MODE_INC_TIMEOUT) ?
 		NW_DEBUG_TIMEOUT_MS : NPU_FW_TIMEOUT_MS;
-	if (poll)
-		wait_cnt = max_wait_ms * 10;
-	else
-		wait_cnt = max_wait_ms / NPU_FW_TIMEOUT_POLL_INTERVAL_MS;
+	ktime_t deadline = ktime_add_ms(ktime_get(), max_wait_ms);
+	bool first = true;
+	uint32_t ctrl_sts;
 
-	/* keep reading status register until bits are set */
-	do {
+	/* FW init/deinit run in sleepable context under host_ctx->lock. */
+	for (;;) {
 		ctrl_sts = REGR(npu_dev, status_reg);
 		if ((ctrl_sts & status_bits) == status_bits) {
 			pr_debug("status %x[reg %x] ready received\n",
 				status_bits, status_reg);
+			return 0;
+		}
+
+		if (!ktime_before(ktime_get(), deadline))
 			break;
+
+		/* Keep the first retry fast, then yield the CPU. */
+		if (first) {
+			udelay(NPU_FW_POLL_US);
+			first = false;
+		} else {
+			usleep_range(NPU_FW_POLL_US, 2 * NPU_FW_POLL_US);
 		}
-
-		if (!wait_cnt) {
-			pr_err("timeout wait for status %x[%x] in reg %x\n",
-				status_bits, ctrl_sts, status_reg);
-			return -ETIMEDOUT;
-		}
-
-		if (poll)
-			udelay(100);
-		else
-			msleep(NPU_FW_TIMEOUT_POLL_INTERVAL_MS);
-
-		wait_cnt--;
-	} while (1);
-
-	return 0;
-
+	}
+	pr_err("timeout wait for status %x[%x] in reg %x\n",
+		status_bits, ctrl_sts, status_reg);
+	return -ETIMEDOUT;
 }
 
 static int npu_notify_dsp(struct npu_device *npu_dev, bool pwr_up)
@@ -530,8 +527,7 @@ static int npu_notify_dsp(struct npu_device *npu_dev, bool pwr_up)
 
 	INTERRUPT_RAISE_DSP(npu_dev);
 
-	ret = wait_for_status_ready(npu_dev, REG_HOST_DSP_CTRL_STATUS,
-		ack_val, true);
+	ret = wait_for_status_ready(npu_dev, REG_HOST_DSP_CTRL_STATUS, ack_val);
 	if (ret)
 		pr_warn("No response from dsp\n");
 
