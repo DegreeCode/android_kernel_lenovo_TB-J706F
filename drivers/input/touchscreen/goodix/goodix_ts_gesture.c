@@ -49,6 +49,7 @@
 struct gesture_module {
 	atomic_t registered;
 	bool wake_armed;
+	bool unloading;
 	unsigned int kobj_initialized;
 	rwlock_t rwlock;
 	unsigned char gesture_type[GSX_GESTURE_TYPE_LEN];
@@ -168,7 +169,8 @@ static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
 			ts_info("Gesture module unregistered success");
 		} else {
 			atomic_set(&gsx_gesture->registered, 1);
-			ts_info("Gesture module unregistered failed");
+			ts_err("Gesture module unregister failed: %d", ret);
+			return ret;
 		}
 	} else {
 		ts_err("Parameter error!");
@@ -297,24 +299,33 @@ exit_gesture_init:
 	return ret;
 }
 
-static void gsx_disarm_wake(struct goodix_ts_core *core_data)
+static int gsx_disarm_wake(struct goodix_ts_core *core_data)
 {
 	int ret;
 
 	if (!gsx_gesture->wake_armed)
-		return;
+		return 0;
 
 	ret = disable_irq_wake(core_data->irq);
 	if (ret)
 		ts_err("Failed to disable gesture wake: %d", ret);
 	else
 		gsx_gesture->wake_armed = false;
+	return ret;
 }
 
 static int gsx_gesture_exit(struct goodix_ts_core *core_data,
 		struct goodix_ext_module *module)
 {
-	gsx_disarm_wake(core_data);
+	int ret = gsx_disarm_wake(core_data);
+
+	if (ret) {
+		if (core_data->initialized &&
+		    !READ_ONCE(gsx_gesture->unloading))
+			return ret;
+		/* Forced teardown cannot leave callbacks registered. */
+		gsx_disarm_wake(core_data);
+	}
 	atomic_set(&gsx_gesture->registered, 0);
 	return 0;
 }
@@ -471,10 +482,13 @@ static int __init goodix_gsx_gesture_init(void)
 
 static void __exit goodix_gsx_gesture_exit(void)
 {
-	int i, ret;
+	int i;
+
 	ts_info("gesture module exit");
+	WRITE_ONCE(gsx_gesture->unloading, true);
+	cancel_work_sync(&gsx_gesture->module.work);
 	if (atomic_read(&gsx_gesture->registered)) {
-		ret = goodix_unregister_ext_module(&gsx_gesture->module);
+		goodix_unregister_ext_module(&gsx_gesture->module);
 		atomic_set(&gsx_gesture->registered, 0);
 	}
 	if (gsx_gesture->kobj_initialized) {

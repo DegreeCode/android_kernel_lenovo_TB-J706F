@@ -1105,8 +1105,8 @@ static int goodix_fw_update_thread(void *data)
 	goodix_unregister_ext_module(&goodix_fwu_module);
 out:
 	fwu_ctrl->mode = UPDATE_MODE_DEFAULT;
-	mutex_unlock(&fwu_ctrl->mutex);
 
+	/* Keep completion ordered before the next update's START. */
 	if (r) {
 		ts_err("fw update failed, %d", r);
 		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_FAILED, NULL);
@@ -1114,6 +1114,7 @@ out:
 		ts_info("fw update success");
 		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_SUCCESS, NULL);
 	}
+	mutex_unlock(&fwu_ctrl->mutex);
 	return r;
 }
 

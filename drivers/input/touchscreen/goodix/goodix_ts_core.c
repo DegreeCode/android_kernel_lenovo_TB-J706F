@@ -65,6 +65,30 @@ int reset_delay_time =0;
 int esd_flag;
 DEFINE_MUTEX(goodix_tp_reset_lock);
 struct goodix_ts_core *tp_core;
+
+#define GOODIX_RESUME_RETRIES 3
+
+/* Keep private PM state out of the exported extension module ABI. */
+struct goodix_ts_pm {
+	struct goodix_ts_core core;
+	struct delayed_work resume_work;
+	unsigned int resume_retries;
+	bool screen_on;
+	bool resume_confirmed;
+	bool resume_pending;
+	bool suspend_pending;
+	bool removing;
+	bool fw_updating;
+};
+
+static DEFINE_MUTEX(goodix_pm_lock);
+static DEFINE_MUTEX(goodix_init_lock);
+
+static struct goodix_ts_pm *goodix_pm_state(struct goodix_ts_core *core)
+{
+	return container_of(core, struct goodix_ts_pm, core);
+}
+
 /**
  * __do_register_ext_module - register external module
  * to register into touch core modules structure
@@ -192,6 +216,7 @@ int goodix_unregister_ext_module(struct goodix_ext_module *module)
 {
 	struct goodix_ext_module *ext_module, *next;
 	bool found = false;
+	int ret;
 
 	if (!module)
 		return -EINVAL;
@@ -223,12 +248,20 @@ int goodix_unregister_ext_module(struct goodix_ext_module *module)
 		return -EFAULT;
 	}
 
+	/*
+	 * As on device removal, serialize exit with the gesture hooks.
+	 * Keep a failed wake release reachable for the next resume.
+	 */
+	if (module->funcs && module->funcs->exit) {
+		ret = module->funcs->exit(goodix_modules.core_data, module);
+		if (ret) {
+			mutex_unlock(&goodix_modules.mutex);
+			return ret;
+		}
+	}
 	list_del(&module->list);
 	goodix_modules.count--;
 	mutex_unlock(&goodix_modules.mutex);
-
-	if (module->funcs && module->funcs->exit)
-		module->funcs->exit(goodix_modules.core_data, module);
 
 	ts_info("Moudle [%s] unregistered",
 		module->name ? module->name : " ");
@@ -1016,10 +1049,19 @@ EXPORT_SYMBOL(goodix_ts_unregister_notifier);
  */
 int goodix_ts_blocking_notify(enum ts_notify_event evt, void *v)
 {
+	bool serialize = evt == NOTIFY_FWUPDATE_START ||
+		evt == NOTIFY_FWUPDATE_SUCCESS ||
+		evt == NOTIFY_FWUPDATE_FAILED ||
+		evt == NOTIFY_ESD_ON || evt == NOTIFY_ESD_OFF;
 	int ret;
 
+	/* Take PM before the chain's read lock, as suspend/resume do. */
+	if (serialize)
+		mutex_lock(&goodix_pm_lock);
 	ret = blocking_notifier_call_chain(&ts_notifier_list,
 			(unsigned long)evt, v);
+	if (serialize)
+		mutex_unlock(&goodix_pm_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(goodix_ts_blocking_notify);
@@ -1664,6 +1706,7 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 {
 	struct goodix_ts_esd *ts_esd = container_of(nb,
 			struct goodix_ts_esd, esd_notifier);
+	struct goodix_ts_pm *pm = goodix_pm_state(ts_esd->ts_core);
 
 	/* A lid-open reset must finish before suspend or a firmware update. */
 	mutex_lock(&goodix_tp_reset_lock);
@@ -1679,7 +1722,10 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 	case NOTIFY_FWUPDATE_SUCCESS:
 	case NOTIFY_RESUME:
 	case NOTIFY_ESD_ON:
-		goodix_ts_esd_on(ts_esd->ts_core);
+		if (pm->screen_on && !pm->resume_pending && !pm->removing &&
+		    !pm->fw_updating && !atomic_read(&pm->core.suspended) &&
+		    atomic_read(&pm->core.irq_enabled))
+			goodix_ts_esd_on(ts_esd->ts_core);
 		break;
 	default:
 		break;
@@ -1739,14 +1785,14 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
 }
 
 /**
- * goodix_ts_suspend - Touchscreen suspend function
+ * goodix_ts_do_suspend - Touchscreen suspend function
  * Called by PM/FB/EARLYSUSPEN module to put the device to  sleep
  */
-static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+static int goodix_ts_do_suspend(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	int r;
+	int r, ret = 0;
 
 	//ts_info("Suspend start");
 	ts_info("goodix Suspend start");
@@ -1781,7 +1827,13 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
 
 	/* let touch ic work in sleep mode */
 	if (ts_dev && ts_dev->hw_ops->suspend)
-		ts_dev->hw_ops->suspend(ts_dev);
+		ret = ts_dev->hw_ops->suspend(ts_dev);
+	if (ret) {
+		/* Leave IRQ and ESD off until a successful screen-on reset. */
+		ts_err("Touch sleep failed: %d", ret);
+		atomic_set(&core_data->suspended, 0);
+		goto out;
+	}
 	atomic_set(&core_data->suspended, 1);
 
 #ifdef CONFIG_PINCTRL
@@ -1818,14 +1870,14 @@ out:
 	goodix_ts_report_finger(core_data->input_dev,
 			&core_data->ts_event.touch_data);
 	reset_delay_time=1;
-	return 0;
+	return ret;
 }
 
 /**
- * goodix_ts_resume - Touchscreen resume function
+ * goodix_ts_do_resume - Touchscreen resume function
  * Called by PM/FB/EARLYSUSPEN module to wakeup device
  */
-static int goodix_ts_resume(struct goodix_ts_core *core_data)
+static int goodix_ts_do_resume(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
@@ -1895,6 +1947,8 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
+	goodix_pm_state(core_data)->resume_pending = false;
+	goodix_pm_state(core_data)->resume_confirmed = true;
 	goodix_ts_irq_enable(core_data, true);
 
 	/*
@@ -1905,6 +1959,109 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 out:
 	reset_delay_time = 0;
 	return ret;
+}
+
+/*
+ * All transitions run under goodix_pm_lock. A dispatched worker may
+ * already be waiting on that lock, so cancel without waiting and check
+ * the current display request again in the worker.
+ */
+static int goodix_ts_suspend(struct goodix_ts_core *core)
+{
+	struct goodix_ts_pm *pm = goodix_pm_state(core);
+	int ret = 0;
+
+	mutex_lock(&goodix_pm_lock);
+	pm->screen_on = false;
+	pm->resume_pending = false;
+	pm->suspend_pending = false;
+	cancel_delayed_work(&pm->resume_work);
+	if (!pm->removing && !pm->fw_updating)
+		ret = goodix_ts_do_suspend(core);
+	mutex_unlock(&goodix_pm_lock);
+	return ret;
+}
+
+static int goodix_ts_try_resume(struct goodix_ts_pm *pm)
+{
+	int ret;
+
+	/*
+	 * The first UNBLANK can arrive without a preceding POWERDOWN.
+	 * Quiesce the initial watchdog before confirming the active state.
+	 */
+	if (atomic_read(&pm->core.ts_esd.esd_on))
+		goodix_ts_blocking_notify(NOTIFY_SUSPEND, NULL);
+	ret = goodix_ts_do_resume(&pm->core);
+	if (ret && pm->resume_retries)
+		schedule_delayed_work(&pm->resume_work, HZ);
+	else if (ret)
+		ts_err("Touch resume retries exhausted: %d", ret);
+	return ret;
+}
+
+static void goodix_ts_resume_work(struct work_struct *work)
+{
+	struct goodix_ts_pm *pm = container_of(to_delayed_work(work),
+				struct goodix_ts_pm, resume_work);
+
+	mutex_lock(&goodix_pm_lock);
+	if (pm->removing || pm->fw_updating)
+		goto out;
+	if (!pm->screen_on && pm->suspend_pending) {
+		pm->suspend_pending = false;
+		goodix_ts_do_suspend(&pm->core);
+	} else if (pm->screen_on && pm->resume_pending && pm->resume_retries) {
+		pm->resume_retries--;
+		goodix_ts_try_resume(pm);
+	}
+out:
+	mutex_unlock(&goodix_pm_lock);
+}
+
+static int goodix_ts_resume(struct goodix_ts_core *core)
+{
+	struct goodix_ts_pm *pm = goodix_pm_state(core);
+	int ret = 0;
+
+	mutex_lock(&goodix_pm_lock);
+	if (!pm->removing && (!pm->screen_on || pm->resume_pending ||
+			      !pm->resume_confirmed)) {
+		pm->screen_on = true;
+		pm->suspend_pending = false;
+		pm->resume_pending = true;
+		pm->resume_retries = GOODIX_RESUME_RETRIES;
+		cancel_delayed_work(&pm->resume_work);
+		if (!pm->fw_updating)
+			ret = goodix_ts_try_resume(pm);
+	}
+	mutex_unlock(&goodix_pm_lock);
+	return ret;
+}
+
+static void goodix_ts_fw_event(struct goodix_ts_core *core,
+			       unsigned long action)
+{
+	struct goodix_ts_pm *pm = goodix_pm_state(core);
+
+	if (pm->removing)
+		return;
+	if (action == NOTIFY_FWUPDATE_START) {
+		pm->fw_updating = true;
+		cancel_delayed_work(&pm->resume_work);
+	} else if (action == NOTIFY_FWUPDATE_SUCCESS ||
+		   action == NOTIFY_FWUPDATE_FAILED) {
+		pm->fw_updating = false;
+		/*
+		 * The firmware hook may have vetoed POWERDOWN just before
+		 * START took the lock. Recheck the requested display state.
+		 */
+		pm->suspend_pending = !pm->screen_on &&
+			!atomic_read(&core->suspended);
+		if (pm->suspend_pending || (pm->screen_on &&
+		    pm->resume_pending && pm->resume_retries))
+			schedule_delayed_work(&pm->resume_work, HZ);
+	}
 }
 
 #ifdef CONFIG_FB
@@ -2025,29 +2182,22 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
 	struct goodix_ts_device *ts_dev = ts_device(ts_core);
 	const struct goodix_ts_hw_ops *hw_ops = ts_hw_ops(ts_core);
 	int r;
-	int i =0;
-	char tempchar[1];
-	memset(hardinfo,0,64);
-	memset(tempchar,0,1);
 
-	ts_info("notify event type 0x%x", (unsigned int)action);
 	switch (action) {
+	case NOTIFY_FWUPDATE_START:
+		goodix_ts_fw_event(ts_core, action);
+		break;
 	case NOTIFY_FWUPDATE_SUCCESS:
 	case NOTIFY_FWUPDATE_FAILED:
+		goodix_ts_fw_event(ts_core, action);
 		r = hw_ops->read_version(ts_dev, &ts_dev->chip_version);
-		if (r < 0)
+		if (r < 0) {
 			ts_info("failed read fw version info");
-		else{
-			ts_info("mela ic vid:%*ph\n",4,ts_dev->chip_version.vid);
-			for(i=0;i<4;i++){
-				sprintf(tempchar,"%02x",ts_dev->chip_version.vid[i]);
-				ts_info("tempchar %s",&tempchar);
-				strcat(hardinfo,tempchar);
-			}
-				strcat(hardinfo,":hehui");
-				ts_info("hardwareinfo %s",hardinfo);
-				register_hardware_info("TP_gt738x", hardinfo);
-	  }
+			break;
+		}
+		scnprintf(hardinfo, sizeof(hardinfo), "%4phN:hehui",
+			  ts_dev->chip_version.vid);
+		register_hardware_info("TP_gt738x", hardinfo);
 		break;
 	default:
 		break;
@@ -2056,7 +2206,7 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
 	return 0;
 }
 
-int goodix_ts_stage2_init(struct goodix_ts_core *core_data)
+static int goodix_ts_configure(struct goodix_ts_core *core_data)
 {
 	int r;
 	struct goodix_ts_device *ts_dev = ts_device(core_data);
@@ -2092,6 +2242,9 @@ int goodix_ts_stage2_init(struct goodix_ts_core *core_data)
 	}
 	ts_info("success register irq");
 
+	/* ESD must receive even the first display powerdown. */
+	goodix_ts_esd_init(core_data);
+
 /*#ifdef CONFIG_FB
 	core_data->fb_notifier.notifier_call = goodix_ts_fb_notifier_callback;
 	if (fb_register_client(&core_data->fb_notifier))
@@ -2109,8 +2262,6 @@ int goodix_ts_stage2_init(struct goodix_ts_core *core_data)
 	/*create sysfs files*/
 	goodix_ts_sysfs_init(core_data);
 
-	/* esd protector */
-	goodix_ts_esd_init(core_data);
 	return 0;
 exit:
 	if (ts_dev->board_data.pen_enable) {
@@ -2121,6 +2272,22 @@ err_finger:
 	return r;
 }
 
+/*
+ * Don't allow late registration of the display or ESD callbacks after
+ * remove has already drained them. Registration can invoke callbacks, so
+ * this lock is separate from the one used by the display transitions.
+ */
+int goodix_ts_stage2_init(struct goodix_ts_core *core_data)
+{
+	int ret = 0;
+
+	mutex_lock(&goodix_init_lock);
+	if (!goodix_pm_state(core_data)->removing)
+		ret = goodix_ts_configure(core_data);
+	mutex_unlock(&goodix_init_lock);
+	return ret;
+}
+
 /**
  * goodix_ts_probe - called by kernel when a Goodix touch
  *  platform driver is added.
@@ -2128,6 +2295,7 @@ err_finger:
 static int goodix_ts_probe(struct platform_device *pdev)
 {
 	struct goodix_ts_core *core_data = NULL;
+	struct goodix_ts_pm *pm;
 	struct goodix_ts_device *ts_device;
 	int r;
 
@@ -2140,13 +2308,16 @@ static int goodix_ts_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	core_data = kzalloc(sizeof(struct goodix_ts_core),
-				 GFP_KERNEL);
-	if (!core_data) {
+	pm = kzalloc(sizeof(*pm), GFP_KERNEL);
+	if (!pm) {
 		ts_err("Failed to allocate memory for core data");
 		r = -ENOMEM;
 		goto out;
 	}
+
+	pm->screen_on = true;
+	INIT_DELAYED_WORK(&pm->resume_work, goodix_ts_resume_work);
+	core_data = &pm->core;
 
 	/* touch core layer is a platform driver */
 	goodix_modules.core_data = core_data;
@@ -2190,16 +2361,18 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	}
 	msleep(100);
 
-	/* Try start a thread to get config-bin info */
+	/* The configuration thread can send firmware events immediately. */
+	core_data->ts_notifier.notifier_call = goodix_generic_noti_callback;
+	r = goodix_ts_register_notifier(&core_data->ts_notifier);
+	if (r)
+		goto out;
+
 	r = goodix_start_later_init(core_data);
 	if (r) {
+		goodix_ts_unregister_notifier(&core_data->ts_notifier);
 		ts_info("Failed start cfg_bin_proc");
 		goto out;
 	}
-
-	/* generic notifier callback */
-	core_data->ts_notifier.notifier_call = goodix_generic_noti_callback;
-	goodix_ts_register_notifier(&core_data->ts_notifier);
 
 	core_data->initialized = 1;
 	goodix_modules.core_data = core_data;
@@ -2211,7 +2384,7 @@ out:
 			if (tp_core == core_data)
 				tp_core = NULL;
 			mutex_unlock(&goodix_tp_reset_lock);
-			kfree(core_data);
+			kfree(pm);
 		}
 		core_data = NULL;
 		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
@@ -2225,6 +2398,26 @@ out:
 static int goodix_ts_remove(struct platform_device *pdev)
 {
 	struct goodix_ts_core *core_data = platform_get_drvdata(pdev);
+	struct goodix_ts_pm *pm = goodix_pm_state(core_data);
+
+	mutex_lock(&goodix_init_lock);
+	mutex_lock(&goodix_pm_lock);
+	pm->removing = true;
+	pm->resume_pending = false;
+	pm->suspend_pending = false;
+	mutex_unlock(&goodix_pm_lock);
+	mutex_unlock(&goodix_init_lock);
+#ifdef CONFIG_DRM
+	if (core_data->fb_notifier.notifier_call)
+		msm_drm_unregister_client(&core_data->fb_notifier);
+#elif defined(CONFIG_HAS_EARLYSUSPEND)
+	if (core_data->early_suspend.suspend)
+		unregister_early_suspend(&core_data->early_suspend);
+#endif
+	cancel_delayed_work_sync(&pm->resume_work);
+	goodix_ts_unregister_notifier(&core_data->ts_notifier);
+	if (core_data->ts_esd.ts_core)
+		goodix_ts_unregister_notifier(&core_data->ts_esd.esd_notifier);
 
 	mutex_lock(&goodix_tp_reset_lock);
 	tp_core = NULL;
@@ -2232,8 +2425,9 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	mutex_unlock(&goodix_tp_reset_lock);
 	core_data->initialized = 0;
 	core_module_prob_sate = CORE_MODULE_REMOVED;
-	if (atomic_read(&core_data->ts_esd.esd_on))
+	if (core_data->ts_esd.ts_core)
 		goodix_ts_esd_off(core_data);
+	goodix_ts_irq_enable(core_data, false);
 	goodix_remove_all_ext_modules();
 	goodix_ts_power_off(core_data);
 	goodix_debugfs_exit();

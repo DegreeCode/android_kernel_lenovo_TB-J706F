@@ -1056,7 +1056,10 @@ int goodix_tp_reset(void)
 	int ret = 0;
 
 	mutex_lock(&goodix_tp_reset_lock);
-	if (READ_ONCE(esd_flag) == NOTIFY_RESUME && tp_core && tp_device) {
+	if (READ_ONCE(esd_flag) == NOTIFY_RESUME && tp_core && tp_device &&
+	    atomic_read(&tp_core->irq_enabled) &&
+	    !atomic_read(&tp_core->suspended) &&
+	    atomic_read(&tp_core->ts_esd.esd_on)) {
 		goodix_ts_esd_off(tp_core);
 		ret = goodix_reset(tp_device);
 		goodix_ts_esd_on(tp_core);
@@ -1565,6 +1568,7 @@ static int goodix_hw_suspend(struct goodix_ts_device *dev)
 			ts_info("Chip in sleep mode");
 	} else {
 		ts_err("Uninitialized sleep command");
+		r = -EINVAL;
 	}
 	return r;
 }
