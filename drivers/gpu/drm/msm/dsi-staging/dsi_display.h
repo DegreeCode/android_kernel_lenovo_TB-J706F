@@ -498,7 +498,8 @@ int dsi_display_post_enable(struct dsi_display *display);
  * If a panel requires commands to be sent before pixel data transmission is
  * stopped, those can be sent as part of pre_disable.
  *
- * Return: error code.
+ * Return: -EHOSTDOWN if the caller must retry before hardware teardown,
+ * or the panel command status once clocks are available.
  */
 int dsi_display_pre_disable(struct dsi_display *display);
 

@@ -210,7 +210,8 @@ static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs)
 		if (rc < 0) {
 			pr_err("Setting optimum mode failed for %s\n",
 			       vreg->vreg_name);
-			goto error;
+			/* The core stores the vote before applying it. */
+			goto error_disable_opt_mode;
 		}
 		num_of_v = regulator_count_voltages(vreg->vreg);
 		if (num_of_v > 0) {
@@ -241,7 +242,6 @@ error_disable_voltage:
 		regulator_set_voltage(vreg->vreg, 0, vreg->max_voltage);
 error_disable_opt_mode:
 	regulator_set_load(vreg->vreg, vreg->disable_load);
-error:
 	if (dsi_pwr_disable_vregs(regs, i, DSI_PWR_ROLLBACK))
 		regs->refcount = 1;
 

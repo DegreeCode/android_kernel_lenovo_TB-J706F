@@ -215,6 +215,7 @@ int dsi_clk_prepare_enable(struct dsi_clk_link_set *clk)
 	rc = clk_prepare_enable(clk->pixel_clk);
 	if (rc) {
 		pr_err("failed to enable pixel src clk %d\n", rc);
+		clk_disable_unprepare(clk->byte_clk);
 		return rc;
 	}
 
@@ -573,12 +574,9 @@ static int dsi_link_lp_clk_start(struct dsi_link_lp_clk_info *link_lp_clks,
 
 prepare:
 	rc = clk_prepare_enable(link_lp_clks->esc_clk);
-	if (rc) {
+	if (rc)
 		pr_err("Failed to enable dsi esc clk\n");
-		clk_unprepare(l_clks->lp_clks.esc_clk);
-	}
 error:
-	pr_debug("LP Link clocks are enabled\n");
 	return rc;
 }
 
@@ -1259,7 +1257,10 @@ int dsi_clk_req_state(void *client, enum dsi_clk_type clk,
 		 mngr->name, c->name, changed, c->core_refcount,
 		 c->core_clk_state, c->link_refcount, c->link_clk_state);
 
-	if (changed) {
+	/* A concurrent ON can arrive before a failed request is released. */
+	if (changed || (state == DSI_CLK_ON &&
+	    (((clk & DSI_CORE_CLK) && mngr->core_clk_state != DSI_CLK_ON) ||
+	     ((clk & DSI_LINK_CLK) && mngr->link_clk_state != DSI_CLK_ON)))) {
 		rc = dsi_recheck_clk_state(mngr);
 		if (rc)
 			pr_err("Failed to adjust clock state rc = %d\n", rc);
@@ -1446,7 +1447,7 @@ error:
 
 int dsi_display_clk_mngr_deregister(void *clk_mngr)
 {
-	int rc = 0;
+	int rc = 0, i;
 	struct dsi_clk_mngr *mngr = clk_mngr;
 	struct list_head *position = NULL;
 	struct list_head *tmp = NULL;
@@ -1473,6 +1474,11 @@ int dsi_display_clk_mngr_deregister(void *clk_mngr)
 		pr_err("failed to disable all clocks\n");
 
 	mutex_unlock(&mngr->clk_mutex);
+	for (i = 0; i < mngr->dsi_ctrl_count; i++) {
+		struct dsi_core_clk_info *core = &mngr->core_clks[i].clks;
+
+		sde_power_client_destroy(core->phandle, core->dsi_core_client);
+	}
 	pr_debug("%s: EXIT, rc = %d\n", mngr->name, rc);
 	kfree(mngr);
 	return rc;

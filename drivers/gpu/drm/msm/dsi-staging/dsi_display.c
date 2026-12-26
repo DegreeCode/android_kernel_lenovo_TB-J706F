@@ -466,7 +466,7 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 	int rc = 0;
 	struct platform_device *pdev;
 	struct device *dev;
-	unsigned int te_irq;
+	int te_irq;
 
 	pdev = display->pdev;
 	if (!pdev) {
@@ -487,6 +487,8 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 
 	init_completion(&display->esd_te_gate);
 	te_irq = gpio_to_irq(display->disp_te_gpio);
+	if (te_irq < 0)
+		goto error;
 
 	/* Avoid deferred spurious irqs with disable_irq() */
 	irq_set_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
@@ -507,6 +509,7 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 
 error:
 	/* disable the TE based ESD check */
+	display->disp_te_gpio = -EINVAL;
 	pr_warn("Unable to register for TE IRQ\n");
 	if (display->panel->esd_config.status_mode == ESD_MODE_PANEL_TE)
 		display->panel->esd_config.esd_enabled = false;
@@ -858,8 +861,10 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 		goto exit;
 	}
 
-	dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
-			     DSI_ALL_CLKS, DSI_CLK_ON);
+	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+				  DSI_ALL_CLKS, DSI_CLK_ON);
+	if (rc)
+		goto release_clks;
 
 	/* Mask error interrupts before attempting ESD read */
 	mask = BIT(DSI_FIFO_OVERFLOW) | BIT(DSI_FIFO_UNDERFLOW);
@@ -881,6 +886,7 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 		dsi_display_mask_ctrl_error_interrupts(dsi_display,
 						       mask, false);
 	}
+release_clks:
 	dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
 			     DSI_ALL_CLKS, DSI_CLK_OFF);
 
@@ -1250,6 +1256,8 @@ static ssize_t debugfs_misr_setup(struct file *file,
 	if (rc) {
 		pr_err("[%s] failed to enable DSI core clocks, rc=%d\n",
 		       display->name, rc);
+		dsi_display_clk_ctrl(display->dsi_clk_handle,
+				     DSI_CORE_CLK, DSI_CLK_OFF);
 		goto unlock;
 	}
 
@@ -1301,6 +1309,8 @@ static ssize_t debugfs_misr_read(struct file *file,
 	if (rc) {
 		pr_err("[%s] failed to enable DSI core clocks, rc=%d\n",
 		       display->name, rc);
+		dsi_display_clk_ctrl(display->dsi_clk_handle,
+				     DSI_CORE_CLK, DSI_CLK_OFF);
 		goto error;
 	}
 
@@ -2899,7 +2909,7 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 	if (rc) {
 		pr_err("[%s] failed to enable all DSI clocks, rc=%d\n",
 		       display->name, rc);
-		goto error;
+		goto error_disable_clks;
 	}
 
 	rc = dsi_display_wake_up(display);
@@ -2957,7 +2967,6 @@ error_disable_clks:
 		pr_err("[%s] failed to disable all DSI clocks, rc=%d\n",
 		       display->name, ret);
 	}
-error:
 	return rc;
 }
 
@@ -3237,6 +3246,9 @@ static int dsi_display_clk_ctrl_cb(void *priv,
 	rc = dsi_display_clk_ctrl(clk_handle,
 		clk_state_info.clk_type, clk_state_info.clk_state);
 	if (rc) {
+		if (clk_state_info.clk_state == DSI_CLK_ON)
+			dsi_display_clk_ctrl(clk_handle,
+					clk_state_info.clk_type, DSI_CLK_OFF);
 		pr_err("[%s] failed to %d DSI %d clocks, rc=%d\n",
 		       display->name, clk_state_info.clk_state,
 		       clk_state_info.clk_type, rc);
@@ -4127,30 +4139,27 @@ static void _dsi_display_calc_pipe_delay(struct dsi_display *display,
 static int _dsi_display_dyn_update_clks(struct dsi_display *display,
 					struct link_clk_freq *bkp_freq)
 {
-	int rc = 0, i;
+	int rc = 0, ret, i;
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
+	struct dsi_clk_link_set *src, *shadow;
 
 	m_ctrl = &display->ctrl[display->clk_master_idx];
-
 	if (display->panel->host_config.phy_type == DSI_PHY_TYPE_CPHY) {
-		dsi_clk_prepare_enable(&display->clock_info.cphy_clks);
-
-		rc = dsi_clk_update_parent(
-					&display->clock_info.shadow_cphy_clks,
-					&display->clock_info.mux_clks);
-		if (rc) {
-			pr_err("failed update mux parent to shadow\n");
-			goto exit;
-		}
+		src = &display->clock_info.cphy_clks;
+		shadow = &display->clock_info.shadow_cphy_clks;
 	} else {
-	dsi_clk_prepare_enable(&display->clock_info.src_clks);
+		src = &display->clock_info.src_clks;
+		shadow = &display->clock_info.shadow_clks;
+	}
 
-	rc = dsi_clk_update_parent(&display->clock_info.shadow_clks,
-			      &display->clock_info.mux_clks);
+	rc = dsi_clk_prepare_enable(src);
+	if (rc)
+		return rc;
+
+	rc = dsi_clk_update_parent(shadow, &display->clock_info.mux_clks);
 	if (rc) {
 		pr_err("failed update mux parent to shadow\n");
-		goto exit;
-	}
+		goto restore_parent;
 	}
 
 	display_for_each_ctrl(i, display) {
@@ -4197,23 +4206,7 @@ static int _dsi_display_dyn_update_clks(struct dsi_display *display,
 		ctrl = &display->ctrl[i];
 		dsi_phy_dynamic_refresh_clear(ctrl->phy);
 	}
-	if (display->panel->host_config.phy_type == DSI_PHY_TYPE_CPHY) {
-		rc = dsi_clk_update_parent(&display->clock_info.cphy_clks,
-				&display->clock_info.mux_clks);
-		if (rc)
-			pr_err("could not switch back to src clks %d\n", rc);
-
-		dsi_clk_disable_unprepare(&display->clock_info.cphy_clks);
-	} else {
-	rc = dsi_clk_update_parent(&display->clock_info.src_clks,
-			      &display->clock_info.mux_clks);
-	if (rc)
-		pr_err("could not switch back to src clks %d\n", rc);
-
-	dsi_clk_disable_unprepare(&display->clock_info.src_clks);
-	}
-
-	return rc;
+	goto restore_parent;
 
 recover_pix_clk:
 	display_for_each_ctrl(i, display) {
@@ -4234,8 +4227,14 @@ recover_byte_clk:
 					  bkp_freq->byte_intf_clk_rate, i);
 	}
 
-exit:
-	dsi_clk_disable_unprepare(&display->clock_info.src_clks);
+restore_parent:
+	ret = dsi_clk_update_parent(src, &display->clock_info.mux_clks);
+	if (ret) {
+		pr_err("could not switch back to src clks %d\n", ret);
+		if (!rc)
+			rc = ret;
+	}
+	dsi_clk_disable_unprepare(src);
 
 	return rc;
 }
@@ -4256,7 +4255,14 @@ static int dsi_display_dynamic_clk_switch_vid(struct dsi_display *display,
 	is_cphy = (display->panel->host_config.phy_type == DSI_PHY_TYPE_CPHY) ?
 			true : false;
 
-	dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_ON);
+	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+				  DSI_ALL_CLKS, DSI_CLK_ON);
+	if (rc) {
+		dsi_display_clk_ctrl(display->dsi_clk_handle,
+				     DSI_ALL_CLKS, DSI_CLK_OFF);
+		dsi_panel_release_panel_lock(display->panel);
+		return rc;
+	}
 
 	/* mask PLL unlock, FIFO overflow and underflow errors */
 	mask = BIT(DSI_PLL_UNLOCK_ERR) | BIT(DSI_FIFO_UNDERFLOW) |
@@ -4789,26 +4795,30 @@ static int _dsi_display_dev_deinit(struct dsi_display *display)
 int dsi_display_cont_splash_config(void *dsi_display)
 {
 	struct dsi_display *display = dsi_display;
+	struct sde_power_client *client;
 	int rc = 0;
 
-	/* Vote for gdsc required to read register address space */
-	if (!display) {
+	if (!display || !display->panel) {
 		pr_err("invalid input display param\n");
 		return -EINVAL;
 	}
 
 	mutex_lock(&display->display_lock);
+	if (display->is_cont_splash_enabled)
+		goto unlock;
 
 	/* Vote for gdsc required to read register address space */
-	display->cont_splash_client = sde_power_client_create(display->phandle,
-						"cont_splash_client");
-	rc = sde_power_resource_enable(display->phandle,
-			display->cont_splash_client, true);
+	client = sde_power_client_create(display->phandle,
+					"cont_splash_client");
+	if (IS_ERR(client)) {
+		rc = PTR_ERR(client);
+		goto unlock;
+	}
+	rc = sde_power_resource_enable(display->phandle, client, true);
 	if (rc) {
 		pr_err("failed to vote gdsc for continuous splash, rc=%d\n",
 							rc);
-		mutex_unlock(&display->display_lock);
-		return -EINVAL;
+		goto destroy_client;
 	}
 
 	/* Verify whether continuous splash is enabled or not */
@@ -4816,6 +4826,7 @@ int dsi_display_cont_splash_config(void *dsi_display)
 		dsi_display_get_cont_splash_status(display);
 	if (!display->is_cont_splash_enabled) {
 		pr_err("Continuous splash is not enabled\n");
+		rc = -ENODEV;
 		goto splash_disabled;
 	}
 
@@ -4847,6 +4858,7 @@ int dsi_display_cont_splash_config(void *dsi_display)
 		goto clks_disabled;
 	}
 
+	display->cont_splash_client = client;
 	dsi_config_host_engine_state_for_cont_splash(display);
 	mutex_unlock(&display->display_lock);
 
@@ -4866,9 +4878,11 @@ clk_manager_update:
 				false);
 
 splash_disabled:
-	(void)sde_power_resource_enable(display->phandle,
-			display->cont_splash_client, false);
+	sde_power_resource_enable(display->phandle, client, false);
 	display->is_cont_splash_enabled = false;
+destroy_client:
+	sde_power_client_destroy(display->phandle, client);
+unlock:
 	mutex_unlock(&display->display_lock);
 	return rc;
 }
@@ -4897,6 +4911,8 @@ int dsi_display_splash_res_cleanup(struct  dsi_display *display)
 		pr_err("failed to remove continuous splash vote, rc=%d\n",
 		       ret);
 
+	sde_power_client_destroy(display->phandle, display->cont_splash_client);
+	display->cont_splash_client = NULL;
 	display->is_cont_splash_enabled = false;
 	/* Update splash status for clock manager */
 	dsi_display_clk_mngr_update_splash_status(display->clk_mngr,
@@ -5142,7 +5158,7 @@ static int dsi_display_bind(struct device *dev,
 	char *client1 = "dsi_clk_client";
 	char *client2 = "mdp_event_client";
 	char dsi_client_name[DSI_CLIENT_NAME_SIZE];
-	int i, j, rc = 0;
+	int i, j, initialized = 0, rc = 0;
 
 	if (!dev || !pdev || !master) {
 		pr_err("invalid param(s), dev %pK, pdev %pK, master %pK\n",
@@ -5195,12 +5211,6 @@ static int dsi_display_bind(struct device *dev,
 	atomic_set(&display->clkrate_change_pending, 0);
 	display->cached_clk_rate = 0;
 
-	rc = dsi_display_sysfs_init(display);
-	if (rc) {
-		pr_err("[%s] sysfs init failed, rc=%d\n", display->name, rc);
-		goto error;
-	}
-
 	memset(&info, 0x0, sizeof(info));
 
 	display_for_each_ctrl(i, display) {
@@ -5220,6 +5230,7 @@ static int dsi_display_bind(struct device *dev,
 			(void)dsi_ctrl_drv_deinit(display_ctrl->ctrl);
 			goto error_ctrl_deinit;
 		}
+		initialized++;
 
 		memcpy(&info.c_clks[i],
 				(&display_ctrl->ctrl->clk_info.core_clks),
@@ -5240,6 +5251,7 @@ static int dsi_display_bind(struct device *dev,
 		info.c_clks[i].dsi_core_client = sde_power_client_create(
 				info.c_clks[i].phandle, dsi_client_name);
 		if (IS_ERR_OR_NULL(info.c_clks[i].dsi_core_client)) {
+			rc = PTR_ERR(info.c_clks[i].dsi_core_client) ?: -ENOMEM;
 			pr_err("[%s] client creation failed for ctrl[%d]",
 					dsi_client_name, i);
 			goto error_ctrl_deinit;
@@ -5259,15 +5271,19 @@ static int dsi_display_bind(struct device *dev,
 
 	display->clk_mngr = dsi_display_clk_mngr_register(&info);
 	if (IS_ERR_OR_NULL(display->clk_mngr)) {
-		rc = PTR_ERR(display->clk_mngr);
+		rc = PTR_ERR(display->clk_mngr) ?: -ENOMEM;
 		display->clk_mngr = NULL;
 		pr_err("dsi clock registration failed, rc = %d\n", rc);
 		goto error_ctrl_deinit;
 	}
 
+	/* The clock manager owns the power clients from here on. */
+	display_for_each_ctrl(i, display)
+		info.c_clks[i].dsi_core_client = NULL;
+
 	handle = dsi_register_clk_handle(display->clk_mngr, client1);
 	if (IS_ERR_OR_NULL(handle)) {
-		rc = PTR_ERR(handle);
+		rc = PTR_ERR(handle) ?: -ENOMEM;
 		pr_err("failed to register %s client, rc = %d\n",
 		       client1, rc);
 		goto error_clk_deinit;
@@ -5277,10 +5293,10 @@ static int dsi_display_bind(struct device *dev,
 
 	handle = dsi_register_clk_handle(display->clk_mngr, client2);
 	if (IS_ERR_OR_NULL(handle)) {
-		rc = PTR_ERR(handle);
+		rc = PTR_ERR(handle) ?: -ENOMEM;
 		pr_err("failed to register %s client, rc = %d\n",
 		       client2, rc);
-		goto error_clk_client_deinit;
+		goto error_clk_deinit;
 	} else {
 		display->mdp_clk_handle = handle;
 	}
@@ -5295,14 +5311,14 @@ static int dsi_display_bind(struct device *dev,
 		if (rc) {
 			pr_err("[%s] failed to register ctrl clk_cb[%d], rc=%d\n",
 			       display->name, i, rc);
-			goto error_ctrl_deinit;
+			goto error_clk_deinit;
 		}
 
 		rc = dsi_phy_clk_cb_register(display_ctrl->phy, &clk_cb);
 		if (rc) {
 			pr_err("[%s] failed to register phy clk_cb[%d], rc=%d\n",
 			       display->name, i, rc);
-			goto error_ctrl_deinit;
+			goto error_clk_deinit;
 		}
 	}
 
@@ -5310,7 +5326,7 @@ static int dsi_display_bind(struct device *dev,
 	if (rc) {
 		pr_err("[%s] failed to initialize mipi host, rc=%d\n",
 		       display->name, rc);
-		goto error_ctrl_deinit;
+		goto error_clk_deinit;
 	}
 
 	rc = dsi_panel_drv_init(display->panel, &display->host);
@@ -5318,6 +5334,30 @@ static int dsi_display_bind(struct device *dev,
 		if (rc != -EPROBE_DEFER)
 			pr_err("[%s] failed to initialize panel driver, rc=%d\n",
 			       display->name, rc);
+		goto error_host_deinit;
+	}
+
+	display_for_each_ctrl(i, display) {
+		display_ctrl = &display->ctrl[i];
+
+		if (!display_ctrl->phy || !display_ctrl->ctrl)
+			continue;
+
+		rc = dsi_phy_set_clk_freq(display_ctrl->phy,
+				&display_ctrl->ctrl->clk_freq);
+		if (rc) {
+			pr_err("[%s] failed to set phy clk freq, rc=%d\n",
+					display->name, rc);
+			dsi_panel_drv_deinit(display->panel);
+			goto error_host_deinit;
+		}
+	}
+
+	/* Publish the clock attribute only after the clients are ready. */
+	rc = dsi_display_sysfs_init(display);
+	if (rc) {
+		pr_err("[%s] sysfs init failed, rc=%d\n", display->name, rc);
+		dsi_panel_drv_deinit(display->panel);
 		goto error_host_deinit;
 	}
 
@@ -5336,21 +5376,6 @@ static int dsi_display_bind(struct device *dev,
 			       __func__);
 	}
 
-	display_for_each_ctrl(i, display) {
-		display_ctrl = &display->ctrl[i];
-
-		if (!display_ctrl->phy || !display_ctrl->ctrl)
-			continue;
-
-		rc = dsi_phy_set_clk_freq(display_ctrl->phy,
-				&display_ctrl->ctrl->clk_freq);
-		if (rc) {
-			pr_err("[%s] failed to set phy clk freq, rc=%d\n",
-					display->name, rc);
-			goto error;
-		}
-	}
-
 	/* register te irq handler */
 	dsi_display_register_te_irq(display);
 
@@ -5358,21 +5383,44 @@ static int dsi_display_bind(struct device *dev,
 
 error_host_deinit:
 	(void)dsi_display_mipi_host_deinit(display);
-error_clk_client_deinit:
-	(void)dsi_deregister_clk_handle(display->dsi_clk_handle);
 error_clk_deinit:
 	(void)dsi_display_clk_mngr_deregister(display->clk_mngr);
+	display->clk_mngr = NULL;
+	display->dsi_clk_handle = NULL;
+	display->mdp_clk_handle = NULL;
 error_ctrl_deinit:
-	for (i = i - 1; i >= 0; i--) {
+	for (i = initialized - 1; i >= 0; i--) {
+		if (!IS_ERR_OR_NULL(info.c_clks[i].dsi_core_client))
+			sde_power_client_destroy(&priv->phandle,
+						info.c_clks[i].dsi_core_client);
 		display_ctrl = &display->ctrl[i];
 		(void)dsi_phy_drv_deinit(display_ctrl->phy);
 		(void)dsi_ctrl_drv_deinit(display_ctrl->ctrl);
 	}
-	(void)dsi_display_sysfs_deinit(display);
 	(void)dsi_display_debugfs_deinit(display);
 error:
 	mutex_unlock(&display->display_lock);
 	return rc;
+}
+
+static void dsi_display_unregister_error_handler(struct dsi_display *display)
+{
+	int i = 0;
+	struct dsi_display_ctrl *ctrl;
+
+	if (!display)
+		return;
+
+	display_for_each_ctrl(i, display) {
+		ctrl = &display->ctrl[i];
+		memset(&ctrl->ctrl->irq_info.irq_err_cb,
+		       0, sizeof(struct dsi_event_cb_info));
+	}
+
+	if (display->err_workq) {
+		destroy_workqueue(display->err_workq);
+		display->err_workq = NULL;
+	}
 }
 
 /**
@@ -5400,7 +5448,33 @@ static void dsi_display_unbind(struct device *dev,
 		return;
 	}
 
+	if (!display->disp_node)
+		return;
+
+	/* Drain readers before taking their lock or freeing clocks. */
+	dsi_display_sysfs_deinit(display);
+	dsi_display_debugfs_deinit(display);
+#ifdef CONFIG_DEBUG_FS
+	display_for_each_ctrl(i, display)
+		display->ctrl[i].ctrl->debugfs_root = NULL;
+#endif
+	dsi_display_abort_splash(display);
+	dsi_display_ctrl_isr_configure(display, false);
+	dsi_display_unregister_error_handler(display);
 	mutex_lock(&display->display_lock);
+
+	if (gpio_is_valid(display->disp_te_gpio)) {
+		int irq = gpio_to_irq(display->disp_te_gpio);
+
+		if (irq >= 0) {
+			devm_free_irq(dev, irq, display);
+			irq_clear_status_flags(irq, IRQ_DISABLE_UNLAZY);
+		}
+	}
+	dsi_display_clk_mngr_deregister(display->clk_mngr);
+	display->clk_mngr = NULL;
+	display->dsi_clk_handle = NULL;
+	display->mdp_clk_handle = NULL;
 
 	rc = dsi_panel_drv_deinit(display->panel);
 	if (rc)
@@ -5428,8 +5502,6 @@ static void dsi_display_unbind(struct device *dev,
 	}
 
 	atomic_set(&display->clkrate_change_pending, 0);
-	(void)dsi_display_sysfs_deinit(display);
-	(void)dsi_display_debugfs_deinit(display);
 
 	mutex_unlock(&display->display_lock);
 }
@@ -6901,9 +6973,9 @@ static void dsi_display_handle_fifo_underflow(struct work_struct *work)
 
 	pr_debug("handle DSI FIFO underflow error\n");
 
-	dsi_display_clk_ctrl(display->dsi_clk_handle,
-			DSI_ALL_CLKS, DSI_CLK_ON);
-	dsi_display_soft_reset(display);
+	if (!dsi_display_clk_ctrl(display->dsi_clk_handle,
+				  DSI_ALL_CLKS, DSI_CLK_ON))
+		dsi_display_soft_reset(display);
 	dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_ALL_CLKS, DSI_CLK_OFF);
 
@@ -6939,8 +7011,10 @@ static void dsi_display_handle_fifo_overflow(struct work_struct *work)
 	}
 
 	pr_debug("handle DSI FIFO overflow error\n");
-	dsi_display_clk_ctrl(display->dsi_clk_handle,
-			DSI_ALL_CLKS, DSI_CLK_ON);
+	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+				  DSI_ALL_CLKS, DSI_CLK_ON);
+	if (rc)
+		goto end;
 
 	/*
 	 * below recovery sequence is not applicable to
@@ -7017,8 +7091,10 @@ static void dsi_display_handle_lp_rx_timeout(struct work_struct *work)
 
 	pr_debug("handle DSI LP RX Timeout error\n");
 
-	dsi_display_clk_ctrl(display->dsi_clk_handle,
-			DSI_ALL_CLKS, DSI_CLK_ON);
+	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+				  DSI_ALL_CLKS, DSI_CLK_ON);
+	if (rc)
+		goto end;
 
 	/*
 	 * below recovery sequence is not applicable to
@@ -7126,26 +7202,6 @@ static int dsi_display_register_error_handler(struct dsi_display *display)
 		ctrl->ctrl->irq_info.irq_err_cb = event_info;
 	}
 	return 0;
-}
-
-static void dsi_display_unregister_error_handler(struct dsi_display *display)
-{
-	int i = 0;
-	struct dsi_display_ctrl *ctrl;
-
-	if (!display)
-		return;
-
-	display_for_each_ctrl(i, display) {
-		ctrl = &display->ctrl[i];
-		memset(&ctrl->ctrl->irq_info.irq_err_cb,
-		       0, sizeof(struct dsi_event_cb_info));
-	}
-
-	if (display->err_workq) {
-		destroy_workqueue(display->err_workq);
-		display->err_workq = NULL;
-	}
 }
 
 int dsi_display_prepare(struct dsi_display *display)
@@ -7756,9 +7812,16 @@ int dsi_display_pre_disable(struct dsi_display *display)
 	mutex_lock(&display->display_lock);
 
 	/* enable the clk vote for CMD mode panels */
-	if (display->config.panel_mode == DSI_OP_CMD_MODE)
-		dsi_display_clk_ctrl(display->dsi_clk_handle,
-			DSI_ALL_CLKS, DSI_CLK_ON);
+	if (display->config.panel_mode == DSI_OP_CMD_MODE) {
+		rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+					  DSI_ALL_CLKS, DSI_CLK_ON);
+		if (rc) {
+			dsi_display_clk_ctrl(display->dsi_clk_handle,
+					     DSI_ALL_CLKS, DSI_CLK_OFF);
+			mutex_unlock(&display->display_lock);
+			return -EHOSTDOWN;
+		}
+	}
 
 	if (display->poms_pending) {
 		if (display->config.panel_mode == DSI_OP_CMD_MODE)
@@ -7767,14 +7830,15 @@ int dsi_display_pre_disable(struct dsi_display *display)
 		if (display->config.panel_mode == DSI_OP_VIDEO_MODE)
 			dsi_panel_pre_mode_switch_to_cmd(display->panel);
 	} else {
-	rc = dsi_panel_pre_disable(display->panel);
-	if (rc)
-		pr_err("[%s] panel pre-disable failed, rc=%d\n",
-		       display->name, rc);
+		rc = dsi_panel_pre_disable(display->panel);
+		if (rc)
+			pr_err("[%s] panel pre-disable failed, rc=%d\n",
+			       display->name, rc);
 	}
 
 	mutex_unlock(&display->display_lock);
-	return rc;
+	/* Only a missing clock vote prevents the bridge from tearing down. */
+	return rc == -EHOSTDOWN ? -EIO : rc;
 }
 
 int dsi_display_disable(struct dsi_display *display)

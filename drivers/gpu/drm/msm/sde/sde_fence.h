@@ -51,12 +51,14 @@ struct sde_fence_context {
  * enum sde_fence_event - sde fence event as hint fence operation
  * @SDE_FENCE_SIGNAL: Signal the fence cleanly with current timeline
  * @SDE_FENCE_RESET_TIMELINE: Reset timeline of the fence context
- * @SDE_FENCE_SIGNAL: Signal the fence but indicate error throughfence status
+ * @SDE_FENCE_SIGNAL_ERROR: The hardware reported a frame error
+ * @SDE_FENCE_ABORT: The last prepared commit never reached hardware
  */
 enum sde_fence_event {
 	SDE_FENCE_SIGNAL,
 	SDE_FENCE_RESET_TIMELINE,
-	SDE_FENCE_SIGNAL_ERROR
+	SDE_FENCE_SIGNAL_ERROR,
+	SDE_FENCE_ABORT
 };
 
 #if IS_ENABLED(CONFIG_SYNC_FILE)

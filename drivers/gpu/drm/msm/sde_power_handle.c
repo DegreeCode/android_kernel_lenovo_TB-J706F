@@ -927,11 +927,12 @@ int sde_power_resource_enable(struct sde_power_handle *phandle,
 {
 	int rc = 0, i;
 	bool changed = false;
+	short prev_refcount, prev_client_ndx;
 	u32 max_usecase_ndx = VOTE_INDEX_DISABLE, prev_usecase_ndx;
 	struct sde_power_client *client;
 	struct dss_module_power *mp;
 
-	if (!phandle || !pclient) {
+	if (!phandle || IS_ERR_OR_NULL(pclient)) {
 		pr_err("invalid input argument\n");
 		return -EINVAL;
 	}
@@ -939,6 +940,8 @@ int sde_power_resource_enable(struct sde_power_handle *phandle,
 	mp = &phandle->mp;
 
 	mutex_lock(&phandle->phandle_lock);
+	prev_refcount = pclient->refcount;
+	prev_client_ndx = pclient->usecase_ndx;
 	if (enable)
 		pclient->refcount++;
 	else if (pclient->refcount)
@@ -991,7 +994,7 @@ int sde_power_resource_enable(struct sde_power_handle *phandle,
 			if (rc) {
 				pr_err("failed to set data bus vote id=%d rc=%d\n",
 						i, rc);
-				goto data_bus_hdl_err;
+				goto vreg_err;
 			}
 		}
 		rc = msm_dss_enable_vreg(mp->vreg_config, mp->num_vreg,
@@ -1005,7 +1008,7 @@ int sde_power_resource_enable(struct sde_power_handle *phandle,
 				max_usecase_ndx, true);
 		if (rc) {
 			pr_err("failed to set reg bus vote rc=%d\n", rc);
-			goto reg_bus_hdl_err;
+			goto rsc_err;
 		}
 
 		SDE_EVT32_VERBOSE(enable, SDE_EVTLOG_FUNC_CASE1);
@@ -1054,13 +1057,14 @@ int sde_power_resource_enable(struct sde_power_handle *phandle,
 clk_err:
 	sde_power_rsc_update(phandle, false);
 rsc_err:
-	sde_power_scale_reg_bus(phandle, pclient, max_usecase_ndx, true);
-reg_bus_hdl_err:
+	sde_power_scale_reg_bus(phandle, pclient, prev_client_ndx, true);
 	msm_dss_enable_vreg(mp->vreg_config, mp->num_vreg, 0);
 vreg_err:
 	for (i = 0 ; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++)
 		sde_power_data_bus_update(&phandle->data_bus_handle[i], 0);
-data_bus_hdl_err:
+	/* The failed enable never transferred ownership to this client. */
+	pclient->refcount = prev_refcount;
+	pclient->usecase_ndx = prev_client_ndx;
 	phandle->current_usecase_ndx = prev_usecase_ndx;
 	SDE_ATRACE_END("sde_power_resource_enable");
 

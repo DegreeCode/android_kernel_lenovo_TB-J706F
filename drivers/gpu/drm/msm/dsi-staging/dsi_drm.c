@@ -175,6 +175,8 @@ struct dsi_bridge_state {
 	bool prepare_failed;
 	bool enable_failed;
 	bool unblank_pending;
+	bool disable_clocks_failed;
+	bool restart_esd;
 };
 
 static struct dsi_bridge_state *dsi_bridge_state(struct drm_bridge *bridge)
@@ -197,10 +199,16 @@ static void dsi_bridge_failed(struct drm_bridge *bridge, bool preparing)
 	if (preparing && display->is_cont_splash_enabled)
 		dsi_display_abort_splash(display);
 	atomic_set(&display->panel->esd_recovery_pending, 1);
-	if (display->drm_conn)
+	if (display->drm_conn) {
+		/* CRTC enable scheduled this before bridge preparation. */
+		sde_connector_schedule_status_work(display->drm_conn, false);
+		state->restart_esd = true;
 		sde_connector_report_panel_dead(
 				to_sde_connector(display->drm_conn), true);
+	}
 }
+
+static void dsi_bridge_post_disable(struct drm_bridge *bridge);
 
 static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 {
@@ -215,6 +223,17 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	if (!c_bridge || !c_bridge->display || !c_bridge->display->panel) {
 		pr_err("Incorrect bridge details\n");
 		goto failed;
+	}
+
+	if (c_bridge->display->drm_conn)
+		sde_connector_rearm_panel_dead(
+			to_sde_connector(c_bridge->display->drm_conn));
+
+	/* A previous powerdown may have left the hardware inaccessible. */
+	if (dsi_bridge_state(bridge)->disable_clocks_failed) {
+		dsi_bridge_post_disable(bridge);
+		if (dsi_bridge_state(bridge)->disable_clocks_failed)
+			return;
 	}
 
 	/* A failed cold start must be retried with a full modeset. */
@@ -314,9 +333,12 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 		if (rc)
 			pr_err("[%d] backlight update failed, rc=%d\n",
 			       c_bridge->id, rc);
-		if (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)
+		if (dsi_bridge_state(bridge)->restart_esd ||
+		    (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)) {
 			sde_connector_schedule_status_work(display->drm_conn,
-				true);
+					true);
+			dsi_bridge_state(bridge)->restart_esd = false;
+		}
 	}
 }
 
@@ -334,8 +356,12 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 
 	/* DMS reuses a running display that still needs teardown. */
 	if (dsi_bridge_prepare_failed(bridge) &&
-	    (!c_bridge->display || !c_bridge->display->err_workq))
+	    (!c_bridge->display || !c_bridge->display->err_workq)) {
+		if (c_bridge->display && c_bridge->display->drm_conn)
+			sde_connector_schedule_status_work(
+					c_bridge->display->drm_conn, false);
 		return;
+	}
 
 	display = c_bridge->display;
 
@@ -349,6 +375,7 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 	}
 
 	rc = dsi_display_pre_disable(c_bridge->display);
+	dsi_bridge_state(bridge)->disable_clocks_failed = rc == -EHOSTDOWN;
 	if (rc) {
 		pr_err("[%d] DSI display pre disable failed, rc=%d\n",
 		       c_bridge->id, rc);
@@ -369,6 +396,16 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 	if (dsi_bridge_prepare_failed(bridge) &&
 	    (!c_bridge->display || !c_bridge->display->err_workq))
 		return;
+
+	/* Retry only a missing clock vote. Panel errors still need teardown. */
+	if (dsi_bridge_state(bridge)->disable_clocks_failed) {
+		rc = dsi_display_pre_disable(c_bridge->display);
+		if (rc == -EHOSTDOWN) {
+			dsi_bridge_failed(bridge, true);
+			return;
+		}
+		dsi_bridge_state(bridge)->disable_clocks_failed = false;
+	}
 
 	SDE_ATRACE_BEGIN("dsi_bridge_post_disable");
 	SDE_ATRACE_BEGIN("dsi_display_disable");

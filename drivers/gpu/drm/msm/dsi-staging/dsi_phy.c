@@ -170,7 +170,7 @@ static int dsi_phy_supplies_init(struct platform_device *pdev,
 	regs = &phy->pwr_info.digital;
 	regs->vregs = devm_kzalloc(&pdev->dev, DSI_VREG_ALLOC_SIZE, GFP_KERNEL);
 	if (!regs->vregs)
-		goto error;
+		return -ENOMEM;
 
 	regs->count = 1;
 	snprintf(regs->vregs->vreg_name,
@@ -225,7 +225,6 @@ error_digital:
 	devm_kfree(&pdev->dev, phy->pwr_info.digital.vregs);
 	phy->pwr_info.digital.vregs = NULL;
 	phy->pwr_info.digital.count = 0;
-error:
 	return rc;
 }
 

@@ -33,6 +33,7 @@
 
 #include "dsi_display.h"
 #include "dsi_drm.h"
+#include "dsi_bridge_status.h"
 #include "sde_wb.h"
 #include "dp_display.h"
 #include "dp_drm.h"
@@ -1082,18 +1083,21 @@ void sde_kms_release_splash_resource(struct sde_kms *sde_kms,
 	if (i >= MAX_DSI_DISPLAYS)
 		return;
 
-	_sde_kms_splash_mem_put(sde_kms, splash_display->splash);
-
 	if (splash_display->cont_splash_enabled) {
 		sde_encoder_update_caps_for_cont_splash(splash_display->encoder,
 				splash_display, false);
 		splash_display->cont_splash_enabled = false;
-		sde_kms->splash_data.num_splash_displays--;
-		SDE_DEBUG("cont_splash handoff done for dpy:%d remaining:%d\n",
-				i, sde_kms->splash_data.num_splash_displays);
-		memset(splash_display, 0x0, sizeof(struct sde_splash_display));
-
 	}
+	/* A failed bridge has yet to replace the bootloader scanout. */
+	if (dsi_bridge_enable_failed(splash_display->encoder->bridge))
+		return;
+
+	_sde_kms_splash_mem_put(sde_kms, splash_display->splash);
+	/* A cold start also retires its reserved splash buffer and vote. */
+	sde_kms->splash_data.num_splash_displays--;
+	SDE_DEBUG("cont_splash handoff done for dpy:%d remaining:%d\n",
+			i, sde_kms->splash_data.num_splash_displays);
+	memset(splash_display, 0, sizeof(*splash_display));
 
 	/* remove the votes if all displays are done with splash */
 	if (!sde_kms->splash_data.num_splash_displays) {
@@ -1171,9 +1175,6 @@ static void sde_kms_complete_commit(struct msm_kms *kms,
 
 	sde_power_resource_enable(&priv->phandle, sde_kms->core_client, false);
 
-	for_each_crtc_in_state(old_state, crtc, old_crtc_state, i)
-		sde_kms_release_splash_resource(sde_kms, crtc);
-
 	SDE_EVT32_VERBOSE(SDE_EVTLOG_FUNC_EXIT);
 	SDE_ATRACE_END("sde_kms_complete_commit");
 }
@@ -1183,6 +1184,7 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 {
 	struct drm_encoder *encoder;
 	struct drm_device *dev;
+	bool completed = false;
 	int ret;
 
 	if (!kms || !crtc || !crtc->state) {
@@ -1220,11 +1222,17 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 		ret = sde_encoder_wait_for_event(encoder, MSM_ENC_COMMIT_DONE);
 		if (ret && ret != -EWOULDBLOCK) {
 			SDE_ERROR("wait for commit done returned %d\n", ret);
+			completed = false;
 			break;
 		}
 
 		sde_crtc_complete_flip(crtc, NULL);
+		completed = true;
 	}
+
+	/* A skipped wait or encoder timeout must retain the boot scanout. */
+	if (completed)
+		sde_kms_release_splash_resource(to_sde_kms(kms), crtc);
 
 	SDE_ATRACE_END("sde_ksm_wait_for_commit_done");
 }
@@ -2587,10 +2595,9 @@ static int sde_kms_cont_splash_config(struct msm_kms *kms)
 
 		SDE_DEBUG("display->name = %s\n", dsi_display->name);
 
-		if (dsi_display->bridge->base.encoder) {
-			encoder = dsi_display->bridge->base.encoder;
+		encoder = dsi_display->bridge->base.encoder;
+		if (encoder)
 			SDE_DEBUG("encoder name = %s\n", encoder->name);
-		}
 		memset(&info, 0x0, sizeof(info));
 		rc = dsi_display_get_info(NULL, &info, display);
 		if (rc) {
@@ -2608,9 +2615,8 @@ static int sde_kms_cont_splash_config(struct msm_kms *kms)
 		}
 
 		priv = sde_kms->dev->dev_private;
-		encoder->crtc = priv->crtcs[i];
-		crtc = encoder->crtc;
-		splash_display->encoder =  encoder;
+		crtc = priv->crtcs[i];
+		splash_display->encoder = encoder;
 
 		SDE_DEBUG("for dsi-display:%d crtc id = %d enc id =%d\n",
 				i, crtc->base.id, encoder->base.id);
@@ -2647,7 +2653,30 @@ static int sde_kms_cont_splash_config(struct msm_kms *kms)
 		}
 		mutex_unlock(&dev->mode_config.mutex);
 
-		crtc->state->encoder_mask = (1 << drm_encoder_index(encoder));
+		if (list_empty(&connector->modes)) {
+			SDE_ERROR("DSI splash mode unavailable, cold start\n");
+			splash_display->cont_splash_enabled = false;
+			continue;
+		}
+
+		/*
+		 * Publish the boot mode only after the DSI driver has acquired
+		 * both IRQs, clocks and supplies. On failure the first modeset
+		 * must perform a cold start. Keep the boot buffer mapped until
+		 * the first successful replacement commit.
+		 */
+		sde_conn = to_sde_connector(connector);
+		if (sde_conn->ops.cont_splash_config) {
+			rc = sde_conn->ops.cont_splash_config(
+					sde_conn->display);
+			if (rc) {
+				SDE_ERROR("DSI splash failed %d, cold start\n",
+					  rc);
+				splash_display->cont_splash_enabled = false;
+				rc = 0;
+				continue;
+			}
+		}
 
 		/* currently consider modes[0] as the preferred mode */
 		drm_mode = list_first_entry(&connector->modes,
@@ -2657,39 +2686,51 @@ static int sde_kms_cont_splash_config(struct msm_kms *kms)
 				drm_mode->type, drm_mode->flags);
 
 		/* Update CRTC drm structure */
-		crtc->state->active = true;
 		rc = drm_atomic_set_mode_for_crtc(crtc->state, drm_mode);
 		if (rc) {
 			SDE_ERROR("Failed: set mode for crtc. rc = %d\n", rc);
+			crtc->state->mode_blob = NULL;
+			dsi_display_abort_splash(dsi_display);
 			return rc;
 		}
+		encoder->crtc = crtc;
+		crtc->state->encoder_mask = (1 << drm_encoder_index(encoder));
+		crtc->state->active = true;
 		drm_mode_copy(&crtc->state->adjusted_mode, drm_mode);
 		drm_mode_copy(&crtc->mode, drm_mode);
 
 		/* Update encoder structure */
-		sde_encoder_update_caps_for_cont_splash(encoder,
+		rc = sde_encoder_update_caps_for_cont_splash(encoder,
 				splash_display, true);
+		if (rc)
+			goto abort_splash;
 
 		sde_crtc_update_cont_splash_settings(crtc);
-
-		sde_conn = to_sde_connector(connector);
-		if (sde_conn && sde_conn->ops.cont_splash_config)
-			sde_conn->ops.cont_splash_config(sde_conn->display);
 
 		rc = _sde_kms_update_planes_for_cont_splash(sde_kms,
 				splash_display, crtc);
 		if (rc) {
 			SDE_ERROR("Failed: updating plane status rc=%d\n", rc);
-			return rc;
+			goto abort_splash;
 		}
 	}
 
+	return rc;
+
+abort_splash:
+	sde_encoder_update_caps_for_cont_splash(encoder, splash_display, false);
+	crtc->state->active = false;
+	crtc->state->encoder_mask = 0;
+	drm_atomic_set_mode_for_crtc(crtc->state, NULL);
+	encoder->crtc = NULL;
+	dsi_display_abort_splash(dsi_display);
 	return rc;
 }
 
 static bool sde_kms_check_for_splash(struct msm_kms *kms)
 {
 	struct sde_kms *sde_kms;
+	int i;
 
 	if (!kms) {
 		SDE_ERROR("invalid kms\n");
@@ -2697,7 +2738,10 @@ static bool sde_kms_check_for_splash(struct msm_kms *kms)
 	}
 
 	sde_kms = to_sde_kms(kms);
-	return sde_kms->splash_data.num_splash_displays;
+	for (i = 0; i < MAX_DSI_DISPLAYS; i++)
+		if (sde_kms->splash_data.splash_display[i].cont_splash_enabled)
+			return true;
+	return false;
 }
 
 static int sde_kms_get_mixer_count(const struct msm_kms *kms,

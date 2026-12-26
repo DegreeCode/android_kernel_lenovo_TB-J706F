@@ -64,6 +64,27 @@ static const struct drm_prop_enum_list e_qsync_mode[] = {
 	{SDE_RM_QSYNC_ONE_SHOT_MODE,	"one_shot"},
 };
 
+/*
+ * Keep the public connector layout intact. A recovery attempt can fail
+ * again before a backlight write clears the hardware fault indication.
+ */
+struct sde_connector_private {
+	struct sde_connector connector;
+	atomic_t death_reported;
+};
+
+static atomic_t *sde_connector_death_reported(struct sde_connector *conn)
+{
+	return &container_of(conn, struct sde_connector_private,
+			connector)->death_reported;
+}
+
+void sde_connector_rearm_panel_dead(struct sde_connector *conn)
+{
+	if (conn)
+		atomic_set(sde_connector_death_reported(conn), 0);
+}
+
 /* Only a successful unblank or its retry may complete panel recovery. */
 #define SDE_BL_UNBLANK_PENDING	BL_CORE_DRIVER1
 
@@ -125,8 +146,11 @@ static int sde_backlight_apply(struct backlight_device *bd, bool notify)
 	}
 
 	/* A blanking write carries no information about the active cap. */
-	if (!unblanked)
+	if (!unblanked) {
+		if (bd->props.state & SDE_BL_UNBLANK_PENDING)
+			WRITE_ONCE(c_conn->bl_scale_dirty, true);
 		return 0;
+	}
 
 	if (!display->panel->host_config.ext_bridge_num &&
 	    display->panel->bl_config.type != DSI_BACKLIGHT_EXTERNAL)
@@ -409,38 +433,31 @@ void sde_connector_schedule_status_work(struct drm_connector *connector,
 {
 	struct sde_connector *c_conn;
 	struct msm_display_info info;
+	u32 interval;
+
+	if (!connector)
+		return;
 
 	c_conn = to_sde_connector(connector);
-	if (!c_conn)
+	if (en == READ_ONCE(c_conn->esd_status_check))
 		return;
 
-	/* Return if there is no change in ESD status check condition */
-	if (en == c_conn->esd_status_check)
+	/* A failed panel may no longer answer a capability query. */
+	if (!en) {
+		WRITE_ONCE(c_conn->esd_status_check, false);
+		cancel_delayed_work_sync(&c_conn->status_work);
 		return;
-
-	sde_connector_get_info(connector, &info);
-	if (c_conn->ops.check_status &&
-		(info.capabilities & MSM_DISPLAY_ESD_ENABLED)) {
-		if (en) {
-			u32 interval;
-
-			/*
-			 * If debugfs property is not set then take
-			 * default value
-			 */
-			interval = c_conn->esd_status_interval ?
-				c_conn->esd_status_interval :
-					STATUS_CHECK_INTERVAL_MS;
-			/* Schedule ESD status check */
-			schedule_delayed_work(&c_conn->status_work,
-				msecs_to_jiffies(interval));
-			c_conn->esd_status_check = true;
-		} else {
-			/* Cancel any pending ESD status check */
-			cancel_delayed_work_sync(&c_conn->status_work);
-			c_conn->esd_status_check = false;
-		}
 	}
+
+	if (!c_conn->ops.check_status ||
+	    sde_connector_get_info(connector, &info) ||
+	    !(info.capabilities & MSM_DISPLAY_ESD_ENABLED))
+		return;
+
+	interval = c_conn->esd_status_interval ?
+			c_conn->esd_status_interval : STATUS_CHECK_INTERVAL_MS;
+	WRITE_ONCE(c_conn->esd_status_check, true);
+	schedule_delayed_work(&c_conn->status_work, msecs_to_jiffies(interval));
 }
 
 static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
@@ -767,8 +784,10 @@ int sde_connector_helper_bridge_enable(struct drm_connector *connector)
 	bd->props.state &= ~BL_CORE_FBBLANK;
 	bd->props.state |= SDE_BL_UNBLANK_PENDING;
 	rc = backlight_update_status(bd);
-	if (!rc && (bd->props.state & SDE_BL_UNBLANK_PENDING))
+	if (!rc && (bd->props.state & SDE_BL_UNBLANK_PENDING)) {
+		WRITE_ONCE(c_conn->bl_scale_dirty, true);
 		rc = -EAGAIN;
+	}
 	mutex_unlock(&bd->ops_lock);
 
 	return rc;
@@ -789,9 +808,14 @@ int sde_connector_clk_ctrl(struct drm_connector *connector, bool enable)
 	c_conn = to_sde_connector(connector);
 	display = (struct dsi_display *) c_conn->display;
 
-	if (display && c_conn->ops.clk_ctrl)
+	if (display && c_conn->ops.clk_ctrl) {
 		rc = c_conn->ops.clk_ctrl(display->mdp_clk_handle,
 				DSI_ALL_CLKS, state);
+		/* DSI takes client references before enabling clocks. */
+		if (rc && enable)
+			c_conn->ops.clk_ctrl(display->mdp_clk_handle,
+					DSI_ALL_CLKS, DSI_CLK_OFF);
+	}
 
 	return rc;
 }
@@ -831,7 +855,7 @@ void sde_connector_destroy(struct drm_connector *connector)
 	sde_fence_deinit(c_conn->retire_fence);
 	drm_connector_cleanup(connector);
 	msm_property_destroy(&c_conn->property_info);
-	kfree(c_conn);
+	kfree(container_of(c_conn, struct sde_connector_private, connector));
 }
 
 /**
@@ -1891,6 +1915,7 @@ void sde_connector_report_panel_dead(struct sde_connector *conn,
 	bool skip_pre_kickoff)
 {
 	struct drm_event event;
+	bool dead = true;
 
 	if (!conn)
 		return;
@@ -1900,14 +1925,14 @@ void sde_connector_report_panel_dead(struct sde_connector *conn,
 	 * 2) Commit thread (if TE stops coming)
 	 * So such case, avoid failure notification twice.
 	 */
-	if (READ_ONCE(conn->panel_dead))
+	if (atomic_xchg(sde_connector_death_reported(conn), 1))
 		return;
 
 	WRITE_ONCE(conn->panel_dead, true);
 	event.type = DRM_EVENT_PANEL_DEAD;
 	event.length = sizeof(bool);
 	msm_mode_object_event_notify(&conn->base.base,
-		conn->base.dev, &event, (u8 *)&conn->panel_dead);
+		conn->base.dev, &event, (u8 *)&dead);
 	sde_encoder_display_failure_notification(conn->encoder,
 		skip_pre_kickoff);
 	SDE_EVT32(SDE_EVTLOG_ERROR);
@@ -1968,8 +1993,8 @@ static void sde_connector_check_status_work(struct work_struct *work)
 	}
 
 	mutex_lock(&conn->lock);
-	if (!conn->ops.check_status ||
-			(conn->dpms_mode != DRM_MODE_DPMS_ON)) {
+	if (!READ_ONCE(conn->esd_status_check) || !conn->ops.check_status ||
+	    conn->dpms_mode != DRM_MODE_DPMS_ON) {
 		SDE_DEBUG("dpms mode: %d\n", conn->dpms_mode);
 		mutex_unlock(&conn->lock);
 		return;
@@ -1977,6 +2002,9 @@ static void sde_connector_check_status_work(struct work_struct *work)
 
 	rc = conn->ops.check_status(&conn->base, conn->display, false);
 	mutex_unlock(&conn->lock);
+
+	if (!READ_ONCE(conn->esd_status_check))
+		return;
 
 	if (rc > 0) {
 		u32 interval;
@@ -2181,6 +2209,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 	struct msm_drm_private *priv;
 	struct sde_kms *sde_kms;
 	struct sde_connector *c_conn = NULL;
+	struct sde_connector_private *storage;
 	struct dsi_display *dsi_display;
 	struct msm_display_info display_info;
 	int rc;
@@ -2197,11 +2226,12 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		return ERR_PTR(-EINVAL);
 	}
 
-	c_conn = kzalloc(sizeof(*c_conn), GFP_KERNEL);
-	if (!c_conn) {
+	storage = kzalloc(sizeof(*storage), GFP_KERNEL);
+	if (!storage) {
 		SDE_ERROR("failed to alloc sde connector\n");
 		return ERR_PTR(-ENOMEM);
 	}
+	c_conn = &storage->connector;
 
 	memset(&display_info, 0, sizeof(display_info));
 
@@ -2434,7 +2464,7 @@ error_cleanup_fence:
 error_cleanup_conn:
 	drm_connector_cleanup(&c_conn->base);
 error_free_conn:
-	kfree(c_conn);
+	kfree(storage);
 
 	return ERR_PTR(rc);
 }

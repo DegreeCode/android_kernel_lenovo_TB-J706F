@@ -896,6 +896,7 @@ int sde_connector_event_notify(struct drm_connector *connector, uint32_t type,
  */
 int sde_connector_helper_bridge_enable(struct drm_connector *connector);
 
+void sde_connector_rearm_panel_dead(struct sde_connector *conn);
 void sde_connector_report_panel_dead(struct sde_connector *conn,
 		bool skip_pre_kickoff);
 

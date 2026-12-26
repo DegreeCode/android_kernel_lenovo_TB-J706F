@@ -4320,10 +4320,10 @@ static bool sde_crtc_abort_failed_prepare(struct drm_crtc *crtc,
 	if (!atomic_read(&sde_crtc->frame_pending))
 		sde_core_perf_crtc_release_bw(crtc);
 	ts = ktime_get();
-	sde_fence_signal(sde_crtc->output_fence, ts, SDE_FENCE_SIGNAL_ERROR);
+	sde_fence_signal(sde_crtc->output_fence, ts, SDE_FENCE_ABORT);
 	for (i = 0; i < cstate->num_connectors; i++)
 		_sde_crtc_retire_event(cstate->connectors[i], ts,
-				SDE_FENCE_SIGNAL_ERROR);
+				SDE_FENCE_ABORT);
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (crtc->state->event) {
