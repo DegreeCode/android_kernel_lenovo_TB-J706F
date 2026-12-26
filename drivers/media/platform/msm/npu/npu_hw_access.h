@@ -46,7 +46,7 @@
  * -------------------------------------------------------------------------
  */
 struct npu_device;
-struct npu_ion_buf_t;
+struct npu_ion_buf;
 struct npu_host_ctx;
 struct npu_client;
 typedef irqreturn_t (*intr_hdlr_fn)(int32_t irq, void *ptr);
@@ -67,9 +67,10 @@ int32_t npu_mem_read(struct npu_device *npu_dev, void *src, void *dst,
 	uint32_t size);
 uint32_t npu_qfprom_reg_read(struct npu_device *npu_dev, uint32_t off);
 
-int npu_mem_map(struct npu_client *client, int buf_hdl, uint32_t size,
-	uint64_t *addr);
-void npu_mem_unmap(struct npu_client *client, int buf_hdl, uint64_t addr);
+int npu_mem_map(struct npu_client *client, int buf_hdl, u32 size,
+		struct npu_ion_buf **mapped);
+void npu_mem_abort_map(struct npu_client *client, int buf_hdl);
+int npu_mem_unmap(struct npu_client *client, int buf_hdl, u64 addr);
 void npu_mem_invalidate(struct npu_client *client, int buf_hdl);
 bool npu_mem_verify_addr(struct npu_client *client, uint64_t addr);
 
@@ -79,7 +80,7 @@ int32_t npu_interrupt_raise_m0(struct npu_device *npu_dev);
 int32_t npu_interrupt_raise_dsp(struct npu_device *npu_dev);
 
 uint8_t npu_hw_clk_gating_enabled(void);
-uint8_t npu_hw_log_enabled(void);
+bool npu_hw_log_enabled(struct npu_device *npu_dev);
 
 int npu_enable_irq(struct npu_device *npu_dev);
 void npu_disable_irq(struct npu_device *npu_dev);

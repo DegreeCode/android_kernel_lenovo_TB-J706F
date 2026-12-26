@@ -156,24 +156,24 @@ static int npu_host_ipc_init_hfi(struct npu_device *npu_dev)
 static int npu_host_ipc_send_cmd_hfi(struct npu_device *npu_dev,
 		uint32_t q_idx, void *cmd_ptr)
 {
-	int status = 0;
-	uint8_t is_rx_req_set = 0;
-	uint32_t retry_cnt = 5;
+	int status;
+	u8 wake;
+	int retries = 5;
 
-	status = ipc_queue_write(npu_dev, q_idx, (uint8_t *)cmd_ptr,
-		&is_rx_req_set);
+	for (;;) {
+		wake = 0;
+		status = ipc_queue_write(npu_dev, q_idx, cmd_ptr, &wake);
+		if (!status && wake)
+			return INTERRUPT_RAISE_NPU(npu_dev);
+		if (status != -ENOSPC)
+			break;
 
-	if (status == -ENOSPC) {
-		do {
-			msleep(20);
-			status = ipc_queue_write(npu_dev, q_idx,
-				(uint8_t *)cmd_ptr, &is_rx_req_set);
-		} while ((status == -ENOSPC) && (--retry_cnt > 0));
-	}
-
-	if (status == 0) {
-		if (is_rx_req_set == 1)
-			status = INTERRUPT_RAISE_NPU(npu_dev);
+		/* A full ring asks the receiver to drain earlier packets. */
+		if (wake)
+			INTERRUPT_RAISE_NPU(npu_dev);
+		if (!retries--)
+			break;
+		msleep(20);
 	}
 
 	if (status == 0)

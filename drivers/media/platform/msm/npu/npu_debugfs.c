@@ -460,6 +460,7 @@ void npu_debugfs_deinit(struct npu_device *npu_dev)
 	debugfs->log_write_index = 0;
 	debugfs->log_buf_size = 0;
 	kfree(debugfs->log_buf);
+	debugfs->log_buf = NULL;
 
 	if (!IS_ERR_OR_NULL(debugfs->root)) {
 		debugfs_remove_recursive(debugfs->root);

@@ -68,6 +68,7 @@ struct npu_network {
 	bool executing;
 	bool draining;
 	unsigned long deadline;
+	u32 generation;
 	int cmd_ret_status;
 	struct completion cmd_done;
 	struct npu_client *client;
@@ -91,6 +92,7 @@ struct npu_host_ctx {
 	int32_t npu_init_cnt;
 	struct work_struct irq_work;
 	struct delayed_work fw_deinit_work;
+	struct delayed_work exec_timeout;
 	atomic_t fw_deinit_work_cnt;
 	struct workqueue_struct *wq;
 	struct completion loopback_done;
@@ -130,7 +132,7 @@ int npu_host_ipc_read_msg(struct npu_device *npu_dev, uint32_t queueIndex,
 int32_t npu_host_get_info(struct npu_device *npu_dev,
 	struct msm_npu_get_info_ioctl *get_info_ioctl);
 int32_t npu_host_map_buf(struct npu_client *client,
-	struct msm_npu_map_buf_ioctl *map_ioctl);
+	struct msm_npu_map_buf_ioctl *map_ioctl, void __user *argp);
 int32_t npu_host_unmap_buf(struct npu_client *client,
 	struct msm_npu_unmap_buf_ioctl *unmap_ioctl);
 int32_t npu_host_load_network(struct npu_client *client,
@@ -154,7 +156,8 @@ int32_t npu_host_get_fw_property(struct npu_device *npu_dev,
 void npu_host_cleanup_networks(struct npu_client *client);
 int32_t npu_host_set_perf_mode(struct npu_client *client, uint32_t network_hdl,
 	uint32_t perf_mode);
-int32_t npu_host_get_perf_mode(struct npu_client *client, uint32_t network_hdl);
+int npu_host_get_perf_mode(struct npu_client *client, u32 network_hdl,
+			   u32 *mode);
 void npu_dump_debug_timeout_stats(struct npu_device *npu_dev);
 
 #endif /* _NPU_MGR_H */

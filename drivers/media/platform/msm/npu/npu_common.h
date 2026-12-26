@@ -77,6 +77,9 @@ struct npu_smmu_ctx {
 };
 
 struct npu_ion_buf {
+	/* Protected by host_ctx.lock through submission and completion. */
+	unsigned long exec_users;
+	bool published;
 	int fd;
 	struct dma_buf *dma_buf;
 	struct dma_buf_attachment *attachment;

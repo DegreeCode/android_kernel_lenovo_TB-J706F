@@ -300,8 +300,8 @@ static void npu_free_npu_ion_buffer(struct npu_client
 	mutex_unlock(&client->list_lock);
 }
 
-int npu_mem_map(struct npu_client *client, int buf_hdl, uint32_t size,
-	uint64_t *addr)
+int npu_mem_map(struct npu_client *client, int buf_hdl, u32 size,
+		struct npu_ion_buf **mapped)
 {
 	int ret = 0;
 	struct npu_device *npu_dev = client->npu_dev;
@@ -349,12 +349,12 @@ int npu_mem_map(struct npu_client *client, int buf_hdl, uint32_t size,
 
 	ion_buf->iova = ion_buf->table->sgl->dma_address;
 	ion_buf->size = ion_buf->dma_buf->size;
-	*addr = ion_buf->iova;
+	*mapped = ion_buf;
 	pr_debug("mapped mem addr:0x%llx size:0x%x\n", ion_buf->iova,
 		ion_buf->size);
 map_end:
 	if (ret)
-		npu_mem_unmap(client, buf_hdl, 0);
+		npu_mem_abort_map(client, buf_hdl);
 
 	return ret;
 }
@@ -381,7 +381,7 @@ bool npu_mem_verify_addr(struct npu_client *client, uint64_t addr)
 	mutex_lock(&client->list_lock);
 	list_for_each(pos, &(client->mapped_buffer_list)) {
 		ion_buf = list_entry(pos, struct npu_ion_buf, list);
-		if (ion_buf->iova == addr) {
+		if (ion_buf->published && ion_buf->iova == addr) {
 			valid = true;
 			break;
 		}
@@ -391,21 +391,10 @@ bool npu_mem_verify_addr(struct npu_client *client, uint64_t addr)
 	return valid;
 }
 
-void npu_mem_unmap(struct npu_client *client, int buf_hdl,  uint64_t addr)
+static void npu_drop_map(struct npu_client *client, struct npu_ion_buf *ion_buf)
 {
 	struct npu_device *npu_dev = client->npu_dev;
-	struct npu_ion_buf *ion_buf = 0;
-
-	/* clear entry and retrieve the corresponding buffer */
-	ion_buf = npu_get_npu_ion_buffer(client, buf_hdl);
-	if (!ion_buf) {
-		pr_err("%s could not find buffer\n", __func__);
-		return;
-	}
-
-	if (ion_buf->iova != addr)
-		pr_warn("unmap address %llu doesn't match %llu\n", addr,
-			ion_buf->iova);
+	int buf_hdl = ion_buf->fd;
 
 	if (ion_buf->table)
 		dma_buf_unmap_attachment(ion_buf->attachment, ion_buf->table,
@@ -421,6 +410,28 @@ void npu_mem_unmap(struct npu_client *client, int buf_hdl,  uint64_t addr)
 	npu_free_npu_ion_buffer(client, buf_hdl);
 }
 
+/* Only an unpublished MAP may roll back without the normal unmap checks. */
+void npu_mem_abort_map(struct npu_client *client, int buf_hdl)
+{
+	struct npu_ion_buf *buf = npu_get_npu_ion_buffer(client, buf_hdl);
+
+	if (buf && !buf->published)
+		npu_drop_map(client, buf);
+}
+
+int npu_mem_unmap(struct npu_client *client, int buf_hdl, u64 addr)
+{
+	struct npu_ion_buf *buf = npu_get_npu_ion_buffer(client, buf_hdl);
+
+	if (!buf || buf->iova != addr)
+		return -EINVAL;
+	if (!buf->published || buf->exec_users)
+		return -EBUSY;
+
+	npu_drop_map(client, buf);
+	return 0;
+}
+
 /* -------------------------------------------------------------------------
  * Functions - Features
  * -------------------------------------------------------------------------
@@ -430,9 +441,9 @@ uint8_t npu_hw_clk_gating_enabled(void)
 	return 1;
 }
 
-uint8_t npu_hw_log_enabled(void)
+bool npu_hw_log_enabled(struct npu_device *npu_dev)
 {
-	return 1;
+	return !!npu_dev->debugfs_ctx.log_buf;
 }
 
 /* -------------------------------------------------------------------------
@@ -458,14 +469,16 @@ void npu_process_log_message(struct npu_device *npu_dev, uint32_t *message,
 {
 	struct npu_debugfs_ctx *debugfs = &npu_dev->debugfs_ctx;
 
-	/* mutex log lock */
+	if (!npu_hw_log_enabled(npu_dev) || size > debugfs->log_buf_size)
+		return;
+
 	mutex_lock(&debugfs->log_lock);
 
 	if ((debugfs->log_num_bytes_buffered + size) >
 		debugfs->log_buf_size) {
 		/* No more space, invalidate it all and start over */
 		debugfs->log_read_index = 0;
-		debugfs->log_write_index = size;
+		debugfs->log_write_index = size % debugfs->log_buf_size;
 		debugfs->log_num_bytes_buffered = size;
 		memcpy(debugfs->log_buf, message, size);
 	} else {
@@ -475,7 +488,7 @@ void npu_process_log_message(struct npu_device *npu_dev, uint32_t *message,
 			uint8_t *src_addr = (uint8_t *)message;
 			uint8_t *dst_addr = 0;
 			uint32_t remaining_to_end = debugfs->log_buf_size -
-				debugfs->log_write_index + 1;
+				debugfs->log_write_index;
 			dst_addr = debugfs->log_buf + debugfs->log_write_index;
 			memcpy(dst_addr, src_addr, remaining_to_end);
 			src_addr = &(src_addr[remaining_to_end]);

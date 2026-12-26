@@ -199,6 +199,7 @@ enum {
  * @intent_req_result: Result of intent request
  * @intent_req_comp: Status of intent request completion
  * @intent_req_event: Waitqueue for @intent_req_comp
+ * @cdsprm_intents: Intent solicitations from bounded CDSP sends
  */
 struct glink_channel {
 	struct rpmsg_endpoint ept;
@@ -234,6 +235,7 @@ struct glink_channel {
 	bool intent_req_result;
 	atomic_t intent_req_comp;
 	wait_queue_head_t intent_req_event;
+	unsigned int cdsprm_intents;
 };
 
 #define to_glink_channel(_ept) container_of(_ept, struct glink_channel, ept)
@@ -492,8 +494,8 @@ static void qcom_glink_handle_intent_req_ack(struct qcom_glink *glink,
 		return;
 	}
 
-	channel->intent_req_result = granted;
-	atomic_inc(&channel->intent_req_comp);
+	WRITE_ONCE(channel->intent_req_result, granted);
+	atomic_inc_return_release(&channel->intent_req_comp);
 	wake_up(&channel->intent_req_event);
 	CH_INFO(channel, "\n");
 }
@@ -1598,24 +1600,42 @@ static int qcom_glink_cdsprm_send(struct glink_channel *channel,
 				  void *data, int len)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(100);
-	bool requested = false;
+	bool requested = false, locked = false, single = false;
 	int ret;
 
 	do {
 		ret = __qcom_glink_send(channel, data, len, false);
 		if (ret != -EBUSY && ret != -EAGAIN)
-			return ret;
-		if (ret == -EBUSY && !requested) {
+			goto out;
+		if (ret == -EBUSY && !locked)
+			locked = mutex_trylock(&channel->intent_req_lock);
+		if (locked && !requested && ret == -EBUSY) {
+			/* Late ACKs have no request ID. */
+			single = atomic_read(&channel->intent_req_comp) ==
+				 channel->cdsprm_intents;
 			ret = qcom_glink_tx_intent_req(channel, len, false);
-			if (!ret)
+			if (!ret) {
+				channel->cdsprm_intents++;
 				requested = true;
-			else if (ret != -EAGAIN)
-				return ret;
+			} else if (ret != -EAGAIN) {
+				goto out;
+			}
+		}
+		if (requested && single &&
+		    atomic_read_acquire(&channel->intent_req_comp) ==
+		    channel->cdsprm_intents &&
+		    !READ_ONCE(channel->intent_req_result)) {
+			ret = -ECANCELED;
+			goto out;
 		}
 		usleep_range(1000, 2000);
 	} while (time_before(jiffies, end));
 
-	return -ETIMEDOUT;
+	ret = -ETIMEDOUT;
+out:
+	if (locked)
+		mutex_unlock(&channel->intent_req_lock);
+	return ret;
 }
 
 static int qcom_glink_send(struct rpmsg_endpoint *ept, void *data, int len)

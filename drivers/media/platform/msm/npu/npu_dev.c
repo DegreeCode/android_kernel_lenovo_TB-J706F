@@ -53,9 +53,9 @@ static int npu_disable_regulators(struct npu_device *npu_dev);
 static int npu_update_power_vote(struct npu_device *npu_dev,
 				 bool enable, bool sysfs);
 static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil);
-static void npu_disable_clocks(struct npu_device *npu_dev, bool post_pil);
+static int npu_disable_clocks(struct npu_device *npu_dev, bool post_pil);
 static int npu_enable_core_clocks(struct npu_device *npu_dev);
-static void npu_disable_core_clocks(struct npu_device *npu_dev);
+static int npu_disable_core_clocks(struct npu_device *npu_dev);
 static uint32_t npu_calc_power_level(struct npu_device *npu_dev);
 static ssize_t npu_show_capabilities(struct device *dev,
 		struct device_attribute *attr, char *buf);
@@ -256,16 +256,10 @@ static ssize_t npu_show_capabilities(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct npu_device *npu_dev = dev_get_drvdata(dev);
-	int ret;
 
-	ret = npu_enable_core_power(npu_dev);
-	if (ret)
-		return ret;
-
-	ret = scnprintf(buf, PAGE_SIZE, "hw_version :0x%X\n",
-			REGR(npu_dev, NPU_HW_VERSION));
-	npu_disable_core_power(npu_dev);
-	return ret;
+	/* Probe cached the immutable hardware revision before publication. */
+	return scnprintf(buf, PAGE_SIZE, "hw_version :0x%X\n",
+			 npu_dev->hw_version);
 }
 
 /* -------------------------------------------------------------------------
@@ -560,6 +554,12 @@ static int npu_set_cdsprm_corner_limit(enum cdsprm_npu_corner corner)
 	npu_dev = g_npu_dev;
 	if (npu_dev) {
 		mutex_lock(&npu_dev->dev_lock);
+#if IS_BUILTIN(CONFIG_MSM_NPU)
+		if (cdsprm_cxlimit_npu_replaying()) {
+			ret = npu_set_power_level(npu_dev, false);
+			goto done;
+		}
+#endif
 		if (corner == CDSPRM_NPU_CLK_OFF ||
 		    corner > CDSPRM_NPU_TURBO_L1) {
 			ret = -ERANGE;
@@ -578,6 +578,9 @@ static int npu_set_cdsprm_corner_limit(enum cdsprm_npu_corner corner)
 				npu_set_power_level(npu_dev, false);
 			}
 		}
+#if IS_BUILTIN(CONFIG_MSM_NPU)
+done:
+#endif
 		mutex_unlock(&npu_dev->dev_lock);
 	}
 	mutex_unlock(&npu_device_lock);
@@ -588,25 +591,41 @@ const struct cdsprm_npu_limit_cbs cdsprm_npu_limit_cbs = {
 	.set_corner_limit = npu_set_cdsprm_corner_limit,
 };
 
+static int npu_check_live_grant(struct npu_device *npu_dev)
+{
+	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
+
+	lockdep_assert_held(&npu_dev->dev_lock);
+	if (!npu_dev->cxlimit_registered)
+		return 0;
+#if IS_BUILTIN(CONFIG_MSM_NPU)
+	if (cdsprm_cxlimit_npu_get_grant() == CDSPRM_NPU_CLK_OFF)
+		pwr->corner_unconfirmed = true;
+#endif
+	if (pwr->corner_unconfirmed)
+		return npu_set_power_level(npu_dev, true);
+	return 0;
+}
+
 int npu_notify_cdsprm_cxlimit_activity(struct npu_device *npu_dev, bool enable)
 {
-	int ret;
+	int ret, power_error = 0;
 
 	if (!npu_dev->cxlimit_registered)
 		return 0;
 
-	pr_debug("notify cxlimit %s activity\n", enable ? "enable" : "disable");
+	/*
+	 * Renegotiate a missing grant before requesting activity. The
+	 * caller puts a vote even on failure, so always pair its get.
+	 */
+	if (enable) {
+		mutex_lock(&npu_dev->dev_lock);
+		power_error = npu_check_live_grant(npu_dev);
+		mutex_unlock(&npu_dev->dev_lock);
+	}
 
 	ret = cdsprm_cxlimit_npu_activity_notify(enable ? 1 : 0);
-	if (ret || !enable)
-		return ret;
-
-	/* A failed replay must not authorize another execution. */
-	mutex_lock(&npu_dev->dev_lock);
-	if (npu_dev->pwrctrl.corner_unconfirmed)
-		ret = npu_set_power_level(npu_dev, true);
-	mutex_unlock(&npu_dev->dev_lock);
-	return ret;
+	return power_error ?: ret;
 }
 
 static int npu_notify_cdsprm_cxlimit_corner(struct npu_device *npu_dev,
@@ -677,9 +696,12 @@ static int npu_update_power_vote(struct npu_device *npu_dev, bool enable,
 
 	mutex_lock(&npu_dev->dev_lock);
 	if (enable) {
-		if (sysfs && pwr->sysfs_vote)
-			goto out;
-		if (!pwr->pwr_vote_num) {
+		if (pwr->pwr_vote_num) {
+			/* A manual vote may outlive a firmware restart. */
+			ret = npu_check_live_grant(npu_dev);
+			if (ret || (sysfs && pwr->sysfs_vote))
+				goto out;
+		} else {
 			ret = npu_enable_regulators(npu_dev);
 			if (ret)
 				goto out;
@@ -717,11 +739,22 @@ static int npu_update_power_vote(struct npu_device *npu_dev, bool enable,
 	}
 	pwr->pwr_vote_num--;
 	if (!pwr->pwr_vote_num) {
+		u32 mode = READ_ONCE(pwr->perf_mode_override);
+		int rails;
+
 		npu_suspend_devbw(npu_dev);
-		npu_disable_core_clocks(npu_dev);
-		ret = npu_disable_regulators(npu_dev);
-		pwr->active_pwrlevel = pwr->default_pwrlevel;
+		ret = npu_disable_core_clocks(npu_dev);
+		rails = npu_disable_regulators(npu_dev);
+		ret = ret ?: rails;
+		/* A manual performance cap survives the final clock put. */
 		pwr->uc_pwrlevel = pwr->max_pwrlevel;
+		if (mode && mode <= pwr->num_pwrlevels) {
+			u32 cap = pwr->pwrlevels[mode - 1].pwr_level;
+
+			pwr->uc_pwrlevel = min(pwr->max_pwrlevel, cap);
+		}
+		pwr->active_pwrlevel = min(pwr->default_pwrlevel,
+					   pwr->uc_pwrlevel);
 		pwr->cur_dcvs_activity = pwr->num_pwrlevels;
 		pr_debug("setting back to power level=%d\n",
 			pwr->active_pwrlevel);
@@ -738,7 +771,10 @@ int npu_enable_core_power(struct npu_device *npu_dev)
 
 void npu_disable_core_power(struct npu_device *npu_dev)
 {
-	npu_update_power_vote(npu_dev, false, false);
+	int ret = npu_update_power_vote(npu_dev, false, false);
+
+	if (ret)
+		pr_err("NPU power release failed: %d\n", ret);
 }
 
 static int npu_enable_core_clocks(struct npu_device *npu_dev)
@@ -746,7 +782,7 @@ static int npu_enable_core_clocks(struct npu_device *npu_dev)
 	return npu_enable_clocks(npu_dev, false);
 }
 
-static void npu_disable_core_clocks(struct npu_device *npu_dev)
+static int npu_disable_core_clocks(struct npu_device *npu_dev)
 {
 	return npu_disable_clocks(npu_dev, false);
 }
@@ -877,7 +913,7 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	u32 level = min(demand, pwr->cdsprm_pwrlevel);
 	u32 held = pwr->active_pwrlevel;
 	u32 pending = READ_ONCE(pwr->pending_pwrlevel);
-	bool requested;
+	bool requested, raise = false;
 	int ret;
 
 	if (!pwr->pwr_vote_num) {
@@ -888,6 +924,25 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	if (pending != NPU_PWRLEVEL_OFF)
 		held = max(held, pending);
 
+#if IS_BUILTIN(CONFIG_MSM_NPU)
+	/* LIMIT updates may lower, but cannot override, a live grant. */
+	if (npu_dev->cxlimit_registered) {
+		enum cdsprm_npu_corner grant = cdsprm_cxlimit_npu_get_grant();
+
+		if (!grant) {
+			pwr->corner_unconfirmed = true;
+		} else {
+			u32 approved = cdsprm_corner_to_npu_power_level(grant);
+
+			if (approved < pwr->min_pwrlevel)
+				pwr->corner_unconfirmed = true;
+			if (notify_cxlimit)
+				raise = level > approved;
+			else
+				level = min(level, approved);
+		}
+	}
+#endif
 	/* A new limit alone cannot confirm a failed corner negotiation. */
 	if (pwr->corner_unconfirmed && !notify_cxlimit) {
 		ret = npu_apply_clock_rates(npu_dev, pwr->min_pwrlevel, held);
@@ -895,7 +950,7 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	}
 
 	requested = notify_cxlimit &&
-		    (demand > held || pwr->corner_unconfirmed);
+		    (raise || demand > held || pwr->corner_unconfirmed);
 	if (requested) {
 		ret = npu_notify_cdsprm_cxlimit_corner(npu_dev, demand);
 		if (ret < 0) {
@@ -919,7 +974,7 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	ret = npu_apply_clock_rates(npu_dev, level, held);
 	if (ret) {
 		/* A smaller grant invalidates the pre-change corner. */
-		if (requested && level < held)
+		if ((requested || !notify_cxlimit) && level < held)
 			pwr->corner_unconfirmed = true;
 		return ret;
 	}
@@ -1079,8 +1134,12 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 	uint32_t requested = pwr->active_pwrlevel;
 	uint32_t pwrlevel_to_set, pwrlevel_idx;
 
-	if (post_pil && pwr->corner_unconfirmed)
-		return -ERANGE;
+	if (post_pil) {
+		rc = npu_check_live_grant(npu_dev);
+		if (rc)
+			return rc;
+		requested = pwr->active_pwrlevel;
+	}
 
 	/* Hardware identification precedes parsing the frequency table. */
 	if (pwr->num_pwrlevels) {
@@ -1092,6 +1151,9 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 	if (!post_pil) {
 		WRITE_ONCE(pwr->pending_pwrlevel, NPU_PWRLEVEL_OFF);
 		rc = npu_notify_cdsprm_cxlimit_corner(npu_dev, requested);
+		/* No new vote was sent while waiting for an earlier reply. */
+		if (rc == -EAGAIN || rc == -ENOTCONN)
+			return rc;
 		if (rc < 0)
 			goto unwind;
 		pwrlevel_to_set = min_t(u32, requested, rc);
@@ -1146,7 +1208,7 @@ unwind:
 	return rc;
 }
 
-static void npu_disable_clocks(struct npu_device *npu_dev, bool post_pil)
+static int npu_disable_clocks(struct npu_device *npu_dev, bool post_pil)
 {
 	int i = 0;
 	struct npu_clk *core_clks = npu_dev->core_clks;
@@ -1163,8 +1225,9 @@ static void npu_disable_clocks(struct npu_device *npu_dev, bool post_pil)
 		pr_debug("disabling clock %s\n", core_clks[i].clk_name);
 		clk_disable_unprepare(core_clks[i].clk);
 	}
-	if (!post_pil)
-		npu_notify_cdsprm_cxlimit_corner(npu_dev, NPU_PWRLEVEL_OFF);
+	if (post_pil)
+		return 0;
+	return npu_notify_cdsprm_cxlimit_corner(npu_dev, NPU_PWRLEVEL_OFF);
 }
 
 /* -------------------------------------------------------------------------
@@ -1497,20 +1560,7 @@ static int npu_map_buf(struct npu_client *client, unsigned long arg)
 		return -EFAULT;
 	}
 
-	ret = npu_host_map_buf(client, &req);
-
-	if (ret) {
-		pr_err("npu_host_map_buf failed\n");
-		return ret;
-	}
-
-	ret = copy_to_user(argp, &req, sizeof(req));
-
-	if (ret) {
-		pr_err("fail to copy to user\n");
-		return -EFAULT;
-	}
-	return 0;
+	return npu_host_map_buf(client, &req, argp);
 }
 
 static int npu_unmap_buf(struct npu_client *client, unsigned long arg)
@@ -1918,10 +1968,10 @@ static int npu_get_property(struct npu_client *client,
 		prop.prop_param[0] = host_ctx->fw_state;
 		break;
 	case MSM_NPU_PROP_ID_PERF_MODE:
-		ret = npu_host_get_perf_mode(client, (u32)prop.network_hdl);
-		if (ret < 0)
+		ret = npu_host_get_perf_mode(client, prop.network_hdl,
+					     &prop.prop_param[0]);
+		if (ret)
 			return ret;
-		prop.prop_param[0] = ret;
 		break;
 	case MSM_NPU_PROP_ID_PERF_MODE_MAX:
 		prop.prop_param[0] = npu_dev->pwrctrl.num_pwrlevels;
@@ -2232,7 +2282,7 @@ static int npu_of_parse_pwrlevels(struct npu_device *npu_dev,
 	return 0;
 }
 
-static int npu_link_devbw(struct npu_device *npu_dev)
+static int npu_link_devbw(struct npu_device *npu_dev, struct device **devbw)
 {
 	struct device *dev = &npu_dev->pdev->dev;
 	struct platform_device *supplier;
@@ -2259,7 +2309,7 @@ static int npu_link_devbw(struct npu_device *npu_dev)
 	    !dev_get_drvdata(link->supplier))
 		return -EPROBE_DEFER;
 
-	npu_dev->pwrctrl.devbw = link->supplier;
+	*devbw = link->supplier;
 	return 0;
 }
 
@@ -2274,10 +2324,7 @@ static int npu_pwrctrl_init(struct npu_device *npu_dev)
 		return -EINVAL;
 	ret = npu_of_parse_pwrlevels(npu_dev, node);
 	of_node_put(node);
-	if (ret)
-		return ret;
-
-	return npu_link_devbw(npu_dev);
+	return ret;
 }
 
 static int npu_thermalctrl_init(struct npu_device *npu_dev)
@@ -2383,6 +2430,7 @@ static int npu_probe(struct platform_device *pdev)
 	struct resource *res = 0;
 	struct npu_device *npu_dev = 0;
 	struct thermal_cooling_device *tcdev = 0;
+	struct device *devbw = NULL;
 
 	npu_dev = devm_kzalloc(&pdev->dev,
 		sizeof(struct npu_device), GFP_KERNEL);
@@ -2474,10 +2522,16 @@ static int npu_probe(struct platform_device *pdev)
 	if (rc)
 		goto error_get_dev_num;
 
+	/* Wait for the supplier without voting bandwidth for identification. */
+	rc = npu_link_devbw(npu_dev, &devbw);
+	if (rc)
+		goto error_get_dev_num;
+
 	rc = npu_hw_info_init(npu_dev);
 	if (rc)
 		goto error_get_dev_num;
 
+	npu_dev->pwrctrl.devbw = devbw;
 	rc = npu_pwrctrl_init(npu_dev);
 	if (rc)
 		goto error_get_dev_num;
@@ -2563,7 +2617,8 @@ static int npu_probe(struct platform_device *pdev)
 		goto error_host;
 	}
 
-	npu_debugfs_init(npu_dev);
+	if (IS_ENABLED(CONFIG_DEBUG_FS))
+		npu_debugfs_init(npu_dev);
 	g_npu_dev = npu_dev;
 	mutex_unlock(&npu_device_lock);
 
