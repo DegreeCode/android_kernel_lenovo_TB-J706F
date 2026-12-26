@@ -12,6 +12,7 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/delay.h>
 #include <linux/idr.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -1444,9 +1445,8 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
 	qcom_glink_send_close_req(glink, channel);
 }
 
-static int qcom_glink_request_intent(struct qcom_glink *glink,
-				     struct glink_channel *channel,
-				     size_t size)
+static int qcom_glink_tx_intent_req(struct glink_channel *channel,
+				    size_t size, bool wait)
 {
 	struct {
 		u16 id;
@@ -1454,19 +1454,24 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 		u32 size;
 	} __packed cmd;
 
-	int ret;
-
-	mutex_lock(&channel->intent_req_lock);
-
-	atomic_set(&channel->intent_req_comp, 0);
-
 	cmd.id = RPM_CMD_RX_INTENT_REQ;
 	cmd.cid = channel->lcid;
 	cmd.size = size;
 
 	CH_INFO(channel, "size:%lu\n", size);
 
-	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
+	return qcom_glink_tx(channel->glink, &cmd, sizeof(cmd), NULL, 0, wait);
+}
+
+static int qcom_glink_request_intent(struct qcom_glink *glink,
+				     struct glink_channel *channel,
+				     size_t size)
+{
+	int ret;
+
+	mutex_lock(&channel->intent_req_lock);
+	atomic_set(&channel->intent_req_comp, 0);
+	ret = qcom_glink_tx_intent_req(channel, size, true);
 	if (ret)
 		goto unlock;
 
@@ -1583,9 +1588,43 @@ static int __qcom_glink_send(struct glink_channel *channel,
 	return ret;
 }
 
+/*
+ * CDSP power votes hold device locks until submission returns. Do not
+ * enter the indefinite TX-space loop, even to request a remote buffer.
+ * Only retry unsubmitted, single-fragment packets. A newly advertised
+ * intent becomes visible in riids independently of the request ACK.
+ */
+static int qcom_glink_cdsprm_send(struct glink_channel *channel,
+				  void *data, int len)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(100);
+	bool requested = false;
+	int ret;
+
+	do {
+		ret = __qcom_glink_send(channel, data, len, false);
+		if (ret != -EBUSY && ret != -EAGAIN)
+			return ret;
+		if (ret == -EBUSY && !requested) {
+			ret = qcom_glink_tx_intent_req(channel, len, false);
+			if (!ret)
+				requested = true;
+			else if (ret != -EAGAIN)
+				return ret;
+		}
+		usleep_range(1000, 2000);
+	} while (time_before(jiffies, end));
+
+	return -ETIMEDOUT;
+}
+
 static int qcom_glink_send(struct rpmsg_endpoint *ept, void *data, int len)
 {
 	struct glink_channel *channel = to_glink_channel(ept);
+
+	if (IS_ENABLED(CONFIG_QCOM_CDSP_RM) && len <= SZ_8K &&
+	    !strcmp(channel->name, "cdsprmglink-apps-dsp"))
+		return qcom_glink_cdsprm_send(channel, data, len);
 
 	return __qcom_glink_send(channel, data, len, true);
 }

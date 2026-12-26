@@ -152,6 +152,7 @@ struct npu_reg {
  * @pwr_vote_num - voting information for power enable
  * @sysfs_vote - one of the power votes belongs to the pwr attribute
  * @post_clocks - post-PIL clocks are enabled under dev_lock
+ * @corner_unconfirmed - the current CDSP limit must be renegotiated
  * @pwrlevels - List of supported power levels
  * @active_pwrlevel - The currently active power level
  * @default_pwrlevel - device wake up power level
@@ -173,6 +174,7 @@ struct npu_pwrctrl {
 	int32_t pwr_vote_num;
 	bool sysfs_vote;
 	bool post_clocks;
+	bool corner_unconfirmed;
 
 	struct npu_pwrlevel pwrlevels[NPU_MAX_PWRLEVELS];
 	uint32_t active_pwrlevel;

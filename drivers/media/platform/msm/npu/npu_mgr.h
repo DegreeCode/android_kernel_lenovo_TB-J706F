@@ -65,6 +65,9 @@ struct npu_network {
 	bool fw_error;
 	bool cmd_pending;
 	bool cmd_async;
+	bool executing;
+	bool draining;
+	unsigned long deadline;
 	int cmd_ret_status;
 	struct completion cmd_done;
 	struct npu_client *client;
@@ -99,7 +102,6 @@ struct npu_host_ctx {
 	uint32_t exec_flags_override;
 	uint32_t fw_unload_delay_ms;
 	atomic_t ipc_trans_id;
-	atomic_t network_execute_cnt;
 
 	uint32_t err_irq_sts;
 	uint32_t wdg_irq_sts;
@@ -136,6 +138,7 @@ int32_t npu_host_load_network(struct npu_client *client,
 int32_t npu_host_load_network_v2(struct npu_client *client,
 	struct msm_npu_load_network_ioctl_v2 *load_ioctl,
 	struct msm_npu_patch_info_v2 *patch_info);
+void npu_host_discard_network(struct npu_client *client, uint32_t handle);
 int32_t npu_host_unload_network(struct npu_client *client,
 	struct msm_npu_unload_network_ioctl *unload);
 int32_t npu_host_exec_network(struct npu_client *client,

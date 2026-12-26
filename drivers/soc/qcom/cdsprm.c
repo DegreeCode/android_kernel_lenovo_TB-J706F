@@ -149,6 +149,12 @@ struct cdsprm_request {
 	bool busy;
 };
 
+struct cdsprm_reply {
+	struct completion done;
+	unsigned int pending;
+	unsigned int value;
+};
+
 struct cdsprm {
 	unsigned int			cdsp_version;
 	unsigned int			event;
@@ -174,14 +180,19 @@ struct cdsprm {
 	bool				b_cx_limit_en;
 	unsigned int			b_npu_enabled;
 	unsigned int			b_camera_enabled;
-	unsigned int			b_npu_activity_waiting;
-	unsigned int			b_npu_corner_waiting;
-	struct completion		npu_activity_complete;
-	struct completion		npu_corner_complete;
+	/* Protect pending acknowledgements across transport callbacks. */
+	spinlock_t			reply_lock;
+	struct cdsprm_reply		activity_reply;
+	struct cdsprm_reply		corner_reply;
+	int				activity_error;
+	bool				cx_negotiated;
+	bool				activity_sent;
+	bool				corner_sent;
 	unsigned int			npu_enable_cnt;
 	enum cdsprm_npu_corner		npu_corner;
-	enum cdsprm_npu_corner		allowed_npu_corner;
 	enum cdsprm_npu_corner		npu_corner_limit;
+	enum cdsprm_npu_corner		requested_corner;
+	u32				limit_generation;
 	struct mutex			thermal_lock;
 	struct sysmon_thermal_msg	thermal_request;
 	bool				thermal_valid;
@@ -252,170 +263,226 @@ int cdsprm_cxlimit_npu_limit_deregister(void)
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_npu_limit_deregister);
 
+static int cdsprm_send_locked(struct sysmon_msg_tx *msg)
+{
+	lockdep_assert_held(&gcdsprm.rpmsg_lock);
+	if (!gcdsprm.rpmsgdev || !READ_ONCE(gcdsprm.cdsp_version))
+		return -ENOTCONN;
+
+	msg->size = sizeof(*msg);
+	return rpmsg_send(gcdsprm.rpmsgdev->ept, msg, sizeof(*msg));
+}
+
+static int cdsprm_priority_locked(void)
+{
+	struct sysmon_msg_tx msg = { };
+
+	msg.feature_id = SYSMON_CDSP_FEATURE_COMPUTE_PRIO_TX;
+	msg.fs.compute_prio.priority_idx = gcdsprm.compute_prio_idx;
+	return cdsprm_send_locked(&msg);
+}
+
 int cdsprm_compute_core_set_priority(unsigned int priority_idx)
 {
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	int ret;
 
+	mutex_lock(&gcdsprm.rpmsg_lock);
 	gcdsprm.compute_prio_idx = priority_idx;
+	ret = cdsprm_priority_locked();
+	mutex_unlock(&gcdsprm.rpmsg_lock);
 
-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		rpmsg_msg_tx.feature_id =
-			SYSMON_CDSP_FEATURE_COMPUTE_PRIO_TX;
-		rpmsg_msg_tx.fs.compute_prio.priority_idx =
-				priority_idx;
-		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-		rpmsg_send(gcdsprm.rpmsgdev->ept,
-			&rpmsg_msg_tx,
-			sizeof(rpmsg_msg_tx));
-		pr_debug("Compute core priority set to %d\n",
-			priority_idx);
-	}
-
-	return 0;
+	return ret == -ENOTCONN ? 0 : ret;
 }
 EXPORT_SYMBOL(cdsprm_compute_core_set_priority);
 
-int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled)
+static void cdsprm_complete_reply(struct rpmsg_device *dev,
+				  struct cdsprm_reply *reply, u32 value)
 {
-	int result = -EINVAL;
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	unsigned long flags;
 
-	if (!gcdsprm.b_cx_limit_en)
-		return result;
-
-	mutex_lock(&gcdsprm.npu_activity_lock);
-	if (b_enabled)
-		gcdsprm.npu_enable_cnt++;
-	else if (gcdsprm.npu_enable_cnt)
-		gcdsprm.npu_enable_cnt--;
-
-	if ((gcdsprm.npu_enable_cnt &&
-		gcdsprm.b_npu_enabled) ||
-		(!gcdsprm.npu_enable_cnt &&
-			!gcdsprm.b_npu_enabled)) {
-		mutex_unlock(&gcdsprm.npu_activity_lock);
-		return 0;
-	}
-
-	gcdsprm.b_npu_enabled = b_enabled;
-
-	mutex_lock(&gcdsprm.rpmsg_lock);
-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		if (gcdsprm.b_npu_enabled) {
-			if (!gcdsprm.b_npu_activity_waiting)
-				reinit_completion(
-					&gcdsprm.npu_activity_complete);
-			gcdsprm.b_npu_activity_waiting++;
+	spin_lock_irqsave(&gcdsprm.reply_lock, flags);
+	if (dev == gcdsprm.rpmsgdev && reply->pending) {
+		reply->pending--;
+		if (!reply->pending) {
+			reply->value = value;
+			complete(&reply->done);
 		}
-		rpmsg_msg_tx.feature_id =
-			SYSMON_CDSP_FEATURE_NPU_ACTIVITY_TX;
-		rpmsg_msg_tx.fs.npu_activity.b_enabled =
-			gcdsprm.b_npu_enabled;
-		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
-				&rpmsg_msg_tx,
-				sizeof(rpmsg_msg_tx));
-		if (gcdsprm.b_npu_enabled && result)
-			gcdsprm.b_npu_activity_waiting--;
+	}
+	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
+}
+
+/*
+ * Both locks are held on entry and exit. The wire format has no request
+ * number. After timeout, drain the late reply before another increase.
+ * Clock-off can still release a vote, but must drain both replies.
+ */
+static int cdsprm_exchange_locked(struct sysmon_msg_tx *msg,
+				  struct cdsprm_reply *reply, bool release)
+{
+	u32 generation = gcdsprm.rpmsg_generation;
+	unsigned long flags, left;
+	int ret;
+
+	lockdep_assert_held(&gcdsprm.npu_activity_lock);
+	lockdep_assert_held(&gcdsprm.rpmsg_lock);
+	spin_lock_irqsave(&gcdsprm.reply_lock, flags);
+	if (reply->pending && !release) {
+		spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
+		return -EAGAIN;
+	}
+	reinit_completion(&reply->done);
+	reply->pending++;
+	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
+
+	ret = cdsprm_send_locked(msg);
+	if (ret) {
+		spin_lock_irqsave(&gcdsprm.reply_lock, flags);
+		if (reply->pending)
+			reply->pending--;
+		spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
+		return ret;
 	}
 
 	mutex_unlock(&gcdsprm.rpmsg_lock);
-	if (gcdsprm.b_npu_enabled && !result) {
-		mutex_unlock(&gcdsprm.npu_activity_lock);
-		if (!wait_for_completion_timeout(&gcdsprm.npu_activity_complete,
-				msecs_to_jiffies(CDSPRM_NPU_REPLY_MS)))
-			result = -ETIMEDOUT;
-		mutex_lock(&gcdsprm.npu_activity_lock);
-		gcdsprm.b_npu_activity_waiting--;
+	left = wait_for_completion_timeout(
+			&reply->done, msecs_to_jiffies(CDSPRM_NPU_REPLY_MS));
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	if (generation != gcdsprm.rpmsg_generation)
+		return -ENOTCONN;
+	return left ? 0 : -ETIMEDOUT;
+}
+
+static int cdsprm_activity_locked(bool enable)
+{
+	struct sysmon_msg_tx msg = { };
+
+	msg.feature_id = SYSMON_CDSP_FEATURE_NPU_ACTIVITY_TX;
+	msg.fs.npu_activity.b_enabled = enable;
+	if (enable)
+		return cdsprm_exchange_locked(&msg, &gcdsprm.activity_reply,
+					      false);
+	return cdsprm_send_locked(&msg);
+}
+
+int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(gcdsprm.b_cx_limit_en))
+		return 0;
+
+	mutex_lock(&gcdsprm.npu_activity_lock);
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	if (b_enabled) {
+		if (gcdsprm.npu_enable_cnt++) {
+			ret = gcdsprm.activity_error;
+			goto out;
+		}
+	} else if (!gcdsprm.npu_enable_cnt || --gcdsprm.npu_enable_cnt) {
+		goto out;
 	}
 
+	gcdsprm.b_npu_enabled = !!b_enabled;
+	if (READ_ONCE(gcdsprm.cx_negotiated)) {
+		ret = cdsprm_activity_locked(!!b_enabled);
+		gcdsprm.activity_sent = !ret;
+	}
+	gcdsprm.activity_error = ret;
+out:
+	mutex_unlock(&gcdsprm.rpmsg_lock);
 	mutex_unlock(&gcdsprm.npu_activity_lock);
-	return result;
+	return ret;
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_npu_activity_notify);
+
+static int cdsprm_corner_locked(enum cdsprm_npu_corner corner, bool wait,
+				enum cdsprm_npu_corner *granted)
+{
+	struct sysmon_msg_tx msg = { };
+	int ret;
+
+	msg.feature_id = SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
+	msg.fs.npu_corner.corner = corner;
+	if (!wait)
+		return cdsprm_send_locked(&msg);
+
+	ret = cdsprm_exchange_locked(&msg, &gcdsprm.corner_reply, !corner);
+	if (ret || !corner)
+		return ret;
+	if (!gcdsprm.corner_reply.value ||
+	    gcdsprm.corner_reply.value > CDSPRM_NPU_TURBO_L1)
+		return -ERANGE;
+	if (gcdsprm.corner_reply.value < corner)
+		*granted = gcdsprm.corner_reply.value;
+	return 0;
+}
+
+int cdsprm_cxlimit_npu_corner_request(enum cdsprm_npu_corner corner,
+				      enum cdsprm_npu_corner *granted)
+{
+	enum cdsprm_npu_corner previous;
+	bool wait;
+	int ret = 0;
+
+	*granted = corner;
+	if (!READ_ONCE(gcdsprm.b_cx_limit_en))
+		return 0;
+
+	mutex_lock(&gcdsprm.npu_activity_lock);
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	previous = gcdsprm.npu_corner;
+	if (READ_ONCE(gcdsprm.cx_negotiated)) {
+		wait = !gcdsprm.corner_sent || corner > previous || !corner;
+		ret = cdsprm_corner_locked(corner, wait, granted);
+		if (!ret)
+			gcdsprm.corner_sent = true;
+	}
+
+	/* Preserve the grant on failure. Always record clock-off. */
+	if (ret && corner)
+		*granted = previous;
+	else
+		gcdsprm.requested_corner = corner;
+	gcdsprm.npu_corner = *granted;
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+	mutex_unlock(&gcdsprm.npu_activity_lock);
+	return ret;
+}
 
 enum cdsprm_npu_corner cdsprm_cxlimit_npu_corner_notify(
 				enum cdsprm_npu_corner corner)
 {
-	enum cdsprm_npu_corner previous, allowed;
-	struct sysmon_msg_tx msg = { };
-	u32 generation;
-	bool wait;
+	enum cdsprm_npu_corner granted;
 	int ret;
 
-	if (!gcdsprm.b_cx_limit_en)
-		return corner;
-
-	mutex_lock(&gcdsprm.npu_activity_lock);
-	previous = gcdsprm.npu_corner;
-	gcdsprm.npu_corner = corner;
-	mutex_lock(&gcdsprm.rpmsg_lock);
-	if (!gcdsprm.rpmsgdev || !gcdsprm.cdsp_version) {
-		mutex_unlock(&gcdsprm.rpmsg_lock);
-		goto out;
-	}
-
-	generation = gcdsprm.rpmsg_generation;
-	wait = corner > previous || !corner;
-	if (wait) {
-		reinit_completion(&gcdsprm.npu_corner_complete);
-		gcdsprm.b_npu_corner_waiting++;
-	}
-	msg.feature_id = SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
-	msg.fs.npu_corner.corner = corner;
-	msg.size = sizeof(msg);
-	ret = rpmsg_send(gcdsprm.rpmsgdev->ept, &msg, sizeof(msg));
-	mutex_unlock(&gcdsprm.rpmsg_lock);
-
-	/*
-	 * dev_lock is held by the caller. Never wait forever for a peer
-	 * which may itself be waiting for the host to apply a limit.
-	 */
-	if (wait && !ret) {
-		mutex_unlock(&gcdsprm.npu_activity_lock);
-		if (!wait_for_completion_timeout(&gcdsprm.npu_corner_complete,
-				msecs_to_jiffies(CDSPRM_NPU_REPLY_MS)))
-			ret = -ETIMEDOUT;
-		mutex_lock(&gcdsprm.npu_activity_lock);
-	}
-	if (wait)
-		gcdsprm.b_npu_corner_waiting--;
-
-	if (corner > previous) {
-		allowed = READ_ONCE(gcdsprm.allowed_npu_corner);
-		if (ret || generation != READ_ONCE(gcdsprm.rpmsg_generation))
-			corner = previous ?: CDSPRM_NPU_MIN_SVS;
-		else if (allowed && allowed < corner)
-			corner = allowed;
-		gcdsprm.npu_corner = corner;
-	}
-out:
-	mutex_unlock(&gcdsprm.npu_activity_lock);
-	return corner;
+	ret = cdsprm_cxlimit_npu_corner_request(corner, &granted);
+	if (ret && corner && !granted)
+		return CDSPRM_NPU_MIN_SVS;
+	return granted;
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_npu_corner_notify);
 
+static int cdsprm_camera_locked(void)
+{
+	struct sysmon_msg_tx msg = { };
+
+	msg.feature_id = SYSMON_CDSP_FEATURE_CAMERA_ACTIVITY_TX;
+	msg.fs.camera.b_enabled = gcdsprm.b_camera_enabled;
+	return cdsprm_send_locked(&msg);
+}
+
 int cdsprm_cxlimit_camera_activity_notify(unsigned int b_enabled)
 {
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	int ret;
 
-	if (!gcdsprm.b_cx_limit_en)
+	if (!READ_ONCE(gcdsprm.b_cx_limit_en))
 		return -EINVAL;
 
+	mutex_lock(&gcdsprm.rpmsg_lock);
 	gcdsprm.b_camera_enabled = b_enabled;
-
-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
-		rpmsg_msg_tx.feature_id =
-			SYSMON_CDSP_FEATURE_CAMERA_ACTIVITY_TX;
-		rpmsg_msg_tx.fs.camera.b_enabled =
-				b_enabled;
-		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-		rpmsg_send(gcdsprm.rpmsgdev->ept,
-			&rpmsg_msg_tx,
-			sizeof(rpmsg_msg_tx));
-	}
-
-	return 0;
+	ret = cdsprm_camera_locked();
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+	return ret == -ENOTCONN ? 0 : ret;
 }
 EXPORT_SYMBOL(cdsprm_cxlimit_camera_activity_notify);
 
@@ -592,58 +659,97 @@ static void process_delayed_rm_request(struct work_struct *work)
 	mutex_unlock(&gcdsprm.rm_lock);
 }
 
-static void cdsprm_rpmsg_send_details(void)
+static int cdsprm_apply_replay_limit(u32 generation,
+				     enum cdsprm_npu_corner granted)
 {
-	struct sysmon_msg_tx rpmsg_msg_tx;
+	bool apply, stale, reduced;
+	int ret = 0;
 
+	/* The NPU callback needs dev_lock. Drop both messaging locks first. */
+	mutex_lock(&npu_limit_lock);
 	mutex_lock(&gcdsprm.rpmsg_lock);
-	if (!gcdsprm.rpmsgdev || !READ_ONCE(gcdsprm.cdsp_version))
-		goto out;
-
-	if (gcdsprm.b_cx_limit_en) {
-		if (gcdsprm.npu_corner) {
-			rpmsg_msg_tx.feature_id =
-				SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
-			rpmsg_msg_tx.fs.npu_corner.corner =
-				(unsigned int)gcdsprm.npu_corner;
-			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-			rpmsg_send(gcdsprm.rpmsgdev->ept,
-					&rpmsg_msg_tx,
-					sizeof(rpmsg_msg_tx));
-		}
-
-		if (gcdsprm.b_npu_enabled) {
-			rpmsg_msg_tx.feature_id =
-				SYSMON_CDSP_FEATURE_NPU_ACTIVITY_TX;
-			rpmsg_msg_tx.fs.npu_activity.b_enabled =
-				gcdsprm.b_npu_enabled;
-			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-			rpmsg_send(gcdsprm.rpmsgdev->ept,
-				&rpmsg_msg_tx,
-				sizeof(rpmsg_msg_tx));
-		}
-
-		cdsprm_compute_core_set_priority(gcdsprm.compute_prio_idx);
-
-		if (gcdsprm.b_camera_enabled) {
-			rpmsg_msg_tx.feature_id =
-				SYSMON_CDSP_FEATURE_CAMERA_ACTIVITY_TX;
-			rpmsg_msg_tx.fs.camera.b_enabled =
-					gcdsprm.b_camera_enabled;
-			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
-			rpmsg_send(gcdsprm.rpmsgdev->ept,
-				&rpmsg_msg_tx,
-				sizeof(rpmsg_msg_tx));
+	stale = gcdsprm.limit_generation != generation;
+	reduced = granted < gcdsprm.requested_corner;
+	apply = gcdsprm.rpmsgdev && generation == gcdsprm.rpmsg_generation &&
+		gcdsprm.set_corner_limit && granted == gcdsprm.npu_corner &&
+		((stale && (reduced || gcdsprm.npu_corner_limit)) ||
+		 (reduced && granted < gcdsprm.npu_corner_limit));
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+	if (apply) {
+		/* A disconnected peer cannot authorize an increase. */
+		if (!granted)
+			granted = CDSPRM_NPU_TURBO_L1;
+		ret = gcdsprm.set_corner_limit(granted);
+		if (ret) {
+			pr_err("Failed to restore NPU limit: %d\n", ret);
+		} else {
+			gcdsprm.limit_generation = generation;
+			gcdsprm.npu_corner_limit = granted;
 		}
 	}
+	mutex_unlock(&npu_limit_lock);
+	return ret;
+}
+
+static void cdsprm_rpmsg_send_details(u32 generation)
+{
+	enum cdsprm_npu_corner granted;
+	int ret;
+
+	mutex_lock(&gcdsprm.npu_activity_lock);
+	mutex_lock(&gcdsprm.rpmsg_lock);
+	if (!gcdsprm.rpmsgdev || !READ_ONCE(gcdsprm.cdsp_version) ||
+	    generation != gcdsprm.rpmsg_generation)
+		goto out;
 
 	mutex_lock(&gcdsprm.thermal_lock);
 	gcdsprm.thermal_valid = false;
 	mutex_unlock(&gcdsprm.thermal_lock);
 	cdsprm_replay_cooling(gcdsprm.cdsp_tcdev);
 	cdsprm_replay_cooling(gcdsprm.hvx_tcdev);
+
+	if (gcdsprm.b_cx_limit_en) {
+		if (!gcdsprm.corner_sent) {
+			granted = gcdsprm.requested_corner;
+			if (granted) {
+				ret = cdsprm_corner_locked(granted, true,
+							   &granted);
+				if (generation != gcdsprm.rpmsg_generation)
+					goto out;
+				if (ret) {
+					pr_err("NPU replay failed: %d\n", ret);
+					goto settings;
+				}
+			}
+			gcdsprm.npu_corner = granted;
+			gcdsprm.corner_sent = true;
+			mutex_unlock(&gcdsprm.rpmsg_lock);
+			mutex_unlock(&gcdsprm.npu_activity_lock);
+			ret = cdsprm_apply_replay_limit(generation, granted);
+			mutex_lock(&gcdsprm.npu_activity_lock);
+			mutex_lock(&gcdsprm.rpmsg_lock);
+			if (generation != gcdsprm.rpmsg_generation)
+				goto out;
+			if (ret && gcdsprm.npu_corner == granted) {
+				gcdsprm.corner_sent = false;
+				goto settings;
+			}
+		}
+		if (gcdsprm.b_npu_enabled && !gcdsprm.activity_sent) {
+			gcdsprm.activity_error = cdsprm_activity_locked(true);
+			if (generation != gcdsprm.rpmsg_generation)
+				goto out;
+			gcdsprm.activity_sent = !gcdsprm.activity_error;
+		}
+settings:
+		cdsprm_priority_locked();
+		if (gcdsprm.b_camera_enabled)
+			cdsprm_camera_locked();
+	}
+
 out:
 	mutex_unlock(&gcdsprm.rpmsg_lock);
+	mutex_unlock(&gcdsprm.npu_activity_lock);
 }
 
 static struct cdsprm_request *get_next_request(void)
@@ -675,9 +781,13 @@ static void cdsprm_process_npu_limit(struct cdsprm_request *req)
 	if (!READ_ONCE(gcdsprm.rpmsgdev) ||
 	    req->rpmsg_generation != READ_ONCE(gcdsprm.rpmsg_generation))
 		goto out;
-	if (gcdsprm.set_corner_limit && corner <= CDSPRM_NPU_TURBO_L1) {
-		gcdsprm.npu_corner_limit = corner;
+	if (gcdsprm.set_corner_limit && corner &&
+	    corner <= CDSPRM_NPU_TURBO_L1) {
 		ret = gcdsprm.set_corner_limit(corner);
+		if (!ret) {
+			gcdsprm.limit_generation = req->rpmsg_generation;
+			gcdsprm.npu_corner_limit = corner;
+		}
 	}
 
 	ack.feature_id = SYSMON_CDSP_FEATURE_NPU_LIMIT_TX;
@@ -738,7 +848,7 @@ static int process_cdsp_request_thread(void *data)
 			cdsprm_process_npu_limit(req);
 		} else if (msg->feature_id ==
 				SYSMON_CDSP_FEATURE_VERSION_RX) {
-			cdsprm_rpmsg_send_details();
+			cdsprm_rpmsg_send_details(req->rpmsg_generation);
 			pr_debug("Sent preserved data to DSP\n");
 		}
 
@@ -753,10 +863,14 @@ static int process_cdsp_request_thread(void *data)
 
 static int cdsprm_rpmsg_probe(struct rpmsg_device *dev)
 {
+	unsigned long flags;
+
 	mutex_lock(&gcdsprm.rpmsg_lock);
 	mutex_lock(&gcdsprm.thermal_lock);
+	spin_lock_irqsave(&gcdsprm.reply_lock, flags);
 	WRITE_ONCE(gcdsprm.rpmsg_generation, gcdsprm.rpmsg_generation + 1);
 	WRITE_ONCE(gcdsprm.rpmsgdev, dev);
+	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 	mutex_unlock(&gcdsprm.thermal_lock);
 	mutex_unlock(&gcdsprm.rpmsg_lock);
 
@@ -769,27 +883,26 @@ static int cdsprm_rpmsg_probe(struct rpmsg_device *dev)
 
 static void cdsprm_rpmsg_remove(struct rpmsg_device *dev)
 {
+	unsigned long flags;
+
 	mutex_lock(&gcdsprm.rpmsg_lock);
 	mutex_lock(&gcdsprm.thermal_lock);
+	spin_lock_irqsave(&gcdsprm.reply_lock, flags);
 	WRITE_ONCE(gcdsprm.rpmsg_generation, gcdsprm.rpmsg_generation + 1);
 	WRITE_ONCE(gcdsprm.rpmsgdev, NULL);
 	WRITE_ONCE(gcdsprm.cdsp_version, 0);
+	gcdsprm.activity_error = -ENOTCONN;
+	gcdsprm.activity_sent = false;
+	gcdsprm.corner_sent = false;
+	gcdsprm.activity_reply.pending = 0;
+	gcdsprm.corner_reply.pending = 0;
+	complete_all(&gcdsprm.activity_reply.done);
+	complete_all(&gcdsprm.corner_reply.done);
+	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 	gcdsprm.thermal_valid = false;
 	mutex_unlock(&gcdsprm.thermal_lock);
 	mutex_unlock(&gcdsprm.rpmsg_lock);
-
-	if (gcdsprm.b_cx_limit_en) {
-		mutex_lock(&gcdsprm.npu_activity_lock);
-		complete_all(&gcdsprm.npu_activity_complete);
-		complete_all(&gcdsprm.npu_corner_complete);
-		mutex_unlock(&gcdsprm.npu_activity_lock);
-
-		mutex_lock(&npu_limit_lock);
-		if (gcdsprm.npu_corner_limit < CDSPRM_NPU_TURBO_L1 &&
-		    gcdsprm.set_corner_limit)
-			gcdsprm.set_corner_limit(CDSPRM_NPU_TURBO_L1);
-		mutex_unlock(&npu_limit_lock);
-	}
+	/* Keep the old ceiling until the new peer confirms its grant. */
 }
 
 static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
@@ -821,13 +934,8 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 			b_valid = true;
 	} else if ((msg->feature_id == SYSMON_CDSP_FEATURE_NPU_CORNER_RX) &&
 			(gcdsprm.b_cx_limit_en)) {
-		WRITE_ONCE(gcdsprm.allowed_npu_corner,
-			   msg->fs.npu_corner.corner);
-		dev_dbg(&dev->dev,
-			"Processing NPU corner request ack for %d\n",
-			gcdsprm.allowed_npu_corner);
-		if (gcdsprm.b_npu_corner_waiting)
-			complete(&gcdsprm.npu_corner_complete);
+		cdsprm_complete_reply(dev, &gcdsprm.corner_reply,
+				      msg->fs.npu_corner.corner);
 	} else if ((msg->feature_id == SYSMON_CDSP_FEATURE_NPU_LIMIT_RX) &&
 			(gcdsprm.b_cx_limit_en)) {
 		if (dev != READ_ONCE(gcdsprm.rpmsgdev))
@@ -838,10 +946,18 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 	} else if ((msg->feature_id == SYSMON_CDSP_FEATURE_NPU_ACTIVITY_RX) &&
 			(gcdsprm.b_cx_limit_en)) {
 		dev_dbg(&dev->dev, "Processing NPU activity request ack\n");
-		if (gcdsprm.b_npu_activity_waiting)
-			complete(&gcdsprm.npu_activity_complete);
+		cdsprm_complete_reply(dev, &gcdsprm.activity_reply,
+				      msg->fs.npu_activity.b_enabled);
 	} else if (msg->feature_id == SYSMON_CDSP_FEATURE_VERSION_RX) {
+		spin_lock_irqsave(&gcdsprm.reply_lock, flags);
+		if (dev != gcdsprm.rpmsgdev) {
+			spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
+			return -ENOTCONN;
+		}
 		WRITE_ONCE(gcdsprm.cdsp_version, msg->fs.version.id);
+		if (msg->fs.version.id)
+			WRITE_ONCE(gcdsprm.cx_negotiated, true);
+		spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 		b_valid = true;
 		dev_dbg(&dev->dev, "Received CDSP version 0x%x\n",
 			gcdsprm.cdsp_version);
@@ -886,12 +1002,25 @@ static int cdsp_get_max_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
+static int cdsprm_read_thermal_level(bool hvx, unsigned long *state)
+{
+	int ret = 0;
+
+	mutex_lock(&gcdsprm.thermal_lock);
+	if (!gcdsprm.thermal_valid || !gcdsprm.rpmsgdev ||
+	    !READ_ONCE(gcdsprm.cdsp_version))
+		ret = -ENOTCONN;
+	else
+		*state = hvx ? gcdsprm.thermal_hvx_level :
+			gcdsprm.thermal_cdsp_level;
+	mutex_unlock(&gcdsprm.thermal_lock);
+	return ret;
+}
+
 static int cdsp_get_cur_state(struct thermal_cooling_device *cdev,
 				unsigned long *state)
 {
-	*state = READ_ONCE(gcdsprm.thermal_cdsp_level);
-
-	return 0;
+	return cdsprm_read_thermal_level(false, state);
 }
 
 static int cdsp_set_cur_state(struct thermal_cooling_device *cdev,
@@ -917,9 +1046,7 @@ static int hvx_get_max_state(struct thermal_cooling_device *cdev,
 static int hvx_get_cur_state(struct thermal_cooling_device *cdev,
 				unsigned long *state)
 {
-	*state = READ_ONCE(gcdsprm.thermal_hvx_level);
-
-	return 0;
+	return cdsprm_read_thermal_level(true, state);
 }
 
 static int hvx_set_cur_state(struct thermal_cooling_device *cdev,
@@ -1138,12 +1265,12 @@ static int __init cdsprm_init(void)
 	mutex_init(&gcdsprm.rpmsg_lock);
 	mutex_init(&gcdsprm.npu_activity_lock);
 	mutex_init(&gcdsprm.thermal_lock);
-	gcdsprm.thermal_valid = true;
 	spin_lock_init(&gcdsprm.l3_lock);
 	spin_lock_init(&gcdsprm.list_lock);
 	init_completion(&gcdsprm.msg_avail);
-	init_completion(&gcdsprm.npu_activity_complete);
-	init_completion(&gcdsprm.npu_corner_complete);
+	spin_lock_init(&gcdsprm.reply_lock);
+	init_completion(&gcdsprm.activity_reply.done);
+	init_completion(&gcdsprm.corner_reply.done);
 
 	gcdsprm.cdsprm_wq_task = kthread_run(process_cdsp_request_thread,
 					NULL, "cdsprm-wq");

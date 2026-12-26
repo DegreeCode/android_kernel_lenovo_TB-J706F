@@ -78,6 +78,10 @@ int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled);
  */
 enum cdsprm_npu_corner cdsprm_cxlimit_npu_corner_notify(enum cdsprm_npu_corner);
 
+/* Built-in NPU users can distinguish failed requests from approved limits. */
+int cdsprm_cxlimit_npu_corner_request(enum cdsprm_npu_corner corner,
+				      enum cdsprm_npu_corner *granted);
+
 /* For Camera driver */
 
 /**
