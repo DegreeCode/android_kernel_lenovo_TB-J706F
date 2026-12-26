@@ -84,12 +84,16 @@ int thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
 	int crit_temp = INT_MAX;
 	enum thermal_trip_type type;
 
-	if (!tz || IS_ERR(tz) || !tz->ops->get_temp)
+	if (IS_ERR_OR_NULL(tz))
 		goto exit;
 
 	mutex_lock(&tz->lock);
-
+	/* A sensor may have detached while this reader waited for the lock. */
+	if (!tz->ops->get_temp)
+		goto unlock;
 	ret = tz->ops->get_temp(tz, temp);
+	if (ret)
+		goto unlock;
 
 	if (IS_ENABLED(CONFIG_THERMAL_EMULATION) && tz->emul_temperature) {
 		for (count = 0; count < tz->trips; count++) {
@@ -110,6 +114,7 @@ int thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
 			*temp = tz->emul_temperature;
 	}
 	trace_thermal_query_temp(tz, *temp);
+unlock:
 	mutex_unlock(&tz->lock);
 exit:
 	return ret;

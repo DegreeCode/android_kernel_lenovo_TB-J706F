@@ -21,6 +21,10 @@
 
 struct reg_cooling_device {
 	struct regulator		*reg;
+	struct device			*dev;
+	struct list_head		pending;
+	unsigned int			release_floor;
+	unsigned int			attempts;
 	struct thermal_cooling_device	*cool_dev;
 	unsigned int			min_reg_state;
 	unsigned int			*lvl;
@@ -109,89 +113,157 @@ static struct thermal_cooling_device_ops reg_device_ops = {
 	.get_min_state = reg_get_min_state,
 };
 
+/*
+ * A failed disable leaves the consumer's enable count intact. Keep that
+ * consumer alive until release succeeds, or hand the vote back to a new
+ * binding of the same device. Never force another consumer's supply off.
+ */
+static LIST_HEAD(pending_rails);
+static DEFINE_MUTEX(rail_lock);
+static void reg_retry_release(struct work_struct *work);
+static DECLARE_DELAYED_WORK(release_work, reg_retry_release);
+
+static bool reg_release_votes(struct reg_cooling_device *rail)
+{
+	if (rail->floor_voted &&
+	    !regulator_set_voltage(rail->reg, rail->release_floor, INT_MAX))
+		rail->floor_voted = false;
+
+	if (rail->reg_enable && !regulator_disable(rail->reg))
+		rail->reg_enable = false;
+
+	return !rail->reg_enable && !rail->floor_voted;
+}
+
+static void reg_free_rail(struct reg_cooling_device *rail)
+{
+	regulator_put(rail->reg);
+	put_device(rail->dev);
+	kfree(rail);
+}
+
+static void reg_retry_release(struct work_struct *work)
+{
+	struct reg_cooling_device *rail, *tmp;
+	bool retry = false;
+
+	mutex_lock(&rail_lock);
+	list_for_each_entry_safe(rail, tmp, &pending_rails, pending) {
+		if (rail->attempts >= 3)
+			continue;
+		if (reg_release_votes(rail)) {
+			list_del(&rail->pending);
+			reg_free_rail(rail);
+		} else if (++rail->attempts < 3) {
+			retry = true;
+		} else {
+			dev_err(rail->dev, "holding votes until rebind\n");
+		}
+	}
+	if (retry)
+		queue_delayed_work(system_freezable_wq, &release_work, HZ);
+	mutex_unlock(&rail_lock);
+}
+
+static void reg_release_rail(struct reg_cooling_device *rail)
+{
+	if (reg_release_votes(rail) || reg_release_votes(rail)) {
+		reg_free_rail(rail);
+		return;
+	}
+
+	dev_warn(rail->dev, "retrying regulator release\n");
+	rail->lvl = NULL;
+	rail->cool_dev = NULL;
+	rail->attempts = 0;
+	rail->retry = true;
+	mutex_lock(&rail_lock);
+	list_add_tail(&rail->pending, &pending_rails);
+	queue_delayed_work(system_freezable_wq, &release_work, HZ);
+	mutex_unlock(&rail_lock);
+}
+
+static struct reg_cooling_device *reg_get_rail(struct device *dev)
+{
+	struct reg_cooling_device *rail;
+	int ret;
+
+	mutex_lock(&rail_lock);
+	list_for_each_entry(rail, &pending_rails, pending) {
+		if (rail->dev == dev) {
+			list_del(&rail->pending);
+			mutex_unlock(&rail_lock);
+			return rail;
+		}
+	}
+	mutex_unlock(&rail_lock);
+
+	rail = kzalloc(sizeof(*rail), GFP_KERNEL);
+	if (!rail)
+		return ERR_PTR(-ENOMEM);
+
+	rail->reg = regulator_get(dev, "regulator-cdev");
+	if (IS_ERR_OR_NULL(rail->reg)) {
+		ret = rail->reg ? PTR_ERR(rail->reg) : -ENODEV;
+		kfree(rail);
+		return ERR_PTR(ret);
+	}
+	rail->dev = get_device(dev);
+	return rail;
+}
+
 static int reg_cdev_probe(struct platform_device *pdev)
 {
-	struct reg_cooling_device *reg_dev;
-	int ret = 0;
-	struct device_node *np;
+	struct device_node *np = dev_of_node(&pdev->dev);
+	struct reg_cooling_device *rail;
+	unsigned int *levels;
+	int count, ret;
 
-	np = dev_of_node(&pdev->dev);
-	if (!np) {
-		dev_err(&pdev->dev,
-			"of node not available for cooling device\n");
+	if (!np)
 		return -EINVAL;
-	}
 
-	reg_dev = devm_kzalloc(&pdev->dev, sizeof(*reg_dev), GFP_KERNEL);
-	if (!reg_dev)
+	count = of_property_count_u32_elems(np, "regulator-levels");
+	if (count <= 0)
+		return count ?: -EINVAL;
+	levels = devm_kcalloc(&pdev->dev, count, sizeof(*levels), GFP_KERNEL);
+	if (!levels)
 		return -ENOMEM;
-
-	reg_dev->reg = devm_regulator_get(&pdev->dev, "regulator-cdev");
-	if (IS_ERR_OR_NULL(reg_dev->reg)) {
-		ret = reg_dev->reg ? PTR_ERR(reg_dev->reg) : -ENODEV;
-		dev_err(&pdev->dev, "regulator register err:%d\n", ret);
+	ret = of_property_read_u32_array(np, "regulator-levels", levels, count);
+	if (ret)
 		return ret;
-	}
-	ret = of_property_count_u32_elems(np, "regulator-levels");
-	if (ret <= 0) {
-		dev_err(&pdev->dev, "Invalid levels err:%d\n", ret);
-		return ret ?: -EINVAL;
-	}
-	reg_dev->lvl_ct = ret;
-	reg_dev->lvl = devm_kcalloc(&pdev->dev, reg_dev->lvl_ct,
-			sizeof(*reg_dev->lvl), GFP_KERNEL);
-	if (!reg_dev->lvl)
-		return -ENOMEM;
-	ret = of_property_read_u32_array(np, "regulator-levels",
-				reg_dev->lvl, reg_dev->lvl_ct);
-	if (ret) {
-		dev_err(&pdev->dev, "cdev level fetch err:%d\n", ret);
-		return ret;
-	}
-	/* level count is an index and it depicts the max possible index */
-	reg_dev->lvl_ct--;
-	reg_dev->min_reg_state = reg_dev->lvl_ct;
-	reg_dev->reg_enable = false;
-	strlcpy(reg_dev->reg_name, np->name, THERMAL_NAME_LENGTH);
 
-	reg_dev->cool_dev = thermal_of_cooling_device_register(
-					np, reg_dev->reg_name, reg_dev,
-					&reg_device_ops);
-	if (IS_ERR(reg_dev->cool_dev)) {
-		ret = PTR_ERR(reg_dev->cool_dev);
-		dev_err(&pdev->dev, "regulator cdev register err:%d\n",
-				ret);
+	rail = reg_get_rail(&pdev->dev);
+	if (IS_ERR(rail))
+		return PTR_ERR(rail);
+
+	rail->lvl = levels;
+	rail->lvl_ct = count - 1;
+	rail->release_floor = levels[rail->lvl_ct];
+	if (!rail->retry)
+		rail->min_reg_state = rail->lvl_ct;
+	strlcpy(rail->reg_name, np->name, THERMAL_NAME_LENGTH);
+
+	rail->cool_dev = thermal_of_cooling_device_register(
+				np, rail->reg_name, rail, &reg_device_ops);
+	if (IS_ERR(rail->cool_dev)) {
+		ret = PTR_ERR(rail->cool_dev);
+		reg_release_rail(rail);
 		return ret;
 	}
 
-	platform_set_drvdata(pdev, reg_dev);
+	platform_set_drvdata(pdev, rail);
+	if (READ_ONCE(rail->retry))
+		thermal_cdev_update(rail->cool_dev);
 	return 0;
 }
 
 static int reg_cdev_remove(struct platform_device *pdev)
 {
-	struct reg_cooling_device *reg_dev = platform_get_drvdata(pdev);
-	int ret;
+	struct reg_cooling_device *rail = platform_get_drvdata(pdev);
 
-	thermal_cooling_device_unregister(reg_dev->cool_dev);
-	/* A voltage vote may exist even if regulator_enable() failed. */
-	if (reg_dev->floor_voted) {
-		unsigned int floor = reg_dev->lvl[reg_dev->lvl_ct];
-
-		ret = regulator_set_voltage(reg_dev->reg, floor, INT_MAX);
-		if (ret)
-			ret = regulator_set_voltage(reg_dev->reg, floor,
-						    INT_MAX);
-		if (ret)
-			dev_err(&pdev->dev, "floor release failed: %d\n", ret);
-	}
-	if (reg_dev->reg_enable) {
-		ret = regulator_disable(reg_dev->reg);
-		if (ret)
-			ret = regulator_disable(reg_dev->reg);
-		if (ret)
-			dev_err(&pdev->dev, "floor disable failed: %d\n", ret);
-	}
+	thermal_cooling_device_unregister(rail->cool_dev);
+	platform_set_drvdata(pdev, NULL);
+	reg_release_rail(rail);
 	return 0;
 }
 

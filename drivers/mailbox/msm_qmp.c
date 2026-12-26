@@ -127,10 +127,12 @@ struct qmp_core_version {
  * @ctrl:		Controller for this mailbox
  * @priority:		Priority of mailbox in the linked list
  * @num_assigned:	Number of channels assigned for allocated pool
- * @num_shutdown:	Number of channels that have shutdown
  * @desc:		Reference to the mailbox descriptor in SMEM
  * @rx_disabled:	Disable rx if multiple client are sending from this mbox
  * @tx_sent:		True if tx is sent and remote proc has not sent ack
+ * @tx_retired:		The transmitting client released its channel
+ * @tx_deadline:	Timeout of the current transmission
+ * @timeout_lock:	Pins the client during a timeout callback
  * @idx_in_flight:	current channel idx whos tx is in flight
  * @mcore_mbox_offset:	Offset of mcore mbox from the msgram start
  * @mcore_mbox_size:	Size of the mcore mbox
@@ -149,11 +151,12 @@ struct qmp_mbox {
 	struct mbox_controller ctrl;
 	int priority;
 	u32 num_assigned;
-	u32 num_shutdown;
 
 	void __iomem *desc;
 	bool rx_disabled;
 	bool tx_sent;
+	bool tx_retired;
+	unsigned long tx_deadline;
 	u32 idx_in_flight;
 	u32 mcore_mbox_offset;
 	u32 mcore_mbox_size;
@@ -162,6 +165,8 @@ struct qmp_mbox {
 	struct qmp_core_version version;
 	enum qmp_local_state local_state;
 	struct mutex state_lock;
+	/* Finish dispatching an expired TX before retiring the slot. */
+	struct mutex timeout_lock;
 	spinlock_t tx_lock;
 
 	struct completion link_complete;
@@ -257,25 +262,40 @@ static void qmp_notify_timeout(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct qmp_mbox *mbox = container_of(dwork, struct qmp_mbox, dwork);
-	struct mbox_chan *chan = &mbox->ctrl.chans[mbox->idx_in_flight];
-	int err = -ETIME;
-	unsigned long flags;
+	struct mbox_chan *chan = NULL;
+	unsigned long flags, now;
 
+	/* Do not hold tx_lock while the core submits a queued message. */
+	mutex_lock(&mbox->timeout_lock);
 	spin_lock_irqsave(&mbox->tx_lock, flags);
-	if (!mbox->tx_sent) {
-		spin_unlock_irqrestore(&mbox->tx_lock, flags);
-		return;
+	if (!mbox->tx_sent)
+		goto unlock;
+
+	/* A cancelled timeout can be running when the next TX begins. */
+	now = jiffies;
+	if (time_before(now, mbox->tx_deadline)) {
+		mod_delayed_work(system_wq, dwork, mbox->tx_deadline - now);
+		goto unlock;
 	}
+
 	QMP_ERR(mbox->mdev->ilc, "tx timeout for %d\n", mbox->idx_in_flight);
 	iowrite32(0, mbox->desc + mbox->mcore_mbox_offset);
+	if (!mbox->tx_retired)
+		chan = &mbox->ctrl.chans[mbox->idx_in_flight];
 	mbox->tx_sent = false;
+unlock:
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
-	mbox_chan_txdone(chan, err);
+	if (chan)
+		mbox_chan_txdone(chan, -ETIME);
+	mutex_unlock(&mbox->timeout_lock);
 }
 
 static inline void qmp_schedule_tx_timeout(struct qmp_mbox *mbox)
 {
-	schedule_delayed_work(&mbox->dwork, msecs_to_jiffies(QMP_TX_TOUT_MS));
+	unsigned long delay = msecs_to_jiffies(QMP_TX_TOUT_MS);
+
+	mbox->tx_deadline = jiffies + delay;
+	mod_delayed_work(system_wq, &mbox->dwork, delay);
 }
 
 /**
@@ -400,6 +420,7 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 	iowrite32(pkt->size, addr);
 	/* readback to ensure write reflects in msgram */
 	size = ioread32(addr);
+	mbox->tx_retired = false;
 	mbox->tx_sent = true;
 	for (i = 0; i < mbox->ctrl.num_chans; i++) {
 		if (chan == &mbox->ctrl.chans[i])
@@ -422,32 +443,37 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 static void qmp_shutdown(struct mbox_chan *chan)
 {
 	struct qmp_mbox *mbox = chan->con_priv;
+	unsigned long flags;
 
 	mutex_lock(&mbox->state_lock);
-	if (mbox->local_state <= LINK_CONNECTED) {
-		mbox->num_assigned--;
-		goto out;
-	}
+	/* An outstanding packet still owns the transport, not the client. */
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (mbox->tx_sent && chan == &mbox->ctrl.chans[mbox->idx_in_flight])
+		mbox->tx_retired = true;
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
+	if (!mbox->num_assigned || --mbox->num_assigned)
+		goto out;
+	if (mbox->local_state <= LINK_CONNECTED)
+		goto out;
 	if (mbox->local_state == LOCAL_CONNECTING) {
-		mbox->num_assigned--;
 		mbox->local_state = LINK_CONNECTED;
 		goto out;
 	}
-
-	mbox->num_shutdown++;
-	if (mbox->num_shutdown < mbox->num_assigned)
-		goto out;
 
 	if (mbox->local_state != LINK_DISCONNECTED) {
 		mbox->local_state = LOCAL_DISCONNECTING;
 		set_mcore_ch(mbox, QMP_MBOX_CH_DISCONNECTED);
 		send_irq(mbox->mdev);
 	}
-	mbox->num_shutdown = 0;
-	mbox->num_assigned = 0;
 out:
 	mutex_unlock(&mbox->state_lock);
+	/*
+	 * The core still owns chan->cl until shutdown returns. Wait for a
+	 * timeout that already captured this client, without blocking RX.
+	 */
+	mutex_lock(&mbox->timeout_lock);
+	mutex_unlock(&mbox->timeout_lock);
 }
 
 /**
@@ -647,9 +673,14 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
 				QMP_INFO(mdev->ilc, "TX flag cleared, idx%d\n",
 					 idx);
 
-				spin_unlock_irqrestore(&mbox->tx_lock, flags);
-				mbox_chan_txdone(&mbox->ctrl.chans[idx], 0);
-				spin_lock_irqsave(&mbox->tx_lock, flags);
+				if (!mbox->tx_retired) {
+					spin_unlock_irqrestore(&mbox->tx_lock,
+							       flags);
+					mbox_chan_txdone(&mbox->ctrl.chans[idx],
+							 0);
+					spin_lock_irqsave(&mbox->tx_lock,
+							  flags);
+				}
 			}
 		}
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
@@ -698,10 +729,12 @@ static struct mbox_chan *qmp_mbox_of_xlate(struct mbox_controller *mbox,
 		return chan;
 
 	mutex_lock(&dev->state_lock);
-	if (dev->num_assigned < mbox->num_chans) {
-		chan = &mbox->chans[dev->num_assigned++];
+	if (dev->num_assigned >= mbox->num_chans)
 		goto out;
-	}
+
+	chan = ERR_PTR(-EAGAIN);
+	if (dev->local_state == LOCAL_DISCONNECTING)
+		goto out;
 
 	/*
 	 * The DT pool has one slot per client. A cooling device can rebind
@@ -709,9 +742,6 @@ static struct mbox_chan *qmp_mbox_of_xlate(struct mbox_controller *mbox,
 	 * slot only after the core has cleared its owner and TX has drained.
 	 * The mailbox core serializes channel requests.
 	 */
-	if (!dev->num_shutdown || dev->local_state != CHANNEL_CONNECTED)
-		goto out;
-
 	for (i = 0; i < mbox->num_chans; i++) {
 		struct mbox_chan *slot = &mbox->chans[i];
 		bool free;
@@ -723,9 +753,8 @@ static struct mbox_chan *qmp_mbox_of_xlate(struct mbox_controller *mbox,
 			continue;
 
 		spin_lock_irqsave(&dev->tx_lock, flags);
-		if (dev->idx_in_flight != i ||
-		    (!dev->tx_sent && !work_busy(&dev->dwork.work))) {
-			dev->num_shutdown--;
+		if (!dev->tx_sent || dev->idx_in_flight != i) {
+			dev->num_assigned++;
 			chan = slot;
 		}
 		spin_unlock_irqrestore(&dev->tx_lock, flags);
@@ -758,6 +787,7 @@ static int qmp_mbox_remove(struct platform_device *pdev)
 
 	list_for_each_entry(mbox, &mdev->mboxes, list) {
 		mbox_controller_unregister(&mbox->ctrl);
+		cancel_delayed_work_sync(&mbox->dwork);
 	}
 	return 0;
 }
@@ -887,6 +917,7 @@ static int qmp_mbox_init(struct device_node *n, struct qmp_device *mdev)
 
 	spin_lock_init(&mbox->tx_lock);
 	mutex_init(&mbox->state_lock);
+	mutex_init(&mbox->timeout_lock);
 	mbox->local_state = LINK_DISCONNECTED;
 	init_completion(&mbox->link_complete);
 	init_completion(&mbox->ch_complete);

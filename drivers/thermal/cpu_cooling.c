@@ -129,8 +129,10 @@ struct cpufreq_cooling_device {
 	struct cpu_cooling_ops *plat_ops;
 };
 
-static int8_t cpuhp_registered;
-static struct work_struct cpuhp_register_work;
+static void register_cdev(struct work_struct *work);
+static DECLARE_DELAYED_WORK(cpuhp_register_work, register_cdev);
+static bool cpuhp_registered;
+static unsigned int cpuhp_attempts;
 static struct cpumask cpus_pending_online;
 static struct cpumask cpus_isolated_by_thermal;
 static DEFINE_MUTEX(core_isolate_lock);
@@ -282,7 +284,7 @@ static int cpufreq_hp_online(unsigned int online_cpu)
 		mutex_lock(&core_isolate_lock);
 		if (cpufreq_cdev->max_requested && !cpufreq_cdev->suspended) {
 			cpumask_set_cpu(online_cpu, &cpus_pending_online);
-			ret = NOTIFY_BAD;
+			ret = -EBUSY;
 		}
 		mutex_unlock(&core_isolate_lock);
 		break;
@@ -622,6 +624,9 @@ static int cpufreq_set_min_state(struct thermal_cooling_device *cdev,
 
 	index = state;
 	if (cpufreq_cdev->plat_ops && cpufreq_cdev->plat_ops->floor_limit) {
+		/* LMH votes stay with the CPU across policy migration. */
+		if (cpufreq_cdev->cpu_id >= 0)
+			cpu = cpufreq_cdev->cpu_id;
 		/* The last level is isolation, not a platform frequency. */
 		if (index == cpufreq_cdev->max_level)
 			index--;
@@ -965,14 +970,25 @@ static unsigned int find_next_max(struct cpufreq_frequency_table *table,
 
 static void register_cdev(struct work_struct *work)
 {
-	int ret = 0;
+	int ret;
 
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
-				"cpu_cooling/no-sched",	cpufreq_hp_online,
-				cpufreq_hp_offline);
-	if (ret < 0)
-		pr_err("Error registering for hotpug callback:%d\n", ret);
+	/* Existing online CPUs already applied their cooling votes. */
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"cpu_cooling/no-sched",
+					cpufreq_hp_online, cpufreq_hp_offline);
+	if (ret >= 0)
+		return;
+
+	pr_err("CPU hotplug callback registration failed: %d\n", ret);
+	mutex_lock(&cooling_list_lock);
+	if (++cpuhp_attempts < 3 && !list_empty(&cpufreq_cdev_list))
+		schedule_delayed_work(&cpuhp_register_work,
+				      msecs_to_jiffies(100));
+	else
+		cpuhp_registered = false;
+	mutex_unlock(&cooling_list_lock);
 }
+
 /**
  * __cpufreq_cooling_register - helper function to create cpufreq cooling device
  * @np: a valid struct device_node to the cooling device device tree node
@@ -1117,9 +1133,9 @@ __cpufreq_cooling_register(struct device_node *np,
 	first = list_empty(&cpufreq_cdev_list);
 	list_add(&cpufreq_cdev->node, &cpufreq_cdev_list);
 	if (!cpuhp_registered) {
-		cpuhp_registered = 1;
-		INIT_WORK(&cpuhp_register_work, register_cdev);
-		queue_work(system_wq, &cpuhp_register_work);
+		cpuhp_registered = true;
+		cpuhp_attempts = 0;
+		schedule_delayed_work(&cpuhp_register_work, 0);
 	}
 	mutex_unlock(&cooling_list_lock);
 

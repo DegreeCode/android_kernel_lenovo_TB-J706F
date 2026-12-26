@@ -10,6 +10,7 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
@@ -146,6 +147,8 @@ static struct thermal_cooling_device_ops reg_dev_ops = {
 static int reg_init_mbox(struct platform_device *pdev,
 			struct reg_cooling_device *reg_dev)
 {
+	unsigned int attempt;
+
 	reg_dev->client = devm_kzalloc(&pdev->dev, sizeof(*reg_dev->client),
 					GFP_KERNEL);
 	if (!reg_dev->client)
@@ -156,14 +159,19 @@ static int reg_init_mbox(struct platform_device *pdev,
 	reg_dev->client->tx_tout = MBOX_TOUT_MS;
 	reg_dev->client->knows_txdone = false;
 
-	reg_dev->qmp_chan = mbox_request_channel(reg_dev->client, 0);
-	if (IS_ERR(reg_dev->qmp_chan)) {
-		dev_err(&pdev->dev, "Mbox request failed. err:%ld\n",
-				PTR_ERR(reg_dev->qmp_chan));
-		return PTR_ERR(reg_dev->qmp_chan);
+	/* A released QMP slot can still be draining its last transfer. */
+	for (attempt = 0; ; attempt++) {
+		reg_dev->qmp_chan = mbox_request_channel(reg_dev->client, 0);
+		if (!IS_ERR(reg_dev->qmp_chan))
+			return 0;
+		if (PTR_ERR(reg_dev->qmp_chan) != -EAGAIN ||
+		    attempt >= MBOX_TOUT_MS / 50 + 1)
+			break;
+		msleep(50);
 	}
-
-	return 0;
+	dev_err(&pdev->dev, "Mbox request failed: %ld\n",
+		PTR_ERR(reg_dev->qmp_chan));
+	return PTR_ERR(reg_dev->qmp_chan);
 }
 
 static int reg_dev_probe(struct platform_device *pdev)

@@ -17,49 +17,82 @@
  *  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  */
 
+#include <linux/slab.h>
 #include <linux/thermal.h>
 #include <trace/events/thermal.h>
 
 #include "thermal_core.h"
 
+/* All cooling devices on a trip share its hysteresis, even across rebind. */
+static int low_limits_bind(struct thermal_zone_device *tz)
+{
+	struct thermal_instance *instance;
+	unsigned long *active;
+
+	active = devm_kzalloc(&tz->device, sizeof(*active), GFP_KERNEL);
+	if (!active)
+		return -ENOMEM;
+	/* Re-selecting the current policy also unbinds and binds it. */
+	if (tz->governor && tz->governor->bind_to_tz == low_limits_bind) {
+		list_for_each_entry(instance, &tz->thermal_instances, tz_node)
+			if (instance->trip >= 0 && instance->trip < tz->trips &&
+			    instance->target != THERMAL_NO_TARGET)
+				*active |= BIT(instance->trip);
+	}
+	tz->governor_data = active;
+	tz->passive = hweight_long(*active);
+	return 0;
+}
+
+static void low_limits_unbind(struct thermal_zone_device *tz)
+{
+	devm_kfree(&tz->device, tz->governor_data);
+	tz->governor_data = NULL;
+	tz->passive = 0;
+}
+
 static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 {
-	int trip_temp, trip_hyst;
+	int trip_temp, hyst = 0;
 	enum thermal_trip_type trip_type;
 	struct thermal_instance *instance;
-	bool throttle;
-	unsigned long old_target, target;
+	unsigned long *active, target;
+	bool throttle, old;
 
-	tz->ops->get_trip_temp(tz, trip, &trip_temp);
-	tz->ops->get_trip_type(tz, trip, &trip_type);
-	if (tz->ops->get_trip_hyst) {
-		tz->ops->get_trip_hyst(tz, trip, &trip_hyst);
-		trip_hyst = trip_temp + trip_hyst;
-	} else {
-		trip_hyst = trip_temp;
-	}
+	if (trip < 0 || trip >= tz->trips ||
+	    tz->ops->get_trip_temp(tz, trip, &trip_temp) ||
+	    tz->ops->get_trip_type(tz, trip, &trip_type))
+		return;
+	if (tz->ops->get_trip_hyst &&
+	    tz->ops->get_trip_hyst(tz, trip, &hyst))
+		return;
 
 	mutex_lock(&tz->lock);
+	if (!tz->governor || tz->governor->bind_to_tz != low_limits_bind ||
+	    !tz->governor_data)
+		goto out;
+
+	active = tz->governor_data;
+	/* A mode change explicitly clears passive requests. */
+	if (!tz->passive)
+		*active = 0;
+	old = !!(*active & BIT(trip));
+	throttle = tz->temperature <= trip_temp ||
+		   (old && tz->temperature < (s64)trip_temp + hyst);
+	if (throttle)
+		*active |= BIT(trip);
+	else
+		*active &= ~BIT(trip);
+	tz->passive = hweight_long(*active);
+	if (old != throttle)
+		trace_thermal_zone_trip(tz, trip, trip_type, throttle);
 
 	list_for_each_entry(instance, &tz->thermal_instances, tz_node) {
 		if (instance->trip != trip)
 			continue;
 
-		if ((tz->temperature <= trip_temp) ||
-			(instance->target != THERMAL_NO_TARGET
-				&& tz->temperature < trip_hyst))
-			throttle = true;
-		else
-			throttle = false;
-
-		dev_dbg(&tz->device,
-			"Trip%d[type=%d,temp=%d,hyst=%d],throttle=%d\n",
-			trip, trip_type, trip_temp, trip_hyst, throttle);
-
-		old_target = instance->target;
 		target = throttle ? instance->upper : THERMAL_NO_TARGET;
-
-		if (instance->initialized && old_target == target)
+		if (instance->initialized && instance->target == target)
 			continue;
 
 		/* Publish the target after any older retry has finished. */
@@ -67,30 +100,9 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 		instance->target = target;
 		instance->cdev->updated = false;
 		mutex_unlock(&instance->cdev->lock);
-
-		if (!instance->initialized) {
-			if (instance->target != THERMAL_NO_TARGET) {
-				trace_thermal_zone_trip(tz, trip, trip_type,
-							true);
-				tz->passive += 1;
-			}
-		} else {
-			if (old_target == THERMAL_NO_TARGET &&
-				instance->target != THERMAL_NO_TARGET) {
-				trace_thermal_zone_trip(tz, trip, trip_type,
-							true);
-				tz->passive += 1;
-			} else if (old_target != THERMAL_NO_TARGET &&
-				instance->target == THERMAL_NO_TARGET) {
-				trace_thermal_zone_trip(tz, trip, trip_type,
-							false);
-				tz->passive -= 1;
-			}
-		}
-
 		instance->initialized = true;
 	}
-
+out:
 	mutex_unlock(&tz->lock);
 }
 
@@ -122,12 +134,16 @@ static int low_limits_throttle(struct thermal_zone_device *tz, int trip)
 
 static struct thermal_governor thermal_gov_low_limits_floor = {
 	.name		= "low_limits_floor",
+	.bind_to_tz	= low_limits_bind,
+	.unbind_from_tz = low_limits_unbind,
 	.throttle	= low_limits_throttle,
 	.min_state_throttle = 1,
 };
 
 static struct thermal_governor thermal_gov_low_limits_cap = {
 	.name		= "low_limits_cap",
+	.bind_to_tz	= low_limits_bind,
+	.unbind_from_tz = low_limits_unbind,
 	.throttle	= low_limits_throttle,
 };
 

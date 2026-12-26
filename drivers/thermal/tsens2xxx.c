@@ -96,7 +96,7 @@ static void msm_tsens_convert_temp(int last_temp, int *temp)
 }
 
 /* Quiesce only unmanaged lines. Do not acknowledge an active peer's IRQ. */
-static void tsens2xxx_quiesce(struct tsens_device *tmdev, u32 slots)
+static int tsens2xxx_quiesce(struct tsens_device *tmdev, u32 slots)
 {
 	void __iomem *base = tmdev->tsens_tm_addr;
 	void __iomem *mask_reg = TSENS_TM_UPPER_LOWER_INT_MASK(base);
@@ -104,7 +104,7 @@ static void tsens2xxx_quiesce(struct tsens_device *tmdev, u32 slots)
 	u32 mask, pending, bits = slots | (slots << 16);
 
 	if (!bits)
-		return;
+		return 0;
 	mask = readl_relaxed(mask_reg);
 	if ((mask & bits) != bits)
 		writel_relaxed(mask | bits, mask_reg);
@@ -115,9 +115,10 @@ static void tsens2xxx_quiesce(struct tsens_device *tmdev, u32 slots)
 	}
 	/* Finish masking and acknowledgment before IRQ enable. */
 	mb();
+	return (readl_relaxed(mask_reg) & bits) == bits ? 0 : -EIO;
 }
 
-static void tsens2xxx_mask_unused(struct tsens_device *tmdev, u32 srot)
+static int tsens2xxx_mask_unused(struct tsens_device *tmdev, u32 srot)
 {
 	u32 active = TSENS_CTRL_SENSOR_EN_MASK(srot);
 	int i;
@@ -125,7 +126,7 @@ static void tsens2xxx_mask_unused(struct tsens_device *tmdev, u32 srot)
 	for (i = 0; i < TSENS_MAX_SENSORS; i++)
 		if (IS_ERR_OR_NULL(tmdev->sensor[i].tzd))
 			active &= ~BIT(i);
-	tsens2xxx_quiesce(tmdev, ~active & 0xffff);
+	return tsens2xxx_quiesce(tmdev, ~active & 0xffff);
 }
 
 static int __tsens2xxx_hw_init(struct tsens_device *tmdev, bool reset_trips)
@@ -322,7 +323,11 @@ static int tsens2xxx_window(struct tsens_sensor *sensor, bool repair)
 
 static int tsens2xxx_check_trips(struct tsens_device *tmdev, bool repair)
 {
-	int i, rc = 0;
+	u32 srot = readl_relaxed(tmdev->tsens_srot_addr + 0x4);
+	int i, rc;
+
+	/* Unbound or disabled channels have no window callback to mask them. */
+	rc = tsens2xxx_mask_unused(tmdev, srot);
 
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
 		struct tsens_sensor *sensor = &tmdev->sensor[i];
@@ -383,6 +388,21 @@ static void tsens2xxx_backoff(struct tsens_controller *ctrl)
 	ctrl->recover_after = jiffies + (TSENS_SCM_INTERVAL << ctrl->backoff);
 	if (ctrl->backoff < TSENS_SCM_MAX_BACKOFF)
 		ctrl->backoff++;
+}
+
+/* A separate outage must not inherit a recovered controller's penalty. */
+static void tsens2xxx_recovered(struct tsens_controller *ctrl)
+{
+	unsigned long now = jiffies;
+
+	ctrl->attempts = 0;
+	ctrl->rearm_error = 0;
+	ctrl->busy_retries = 0;
+	ctrl->backoff = 0;
+	if (!ctrl->cooldown || time_after_eq(now, ctrl->recover_after))
+		ctrl->cooldown = false;
+	else if (time_after(ctrl->recover_after, now + TSENS_SCM_INTERVAL))
+		ctrl->recover_after = now + TSENS_SCM_INTERVAL;
 }
 
 /*
@@ -476,7 +496,8 @@ static int tsens2xxx_read_locked(struct tsens_sensor *sensor, int *temp)
 		goto not_ready;
 	code = readl_relaxed_no_log(trdy);
 	if (!(code & TSENS_TM_TRDY_FIRST_ROUND_COMPLETE)) {
-		if (ctrl->attempts)
+		/* Only the rearm worker already confirmed TRDY. */
+		if (ctrl->notifying)
 			goto not_ready;
 		for (count = 0; count < TSENS_RECOVERY_LOOP_COUNT; count++) {
 			udelay(500);
@@ -522,10 +543,14 @@ sensor_read:
 		goto dbg;
 	}
 
-	if (last_temp == last_temp2)
+	/* Without VALID, accept only a code repeated in the three reads. */
+	if (last_temp != last_temp2 && last_temp != last_temp3) {
+		if (last_temp2 != last_temp3) {
+			tsens2xxx_queue_check(ctrl, BIT(sensor->hw_id));
+			return -EAGAIN;
+		}
 		last_temp = last_temp2;
-	else if (last_temp2 == last_temp3)
-		last_temp = last_temp3;
+	}
 
 	msm_tsens_convert_temp(last_temp, &sample);
 
@@ -595,8 +620,6 @@ void tsens2xxx_rearm(struct work_struct *work)
 		goto retry;
 	}
 
-	ctrl->busy_retries = 0;
-	ctrl->backoff = 0;
 	generation = ctrl->generation;
 	ctrl->notifying = true;
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
@@ -645,8 +668,7 @@ void tsens2xxx_rearm(struct work_struct *work)
 	else if (!rc)
 		rc = tsens2xxx_check_trips(tmdev, false) ?: irq_rc;
 	if (!rc) {
-		ctrl->attempts = 0;
-		ctrl->rearm_error = 0;
+		tsens2xxx_recovered(ctrl);
 		goto out;
 	}
 retry:
@@ -726,6 +748,7 @@ static irqreturn_t tsens_tm_critical_irq_thread(int irq, void *data)
 	void __iomem *clear = TSENS_TM_CRITICAL_INT_CLEAR(base);
 	unsigned long flags;
 	u32 pending, mask, status, wd_log;
+	bool retry = false;
 	int i;
 
 	mutex_lock(&tsens_reinit_lock);
@@ -758,6 +781,22 @@ static irqreturn_t tsens_tm_critical_irq_thread(int irq, void *data)
 
 	/* A hardware IRQ needs acknowledgment even without a thermal zone. */
 	spin_lock_irqsave(&tm->tsens_crit_lock, flags);
+	if (tm->ctrl_data->cycle_monitor &&
+	    tm->ctrl_data->cycle_compltn_monitor_mask &&
+	    (pending & TSENS_TM_CRITICAL_CYCLE_MONITOR)) {
+		/* Leave watchdog and sensor trip bits untouched. */
+		void __iomem *reg = TSENS_TM_CRITICAL_INT_MASK(base);
+
+		mask = readl_relaxed(reg);
+		if (!(mask & TSENS_TM_CRITICAL_CYCLE_MONITOR))
+			writel_relaxed(mask | TSENS_TM_CRITICAL_CYCLE_MONITOR,
+				       reg);
+		writel_relaxed(TSENS_TM_CRITICAL_CYCLE_MONITOR, clear);
+		writel_relaxed(0, clear);
+		/* Order the cycle acknowledgment before checking its mask. */
+		mb();
+		retry = !(readl_relaxed(reg) & TSENS_TM_CRITICAL_CYCLE_MONITOR);
+	}
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
 		if (!(pending & BIT(i))) {
 			status = readl_relaxed(TSENS_TM_SN_STATUS(base) +
@@ -776,6 +815,8 @@ static irqreturn_t tsens_tm_critical_irq_thread(int irq, void *data)
 	/* Complete masking and clearing before the line is enabled again. */
 	mb();
 	spin_unlock_irqrestore(&tm->tsens_crit_lock, flags);
+	if (retry)
+		tsens2xxx_queue_check(tsens_controller(tm), 0);
 	mutex_unlock(&tsens_reinit_lock);
 
 	return IRQ_HANDLED;
@@ -821,6 +862,15 @@ static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
 		TSENS_TM_UPPER_LOWER_INT_MASK(tm->tsens_tm_addr);
 	sensor_upper_lower_addr =
 		TSENS_TM_SN_UPPER_LOWER_THRESHOLD(tm->tsens_tm_addr);
+
+	mutex_lock(&tsens_reinit_lock);
+	if (tsens_controller(tm)->registered) {
+		u32 srot = readl_relaxed(tm->tsens_srot_addr + 0x4);
+
+		if ((srot & TSENS_EN) && tsens2xxx_mask_unused(tm, srot))
+			tsens2xxx_queue_check(tsens_controller(tm), 0);
+	}
+	mutex_unlock(&tsens_reinit_lock);
 
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
 		bool upper_thr = false, lower_thr = false;

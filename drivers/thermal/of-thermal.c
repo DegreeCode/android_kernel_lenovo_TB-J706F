@@ -65,6 +65,10 @@ struct __thermal_bind_params {
  * @lock: mutex lock acquired before updating the trip temperatures
  * @first_tz: list head pointing the first thermal zone
  * @update_on_disable: reprogram shared TSENS windows on zone disable
+ * @crossing: deliver a shared trip independently of periodic polling
+ * @crossing_temp: measured temperature before changing the IRQ window
+ * @pending: an undelivered sample crossed the previous window
+ * @attached: sibling list complete and safe to visit from the worker
  */
 struct __sensor_param {
 	void *sensor_data;
@@ -73,6 +77,10 @@ struct __sensor_param {
 	struct mutex lock;
 	struct list_head first_tz;
 	bool update_on_disable;
+	struct work_struct crossing;
+	int crossing_temp;
+	bool pending;
+	bool attached;
 };
 
 /**
@@ -209,54 +217,92 @@ static int of_thermal_get_temp(struct thermal_zone_device *tz,
 	return data->senps->ops->get_temp(data->senps->sensor_data, temp);
 }
 
+/*
+ * A zone with zero polling delay cancels its poll_queue after each
+ * governor update. Keep a sensor-wide crossing separate from those jobs.
+ * Detach drains this work before removing any siblings from first_tz.
+ */
+static void of_thermal_replay_crossing(struct work_struct *work)
+{
+	struct __sensor_param *sensor =
+		container_of(work, struct __sensor_param, crossing);
+	struct __thermal_zone *first;
+	bool crossed;
+	int temp;
+
+	mutex_lock(&sensor->lock);
+	if (!sensor->attached || !sensor->pending) {
+		mutex_unlock(&sensor->lock);
+		return;
+	}
+	first = list_first_entry(&sensor->first_tz,
+				 struct __thermal_zone, list);
+	temp = sensor->crossing_temp;
+	sensor->pending = false;
+	mutex_unlock(&sensor->lock);
+
+	/* Updating a zone can call set_trips and take sensor->lock again. */
+	of_thermal_handle_trip_temp(first->tzd, temp);
+
+	/*
+	 * An opposite edge may have arrived while the work was pending.
+	 * After delivering the original edge, reconcile with the live
+	 * window rather than leaving a stale cooling request in effect.
+	 */
+	mutex_lock(&sensor->lock);
+	crossed = sensor->attached && !sensor->pending &&
+		  (sensor->trip_low != INT_MIN ||
+		   sensor->trip_high != INT_MAX) &&
+		  !sensor->ops->get_temp(sensor->sensor_data, &temp) &&
+		  (temp <= sensor->trip_low || temp >= sensor->trip_high);
+	mutex_unlock(&sensor->lock);
+	if (crossed)
+		of_thermal_handle_trip_temp(first->tzd, temp);
+}
+
 static int of_thermal_set_trips(struct thermal_zone_device *tz,
 				int inp_low, int inp_high)
 {
 	struct __thermal_zone *data = tz->devdata;
+	struct __sensor_param *sensor = data->senps;
 	int high = INT_MAX, low = INT_MIN, ret = 0;
 	int temp = tz->temperature;
 
-	if (!data->senps || !data->senps->ops->set_trips)
+	if (!sensor || !sensor->ops->set_trips)
 		return -EINVAL;
 
-	mutex_lock(&data->senps->lock);
+	mutex_lock(&sensor->lock);
 	if (data->mode == THERMAL_DEVICE_DISABLED) {
 		struct __thermal_zone *sibling;
-		bool sampled = false;
 
-		if (!data->senps->update_on_disable)
+		if (!sensor->update_on_disable)
 			goto set_trips_exit;
 		/* Only crossing zones cache the most recent IRQ sample. */
-		list_for_each_entry(sibling, &data->senps->first_tz, list) {
-			if (sibling->mode != THERMAL_DEVICE_ENABLED)
+		list_for_each_entry(sibling, &sensor->first_tz, list) {
+			if (READ_ONCE(sibling->mode) != THERMAL_DEVICE_ENABLED)
 				continue;
-			if (!sampled) {
-				ret = data->senps->ops->get_temp(
-					data->senps->sensor_data, &temp);
-				if (ret)
-					goto set_trips_exit;
-				sampled = true;
+			ret = sensor->ops->get_temp(sensor->sensor_data, &temp);
+			if (ret)
+				goto set_trips_exit;
+			if (temp >= sensor->trip_high ||
+			    temp <= sensor->trip_low) {
+				sensor->crossing_temp = temp;
+				sensor->pending = true;
+				if (sensor->attached)
+					queue_work(system_wq,
+						   &sensor->crossing);
 			}
-			/*
-			 * Updating the window can make an already pending IRQ
-			 * look spurious. Let each active sibling evaluate that
-			 * crossing outside the zone and sensor locks.
-			 */
-			if (temp >= data->senps->trip_high ||
-			    temp <= data->senps->trip_low)
-				mod_delayed_work(system_freezable_wq,
-						 &sibling->tzd->poll_queue, 0);
+			break;
 		}
 	}
 	/* With no enabled siblings, both limits stay disabled. */
 	of_thermal_aggregate_trip_types(tz, GENMASK(THERMAL_TRIP_CRITICAL, 0),
 				       temp, &low, &high);
-	data->senps->trip_low = low;
-	data->senps->trip_high = high;
-	ret = data->senps->ops->set_trips(data->senps->sensor_data,
-					  low, high);
+	sensor->trip_low = low;
+	sensor->trip_high = high;
+	ret = sensor->ops->set_trips(sensor->sensor_data, low, high);
 set_trips_exit:
-	mutex_unlock(&data->senps->lock);
+	mutex_unlock(&sensor->lock);
 	return ret;
 }
 
@@ -438,9 +484,9 @@ static int of_thermal_set_mode(struct thermal_zone_device *tz,
 		tz->passive_delay = 0;
 	}
 
+	WRITE_ONCE(data->mode, mode);
 	mutex_unlock(&tz->lock);
 
-	data->mode = mode;
 	thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 
 	return 0;
@@ -802,7 +848,9 @@ thermal_zone_of_add_sensor(struct device_node *zone,
 	if (sens_param->ops->set_emul_temp)
 		tzd->ops->set_emul_temp = of_thermal_set_emul_temp;
 
+	mutex_lock(&sens_param->lock);
 	list_add_tail(&tz->list, &sens_param->first_tz);
+	mutex_unlock(&sens_param->lock);
 	mutex_unlock(&tzd->lock);
 
 	return tzd;
@@ -875,6 +923,8 @@ thermal_zone_of_sensor_register(struct device *dev, int sensor_id, void *data,
 	sens_param->update_on_disable =
 		of_device_is_compatible(sensor_np, "qcom,tsens24xx") &&
 		of_property_read_bool(sensor_np, "tsens-reinit-wa");
+	if (sens_param->update_on_disable)
+		INIT_WORK(&sens_param->crossing, of_thermal_replay_crossing);
 
 	for_each_available_child_of_node(np, child) {
 		struct of_phandle_args sensor_specs;
@@ -917,6 +967,12 @@ thermal_zone_of_sensor_register(struct device *dev, int sensor_id, void *data,
 	if (!first_tzd) {
 		first_tzd = ERR_PTR(-ENODEV);
 		kfree(sens_param);
+	} else if (sens_param->update_on_disable) {
+		mutex_lock(&sens_param->lock);
+		sens_param->attached = true;
+		if (sens_param->pending)
+			queue_work(system_wq, &sens_param->crossing);
+		mutex_unlock(&sens_param->lock);
 	}
 	return first_tzd;
 }
@@ -941,6 +997,7 @@ void thermal_zone_of_sensor_unregister(struct device *dev,
 				       struct thermal_zone_device *tzd)
 {
 	struct __thermal_zone *tz, *next;
+	struct __sensor_param *sensor;
 	struct thermal_zone_device *pos;
 	struct list_head *head;
 
@@ -950,23 +1007,32 @@ void thermal_zone_of_sensor_unregister(struct device *dev,
 	tz = tzd->devdata;
 
 	/* no __thermal_zone, nothing to be done */
-	if (!tz)
+	sensor = tz->senps;
+	if (!sensor)
 		return;
 
-	head = &tz->senps->first_tz;
+	if (sensor->update_on_disable) {
+		mutex_lock(&sensor->lock);
+		sensor->attached = false;
+		mutex_unlock(&sensor->lock);
+		cancel_work_sync(&sensor->crossing);
+	}
+	head = &sensor->first_tz;
 	list_for_each_entry_safe(tz, next, head, list) {
 		pos = tz->tzd;
 		mutex_lock(&pos->lock);
 		pos->ops->get_temp = NULL;
 		pos->ops->get_trend = NULL;
 		pos->ops->set_emul_temp = NULL;
+		pos->ops->set_trips = NULL;
 
+		mutex_lock(&sensor->lock);
 		list_del(&tz->list);
-		if (list_empty(&tz->senps->first_tz))
-			kfree(tz->senps);
 		tz->senps = NULL;
+		mutex_unlock(&sensor->lock);
 		mutex_unlock(&pos->lock);
 	}
+	kfree(sensor);
 }
 EXPORT_SYMBOL_GPL(thermal_zone_of_sensor_unregister);
 
