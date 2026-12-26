@@ -17,6 +17,28 @@
 static u32 peer_portid;
 static struct sock *nl_sk;
 
+void gf_netlink_reset_peer(void)
+{
+	WRITE_ONCE(peer_portid, 0);
+}
+
+/* The HAL can close its event socket while the sensor is still open. */
+static int gf_netlink_notify(struct notifier_block *nb, unsigned long event,
+			     void *ptr)
+{
+	const struct netlink_notify *n = ptr;
+
+	if (event == NETLINK_URELEASE && n->protocol == NETLINK_TEST &&
+	    n->net == &init_net)
+		cmpxchg(&peer_portid, n->portid, 0);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block gf_netlink_notifier = {
+	.notifier_call = gf_netlink_notify,
+};
+
 int sendnlmsg(char *msg)
 {
 	struct sk_buff *skb;
@@ -64,6 +86,11 @@ static void nl_data_ready(struct sk_buff *skb)
 int netlink_init(void)
 {
 	struct netlink_kernel_cfg netlink_cfg;
+	int ret;
+
+	ret = netlink_register_notifier(&gf_netlink_notifier);
+	if (ret)
+		return ret;
 
 	memset(&netlink_cfg, 0, sizeof(struct netlink_kernel_cfg));
 
@@ -76,6 +103,7 @@ int netlink_init(void)
 			&netlink_cfg);
 
 	if (!nl_sk) {
+		netlink_unregister_notifier(&gf_netlink_notifier);
 		pr_err("create netlink socket error\n");
 		return -ENOMEM;
 	}
@@ -88,8 +116,9 @@ void netlink_exit(void)
 	if (nl_sk != NULL) {
 		netlink_kernel_release(nl_sk);
 		nl_sk = NULL;
+		netlink_unregister_notifier(&gf_netlink_notifier);
 	}
-	WRITE_ONCE(peer_portid, 0);
+	gf_netlink_reset_peer();
 
 	pr_info("self module exited\n");
 }

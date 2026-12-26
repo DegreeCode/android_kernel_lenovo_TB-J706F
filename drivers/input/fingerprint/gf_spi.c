@@ -94,8 +94,24 @@ static struct gf_key_map maps[] = {
 #endif
 };
 
+/* Protected by device_list_lock. A failed wake request remains retryable. */
+static void gf_enable_irq_wake(struct gf_dev *gf_dev)
+{
+	int ret;
+
+	if (gf_dev->irq_wake_enabled)
+		return;
+
+	ret = enable_irq_wake(gf_dev->irq);
+	if (ret)
+		pr_warn("Fingerprint wake unavailable: %d\n", ret);
+	else
+		gf_dev->irq_wake_enabled = true;
+}
+
 static void gf_enable_irq(struct gf_dev *gf_dev)
 {
+	gf_enable_irq_wake(gf_dev);
 	if (gf_dev->irq_enabled) {
 		pr_warn("IRQ has been enabled.\n");
 	} else {
@@ -354,11 +370,6 @@ static int irq_setup(struct gf_dev *gf_dev)
 	if (ret)
 		return ret;
 
-	ret = enable_irq_wake(irq);
-	if (ret)
-		pr_warn("Fingerprint wake unavailable: %d\n", ret);
-
-	gf_dev->irq_wake_enabled = !ret;
 	gf_dev->irq = irq;
 	gf_dev->irq_enabled = 1;
 	return 0;
@@ -367,10 +378,13 @@ static int irq_setup(struct gf_dev *gf_dev)
 /* device_list_lock serializes open, ioctl, release and driver removal. */
 static void gf_release_hw(struct gf_dev *gf_dev)
 {
+	WRITE_ONCE(gf_dev->device_available, 0);
+#ifdef GF_NETLINK_ENABLE
+	gf_netlink_reset_peer();
+#endif
 	if (gf_dev->irq < 0)
 		return;
 
-	WRITE_ONCE(gf_dev->device_available, 0);
 	if (gf_dev->irq_wake_enabled) {
 		disable_irq_wake(gf_dev->irq);
 		gf_dev->irq_wake_enabled = false;
@@ -589,6 +603,8 @@ static int gf_open(struct inode *inode, struct file *filp)
 		}
 	}
 
+	/* Reopening can recover wake without overriding the HAL's IRQ mask. */
+	gf_enable_irq_wake(gf_dev);
 	status = gf_hw_reset(gf_dev, 3);
 	if (status) {
 		if (!gf_dev->users)
@@ -628,6 +644,7 @@ static int gf_release(struct inode *inode, struct file *filp)
 		WRITE_ONCE(gf_dev->device_available, 0);
 		if (gf_dev->irq_enabled)
 			gf_disable_irq(gf_dev);
+		/* The HAL can keep its Netlink socket open across reopens. */
 		gf_power_off(gf_dev);
 	}
 	mutex_unlock(&device_list_lock);

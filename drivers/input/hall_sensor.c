@@ -27,9 +27,12 @@
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
 #include <linux/kobject.h>
+#include <linux/workqueue.h>
 
 #define	LID_DEV_NAME	"hall_sensor"
 #define HALL_INPUT	"/dev/input/hall_dev"
+#define HALL_RETRIES	3
+#define HALL_RETRY_MS	100
 
 /* The ROW cover switch does not gate the power key or fingerprint IRQ. */
 bool hall_disable_fp_pk = false;
@@ -57,42 +60,88 @@ struct hall_data {
 	u32 min_uv;	/* device allow minimum voltage */
 	u32 max_uv;	/* device allow max voltage */
 	struct mutex report_lock;
+	struct delayed_work retry_work;
+	unsigned int retries;
 	int last_closed;
+	bool notify_pending;
+	bool stopping;
 	bool link_created;
 };
 
-static void hall_report_state(struct hall_data *data)
+static void hall_report_state(struct hall_data *data, bool retry)
 {
-	int raw, closed;
+	int raw, closed, ret;
 	char *envp[2] = { NULL, NULL };
 
 	/* Keep the GPIO read and both reports ordered with the IRQ thread. */
 	mutex_lock(&data->report_lock);
+	if (data->stopping || (retry && !data->retries))
+		goto out;
+
+	/* A pending notification may have been overtaken by another edge. */
 	raw = gpio_get_value_cansleep(data->gpio);
 	if (raw < 0) {
 		dev_warn(&data->hall_dev->dev, "Lid read failed: %d\n", raw);
-		goto out;
+		goto reschedule;
 	}
 	closed = data->active_high ? !!raw : !raw;
-	if (closed == data->last_closed)
-		goto out;
+	if (closed != data->last_closed) {
+		input_report_switch(data->hall_dev, SW_LID, closed);
+		if (data->last_closed == 1 && !closed && goodix_tp_reset())
+			dev_warn(&data->hall_dev->dev,
+				 "Touch reset failed on lid open\n");
+		data->last_closed = closed;
+		input_sync(data->hall_dev);
+		data->notify_pending = true;
+		data->retries = 0;
+	}
 
-	input_report_switch(data->hall_dev, SW_LID, closed);
-	/* Only a confirmed closed-to-open transition needs a touch reset. */
-	if (data->last_closed == 1 && !closed && goodix_tp_reset())
-		dev_warn(&data->hall_dev->dev, "Touch reset failed on lid open\n");
-	data->last_closed = closed;
-	input_sync(data->hall_dev);
+	/* A retry must not repeat the switch event or touch reset. */
+	if (data->notify_pending) {
+		envp[0] = closed ? "HALL_STATUS=NEAR" : "HALL_STATUS=FAR";
+		ret = kobject_uevent_env(&data->hall_dev->dev.kobj,
+					 KOBJ_CHANGE, envp);
+		if (ret) {
+			dev_warn(&data->hall_dev->dev,
+				 "Lid notification failed: %d\n", ret);
+			goto reschedule;
+		}
+		data->notify_pending = false;
+	}
+	data->retries = 0;
+	goto out;
 
-	envp[0] = closed ? "HALL_STATUS=NEAR" : "HALL_STATUS=FAR";
-	kobject_uevent_env(&data->hall_dev->dev.kobj, KOBJ_CHANGE, envp);
+reschedule:
+	if (data->retries < HALL_RETRIES) {
+		data->retries++;
+		mod_delayed_work(system_wq, &data->retry_work,
+				 msecs_to_jiffies(HALL_RETRY_MS));
+	}
 out:
 	mutex_unlock(&data->report_lock);
 }
 
+static void hall_retry_work(struct work_struct *work)
+{
+	struct hall_data *data = container_of(to_delayed_work(work),
+					      struct hall_data, retry_work);
+
+	hall_report_state(data, true);
+}
+
+static void hall_stop_reporting(void *arg)
+{
+	struct hall_data *data = arg;
+
+	mutex_lock(&data->report_lock);
+	data->stopping = true;
+	mutex_unlock(&data->report_lock);
+	cancel_delayed_work_sync(&data->retry_work);
+}
+
 static irqreturn_t hall_interrupt_handler(int irq, void *dev)
 {
-	hall_report_state(dev);
+	hall_report_state(dev, false);
 	return IRQ_HANDLED;
 }
 
@@ -302,6 +351,7 @@ static int hall_driver_probe(struct platform_device *dev)
 		return err;
 
 	mutex_init(&data->report_lock);
+	INIT_DELAYED_WORK(&data->retry_work, hall_retry_work);
 	data->last_closed = -1;
 	irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT;
 	err = devm_request_threaded_irq(&dev->dev, data->irq, NULL,
@@ -310,8 +360,13 @@ static int hall_driver_probe(struct platform_device *dev)
 	if (err)
 		return err;
 
+	/* Stop retries before devres frees the IRQ. */
+	err = devm_add_action_or_reset(&dev->dev, hall_stop_reporting, data);
+	if (err)
+		return err;
+
 	/* An already closed lid may never generate an edge after power-up. */
-	hall_report_state(data);
+	hall_report_state(data, false);
 
 	if (data->wakeup) {
 		err = device_init_wakeup(&dev->dev, true);
