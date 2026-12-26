@@ -1034,6 +1034,24 @@ static void ac108_unwind(struct ac108_priv *ac108, unsigned long keep)
 		out->failures++;
 }
 
+/*
+ * No later route can recover a vote after devres releases the consumer.
+ * Retry only rails still owned by this client. Never force off shared rails.
+ */
+static void ac108_finish_unwind(struct ac108_priv *ac108)
+{
+	int attempt;
+
+	for (attempt = 0; ac108->enabled && attempt < 2; attempt++) {
+		msleep(20);
+		ac108_unwind(ac108, 0);
+	}
+	if (ac108->enabled)
+		dev_err(&ac108->i2c->dev,
+			"Failed to release supplies %#lx: %d\n",
+			ac108->enabled, ac108->unwind.error);
+}
+
 static int ac108_power_up(struct ac108_priv *ac108, unsigned long rails,
 			  const char *source)
 {
@@ -1863,6 +1881,7 @@ out:
 	if (i2c_clt[0]) {
 		ac108_failed_probe.stage = NULL;
 	} else {
+		ac108_finish_unwind(ac108);
 		ac108_failed_probe = ac108->probe;
 		ac108_failed_unwind = ac108->unwind.error;
 		if (!ac108_failed_probe.stage)
@@ -1884,6 +1903,7 @@ static int ac108_i2c_remove(struct i2c_client *i2c)
 	mutex_lock(&ac108_lock);
 	i2c_clt[0] = NULL;
 	ac108_unwind(ac108, 0);
+	ac108_finish_unwind(ac108);
 	mutex_unlock(&ac108_lock);
 	return 0;
 }
