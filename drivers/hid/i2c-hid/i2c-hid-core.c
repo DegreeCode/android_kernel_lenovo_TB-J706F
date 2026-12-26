@@ -103,8 +103,13 @@ static bool pearl_kb_info;
 static unsigned int pearl_generation;
 static unsigned long pearl_events;
 static int pearl_cradle_target;
+static bool pearl_screen_off;
+static unsigned int pearl_screen_generation;
+static bool pearl_attach_pending;
 static char *cradle_enter_env[] = { "cradle_mode=on", NULL };
 static char *cradle_exit_env[] = { "cradle_mode=off", NULL };
+
+static int register_input_pwkey(void);
 
 module_param(debug, bool, 0444);
 MODULE_PARM_DESC(debug, "print a lot of debug information");
@@ -210,8 +215,10 @@ struct i2c_hid {
 	unsigned long		notified;
 	struct delayed_work	pearl_retry;
 	unsigned int		pearl_retries;
+	bool			detach_pending;
 	u8			early_status[9];
 	unsigned int		early_generation;
+	unsigned int		early_screen_generation;
 #ifdef CONFIG_DRM
 	struct notifier_block	fb_notifier;
 #endif
@@ -506,13 +513,24 @@ out_unlock:
 	return ret;
 }
 
-/* An idle cover may send no more reports. Bound retries per snapshot. */
+/* Count executions under pearl_lock. An older timer can serve a new report. */
 static void i2c_hid_pearl_queue_retry(struct i2c_hid *ihid)
 {
-	if (ihid->pearl_retries < 3 &&
-	    queue_delayed_work(system_freezable_wq, &ihid->pearl_retry,
-			       msecs_to_jiffies(100 << ihid->pearl_retries)))
-		ihid->pearl_retries++;
+	unsigned int retries = ihid->pearl_retries;
+
+	if (retries < 3)
+		queue_delayed_work(system_freezable_wq, &ihid->pearl_retry,
+				   msecs_to_jiffies(100 << retries));
+}
+
+static void i2c_hid_pearl_pwkey(struct i2c_hid *ihid)
+{
+	if (power_status)
+		return;
+	if (register_input_pwkey())
+		i2c_hid_pearl_queue_retry(ihid);
+	else
+		power_status = 1;
 }
 
 /*
@@ -545,6 +563,10 @@ static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
 		return;
 	}
 
+	/* A busy semaphore can coalesce a detach and a new attachment. */
+	if (ihid->detach_pending && kb_connect && hid->inputregister)
+		hidinput_disconnect(hid);
+	ihid->detach_pending = false;
 	if (!hid->inputregister)
 		ihid->notified = 0;
 	hidinput_connection_worker(&hid->connection_work);
@@ -560,11 +582,21 @@ static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
 	i2c_hid_pearl_notify(ihid, KOBJ_BIND, KOBJ_UNBIND);
 	if (ihid->notified != pearl_events)
 		i2c_hid_pearl_queue_retry(ihid);
-	if (!power_flag && hid->vendor == USB_VENDOR_ID_LENOVO) {
-		pm_wakeup_event(&ihid->client->dev, 200);
-		report_powerkey();
-		WRITE_ONCE(power_flag, 1);
+	if (hid->vendor != USB_VENDOR_ID_LENOVO)
+		return;
+	if (pearl_attach_pending) {
+		if (!power_flag)
+			pm_wakeup_event(&ihid->client->dev, 200);
+		if (power_status || !READ_ONCE(irq_wake_enabled)) {
+			if (power_status)
+				report_powerkey();
+			pearl_attach_pending = false;
+		} else {
+			i2c_hid_pearl_queue_retry(ihid);
+		}
 	}
+	/* Real key presses can still wake the tablet without kb_input. */
+	WRITE_ONCE(power_flag, 1);
 }
 
 static void i2c_hid_pearl_worker(struct work_struct *work)
@@ -599,9 +631,10 @@ static bool i2c_hid_pearl_pending(struct i2c_hid *ihid)
 {
 	struct hid_device *hid = ihid->hid;
 
-	return READ_ONCE(hid->inputregister) != kb_connect ||
+	return ihid->detach_pending ||
+	       READ_ONCE(hid->inputregister) != kb_connect ||
 	       ihid->notified != pearl_events ||
-	       (kb_connect && !power_flag &&
+	       (kb_connect && (!power_flag || pearl_attach_pending) &&
 		hid->vendor == USB_VENDOR_ID_LENOVO);
 }
 
@@ -626,7 +659,9 @@ static void i2c_hid_pearl_retry(struct work_struct *work)
 
 	/* Recheck membership and the newest snapshot, including detach. */
 	mutex_lock(&pearl_lock);
-	if (!list_empty(&ihid->pearl_node)) {
+	if (!list_empty(&ihid->pearl_node) && ihid->pearl_retries < 3) {
+		ihid->pearl_retries++;
+		i2c_hid_pearl_pwkey(ihid);
 		i2c_hid_pearl_cradle(ihid);
 		if (i2c_hid_pearl_pending(ihid))
 			i2c_hid_pearl_update(ihid);
@@ -635,12 +670,16 @@ static void i2c_hid_pearl_retry(struct work_struct *work)
 }
 
 /* Only complete reports can update the shared cover state. */
-static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
+static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report,
+				 unsigned int screen_generation)
 {
 	struct i2c_hid *peer;
 	u8 status = report[3];
 
 	WRITE_ONCE(pearl_generation, pearl_generation + 1);
+	if (kb_connect != (status & BIT(0)))
+		pearl_attach_pending = (status & BIT(0)) &&
+			screen_generation == pearl_screen_generation;
 	WRITE_ONCE(kb_connect, status & BIT(0));
 	tpd_status = (status >> 6) & 1;
 	kb_status = (status >> 4) & 3;
@@ -663,14 +702,18 @@ static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 			       BIT(kb_status == 2 ? KOBJ_UNBIND : KOBJ_BIND);
 	pearl_cradle_target = cradleconnect ? 1 : 2;
 	ihid->pearl_retries = 0;
+	i2c_hid_pearl_pwkey(ihid);
 	i2c_hid_pearl_cradle(ihid);
 
 	/* Also reconcile a silent peer. Its status IRQ may never arrive. */
 	list_for_each_entry(peer, &pearl_devices, pearl_node) {
 		if (peer != ihid)
 			peer->pearl_retries = 0;
-		if (!kb_connect)
+		if (!kb_connect) {
+			peer->detach_pending =
+				READ_ONCE(peer->hid->inputregister);
 			peer->notified = 0;
+		}
 		if (i2c_hid_pearl_pending(peer))
 			i2c_hid_pearl_update(peer);
 	}
@@ -697,6 +740,7 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 {
 	int ret;
 	u32 ret_size;
+	unsigned int screen = READ_ONCE(pearl_screen_generation);
 	int size = le16_to_cpu(ihid->hdesc.wMaxInputLength);
 //	u8 lr;
  // i2c_hid_dbg(ihid,"hid i2c_hid_get_input \n");
@@ -736,12 +780,13 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 				goto out;
 			if (list_empty(&ihid->pearl_node)) {
 				ihid->early_generation = pearl_generation;
+				ihid->early_screen_generation = screen;
 				memcpy(ihid->early_status, ihid->inbuf,
 				       sizeof(ihid->early_status));
 				goto out;
 			}
 
-			i2c_hid_pearl_status(ihid, ihid->inbuf);
+			i2c_hid_pearl_status(ihid, ihid->inbuf, screen);
 			/* The HID core validates numbered report IDs. */
 			in = &ihid->hid->report_enum[HID_INPUT_REPORT];
 			if (!READ_ONCE(in->numbered))
@@ -749,10 +794,12 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 		} else {
 			if (list_empty(&ihid->pearl_node))
 				goto out;
-			if (READ_ONCE(ihid->hid->inputregister) != kb_connect)
+			if (ihid->detach_pending ||
+			    READ_ONCE(ihid->hid->inputregister) != kb_connect)
 				i2c_hid_pearl_update(ihid);
 		}
-		if (!kb_connect || !READ_ONCE(ihid->hid->inputregister))
+		if (!kb_connect || ihid->detach_pending ||
+		    !READ_ONCE(ihid->hid->inputregister))
 			goto out;
 	}
 
@@ -1214,16 +1261,30 @@ static int hid_drm_notifier_callback(struct notifier_block *self,
 {
 	const struct msm_drm_notifier *ev = data;
 	const int *blank;
+	bool off;
 
 	if (!ev || ev->id != MSM_DRM_PRIMARY_DISPLAY || !ev->data)
 		return 0;
 	blank = ev->data;
 	if (event == MSM_DRM_EARLY_EVENT_BLANK &&
 	    *blank == MSM_DRM_BLANK_POWERDOWN)
-		WRITE_ONCE(irq_wake_enabled, true);
+		off = true;
 	else if (event == MSM_DRM_EVENT_BLANK &&
 		 *blank == MSM_DRM_BLANK_UNBLANK)
-		WRITE_ONCE(irq_wake_enabled, false);
+		off = false;
+	else
+		return 0;
+
+	/* Both endpoints receive the same blocking DRM notification. */
+	mutex_lock(&pearl_lock);
+	if (pearl_screen_off != off) {
+		pearl_screen_off = off;
+		WRITE_ONCE(pearl_screen_generation,
+			   pearl_screen_generation + 1);
+		pearl_attach_pending = false;
+		WRITE_ONCE(irq_wake_enabled, off);
+	}
+	mutex_unlock(&pearl_lock);
 	return 0;
 }
 #endif
@@ -1283,7 +1344,7 @@ static ssize_t hid_show_version(struct device *dev,
 
 static DEVICE_ATTR(version, 0444, hid_show_version, NULL);
 
-int register_input_pwkey(void)
+static int register_input_pwkey(void)
 {
 	int ret;
 
@@ -1363,6 +1424,28 @@ static int hid_i2c_read(struct i2c_client *client, u8 *reply)
 	return ret < 0 ? ret : -EIO;
 }
 #endif
+
+/*
+ * hid_add_device() can succeed even when the first HID probe failed.
+ * Rebind only during initial setup, before publishing the endpoint.
+ * Probing may wait for IRQs and must run outside both Pearl and HID locks.
+ */
+static void i2c_hid_pearl_bind(struct hid_device *hid)
+{
+	int attempt, ret;
+
+	if (READ_ONCE(hid->driver))
+		return;
+	for (attempt = 0; attempt < 3; attempt++) {
+		msleep(20 << attempt);
+		ret = device_attach(&hid->dev);
+		if (ret > 0)
+			return;
+		if (ret < 0)
+			break;
+	}
+	hid_warn(hid, "cover HID driver still unbound: %d\n", ret);
+}
 
 static int i2c_hid_probe(struct i2c_client *client,
 			 const struct i2c_device_id *dev_id)
@@ -1503,18 +1586,20 @@ static int i2c_hid_probe(struct i2c_client *client,
 		goto err_irq;
 	}
 	if (ihid->pearl) {
+		i2c_hid_pearl_bind(hid);
 		ret = device_create_file(&hid->dev, &dev_attr_version);
 		if (ret)
 			hid_warn(hid, "version attribute failed: %d\n", ret);
 		mutex_lock(&pearl_lock);
-		if (!power_status && !register_input_pwkey())
-			power_status = 1;
 		list_add_tail(&ihid->pearl_node, &pearl_devices);
 		if (ihid->early_status[2] == 0x06 &&
 		    ihid->early_generation == pearl_generation)
-			i2c_hid_pearl_status(ihid, ihid->early_status);
-		else
+			i2c_hid_pearl_status(ihid, ihid->early_status,
+					     ihid->early_screen_generation);
+		else {
+			i2c_hid_pearl_pwkey(ihid);
 			i2c_hid_pearl_update(ihid);
+		}
 		mutex_unlock(&pearl_lock);
 #ifdef CONFIG_DRM
 		ihid->fb_notifier.notifier_call = hid_drm_notifier_callback;
@@ -1566,6 +1651,8 @@ static int i2c_hid_remove(struct i2c_client *client)
 		if (list_empty(&pearl_devices)) {
 			WRITE_ONCE(kb_connect, 0);
 			WRITE_ONCE(irq_wake_enabled, false);
+			pearl_attach_pending = false;
+			pearl_screen_off = false;
 			pearl_events = 0;
 			pearl_cradle_target = 0;
 			cradle_status = 0;
@@ -1699,7 +1786,7 @@ static int i2c_hid_pearl_wake_cmd(struct i2c_client *client,
 
 static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 {
-	unsigned int generation;
+	unsigned int generation, screen;
 	u8 report[PEARL_STATUS_SIZE];
 	int ret, reset, status;
 
@@ -1714,6 +1801,7 @@ static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 	usleep_range(1000, 5000);
 	reset = i2c_hid_pearl_wake_cmd(ihid->client, &hid_reset_nowait_cmd);
 	generation = READ_ONCE(pearl_generation);
+	screen = READ_ONCE(pearl_screen_generation);
 	status = hid_i2c_read(ihid->client, report);
 	mutex_unlock(&ihid->reset_lock);
 
@@ -1727,7 +1815,7 @@ static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 		unsigned int len = report[0] | report[1] << 8;
 
 		if (len >= 9 && len <= sizeof(report))
-			i2c_hid_pearl_status(ihid, report);
+			i2c_hid_pearl_status(ihid, report, screen);
 	}
 	/* A detached keyboard MCU may not respond to the status request. */
 	if (kb_connect)

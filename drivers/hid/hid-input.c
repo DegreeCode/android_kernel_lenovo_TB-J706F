@@ -1817,23 +1817,14 @@ void hidinput_disconnect(struct hid_device *hid)
 	 * know that led_work will never get restarted, so we can cancel it
 	 * synchronously and are safe. */
 	cancel_work_sync(&hid->led_work);
-}
-EXPORT_SYMBOL_GPL(hidinput_disconnect);
 
-void hidinput_connection_worker(struct work_struct *work)
-{
-	struct hid_device *hid =
-		container_of(work, struct hid_device, connection_work);
-
-	if (!hid->inputregister && kb_connect)
-		hidinput_connect(hid, 0);
-	else if (hid->inputregister && !kb_connect) {
+	/* Also reset a Pearl input detached during a rapid reattachment. */
+	if (hid->bus == BUS_I2C && hid->connection_work.func) {
 		struct hid_report_enum *in =
 			&hid->report_enum[HID_INPUT_REPORT];
 		struct hid_report *report;
 		unsigned int i;
 
-		hidinput_disconnect(hid);
 		/* The same key can still be down on the next attachment. */
 		list_for_each_entry(report, &in->report_list, list) {
 			for (i = 0; i < report->maxfield; i++) {
@@ -1844,6 +1835,18 @@ void hidinput_connection_worker(struct work_struct *work)
 			}
 		}
 	}
+}
+EXPORT_SYMBOL_GPL(hidinput_disconnect);
+
+void hidinput_connection_worker(struct work_struct *work)
+{
+	struct hid_device *hid =
+		container_of(work, struct hid_device, connection_work);
+
+	if (!hid->inputregister && kb_connect)
+		hidinput_connect(hid, 0);
+	else if (hid->inputregister && !kb_connect)
+		hidinput_disconnect(hid);
 }
 #if IS_MODULE(CONFIG_I2C_HID)
 EXPORT_SYMBOL_GPL(hidinput_connection_worker);
