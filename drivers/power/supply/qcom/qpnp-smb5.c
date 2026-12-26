@@ -29,6 +29,7 @@
 #include <soc/qcom/pearl.h>
 #include "smb5-reg.h"
 #include "smb5-lib.h"
+#include "step-chg-jeita.h"
 #include "schgm-flash.h"
 #include <linux/of_gpio.h>
 
@@ -239,6 +240,12 @@ struct smb5 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 	struct mutex		profile_lock;
+	/* Serialize retries with changes to the recharge threshold. */
+	/* Serialize recharge pulses and pending releases. */
+	struct mutex		recharge_lock;
+	int			applied_fv_uv;
+	bool			release_pending;
+	bool			retry_stop;
 	int			maintenance_fv_uv;
 	int			gauge_fv_uv;
 };
@@ -1004,8 +1011,8 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_boost_current(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
-		rc = vote(chg->usb_icl_votable, CTM_VOTER,
-						val->intval >= 0, val->intval);
+		rc = smblib_vote_icl_limit(chg, CTM_VOTER, val->intval >= 0,
+					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PR_SWAP:
 		rc = smblib_set_prop_pr_swap_in_progress(chg, val);
@@ -1035,9 +1042,9 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		}
 
 		if (icl >= MIN_THERMAL_VOTE_UA)
-			rc = vote(chg->usb_icl_votable, THERMAL_THROTTLE_VOTER,
-				(icl != chg->init_thermal_ua) ? true : false,
-				icl);
+			rc = smblib_vote_icl_limit(chg, THERMAL_THROTTLE_VOTER,
+						   icl != chg->init_thermal_ua,
+						   icl);
 		else
 			rc = -EINVAL;
 		break;
@@ -1313,6 +1320,19 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 	return rc;
 }
 
+static bool smb5_pearl_recharge_profile(struct smb5 *chip)
+{
+	return (chip->chg.wa_flags & PEARL_POWER_WA) &&
+		chip->dt.auto_recharge_soc == -EINVAL &&
+		chip->dt.auto_recharge_vbat_mv == 4330;
+}
+
+static bool smb5_known_fv(int uv)
+{
+	return uv == 4400000 || uv == 4350000 || uv == 4300000 ||
+		uv == 4200000 || uv == 4150000;
+}
+
 static int smb5_set_profile_fv(struct smb5 *chip, int uv, bool maintenance)
 {
 	struct smb_charger *chg = &chip->chg;
@@ -1321,6 +1341,10 @@ static int smb5_set_profile_fv(struct smb5 *chip, int uv, bool maintenance)
 	if (!chg->fv_votable)
 		return -ENODEV;
 	if (!maintenance && uv <= 0)
+		return -EINVAL;
+	/* Reject unsupported max_fv steps before replacing the pack vote. */
+	if (maintenance && uv > 0 && smb5_pearl_recharge_profile(chip) &&
+	    !smb5_known_fv(uv))
 		return -EINVAL;
 
 	mutex_lock(&chip->profile_lock);
@@ -1355,7 +1379,7 @@ static int smb5_set_profile_fv(struct smb5 *chip, int uv, bool maintenance)
 }
 
 /* Keep VBAT recharge tied to a successful main FV write. */
-static int smb5_set_main_fv(struct smb5 *chip, int uv)
+static int smb5_program_main_fv(struct smb5 *chip, int uv)
 {
 	struct smb_charger *chg = &chip->chg;
 	u32 temp;
@@ -1375,9 +1399,7 @@ static int smb5_set_main_fv(struct smb5 *chip, int uv)
 	 * independent of which profile was active previously.
 	 */
 	if (uv != 4400000 && uv != 4200000 &&
-	    (!(chg->wa_flags & PEARL_POWER_WA) ||
-	     chip->dt.auto_recharge_vbat_mv != 4330 ||
-	     (uv != 4350000 && uv != 4300000 && uv != 4150000)))
+	    (!smb5_pearl_recharge_profile(chip) || !smb5_known_fv(uv)))
 		return 0;
 
 	temp = VBAT_TO_VRAW_ADC((uv / 1000 - 70));
@@ -1397,24 +1419,31 @@ static int smb5_set_main_fv(struct smb5 *chip, int uv)
 	return rc;
 }
 
-static int smb5_override_main(struct smb_charger *chg, bool fcc, int ua)
+static int smb5_release_recharge(struct smb5 *chip)
 {
-	struct votable *v = fcc ? chg->fcc_main_votable : chg->usb_icl_votable;
-	const char *client = fcc ? THERMAL_DAEMON_VOTER : OVERHEAT_LIMIT_VOTER;
-	int limit, pending;
+	int rc;
 
-	if ((chg->wa_flags & PEARL_POWER_WA) && ua >= 0) {
-		/* Include pending thermal reductions, even before a retry. */
-		limit = get_client_vote(v, client);
-		if (fcc) {
-			pending = get_client_vote(chg->fcc_votable, client);
-			if (pending >= 0 && (limit < 0 || pending < limit))
-				limit = pending;
-		}
-		if (limit >= 0 && (ua > limit || ua > get_effective_result(v)))
-			return -EBUSY;
+	rc = vote(chip->chg.chg_disable_votable, FORCE_RECHARGE_VOTER,
+		  false, 0);
+	chip->release_pending = rc < 0;
+	return rc;
+}
+
+static int smb5_set_main_fv(struct smb5 *chip, int uv)
+{
+	int rc;
+
+	mutex_lock(&chip->recharge_lock);
+	rc = smb5_program_main_fv(chip, uv);
+	if (chip->applied_fv_uv != uv) {
+		/* Never replay the previous voltage's pulse at a new FV. */
+		if (!rc && chip->release_pending)
+			rc = smb5_release_recharge(chip);
+		/* A partial transition must also retry a pending release. */
+		chip->applied_fv_uv = rc ? 0 : uv;
 	}
-	return vote_override(v, CC_MODE_VOTER, ua >= 0, ua);
+	mutex_unlock(&chip->recharge_lock);
+	return rc;
 }
 
 static int smb5_usb_main_set_prop(struct power_supply *psy,
@@ -1483,7 +1512,7 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_FCC:
 		mutex_lock(&chg->ps_change_lock);
-		rc = smb5_override_main(chg, true, val->intval);
+		rc = smblib_override_main(chg, true, val->intval);
 		/* Release withdraws the override even if restoration fails. */
 		if (!rc || val->intval < 0)
 			WRITE_ONCE(chg->chg_param.forced_main_fcc,
@@ -1494,7 +1523,7 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_ICL:
 		mutex_lock(&chg->ps_change_lock);
-		rc = smb5_override_main(chg, false, val->intval);
+		rc = smblib_override_main(chg, false, val->intval);
 		/* Main ICL updated re-calculate ILIM */
 		if (!rc && (real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
 			    real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5))
@@ -1923,18 +1952,28 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	return 0;
 }
 
-static int smb5_force_recharge(struct smb_charger *chg)
+static int smb5_force_recharge(struct smb5 *chip)
 {
+	struct smb_charger *chg = &chip->chg;
 	int rc, release_rc;
 
+	mutex_lock(&chip->recharge_lock);
+	if (chip->release_pending) {
+		rc = smb5_release_recharge(chip);
+		if (rc || !chip->retry_stop)
+			goto out;
+	}
 	rc = vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER, true, 0);
+	chip->retry_stop = rc < 0;
 	if (!rc)
 		msleep(50);
 
 	/* The voter records a request even if its callback fails. */
-	release_rc = vote(chg->chg_disable_votable, FORCE_RECHARGE_VOTER,
-			  false, 0);
-	return rc ?: release_rc;
+	release_rc = smb5_release_recharge(chip);
+	rc = rc ?: release_rc;
+out:
+	mutex_unlock(&chip->recharge_lock);
+	return rc;
 }
 
 static int smb5_batt_set_prop(struct power_supply *psy,
@@ -2016,7 +2055,7 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_rechg_soc_thresh(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_RECHARGE:
-		rc = smb5_force_recharge(chg);
+		rc = smb5_force_recharge(container_of(chg, struct smb5, chg));
 		break;
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		chg->fcc_stepper_enable = val->intval;
@@ -2027,9 +2066,8 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_DEBUG_TEMP:
 		chg->debug_temp = val->intval;
-		if (__debug_flag) {
-			power_supply_changed(chg->exfg_psy);
-		}
+		if (__debug_flag)
+			power_supply_changed(chg->batt_psy);
 		break;
 	default:
 		rc = -EINVAL;
@@ -3540,9 +3578,9 @@ static int smb5_request_interrupt(struct smb5 *chip,
 	int rc, irq, irq_index;
 	struct smb_irq_data *irq_data;
 	irq = of_irq_get_byname(node, irq_name);
-	if (irq < 0) {
+	if (irq <= 0) {
 		pr_err("Couldn't get irq %s byname\n", irq_name);
-		return irq;
+		return irq ?: -EINVAL;
 	}
 
 	irq_index = smb5_get_irq_index_byname(irq_name);
@@ -3568,6 +3606,7 @@ static int smb5_request_interrupt(struct smb5 *chip,
 					smb5_irqs[irq_index].handler,
 					IRQF_ONESHOT, irq_name, irq_data);
 	if (rc < 0) {
+		smb5_irqs[irq_index].enabled = false;
 		pr_err("Couldn't request irq %d\n", irq);
 		return rc;
 	}
@@ -3575,7 +3614,7 @@ static int smb5_request_interrupt(struct smb5 *chip,
 	smb5_irqs[irq_index].irq = irq;
 	smb5_irqs[irq_index].irq_data = irq_data;
 	if (smb5_irqs[irq_index].wake)
-		enable_irq_wake(irq);
+		smb5_irqs[irq_index].wake_enabled = !enable_irq_wake(irq);
 
 	return rc;
 }
@@ -3590,13 +3629,16 @@ static int smb5_request_interrupts(struct smb5 *chip)
 	struct property *prop;
 #ifdef CONFIG_POGO_CHARGER
 	unsigned long flags;
+	int irq;
 #endif	
 	for_each_available_child_of_node(node, child) {
 		of_property_for_each_string(child, "interrupt-names",
 					    prop, name) {
 			rc = smb5_request_interrupt(chip, child, name);
-			if (rc < 0)
+			if (rc < 0) {
+				of_node_put(child);
 				return rc;
+			}
 		}
 	}
 
@@ -3605,14 +3647,16 @@ static int smb5_request_interrupts(struct smb5 *chip)
 #ifdef CONFIG_POGO_CHARGER
 	flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT;
 
-	chg->irq_pogo = gpio_to_irq(pogo_det);
-	rc = devm_request_threaded_irq(chg->dev,chg->irq_pogo,NULL,
-					pogo_irq_handler, flags,
-					"pogo_irq", chg);
+	irq = gpio_to_irq(pogo_det);
+	if (irq <= 0)
+		return irq ?: -EINVAL;
+	rc = devm_request_threaded_irq(chg->dev, irq, NULL, pogo_irq_handler,
+				       flags, "pogo_irq", chg);
 	if (rc < 0) {
 		pr_err("Failed to request irq_pogo %d\n", rc);
 		return rc;
 	}
+	chg->irq_pogo = irq;
 #if 0
 	chg->irq_typec= gpio_to_irq(typec_det);
 	rc = devm_request_threaded_irq(chg->dev, chg->irq_typec,NULL,
@@ -3631,14 +3675,28 @@ static void smb5_free_interrupts(struct smb_charger *chg)
 {
 	int i;
 
+#ifdef CONFIG_POGO_CHARGER
+	if (chg->irq_pogo > 0) {
+		devm_free_irq(chg->dev, chg->irq_pogo, chg);
+		chg->irq_pogo = 0;
+	}
+#endif
 	for (i = 0; i < ARRAY_SIZE(smb5_irqs); i++) {
 		if (smb5_irqs[i].irq > 0) {
-			if (smb5_irqs[i].wake)
+			if (smb5_irqs[i].wake_enabled)
 				disable_irq_wake(smb5_irqs[i].irq);
 
 			devm_free_irq(chg->dev, smb5_irqs[i].irq,
 						smb5_irqs[i].irq_data);
 		}
+	}
+
+	/* Other handlers can read storm data until every IRQ has drained. */
+	for (i = 0; i < ARRAY_SIZE(smb5_irqs); i++) {
+		smb5_irqs[i].irq = 0;
+		smb5_irqs[i].irq_data = NULL;
+		smb5_irqs[i].enabled = false;
+		smb5_irqs[i].wake_enabled = false;
 	}
 }
 
@@ -3785,6 +3843,7 @@ static int smb5_probe(struct platform_device *pdev)
 	chg->main_fcc_max = -EINVAL;
 	mutex_init(&chg->adc_lock);
 	mutex_init(&chip->profile_lock);
+	mutex_init(&chip->recharge_lock);
 	chg->debug_temp = 250;
 
 	chg->regmap = dev_get_regmap(chg->dev->parent, NULL);
@@ -3937,7 +3996,7 @@ static int smb5_probe(struct platform_device *pdev)
 	rc = smb5_request_interrupts(chip);
 	if (rc < 0) {
 		pr_err("Couldn't request interrupts rc=%d\n", rc);
-		goto cleanup;
+		goto free_irq;
 	}
 
 	rc = smb5_post_init(chip);

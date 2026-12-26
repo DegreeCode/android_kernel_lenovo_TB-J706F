@@ -112,6 +112,7 @@ struct pl_data {
 	int			main_fcc_max;
 	u32			float_voltage_uv;
 	u32			failed_lower_uv;
+	bool			retry_status;
 	bool			retry_recharge;
 	enum power_supply_type	charger_type;
 	/* debugfs directory */
@@ -1244,8 +1245,11 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 				POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
 		if (rc < 0)
 			return rc;
-		if (pval.intval > 0 && pval.intval < chip->float_voltage_uv)
+		if (pval.intval > 0 && pval.intval < chip->float_voltage_uv) {
 			chip->float_voltage_uv = pval.intval;
+			chip->retry_status = false;
+			chip->retry_recharge = false;
+		}
 		chip->failed_lower_uv = 0;
 	}
 
@@ -1260,8 +1264,12 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 		return rc;
 	}
 	chip->failed_lower_uv = 0;
-	if (fv_uv < chip->float_voltage_uv)
+	/* Retry flags belong only to this successfully applied voltage. */
+	if (chip->float_voltage_uv != fv_uv) {
+		chip->retry_status = chip->float_voltage_uv < fv_uv;
+		chip->retry_recharge = false;
 		chip->float_voltage_uv = fv_uv;
+	}
 
 	if (chip->pl_mode != POWER_SUPPLY_PL_NONE) {
 		pval.intval += PARALLEL_FLOAT_VOLTAGE_DELTA_UV;
@@ -1277,15 +1285,16 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 	 * check for termination at reduced float voltage and re-trigger
 	 * charging if new float voltage is above last FV.
 	 */
-	if (chip->float_voltage_uv < fv_uv || chip->retry_recharge) {
+	if (chip->retry_status || chip->retry_recharge) {
 		if (!is_batt_available(chip))
 			return -EAGAIN;
 
-		if (!chip->retry_recharge) {
+		if (chip->retry_status) {
 			rc = power_supply_get_property(chip->batt_psy,
 					POWER_SUPPLY_PROP_STATUS, &pval);
 			if (rc < 0)
 				return rc;
+			chip->retry_status = false;
 			chip->retry_recharge =
 				pval.intval == POWER_SUPPLY_STATUS_FULL;
 		}
@@ -1300,8 +1309,6 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 			chip->retry_recharge = false;
 		}
 	}
-
-	chip->float_voltage_uv = fv_uv;
 
 	return 0;
 }
@@ -2025,6 +2032,24 @@ static void pl_stop_work(struct pl_data *chip)
 	cancel_delayed_work_sync(&chip->fcc_stepper_work);
 }
 
+static void pl_put_supplies(struct pl_data *chip)
+{
+	if (chip->main_psy)
+		power_supply_put(chip->main_psy);
+	if (chip->batt_psy)
+		power_supply_put(chip->batt_psy);
+	if (chip->usb_psy)
+		power_supply_put(chip->usb_psy);
+	if (chip->dc_psy)
+		power_supply_put(chip->dc_psy);
+	if (chip->pl_psy)
+		power_supply_put(chip->pl_psy);
+	if (chip->cp_master_psy)
+		power_supply_put(chip->cp_master_psy);
+	if (chip->cp_slave_psy)
+		power_supply_put(chip->cp_slave_psy);
+}
+
 #define DEFAULT_RESTRICTED_CURRENT_UA	1000000
 int qcom_batt_init(struct charger_param *chg_param)
 {
@@ -2051,8 +2076,10 @@ int qcom_batt_init(struct charger_param *chg_param)
 	chip->restricted_current = DEFAULT_RESTRICTED_CURRENT_UA;
 
 	chip->pl_ws = wakeup_source_register(NULL, "qcom-battery");
-	if (!chip->pl_ws)
+	if (!chip->pl_ws) {
+		rc = -ENOMEM;
 		goto cleanup;
+	}
 
 	chip->fcc_main_votable = create_votable("FCC_MAIN", VOTE_MIN,
 					pl_fcc_main_vote_callback,
@@ -2169,6 +2196,7 @@ destroy_votable:
 release_wakeup_source:
 	wakeup_source_unregister(chip->pl_ws);
 cleanup:
+	pl_put_supplies(chip);
 	kfree(chip);
 	return rc;
 }
@@ -2182,12 +2210,16 @@ void qcom_batt_deinit(void)
 
 	class_unregister(&chip->qcom_batt_class);
 	pl_stop_work(chip);
+	/* The older SMB2 driver already withdraws this shared votable. */
+	if (find_votable("USB_ICL") == chip->usb_icl_votable)
+		destroy_votable(chip->usb_icl_votable);
 	destroy_votable(chip->pl_enable_votable_indirect);
 	destroy_votable(chip->pl_awake_votable);
 	destroy_votable(chip->pl_disable_votable);
 	destroy_votable(chip->fv_votable);
 	destroy_votable(chip->fcc_votable);
 	destroy_votable(chip->fcc_main_votable);
+	pl_put_supplies(chip);
 	wakeup_source_unregister(chip->pl_ws);
 	the_chip = NULL;
 	kfree(chip);

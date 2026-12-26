@@ -31,6 +31,14 @@ struct range_data {
 int qcom_step_chg_init(struct device *dev,
 		bool step_chg_enable, bool sw_jeita_enable, bool jeita_arb_en);
 void qcom_step_chg_deinit(void);
+struct smb_charger;
+int qcom_step_chg_init_with_charger(struct device *dev, struct smb_charger *chg,
+				    bool step_chg_enable, bool sw_jeita_enable,
+				    bool jeita_arb_en);
+int smblib_vote_fcc_limit(struct smb_charger *chg, const char *client,
+			  bool enabled, int ua);
+int smblib_vote_icl_limit(struct smb_charger *chg, const char *client,
+			  bool enabled, int ua);
 int read_range_data_from_node(struct device_node *node,
 		const char *prop_str, struct range_data *ranges,
 		int max_threshold, u32 max_value);

@@ -19,6 +19,7 @@
 #include <linux/string.h>
 
 #include <linux/pmic-voter.h>
+#include "battery.h"
 
 #define NUM_MAX_CLIENTS		32
 #define DEBUG_FORCE_CLIENT	"DEBUG_FORCE_CLIENT"
@@ -347,6 +348,20 @@ int get_effective_result(struct votable *votable)
 	value = get_effective_result_locked(votable);
 	unlock_votable(votable);
 	return value;
+}
+
+/* Read the election without the client's current override or debug force. */
+int get_unforced_result(struct votable *votable)
+{
+	int result;
+
+	if (!votable)
+		return -EINVAL;
+
+	lock_votable(votable);
+	result = votable->effective_result;
+	unlock_votable(votable);
+	return result;
 }
 
 /**
@@ -752,10 +767,6 @@ struct votable *create_votable(const char *name,
 		votable->effective_result = 0;
 	votable->effective_client_id = -EINVAL;
 
-	spin_lock_irqsave(&votable_list_slock, flags);
-	list_add(&votable->list, &votable_list);
-	spin_unlock_irqrestore(&votable_list_slock, flags);
-
 	votable->root = debugfs_create_dir(name, debug_root);
 	if (!votable->root) {
 		pr_err("Couldn't create debug dir %s\n", name);
@@ -799,6 +810,11 @@ struct votable *create_votable(const char *name,
 		kfree(votable);
 		return ERR_PTR(-EEXIST);
 	}
+
+	/* Failed debugfs setup must not leave a freed object in the list. */
+	spin_lock_irqsave(&votable_list_slock, flags);
+	list_add(&votable->list, &votable_list);
+	spin_unlock_irqrestore(&votable_list_slock, flags);
 
 	return votable;
 }

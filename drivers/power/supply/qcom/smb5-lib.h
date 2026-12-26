@@ -262,6 +262,7 @@ struct smb_irq_info {
 	struct smb_irq_data		*irq_data;
 	int				irq;
 	bool				enabled;
+	bool				wake_enabled;
 };
 
 static const unsigned int smblib_extcon_cable[] = {
@@ -564,6 +565,7 @@ struct smb_charger {
 	bool			hw_connector_mitigation;
 	bool			hw_skin_temp_mitigation;
 	bool			en_skin_therm_mitigation;
+	bool			thermal_regulation_active;
 	int			connector_pull_up;
 	int			smb_pull_up;
 	int			aicl_5v_threshold_mv;
@@ -717,6 +719,7 @@ int smblib_set_prop_batt_status(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 				const union power_supply_propval *val);
+int smblib_override_main(struct smb_charger *chg, bool fcc, int ua);
 int smblib_set_prop_input_current_limited(struct smb_charger *chg,
 				const union power_supply_propval *val);
 

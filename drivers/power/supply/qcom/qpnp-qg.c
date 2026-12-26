@@ -16,6 +16,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -59,6 +60,7 @@ module_param_named(
 
 static int qg_process_rt_fifo(struct qpnp_qg *chip);
 static int qg_load_battery_profile(struct qpnp_qg *chip);
+static u32 qg_get_resistance_id(struct qpnp_qg *chip);
 
 static bool is_battery_present(struct qpnp_qg *chip)
 {
@@ -2086,7 +2088,7 @@ static int qg_psy_get_property(struct power_supply *psy,
 		rc = qg_get_battery_temp(chip, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_RESISTANCE_ID:
-		pval->intval = chip->batt_id_ohm;
+		pval->intval = qg_get_resistance_id(chip);
 		break;
 	case POWER_SUPPLY_PROP_DEBUG_BATTERY:
 		pval->intval = is_debug_batt_id(chip);
@@ -2897,6 +2899,73 @@ static int get_batt_id_ohm(struct qpnp_qg *chip, u32 *batt_id_ohm)
 	return 0;
 }
 
+/* Reject an open input or an ID outside the linked profile's tolerance. */
+static int qg_read_profile_id(struct qpnp_qg *chip, u32 *id)
+{
+	struct device_node *batt_node, *profile;
+	int rc;
+
+	*id = 0;
+	rc = get_batt_id_ohm(chip, id);
+	if (rc || !*id)
+		return rc ?: -ENODATA;
+	if (chip->dt.multi_profile_load ||
+	    is_between(DEBUG_BATT_ID_LOW, DEBUG_BATT_ID_HIGH, *id))
+		return 0;
+
+	batt_node = of_parse_phandle(chip->dev->of_node,
+				     "qcom,battery-data", 0);
+	if (!batt_node)
+		return 0;
+	profile = of_batterydata_get_best_profile(batt_node, *id / 1000, NULL);
+	of_node_put(batt_node);
+	return IS_ERR_OR_NULL(profile) ? -ENODATA : 0;
+}
+
+/* Retry transient ADC failures before any profile consumers are started. */
+static int qg_detect_battery_id(struct qpnp_qg *chip)
+{
+	int rc, i;
+	u32 id;
+
+	for (i = 0; i < 3; i++) {
+		if (i)
+			msleep(20);
+		rc = qg_read_profile_id(chip, &id);
+		if (!rc) {
+			chip->batt_id_ohm = id;
+			return 0;
+		}
+	}
+	chip->batt_id_next_read = jiffies + HZ;
+	return rc ?: -ENODATA;
+}
+
+/*
+ * A late reading lets JEITA recover without replacing QG's running
+ * capacity model or reinitializing the gauge underneath its workers.
+ */
+static u32 qg_get_resistance_id(struct qpnp_qg *chip)
+{
+	u32 id = 0;
+
+	if (chip->batt_id_ohm || chip->battery_missing)
+		return chip->batt_id_ohm;
+
+	if (READ_ONCE(chip->recovered_id_ohm) ||
+	    !mutex_trylock(&chip->data_lock))
+		return READ_ONCE(chip->recovered_id_ohm);
+
+	if (!chip->recovered_id_ohm &&
+	    time_after_eq(jiffies, chip->batt_id_next_read)) {
+		chip->batt_id_next_read = jiffies + HZ;
+		if (!qg_read_profile_id(chip, &id))
+			WRITE_ONCE(chip->recovered_id_ohm, id);
+	}
+	mutex_unlock(&chip->data_lock);
+	return READ_ONCE(chip->recovered_id_ohm);
+}
+
 static int qg_load_battery_profile(struct qpnp_qg *chip)
 {
 	struct device_node *node = chip->dev->of_node;
@@ -3056,10 +3125,11 @@ static int qg_setup_battery(struct qpnp_qg *chip)
 		chip->soc_reporting_ready = true;
 	} else {
 		/* battery present */
-		rc = get_batt_id_ohm(chip, &chip->batt_id_ohm);
+		rc = qg_detect_battery_id(chip);
 		if (rc < 0) {
 			pr_err("Failed to detect batt_id rc=%d\n", rc);
 			chip->profile_loaded = false;
+			chip->soc_reporting_ready = true;
 		} else {
 			rc = qg_load_battery_profile(chip);
 			if (rc < 0) {

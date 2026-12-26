@@ -113,7 +113,7 @@ int smblib_get_iio_channel(struct smb_charger *chg, const char *propname,
 	if (rc < 0)
 		return 0;
 
-	*chan = iio_channel_get(chg->dev, propname);
+	*chan = devm_iio_channel_get(chg->dev, propname);
 	if (IS_ERR(*chan)) {
 		rc = PTR_ERR(*chan);
 		if (rc != -EPROBE_DEFER)
@@ -243,11 +243,13 @@ int smblib_icl_override(struct smb_charger *chg, enum icl_override_mode  mode)
 static int smblib_select_sec_charger_locked(struct smb_charger *chg,
 					int sec_chg)
 {
-	int rc = 0;
+	int rc, pl_rc;
 
 	switch (sec_chg) {
 	case POWER_SUPPLY_CHARGER_SEC_CP:
-		vote(chg->pl_disable_votable, PL_SMB_EN_VOTER, true, 0);
+		rc = vote(chg->pl_disable_votable, PL_SMB_EN_VOTER, true, 0);
+		if (rc < 0)
+			return rc;
 
 		/* select Charge Pump instead of slave charger */
 		rc = smblib_masked_write(chg, MISC_SMB_CFG_REG,
@@ -265,7 +267,7 @@ static int smblib_select_sec_charger_locked(struct smb_charger *chg,
 						rc);
 			return rc;
 		}
-		vote(chg->smb_override_votable, PL_SMB_EN_VOTER, false, 0);
+		rc = vote(chg->smb_override_votable, PL_SMB_EN_VOTER, false, 0);
 		break;
 	case POWER_SUPPLY_CHARGER_SEC_PL:
 		/* select slave charger instead of Charge Pump */
@@ -284,17 +286,17 @@ static int smblib_select_sec_charger_locked(struct smb_charger *chg,
 						rc);
 			return rc;
 		}
-		vote(chg->smb_override_votable, PL_SMB_EN_VOTER, false, 0);
-
-		vote(chg->pl_disable_votable, PL_SMB_EN_VOTER, false, 0);
-
+		rc = vote(chg->smb_override_votable, PL_SMB_EN_VOTER, false, 0);
+		if (rc < 0)
+			return rc;
+		rc = vote(chg->pl_disable_votable, PL_SMB_EN_VOTER, false, 0);
 		break;
 	case POWER_SUPPLY_CHARGER_SEC_NONE:
 	default:
-		vote(chg->pl_disable_votable, PL_SMB_EN_VOTER, true, 0);
-
-		/* SW override, disabling secondary charger(s) */
-		vote(chg->smb_override_votable, PL_SMB_EN_VOTER, true, 0);
+		/* Stop hardware even if parallel control failed. */
+		pl_rc = vote(chg->pl_disable_votable, PL_SMB_EN_VOTER, true, 0);
+		rc = vote(chg->smb_override_votable, PL_SMB_EN_VOTER, true, 0);
+		rc = pl_rc ?: rc;
 		break;
 	}
 
@@ -842,7 +844,8 @@ static int smblib_set_usb_pd_allowed_voltage(struct smb_charger *chg,
 		return 0;
 
 	if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE &&
-	    !((chg->wa_flags & PEARL_POWER_WA) && chg->pd_hard_reset &&
+	    !((chg->wa_flags & PEARL_POWER_WA) &&
+	      READ_ONCE(chg->pd_hard_reset) &&
 	      min_allowed_uv == MICRO_5V && max_allowed_uv == MICRO_5V)) {
 		vbus_allowance = CONTINUOUS;
 	} else if (min_allowed_uv == MICRO_5V && max_allowed_uv == MICRO_5V) {
@@ -990,30 +993,32 @@ int smblib_get_prop_from_bms(struct smb_charger *chg,
 
 	return rc;
 }
+
 int smblib_get_prop_from_exfg(struct smb_charger *chg,
 				enum power_supply_property psp,
 				union power_supply_propval *val)
 {
+	struct power_supply *psy;
 	int rc;
 
-	if (!chg->exfg_psy){
-		smblib_err(chg, "exfg not found\n");
-		rc = power_supply_get_property(chg->bms_psy, psp, val);
-		return rc;
-	}
-	rc = power_supply_get_property(chg->exfg_psy, psp, val);
+	/* The BQ gauge can register after the charger. */
+	psy = power_supply_get_by_name("bq27541-0");
+	if (!psy)
+		return smblib_get_prop_from_bms(chg, psp, val);
 
+	rc = power_supply_get_property(psy, psp, val);
+	power_supply_put(psy);
 	return rc;
 }
 
 int smblib_get_prop_exfg_use(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
-	if (chg->exfg_psy) {
-		val->intval = 1;
-	} else {
-		val->intval = 0;
-	}
+	struct power_supply *psy = power_supply_get_by_name("bq27541-0");
+
+	val->intval = !!psy;
+	if (psy)
+		power_supply_put(psy);
 	return 0;
 }
 
@@ -1166,10 +1171,11 @@ static int smblib_notifier_call(struct notifier_block *nb,
 	struct smb_charger *chg = container_of(nb, struct smb_charger, nb);
 
 	if (!strcmp(psy->desc->name, "bms")) {
-		if (!chg->bms_psy)
-			chg->bms_psy = psy;
 		if (ev == PSY_EVENT_PROP_CHANGED)
 			schedule_work(&chg->bms_update_work);
+	} else if (!strcmp(psy->desc->name, "bq27541-0") &&
+		   ev == PSY_EVENT_PROP_CHANGED && chg->batt_psy) {
+		power_supply_changed(chg->batt_psy);
 	}
 
 	if (chg->jeita_configured == JEITA_CFG_NONE)
@@ -1177,7 +1183,6 @@ static int smblib_notifier_call(struct notifier_block *nb,
 
 	if (chg->sec_pl_present && !chg->pl.psy
 		&& !strcmp(psy->desc->name, "parallel")) {
-		chg->pl.psy = psy;
 		schedule_work(&chg->pl_update_work);
 	}
 
@@ -1274,13 +1279,16 @@ static void smblib_uusb_removal(struct smb_charger *chg)
 	vote(chg->hdc_irq_disable_votable, CHARGER_TYPE_VOTER, true, 0);
 	vote(chg->hdc_irq_disable_votable, HDC_IRQ_VOTER, false, 0);
 
-	/* Remove SW thermal regulation WA votes */
-	vote(chg->usb_icl_votable, SW_THERM_REGULATION_VOTER, false, 0);
-	vote(chg->pl_disable_votable, SW_THERM_REGULATION_VOTER, false, 0);
-	vote(chg->dc_suspend_votable, SW_THERM_REGULATION_VOTER, false, 0);
-	if (chg->cp_disable_votable)
-		vote(chg->cp_disable_votable, SW_THERM_REGULATION_VOTER,
-								false, 0);
+	/* Pearl keeps thermal protection until a valid sample on reattach. */
+	if (!(chg->wa_flags & PEARL_POWER_WA)) {
+		const char *client = SW_THERM_REGULATION_VOTER;
+
+		vote(chg->usb_icl_votable, client, false, 0);
+		vote(chg->pl_disable_votable, client, false, 0);
+		vote(chg->dc_suspend_votable, client, false, 0);
+		if (chg->cp_disable_votable)
+			vote(chg->cp_disable_votable, client, false, 0);
+	}
 
 	/* reset USBOV votes and cancel work */
 	cancel_delayed_work_sync(&chg->usbov_dbc_work);
@@ -1638,7 +1646,7 @@ static int smblib_set_moisture_protection(struct smb_charger *chg,
 			return rc;
 		}
 
-		vote(chg->usb_icl_votable, MOISTURE_VOTER, true, 0);
+		smblib_vote_icl_limit(chg, MOISTURE_VOTER, true, 0);
 	} else {
 		chg->moisture_present = false;
 		vote(chg->usb_icl_votable, MOISTURE_VOTER, false, 0);
@@ -2349,7 +2357,7 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 	int rc;
 
 	/* vote 0mA when suspended */
-	rc = vote(chg->usb_icl_votable, USER_VOTER, (bool)val->intval, 0);
+	rc = smblib_vote_icl_limit(chg, USER_VOTER, !!val->intval, 0);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't vote to %s USB rc=%d\n",
 			(bool)val->intval ? "suspend" : "resume", rc);
@@ -2391,28 +2399,96 @@ int smblib_set_prop_batt_status(struct smb_charger *chg,
 	return 0;
 }
 
-static int smblib_vote_thermal_fcc(struct smb_charger *chg, int level)
+/* The caller serializes CC changes with the safety votes below. */
+int smblib_override_main(struct smb_charger *chg, bool fcc, int ua)
 {
-	struct votable *main = chg->fcc_main_votable;
-	int ua = level ? chg->thermal_mitigation[level] : 0;
-	int rc, split_rc;
+	struct votable *v = fcc ? chg->fcc_main_votable : chg->usb_icl_votable;
+	int limit;
 
-	rc = vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, level > 0, ua);
+	if ((chg->wa_flags & PEARL_POWER_WA) && ua >= 0) {
+		/* A lower previous override is not itself a safety ceiling. */
+		limit = get_unforced_result(v);
+		if (limit >= 0 && ua > limit)
+			return -EBUSY;
+		if (fcc) {
+			limit = get_unforced_result(chg->fcc_votable);
+			if (limit >= 0 && ua > limit)
+				return -EBUSY;
+		}
+	}
+
+	return vote_override(v, CC_MODE_VOTER, ua >= 0, ua);
+}
+
+static int smblib_vote_icl_locked(struct smb_charger *chg, const char *client,
+				  bool enabled, int ua)
+{
+	struct votable *icl = chg->usb_icl_votable;
+	int rc, limit;
+
+	rc = vote(icl, client, enabled, ua);
 	if (rc < 0 || !(chg->wa_flags & PEARL_POWER_WA))
 		return rc;
 
-	/* Install the ceiling before withdrawing a higher CC override. */
-	rc = vote(main, THERMAL_DAEMON_VOTER, level > 0, ua);
-	if (rc < 0 || !level || get_effective_result(main) <= ua)
-		return rc;
-	if (!is_override_vote_enabled(main))
+	/* Withdraw an excessive override only after installing the cap. */
+	limit = get_unforced_result(icl);
+	if (limit < 0 || get_effective_result(icl) <= limit)
+		return 0;
+	if (!is_override_vote_enabled(icl))
 		return -EBUSY;
 
-	rc = vote_override(main, CC_MODE_VOTER, false, 0);
+	return vote_override(icl, CC_MODE_VOTER, false, 0);
+}
+
+int smblib_vote_icl_limit(struct smb_charger *chg, const char *client,
+			  bool enabled, int ua)
+{
+	int rc;
+
+	mutex_lock(&chg->ps_change_lock);
+	rc = smblib_vote_icl_locked(chg, client, enabled, ua);
+	mutex_unlock(&chg->ps_change_lock);
+	return rc;
+}
+
+static int smblib_vote_fcc_locked(struct smb_charger *chg, const char *client,
+				  bool enabled, int ua)
+{
+	struct votable *main = chg->fcc_main_votable;
+	int rc, limit, main_rc, split_rc;
+
+	rc = vote(chg->fcc_votable, client, enabled, ua);
+	if (!(chg->wa_flags & PEARL_POWER_WA))
+		return rc;
+
+	/* Pump errors must not block reductions or relax a lower limit. */
+	limit = get_unforced_result(main);
+	if (rc < 0 && (!enabled || (limit >= 0 && ua > limit)))
+		return rc;
+
+	main_rc = vote(main, client, enabled, ua);
+	limit = get_unforced_result(main);
+	if (main_rc < 0 || limit < 0 || get_effective_result(main) <= limit)
+		return rc ?: main_rc;
+	if (!is_override_vote_enabled(main))
+		return rc ?: -EBUSY;
+
+	main_rc = vote_override(main, CC_MODE_VOTER, false, 0);
 	WRITE_ONCE(chg->chg_param.forced_main_fcc, 0);
 	/* Recompute the pump share even if the main write needs retrying. */
 	split_rc = rerun_election(chg->fcc_votable);
-	return rc ?: split_rc;
+	return rc ?: main_rc ?: split_rc;
+}
+
+int smblib_vote_fcc_limit(struct smb_charger *chg, const char *client,
+			  bool enabled, int ua)
+{
+	int rc;
+
+	mutex_lock(&chg->ps_change_lock);
+	rc = smblib_vote_fcc_locked(chg, client, enabled, ua);
+	mutex_unlock(&chg->ps_change_lock);
+	return rc;
 }
 
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,
@@ -2427,7 +2503,9 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 	mutex_lock(&chg->ps_change_lock);
 	if (level < chg->thermal_levels) {
 		/* Keep charging stopped until the new FCC is in place. */
-		rc = smblib_vote_thermal_fcc(chg, level);
+		rc = smblib_vote_fcc_locked(chg, THERMAL_DAEMON_VOTER,
+					    level > 0, level ?
+					    chg->thermal_mitigation[level] : 0);
 		if (rc < 0)
 			goto out;
 	}
@@ -2775,106 +2853,117 @@ int smblib_disable_hw_jeita(struct smb_charger *chg, bool disable)
 }
 
 static int smblib_set_sw_thermal_regulation(struct smb_charger *chg,
-						bool enable)
+					    bool enable)
 {
-	int rc = 0;
+	int rc;
 
 	if (!(chg->wa_flags & SW_THERM_REGULATION_WA))
-		return rc;
+		return 0;
 
-	if (enable) {
-		/*
-		 * Configure min time to quickly address thermal
-		 * condition.
-		 */
-		rc = smblib_masked_write(chg, SNARL_BARK_BITE_WD_CFG_REG,
-			SNARL_WDOG_TIMEOUT_MASK, SNARL_WDOG_TMOUT_62P5MS);
-		if (rc < 0) {
-			smblib_err(chg, "Couldn't configure snarl wdog tmout, rc=%d\n",
-					rc);
-			return rc;
-		}
-
-		/*
-		 * Schedule SW_THERM_REGULATION_WORK directly if USB input
-		 * is suspended due to SW thermal regulation WA since WDOG
-		 * IRQ won't trigger with input suspended.
-		 */
-		if (is_client_vote_enabled(chg->usb_icl_votable,
-						SW_THERM_REGULATION_VOTER)) {
-			vote(chg->awake_votable, SW_THERM_REGULATION_VOTER,
-								true, 0);
-			schedule_delayed_work(&chg->thermal_regulation_work, 0);
-		}
-	} else {
+	WRITE_ONCE(chg->thermal_regulation_active, enable);
+	if (!enable) {
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
-		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, false, 0);
+		return vote(chg->awake_votable, SW_THERM_REGULATION_VOTER,
+			    false, 0);
 	}
 
-	smblib_dbg(chg, PR_MISC, "WDOG SNARL INT %s\n",
-				enable ? "Enabled" : "Disabled");
+	rc = smblib_masked_write(chg, SNARL_BARK_BITE_WD_CFG_REG,
+				 SNARL_WDOG_TIMEOUT_MASK,
+				 SNARL_WDOG_TMOUT_62P5MS);
+	/* A suspended input cannot rely on a watchdog IRQ. */
+	if (rc < 0 || (chg->wa_flags & PEARL_POWER_WA) ||
+	    is_client_vote_enabled(chg->usb_icl_votable,
+				   SW_THERM_REGULATION_VOTER)) {
+		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, true, 0);
+		mod_delayed_work(system_wq, &chg->thermal_regulation_work, 0);
+	}
+	return rc;
+}
 
+static int smblib_read_temperature(struct smb_charger *chg,
+				   struct iio_channel *chan, int *cached)
+{
+	int sample, rc;
+
+	if (!chan)
+		return 0;
+
+	rc = smblib_read_iio_channel(chg, chan, DIV_FACTOR_DECIDEGC, &sample);
+	if (!rc)
+		*cached = sample;
 	return rc;
 }
 
 static int smblib_update_thermal_readings(struct smb_charger *chg)
 {
-	union power_supply_propval pval = {0, };
-	int rc = 0;
+	union power_supply_propval pval = {0};
+	int rc, tmp;
 
-	if (!chg->pl.psy)
-		chg->pl.psy = power_supply_get_by_name("parallel");
+	/* Keep each last good sample, but still collect new overheat events. */
+	rc = smblib_read_temperature(chg, chg->iio.die_temp_chan,
+				     &chg->die_temp);
+	tmp = smblib_read_temperature(chg, chg->iio.connector_temp_chan,
+				      &chg->connector_temp);
+	rc = rc ?: tmp;
+	tmp = smblib_read_temperature(chg, chg->iio.skin_temp_chan,
+				      &chg->skin_temp);
+	rc = rc ?: tmp;
+	if ((chg->wa_flags & PEARL_POWER_WA) &&
+	    (!chg->iio.connector_temp_chan || !chg->iio.die_temp_chan))
+		rc = rc ?: -ENODATA;
 
-	rc = smblib_read_iio_channel(chg, chg->iio.die_temp_chan,
-				DIV_FACTOR_DECIDEGC, &chg->die_temp);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't read DIE TEMP channel, rc=%d\n", rc);
-		return rc;
-	}
+	if (chg->sec_chg_selected == POWER_SUPPLY_CHARGER_SEC_CP &&
+	    is_cp_available(chg)) {
+		tmp = power_supply_get_property(chg->cp_psy,
+						POWER_SUPPLY_PROP_CP_DIE_TEMP,
+						&pval);
+		/* A disabled SMB1390 cannot report a die temperature. */
+		if (tmp == -ENODATA) {
+			enum power_supply_property en;
 
-	rc = smblib_read_iio_channel(chg, chg->iio.connector_temp_chan,
-				DIV_FACTOR_DECIDEGC, &chg->connector_temp);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't read CONN TEMP channel, rc=%d\n", rc);
-		return rc;
-	}
-
-	rc = smblib_read_iio_channel(chg, chg->iio.skin_temp_chan,
-				DIV_FACTOR_DECIDEGC, &chg->skin_temp);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't read SKIN TEMP channel, rc=%d\n", rc);
-		return rc;
-	}
-
-	if (chg->sec_chg_selected == POWER_SUPPLY_CHARGER_SEC_CP) {
-		if (is_cp_available(chg)) {
-			rc = power_supply_get_property(chg->cp_psy,
-				POWER_SUPPLY_PROP_CP_DIE_TEMP, &pval);
-			if (rc < 0) {
-				smblib_err(chg, "Couldn't get smb1390 charger temp, rc=%d\n",
-					rc);
+			en = POWER_SUPPLY_PROP_CP_ENABLE;
+			tmp = power_supply_get_property(chg->cp_psy,
+							en, &pval);
+			if (!tmp && !pval.intval) {
+				chg->smb_temp = -ENODATA;
 				return rc;
 			}
-			chg->smb_temp = pval.intval;
-		} else {
-			smblib_dbg(chg, PR_MISC, "Coudln't find cp_psy\n");
-			chg->smb_temp = -ENODATA;
+			return rc ?: tmp ?: -ENODATA;
 		}
-	} else if (chg->pl.psy && chg->sec_chg_selected ==
-					POWER_SUPPLY_CHARGER_SEC_PL) {
-		rc = power_supply_get_property(chg->pl.psy,
-				POWER_SUPPLY_PROP_CHARGER_TEMP, &pval);
-		if (rc < 0) {
-			smblib_err(chg, "Couldn't get smb1355 charger temp, rc=%d\n",
-					rc);
-			return rc;
-		}
-		chg->smb_temp = pval.intval;
+	} else if (chg->sec_chg_selected == POWER_SUPPLY_CHARGER_SEC_PL &&
+		   chg->pl.psy) {
+		tmp = power_supply_get_property(chg->pl.psy,
+						POWER_SUPPLY_PROP_CHARGER_TEMP,
+						&pval);
 	} else {
 		chg->smb_temp = -ENODATA;
+		return rc;
 	}
+	if (!tmp)
+		chg->smb_temp = pval.intval;
+	return rc ?: tmp;
+}
 
-	return rc;
+static int smblib_apply_thermal_votes(struct smb_charger *chg, bool disable_smb,
+				      bool suspend_input)
+{
+	const char *client = SW_THERM_REGULATION_VOTER;
+	int rc, tmp;
+
+	/* A repeated vote retries a failed write. */
+	rc = vote(chg->smb_override_votable, client, disable_smb, 0);
+	if (!chg->cp_disable_votable)
+		chg->cp_disable_votable = find_votable("CP_DISABLE");
+	if (chg->cp_disable_votable) {
+		tmp = vote(chg->cp_disable_votable, client, disable_smb, 0);
+		rc = rc ?: tmp;
+	}
+	tmp = vote(chg->pl_disable_votable, client, disable_smb, 0);
+	rc = rc ?: tmp;
+	tmp = vote(chg->dc_suspend_votable, client, suspend_input, 0);
+	rc = rc ?: tmp;
+	tmp = smblib_vote_icl_limit(chg, client, suspend_input, 0);
+	return rc ?: tmp;
 }
 
 /* SW thermal regulation thresholds in deciDegC */
@@ -2899,7 +2988,8 @@ static int smblib_update_thermal_readings(struct smb_charger *chg)
 
 #define THERM_REG_RECHECK_DELAY_1S	1000	/* 1 sec */
 #define THERM_REG_RECHECK_DELAY_8S	8000	/* 8 sec */
-static int smblib_process_thermal_readings(struct smb_charger *chg)
+static int smblib_process_thermal_readings(struct smb_charger *chg,
+					   bool valid)
 {
 	int rc = 0, wdog_timeout = SNARL_WDOG_TMOUT_8S;
 	u32 thermal_status = TEMP_BELOW_RANGE;
@@ -2968,68 +3058,35 @@ out:
 			chg->die_temp, chg->connector_temp, chg->smb_temp,
 			chg->skin_temp, thermal_status);
 
-	if (thermal_status != chg->thermal_status) {
-		chg->thermal_status = thermal_status;
-		/*
-		 * If thermal level changes to TEMP ALERT LEVEL, don't
-		 * enable/disable main/parallel charging.
-		 */
-		if (chg->thermal_status == TEMP_ALERT_LEVEL)
-			goto exit;
-
-		vote(chg->smb_override_votable, SW_THERM_REGULATION_VOTER,
-				disable_smb, 0);
-
-		/*
-		 * Enable/disable secondary charger through votables to ensure
-		 * that if SMB_EN pin get's toggled somehow, secondary charger
-		 * remains enabled/disabled according to SW thermal regulation.
-		 */
-		if (!chg->cp_disable_votable)
-			chg->cp_disable_votable = find_votable("CP_DISABLE");
-		if (chg->cp_disable_votable)
-			vote(chg->cp_disable_votable, SW_THERM_REGULATION_VOTER,
-							disable_smb, 0);
-
-		vote(chg->pl_disable_votable, SW_THERM_REGULATION_VOTER,
-							disable_smb, 0);
-		smblib_dbg(chg, PR_MISC, "Parallel %s as per SW thermal regulation\n",
-				disable_smb ? "disabled" : "enabled");
-
-		/*
-		 * If thermal level changes to TEMP_SHUT_DOWN_SMB, don't
-		 * enable/disable main charger.
-		 */
-		if (chg->thermal_status == TEMP_SHUT_DOWN_SMB)
-			goto exit;
-
-		/* Suspend input if SHDN threshold reached */
-		vote(chg->dc_suspend_votable, SW_THERM_REGULATION_VOTER,
-							suspend_input, 0);
-		vote(chg->usb_icl_votable, SW_THERM_REGULATION_VOTER,
-							suspend_input, 0);
-		smblib_dbg(chg, PR_MISC, "USB/DC %s as per SW thermal regulation\n",
-				suspend_input ? "suspended" : "unsuspended");
-	}
-exit:
 	/*
-	 * On USB suspend, WDOG IRQ stops triggering. To continue thermal
-	 * monitoring and regulation until USB is plugged out, reschedule
-	 * the SW thermal regulation work without releasing the wake lock.
+	 * Never lift a latched suspension in the hysteresis band or on a
+	 * partial sample. A newly detected shutdown can still tighten it.
 	 */
-	if (is_client_vote_enabled(chg->usb_icl_votable,
-					SW_THERM_REGULATION_VOTER)) {
-		schedule_delayed_work(&chg->thermal_regulation_work,
-				msecs_to_jiffies(THERM_REG_RECHECK_DELAY_1S));
-		return 0;
-	}
+	if (!valid || thermal_status == TEMP_ALERT_LEVEL ||
+	    thermal_status == TEMP_SHUT_DOWN_SMB)
+		suspend_input |= is_client_vote_enabled(chg->usb_icl_votable,
+						SW_THERM_REGULATION_VOTER);
+	if (!valid || thermal_status == TEMP_ALERT_LEVEL)
+		disable_smb |= is_client_vote_enabled(chg->smb_override_votable,
+						SW_THERM_REGULATION_VOTER);
+
+	rc = smblib_apply_thermal_votes(chg, disable_smb, suspend_input);
+	if (!rc && valid)
+		chg->thermal_status = thermal_status;
+	if (rc < 0 || !valid || suspend_input)
+		goto retry;
 
 	rc = smblib_masked_write(chg, SNARL_BARK_BITE_WD_CFG_REG,
-			SNARL_WDOG_TIMEOUT_MASK, wdog_timeout);
+				 SNARL_WDOG_TIMEOUT_MASK, wdog_timeout);
 	if (rc < 0)
-		smblib_err(chg, "Couldn't set WD SNARL timer, rc=%d\n", rc);
+		goto retry;
 
-	vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, false, 0);
+	return vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, false, 0);
+
+retry:
+	/* The watchdog stops while input is suspended. */
+	if (READ_ONCE(chg->thermal_regulation_active))
+		schedule_delayed_work(&chg->thermal_regulation_work, HZ);
 	return rc;
 }
 
@@ -3942,7 +3999,7 @@ int smblib_get_prop_input_voltage_settled(struct smb_charger *chg,
 int smblib_get_prop_pd_in_hard_reset(struct smb_charger *chg,
 			       union power_supply_propval *val)
 {
-	val->intval = chg->pd_hard_reset;
+	val->intval = READ_ONCE(chg->pd_hard_reset);
 	return 0;
 }
 
@@ -4153,7 +4210,7 @@ int smblib_set_prop_pd_current_max(struct smb_charger *chg,
 
 	if (chg->pd_active) {
 		icl = get_client_vote(chg->usb_icl_votable, PD_VOTER);
-		rc = vote(chg->usb_icl_votable, PD_VOTER, true, val->intval);
+		rc = smblib_vote_icl_limit(chg, PD_VOTER, true, val->intval);
 		if (val->intval != icl)
 			power_supply_changed(chg->usb_psy);
 	} else {
@@ -4488,7 +4545,8 @@ int smblib_set_prop_pd_voltage_max(struct smb_charger *chg,
 	max_uv = max(val->intval, chg->voltage_min_uv);
 	/* Reestablish 5 V after a partial FSW or adapter allowance write. */
 	if (chg->voltage_max_uv == max_uv &&
-	    !((chg->wa_flags & PEARL_POWER_WA) && chg->pd_hard_reset &&
+	    !((chg->wa_flags & PEARL_POWER_WA) &&
+	      READ_ONCE(chg->pd_hard_reset) &&
 	      max_uv == MICRO_5V))
 		return 0;
 
@@ -4538,7 +4596,7 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		 * It is guaranteed that pd_active is set prior to
 		 * pd_current_max
 		 */
-		rc = vote(chg->usb_icl_votable, PD_VOTER, true, USBIN_100MA);
+		rc = smblib_vote_icl_limit(chg, PD_VOTER, true, USBIN_100MA);
 		if (pearl && rc < 0)
 			goto update_type;
 
@@ -4551,7 +4609,7 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 			goto update_type;
 		rc = 0;
 	} else {
-		tmp = vote(chg->usb_icl_votable, PD_VOTER, false, 0);
+		tmp = smblib_vote_icl_limit(chg, PD_VOTER, false, 0);
 		if (pearl)
 			rc = tmp;
 		vote(chg->limited_irq_disable_votable, CHARGER_TYPE_VOTER,
@@ -4620,16 +4678,15 @@ int smblib_set_prop_pd_in_hard_reset(struct smb_charger *chg,
 	bool reset = !!val->intval;
 	int rc;
 
-	/* A previous transfer may have failed after reaching the PMIC. */
+	/* IRQ routing follows the protocol window, even on PMIC failure. */
 	mutex_lock(&chg->ps_change_lock);
+	WRITE_ONCE(chg->pd_hard_reset, reset);
 	rc = smblib_masked_write(chg, TYPE_C_EXIT_STATE_CFG_REG,
 			EXIT_SNK_BASED_ON_CC_BIT,
 			reset ? EXIT_SNK_BASED_ON_CC_BIT : 0);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't set EXIT_SNK_BASED_ON_CC rc=%d\n",
 				rc);
-	else
-		WRITE_ONCE(chg->pd_hard_reset, reset);
 	mutex_unlock(&chg->ps_change_lock);
 
 	return rc;
@@ -4894,21 +4951,6 @@ int smblib_get_charge_current(struct smb_charger *chg,
 }
 
 #define IADP_OVERHEAT_UA	500000
-static int smblib_vote_overheat_icl(struct smb_charger *chg, bool hot)
-{
-	struct votable *icl = chg->usb_icl_votable;
-	int rc;
-
-	rc = vote(icl, OVERHEAT_LIMIT_VOTER, hot, hot ? IADP_OVERHEAT_UA : 0);
-	if (rc < 0 || !hot || !(chg->wa_flags & PEARL_POWER_WA) ||
-	    get_effective_result(icl) <= IADP_OVERHEAT_UA)
-		return rc;
-	if (!is_override_vote_enabled(icl))
-		return -EBUSY;
-
-	return vote_override(icl, CC_MODE_VOTER, false, 0);
-}
-
 static int smblib_vote_overheat_locked(struct smb_charger *chg, bool hot)
 {
 	int rc = 0, icl_rc;
@@ -4922,9 +4964,11 @@ static int smblib_vote_overheat_locked(struct smb_charger *chg, bool hot)
 		rc = -EAGAIN;
 
 	/* Limit USB even if the pump is unavailable or failed to stop. */
-	icl_rc = smblib_vote_overheat_icl(chg, hot);
+	icl_rc = smblib_vote_icl_locked(chg, OVERHEAT_LIMIT_VOTER, hot,
+					hot ? IADP_OVERHEAT_UA : 0);
 	if (icl_rc < 0 && hot && (chg->wa_flags & PEARL_POWER_WA))
-		icl_rc = smblib_vote_overheat_icl(chg, true);
+		icl_rc = smblib_vote_icl_locked(chg, OVERHEAT_LIMIT_VOTER,
+						true, IADP_OVERHEAT_UA);
 
 	if (!rc && !icl_rc)
 		WRITE_ONCE(chg->thermal_overheat, hot);
@@ -4996,7 +5040,7 @@ irqreturn_t smb_en_irq_handler(int irq, void *data)
 			return IRQ_HANDLED;
 	}
 
-	if (chg->pd_hard_reset) {
+	if (READ_ONCE(chg->pd_hard_reset)) {
 		vote(chg->cp_disable_votable, BOOST_BACK_VOTER, true, 0);
 		return IRQ_HANDLED;
 	}
@@ -5383,6 +5427,7 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 #ifdef CONFIG_POGO_CHARGER
 		if(is_pogo_on()){
 			chg->real_charger_type =  POWER_SUPPLY_TYPE_POGO;
+			smblib_set_sw_thermal_regulation(chg, true);
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,POGO_CURRENT_UA);
 			vote(chg->usb_icl_votable, PD_VOTER, false, 0);
 			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
@@ -5498,7 +5543,7 @@ irqreturn_t usb_plugin_irq_handler(int irq, void *data)
 
 	smblib_err(chg, "usb_plugin_irq_handler!\n");
 
-	if (chg->pd_hard_reset)
+	if (READ_ONCE(chg->pd_hard_reset))
 		smblib_usb_plugin_hard_reset_locked(chg);
 	else
 		smblib_usb_plugin_locked(chg);
@@ -6055,13 +6100,16 @@ static void typec_src_removal(struct smb_charger *chg)
 	vote(chg->pl_enable_votable_indirect, USBIN_V_VOTER, false, 0);
 	vote(chg->awake_votable, PL_DELAY_VOTER, false, 0);
 
-	/* Remove SW thermal regulation WA votes */
-	vote(chg->usb_icl_votable, SW_THERM_REGULATION_VOTER, false, 0);
-	vote(chg->pl_disable_votable, SW_THERM_REGULATION_VOTER, false, 0);
-	vote(chg->dc_suspend_votable, SW_THERM_REGULATION_VOTER, false, 0);
-	if (chg->cp_disable_votable)
-		vote(chg->cp_disable_votable, SW_THERM_REGULATION_VOTER,
-								false, 0);
+	/* Pearl keeps thermal protection until a valid sample on reattach. */
+	if (!(chg->wa_flags & PEARL_POWER_WA)) {
+		const char *client = SW_THERM_REGULATION_VOTER;
+
+		vote(chg->usb_icl_votable, client, false, 0);
+		vote(chg->pl_disable_votable, client, false, 0);
+		vote(chg->dc_suspend_votable, client, false, 0);
+		if (chg->cp_disable_votable)
+			vote(chg->cp_disable_votable, client, false, 0);
+	}
 
 	/* reset USBOV votes and cancel work */
 	cancel_delayed_work_sync(&chg->usbov_dbc_work);
@@ -6212,7 +6260,7 @@ irqreturn_t typec_or_rid_detection_change_irq_handler(int irq, void *data)
 		goto out;
 	}
 
-	if (chg->pr_swap_in_progress || chg->pd_hard_reset)
+	if (chg->pr_swap_in_progress || READ_ONCE(chg->pd_hard_reset))
 		goto out;
 
 	smblib_lpd_launch_ra_open_work(chg);
@@ -6712,7 +6760,7 @@ irqreturn_t wdog_snarl_irq_handler(int irq, void *data)
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s\n", irq_data->name);
 
-	if (chg->wa_flags & SW_THERM_REGULATION_WA) {
+	if (READ_ONCE(chg->thermal_regulation_active)) {
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
 		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, true, 0);
 		schedule_delayed_work(&chg->thermal_regulation_work, 0);
@@ -6751,8 +6799,8 @@ static void smblib_die_rst_icl_regulate(struct smb_charger *chg)
 	}
 
 	/* Regulate ICL on die temp crossing DIE_RST threshold */
-	vote(chg->usb_icl_votable, DIE_TEMP_VOTER,
-				temp & DIE_TEMP_RST_BIT, 500000);
+	smblib_vote_icl_limit(chg, DIE_TEMP_VOTER,
+			      temp & DIE_TEMP_RST_BIT, 500000);
 }
 
 /*
@@ -6985,6 +7033,8 @@ static void bms_update_work(struct work_struct *work)
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 						bms_update_work);
 
+	if (!chg->bms_psy)
+		chg->bms_psy = power_supply_get_by_name("bms");
 	smblib_suspend_on_debug_battery(chg);
 
 	if (chg->batt_psy)
@@ -6997,6 +7047,11 @@ static void pl_update_work(struct work_struct *work)
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 						pl_update_work);
 	int rc;
+
+	if (!chg->pl.psy)
+		chg->pl.psy = power_supply_get_by_name("parallel");
+	if (!chg->pl.psy)
+		return;
 
 	if (chg->smb_temp_max == -EINVAL) {
 		rc = smblib_get_thermal_threshold(chg,
@@ -7068,12 +7123,16 @@ static void smblib_thermal_regulation_work(struct work_struct *work)
 						thermal_regulation_work.work);
 	int rc;
 
+	if (!READ_ONCE(chg->thermal_regulation_active)) {
+		vote(chg->awake_votable, SW_THERM_REGULATION_VOTER, false, 0);
+		return;
+	}
 	rc = smblib_update_thermal_readings(chg);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't read current thermal values %d\n",
 					rc);
 
-	rc = smblib_process_thermal_readings(chg);
+	rc = smblib_process_thermal_readings(chg, !rc);
 	if (rc < 0)
 		smblib_err(chg, "Couldn't run sw thermal regulation %d\n",
 					rc);
@@ -7285,8 +7344,8 @@ static void smblib_chg_termination_work(struct work_struct *work)
 		     (vbat_now_uv > max_fv_uv))) {
 
 		if (input_present & INPUT_PRESENT_USB)
-			vote(chg->usb_icl_votable, CHG_TERMINATION_VOTER,
-					true, 0);
+			smblib_vote_icl_limit(chg, CHG_TERMINATION_VOTER,
+					      true, 0);
 		if (input_present & INPUT_PRESENT_DC)
 			vote(chg->dc_suspend_votable, CHG_TERMINATION_VOTER,
 					true, 0);
@@ -7498,7 +7557,7 @@ static void smblib_lpd_ra_open_work(struct work_struct *work)
 	u8 stat;
 	int rc;
 
-	if (chg->pr_swap_in_progress || chg->pd_hard_reset) {
+	if (chg->pr_swap_in_progress || READ_ONCE(chg->pd_hard_reset)) {
 		chg->lpd_stage = LPD_STAGE_NONE;
 		goto out;
 	}
@@ -7862,36 +7921,27 @@ static int smblib_create_votables(struct smb_charger *chg)
 
 static void smblib_destroy_votables(struct smb_charger *chg)
 {
-	if (chg->dc_suspend_votable)
-		destroy_votable(chg->dc_suspend_votable);
-	if (chg->usb_icl_votable)
-		destroy_votable(chg->usb_icl_votable);
-	if (chg->awake_votable)
-		destroy_votable(chg->awake_votable);
-	if (chg->chg_disable_votable)
-		destroy_votable(chg->chg_disable_votable);
+	/* USB_ICL belongs to battery.c. Only free our own elections. */
+	destroy_votable(chg->temp_change_irq_disable_votable);
+	destroy_votable(chg->icl_irq_disable_votable);
+	destroy_votable(chg->hdc_irq_disable_votable);
+	destroy_votable(chg->limited_irq_disable_votable);
+	destroy_votable(chg->chg_disable_votable);
+	destroy_votable(chg->awake_votable);
+	destroy_votable(chg->dc_suspend_votable);
+	destroy_votable(chg->smb_override_votable);
 }
 
-static void smblib_iio_deinit(struct smb_charger *chg)
+static void smblib_put_supplies(struct smb_charger *chg)
 {
-	if (!IS_ERR_OR_NULL(chg->iio.usbin_v_chan))
-		iio_channel_release(chg->iio.usbin_v_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.usbin_i_chan))
-		iio_channel_release(chg->iio.usbin_i_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.temp_chan))
-		iio_channel_release(chg->iio.temp_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.sbux_chan))
-		iio_channel_release(chg->iio.sbux_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.vph_v_chan))
-		iio_channel_release(chg->iio.vph_v_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.die_temp_chan))
-		iio_channel_release(chg->iio.die_temp_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.connector_temp_chan))
-		iio_channel_release(chg->iio.connector_temp_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.skin_temp_chan))
-		iio_channel_release(chg->iio.skin_temp_chan);
-	if (!IS_ERR_OR_NULL(chg->iio.smb_temp_chan))
-		iio_channel_release(chg->iio.smb_temp_chan);
+	if (chg->pl.psy)
+		power_supply_put(chg->pl.psy);
+	if (chg->bms_psy)
+		power_supply_put(chg->bms_psy);
+	if (chg->cp_psy)
+		power_supply_put(chg->cp_psy);
+	if (chg->wls_psy)
+		power_supply_put(chg->wls_psy);
 }
 
 static void smblib_rerun_apsd_work(struct work_struct *work)
@@ -8021,24 +8071,22 @@ int smblib_init(struct smb_charger *chg)
 			return rc;
 		}
 
-		rc = qcom_step_chg_init(chg->dev, chg->step_chg_enabled,
-						chg->sw_jeita_enabled, false);
-		if (rc < 0) {
-			smblib_err(chg, "Couldn't init qcom_step_chg_init rc=%d\n",
-				rc);
-			return rc;
-		}
-
 		rc = smblib_create_votables(chg);
 		if (rc < 0) {
-			smblib_err(chg, "Couldn't create votables rc=%d\n",
-				rc);
-			return rc;
+			smblib_err(chg, "Couldn't create votables rc=%d\n", rc);
+			goto release_votes;
+		}
+
+		rc = qcom_step_chg_init_with_charger(
+				chg->dev, chg, chg->step_chg_enabled,
+				chg->sw_jeita_enabled, false);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't init step charging rc=%d\n",
+				   rc);
+			goto release_votes;
 		}
 
 		chg->bms_psy = power_supply_get_by_name("bms");
-		chg->exfg_psy = power_supply_get_by_name("bq27541-0");
-
 		if (chg->sec_pl_present) {
 			chg->pl.psy = power_supply_get_by_name("parallel");
 			if (chg->pl.psy) {
@@ -8047,9 +8095,8 @@ int smblib_init(struct smb_charger *chg)
 					rc = smblib_select_sec_charger(chg,
 						POWER_SUPPLY_CHARGER_SEC_PL,
 						POWER_SUPPLY_CP_NONE, false);
-					if (rc < 0)
-						smblib_err(chg, "Couldn't config pl charger rc=%d\n",
-							rc);
+					if (rc < 0 && rc != -ENODEV)
+						goto release_step;
 				}
 
 				if (chg->smb_temp_max == -EINVAL) {
@@ -8059,7 +8106,7 @@ int smblib_init(struct smb_charger *chg)
 					if (rc < 0) {
 						dev_err(chg->dev, "Couldn't get charger_temp_max rc=%d\n",
 								rc);
-						return rc;
+						goto release_step;
 					}
 				}
 
@@ -8070,7 +8117,7 @@ int smblib_init(struct smb_charger *chg)
 				if (rc < 0) {
 					dev_err(chg->dev, "Couldn't set POWER_SUPPLY_PROP_CHARGER_TEMP_MAX rc=%d\n",
 							rc);
-					return rc;
+					goto release_step;
 				}
 			}
 		}
@@ -8079,7 +8126,7 @@ int smblib_init(struct smb_charger *chg)
 		if (rc < 0) {
 			smblib_err(chg,
 				"Couldn't register notifier rc=%d\n", rc);
-			return rc;
+			goto release_step;
 		}
 		break;
 	case PARALLEL_SLAVE:
@@ -8090,6 +8137,14 @@ int smblib_init(struct smb_charger *chg)
 	}
 
 	return rc;
+
+release_step:
+	qcom_step_chg_deinit();
+release_votes:
+	qcom_batt_deinit();
+	smblib_destroy_votables(chg);
+	smblib_put_supplies(chg);
+	return rc;
 }
 
 int smblib_deinit(struct smb_charger *chg)
@@ -8099,6 +8154,9 @@ int smblib_deinit(struct smb_charger *chg)
 		/* Stop new notifications and drain JEITA retries first. */
 		power_supply_unreg_notifier(&chg->nb);
 		qcom_step_chg_deinit();
+		WRITE_ONCE(chg->thermal_regulation_active, false);
+		alarm_cancel(&chg->dcin_aicl_alarm);
+		alarm_cancel(&chg->lpd_recheck_timer);
 		if (chg->uusb_moisture_protection_enabled) {
 			alarm_cancel(&chg->moisture_protection_alarm);
 			cancel_work_sync(&chg->moisture_protection_work);
@@ -8123,7 +8181,17 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->usbov_dbc_work);
 		cancel_delayed_work_sync(&chg->role_reversal_check);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
+		cancel_delayed_work_sync(&chg->pr_lock_clear_work);
 		cancel_delayed_work_sync(&chg->rerun_apsd_work);
+#ifdef FACTORY_VERSION
+		cancel_delayed_work_sync(&chg->factory_work);
+#endif
+		/* A running worker can rearm its alarm while being drained. */
+		alarm_cancel(&chg->lpd_recheck_timer);
+		if (chg->uusb_moisture_protection_enabled)
+			alarm_cancel(&chg->moisture_protection_alarm);
+		if (chg->wa_flags & CHG_TERMINATION_WA)
+			alarm_cancel(&chg->chg_termination_alarm);
 		/* Battery workers may still vote on USB_ICL and CHG_DISABLE. */
 		qcom_batt_deinit();
 		smblib_destroy_votables(chg);
@@ -8135,7 +8203,7 @@ int smblib_deinit(struct smb_charger *chg)
 		return -EINVAL;
 	}
 
-	smblib_iio_deinit(chg);
+	smblib_put_supplies(chg);
 
 	return 0;
 }

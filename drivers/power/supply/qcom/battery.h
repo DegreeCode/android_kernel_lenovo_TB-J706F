@@ -22,6 +22,8 @@ struct charger_param {
 	u32 qc4_max_icl_ua;
 };
 
+struct votable;
+int get_unforced_result(struct votable *votable);
 int qcom_batt_init(struct charger_param *param);
 void qcom_batt_deinit(void);
 #endif /* __BATTERY_H */

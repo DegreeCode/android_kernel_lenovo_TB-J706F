@@ -120,6 +120,8 @@ struct qpnp_qg {
 
 	/* local data variables */
 	u32			batt_id_ohm;
+	u32			recovered_id_ohm;
+	unsigned long		batt_id_next_read;
 	struct qg_kernel_data	kdata;
 	struct qg_user_data	udata;
 	struct power_supply	*batt_psy;
