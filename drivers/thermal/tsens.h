@@ -243,7 +243,8 @@ struct tsens_controller {
 	unsigned int			attempts;
 	unsigned int			generation;
 	int				rearm_error;
-	unsigned long			recheck_after;
+	unsigned long			recover_after;
+	bool				cooldown;
 	bool				registered;
 	bool				stopping;
 	bool				notifying;
@@ -257,6 +258,7 @@ static inline struct tsens_controller *tsens_controller(struct tsens_device *tm)
 
 extern struct mutex tsens_reinit_lock;
 void tsens2xxx_rearm(struct work_struct *work);
+void tsens2xxx_start_locked(struct tsens_controller *ctrl);
 
 extern const struct tsens_data data_tsens2xxx, data_tsens23xx, data_tsens24xx;
 extern const struct tsens_data data_tsens14xx, data_tsens14xx_405,

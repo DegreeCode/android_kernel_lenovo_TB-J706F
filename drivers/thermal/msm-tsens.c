@@ -240,9 +240,9 @@ static void tsens_start(struct tsens_device *tmdev)
 	mutex_lock(&tsens_reinit_lock);
 	list_add_tail(&tmdev->list, &tsens_device_list);
 	ctrl->registered = true;
-	/* Probe reads can reset trips registered earlier. */
-	if (ctrl->attempts)
-		queue_delayed_work(tmdev->tsens_reinit_work, &ctrl->rearm, 0);
+	/* Only the 2.x controllers join the SCM recovery group. */
+	if (!list_empty(&ctrl->recovery_list))
+		tsens2xxx_start_locked(ctrl);
 	mutex_unlock(&tsens_reinit_lock);
 }
 
