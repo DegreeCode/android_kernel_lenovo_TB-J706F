@@ -30,6 +30,17 @@
 /* Initial state of a cooling device during binding */
 #define THERMAL_NO_TARGET -1UL
 
+/* Keep retry bookkeeping private to the thermal core. */
+struct thermal_cooling_device_data {
+	struct thermal_cooling_device cdev;
+	struct delayed_work retry_work;
+	bool removing;
+};
+
+int thermal_cdev_update_locked(struct thermal_cooling_device *cdev, bool retry);
+void thermal_cdev_retry(struct work_struct *work);
+void thermal_cdev_cancel_retry(struct thermal_cooling_device *cdev);
+
 /*
  * This structure is used to describe the behavior of
  * a certain cooling device on a certain trip point

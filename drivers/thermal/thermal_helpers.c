@@ -163,45 +163,88 @@ exit:
 }
 EXPORT_SYMBOL_GPL(thermal_zone_set_trips);
 
-void thermal_cdev_update(struct thermal_cooling_device *cdev)
+int thermal_cdev_update_locked(struct thermal_cooling_device *cdev, bool retry)
 {
+	struct thermal_cooling_device_data *data =
+		container_of(cdev, struct thermal_cooling_device_data, cdev);
 	struct thermal_instance *instance;
-	unsigned long current_target = 0, min_target = ULONG_MAX;
+	unsigned long current_target, min_target;
 	int ret, min_ret = 0;
 
-	mutex_lock(&cdev->lock);
-	/* cooling device is updated*/
-	if (cdev->updated) {
-		mutex_unlock(&cdev->lock);
-		return;
-	}
+	lockdep_assert_held(&cdev->lock);
+	if (data->removing)
+		return -ENODEV;
+	if (cdev->updated)
+		return 0;
 
 	/* Make sure cdev enters the deepest cooling state */
 	current_target = cdev->sysfs_cur_state_req;
 	min_target = cdev->sysfs_min_state_req;
 	list_for_each_entry(instance, &cdev->thermal_instances, cdev_node) {
+		struct thermal_governor *gov;
+		unsigned long target = READ_ONCE(instance->target);
+
 		dev_dbg(&cdev->device, "zone%d->target=%lu\n",
-				instance->tz->id, instance->target);
-		if (instance->target == THERMAL_NO_TARGET)
+				instance->tz->id, target);
+		if (target == THERMAL_NO_TARGET)
 			continue;
-		if (instance->tz->governor->min_state_throttle) {
-			if (instance->target < min_target)
-				min_target = instance->target;
+		gov = READ_ONCE(instance->tz->governor);
+		if (gov && gov->min_state_throttle) {
+			if (target < min_target)
+				min_target = target;
 		} else {
-			if (instance->target > current_target)
-				current_target = instance->target;
+			if (target > current_target)
+				current_target = target;
 		}
 	}
 	trace_cdev_update_start(cdev);
 	ret = cdev->ops->set_cur_state(cdev, current_target);
 	if (cdev->ops->set_min_state)
 		min_ret = cdev->ops->set_min_state(cdev, min_target);
-	/* Let the next update retry a failed cooling request. */
 	cdev->updated = !ret && !min_ret;
-	mutex_unlock(&cdev->lock);
 	trace_cdev_update(cdev, current_target, min_target);
-	dev_dbg(&cdev->device, "set to state %lu min state %lu\n",
-				current_target, min_target);
+	if (ret || min_ret) {
+		/* One delayed attempt, recomputing all votes under the lock. */
+		if (!retry)
+			queue_delayed_work(system_freezable_wq,
+					   &data->retry_work,
+					   msecs_to_jiffies(100));
+		dev_warn_ratelimited(&cdev->device,
+			"cooling update failed: cur=%lu (%d) min=%lu (%d)\n",
+			current_target, ret, min_target, min_ret);
+		ret = ret ?: min_ret;
+		return ret < 0 ? ret : -EIO;
+	}
+	return 0;
+}
+
+void thermal_cdev_retry(struct work_struct *work)
+{
+	struct thermal_cooling_device_data *data =
+		container_of(to_delayed_work(work),
+			     struct thermal_cooling_device_data, retry_work);
+
+	mutex_lock(&data->cdev.lock);
+	thermal_cdev_update_locked(&data->cdev, true);
+	mutex_unlock(&data->cdev.lock);
+}
+
+void thermal_cdev_cancel_retry(struct thermal_cooling_device *cdev)
+{
+	struct thermal_cooling_device_data *data =
+		container_of(cdev, struct thermal_cooling_device_data, cdev);
+
+	mutex_lock(&cdev->lock);
+	data->removing = true;
+	mutex_unlock(&cdev->lock);
+	cancel_delayed_work_sync(&data->retry_work);
+}
+
+void thermal_cdev_update(struct thermal_cooling_device *cdev)
+{
+	mutex_lock(&cdev->lock);
+	thermal_cdev_update_locked(cdev, false);
+	mutex_unlock(&cdev->lock);
 }
 EXPORT_SYMBOL(thermal_cdev_update);
 

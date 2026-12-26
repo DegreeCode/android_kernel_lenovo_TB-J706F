@@ -809,34 +809,49 @@ thermal_cooling_device_min_state_show(struct device *dev,
 	return snprintf(buf, PAGE_SIZE, "%lu\n", state);
 }
 
-static ssize_t
-thermal_cooling_device_cur_state_store(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf, size_t count)
+static ssize_t thermal_cooling_device_state_store(struct device *dev,
+			const char *buf, size_t count, bool min_state)
 {
 	struct thermal_cooling_device *cdev = to_cooling_device(dev);
 	unsigned long state, max_state;
 	int ret;
 
+	if (min_state && !cdev->ops->set_min_state)
+		return -EPERM;
+
 	ret = kstrtoul(buf, 10, &state);
 	if (ret)
 		return ret;
 
-	/* Invalid requests must not mask subsequent governor targets. */
+	/* Keep valid votes through I/O errors. */
+	mutex_lock(&cdev->lock);
 	ret = cdev->ops->get_max_state(cdev, &max_state);
 	if (ret)
-		return ret;
-	if (state > max_state)
-		return -EINVAL;
+		goto unlock;
+	if (state > max_state) {
+		ret = -EINVAL;
+		goto unlock;
+	}
 
-	mutex_lock(&cdev->lock);
-	cdev->sysfs_cur_state_req = state;
-
+	if (min_state)
+		cdev->sysfs_min_state_req = state;
+	else
+		cdev->sysfs_cur_state_req = state;
 	cdev->updated = false;
+	ret = thermal_cdev_update_locked(cdev, false);
+unlock:
 	mutex_unlock(&cdev->lock);
-	thermal_cdev_update(cdev);
-
+	if (ret)
+		return ret < 0 ? ret : -EIO;
 	return count;
+}
+
+static ssize_t
+thermal_cooling_device_cur_state_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	return thermal_cooling_device_state_store(dev, buf, count, false);
 }
 
 static ssize_t
@@ -844,25 +859,7 @@ thermal_cooling_device_min_state_store(struct device *dev,
 				       struct device_attribute *attr,
 				       const char *buf, size_t count)
 {
-	struct thermal_cooling_device *cdev = to_cooling_device(dev);
-	long state;
-	int ret = 0;
-
-	ret = sscanf(buf, "%ld\n", &state);
-	if (ret <= 0)
-		return (ret < 0) ? ret : -EINVAL;
-
-	if ((long)state < 0)
-		return -EINVAL;
-
-	mutex_lock(&cdev->lock);
-	cdev->sysfs_min_state_req = state;
-
-	cdev->updated = false;
-	mutex_unlock(&cdev->lock);
-	thermal_cdev_update(cdev);
-
-	return count;
+	return thermal_cooling_device_state_store(dev, buf, count, true);
 }
 
 static struct device_attribute dev_attr_cdev_type =

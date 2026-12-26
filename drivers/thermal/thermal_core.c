@@ -639,13 +639,13 @@ int power_actor_set_power(struct thermal_cooling_device *cdev,
 	if (ret)
 		return ret;
 
-	instance->target = state;
 	mutex_lock(&cdev->lock);
+	instance->target = state;
 	cdev->updated = false;
+	ret = thermal_cdev_update_locked(cdev, false);
 	mutex_unlock(&cdev->lock);
-	thermal_cdev_update(cdev);
 
-	return 0;
+	return ret;
 }
 
 void thermal_zone_device_rebind_exception(struct thermal_zone_device *tz,
@@ -932,7 +932,8 @@ static void thermal_release(struct device *dev)
 	} else if (!strncmp(dev_name(dev), "cooling_device",
 			    sizeof("cooling_device") - 1)) {
 		cdev = to_cooling_device(dev);
-		kfree(cdev);
+		kfree(container_of(cdev, struct thermal_cooling_device_data,
+				   cdev));
 	}
 }
 
@@ -1034,6 +1035,7 @@ __thermal_cooling_device_register(struct device_node *np,
 				  char *type, void *devdata,
 				  const struct thermal_cooling_device_ops *ops)
 {
+	struct thermal_cooling_device_data *data;
 	struct thermal_cooling_device *cdev;
 	struct thermal_zone_device *pos = NULL;
 	int result;
@@ -1045,13 +1047,15 @@ __thermal_cooling_device_register(struct device_node *np,
 	    !ops->set_cur_state)
 		return ERR_PTR(-EINVAL);
 
-	cdev = kzalloc(sizeof(*cdev), GFP_KERNEL);
-	if (!cdev)
+	data = kzalloc(sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return ERR_PTR(-ENOMEM);
+	cdev = &data->cdev;
+	INIT_DELAYED_WORK(&data->retry_work, thermal_cdev_retry);
 
 	result = ida_simple_get(&thermal_cdev_ida, 0, 0, GFP_KERNEL);
 	if (result < 0) {
-		kfree(cdev);
+		kfree(data);
 		return ERR_PTR(result);
 	}
 
@@ -1067,11 +1071,17 @@ __thermal_cooling_device_register(struct device_node *np,
 	cdev->devdata = devdata;
 	cdev->sysfs_cur_state_req = 0;
 	cdev->sysfs_min_state_req = ULONG_MAX;
-	dev_set_name(&cdev->device, "cooling_device%d", cdev->id);
-	result = device_register(&cdev->device);
+	result = dev_set_name(&cdev->device, "cooling_device%d", cdev->id);
 	if (result) {
 		ida_simple_remove(&thermal_cdev_ida, cdev->id);
-		kfree(cdev);
+		kfree(data);
+		return ERR_PTR(result);
+	}
+	result = device_register(&cdev->device);
+	if (result) {
+		thermal_cdev_cancel_retry(cdev);
+		ida_simple_remove(&thermal_cdev_ida, cdev->id);
+		put_device(&cdev->device);
 		return ERR_PTR(result);
 	}
 
@@ -1197,6 +1207,7 @@ void thermal_cooling_device_unregister(struct thermal_cooling_device *cdev)
 
 	mutex_unlock(&thermal_list_lock);
 
+	thermal_cdev_cancel_retry(cdev);
 	ida_simple_remove(&thermal_cdev_ida, cdev->id);
 	device_unregister(&cdev->device);
 }
