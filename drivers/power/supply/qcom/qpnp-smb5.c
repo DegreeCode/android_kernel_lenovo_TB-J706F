@@ -1395,10 +1395,12 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_thermal_overheat(chg, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_MAX_FV:
-		chip->dt.batt_profile_fv_uv = val->intval;
-		if (chg->fv_votable)
-			vote(chg->fv_votable, BATT_PROFILE_VOTER,
-			     val->intval > 0, val->intval);
+		if (!chg->fv_votable)
+			return -ENODEV;
+		rc = vote(chg->fv_votable, BATT_PROFILE_VOTER,
+			  val->intval > 0, val->intval);
+		if (!rc)
+			chip->dt.batt_profile_fv_uv = val->intval;
 		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);

@@ -27,6 +27,7 @@
 #include <linux/extcon.h>
 #include <linux/usb/class-dual-role.h>
 #include <linux/usb/usbpd.h>
+#include <soc/qcom/pearl.h>
 #include "usbpd.h"
 
 enum usbpd_state {
@@ -359,6 +360,9 @@ module_param(check_vsafe0v, bool, 0600);
 
 static int min_sink_current = 900;
 module_param(min_sink_current, int, 0600);
+
+#define PEARL_FIXED_SINK_MAX_MW	18000
+static bool pearl_fixed_pdo_limit __ro_after_init;
 
 static const u32 default_src_caps[] = { 0x36019096 };	/* VSafe5V @ 1.5A */
 static const u32 default_snk_caps[] = { 0x2601912C };	/* VSafe5V @ 3A */
@@ -823,6 +827,11 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 
 	type = PD_SRC_PDO_TYPE(pdo);
 	if (type == PD_SRC_PDO_TYPE_FIXED) {
+		int mv = PD_SRC_PDO_FIXED_VOLTAGE(pdo) * 50;
+
+		if (mv < 5000 || mv > 20000 || (pdo_pos == 1 && mv != 5000))
+			return -EINVAL;
+
 		curr = max_current = PD_SRC_PDO_FIXED_MAX_CURR(pdo) * 10;
 
 		/*
@@ -834,10 +843,13 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 			max_current = min_sink_current;
 		}
 
-		pd->requested_voltage =
-			PD_SRC_PDO_FIXED_VOLTAGE(pdo) * 50 * 1000;
+		pd->requested_voltage = mv * 1000;
 		pd->rdo = PD_RDO_FIXED(pdo_pos, 0, mismatch, 1, 1, curr / 10,
 				max_current / 10);
+
+		/* Limit only local current, leaving the RDO unchanged. */
+		if (pearl_fixed_pdo_limit)
+			curr = min(curr, PEARL_FIXED_SINK_MAX_MW * 1000 / mv);
 	} else if (type == PD_SRC_PDO_TYPE_AUGMENTED) {
 		if ((uv / 100000) > PD_APDO_MAX_VOLT(pdo) ||
 			(uv / 100000) < PD_APDO_MIN_VOLT(pdo) ||
@@ -864,7 +876,7 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 
 static int pd_eval_src_caps(struct usbpd *pd)
 {
-	int i;
+	int i, ret;
 	union power_supply_propval val;
 	bool pps_found = false;
 	u32 first_pdo = pd->received_pdos[0];
@@ -873,6 +885,11 @@ static int pd_eval_src_caps(struct usbpd *pd)
 		usbpd_err(&pd->dev, "First src_cap invalid! %08x\n", first_pdo);
 		return -EINVAL;
 	}
+
+	/* Validate the initial vSafe5V request before enabling PD. */
+	ret = pd_select_pdo(pd, 1, 0, 0);
+	if (ret)
+		return ret;
 
 	pd->peer_usb_comm = PD_SRC_PDO_FIXED_USB_COMM(first_pdo);
 	pd->peer_pr_swap = PD_SRC_PDO_FIXED_PR_SWAP(first_pdo);
@@ -903,9 +920,6 @@ static int pd_eval_src_caps(struct usbpd *pd)
 	/* First time connecting to a PD source and it supports USB data */
 	if (pd->peer_usb_comm && pd->current_dr == DR_UFP && !pd->pd_connected)
 		start_usb_peripheral(pd);
-
-	/* Select the first PDO (vSafe5V) immediately. */
-	pd_select_pdo(pd, 1, 0, 0);
 
 	return 0;
 }
@@ -2997,13 +3011,13 @@ static void usbpd_sm(struct work_struct *w)
 				power_supply_set_property(pd->usb_psy,
 					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
 			} else {
-				/* decreasing current? */
+				int requested_ua = pd->requested_current * 1000;
+
+				/* Decreases only until PS_RDY. */
 				ret = power_supply_get_property(pd->usb_psy,
 					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
-				if (!ret &&
-					pd->requested_current < val.intval) {
-					val.intval =
-						pd->requested_current * 1000;
+				if (!ret && requested_ua < val.intval) {
+					val.intval = requested_ua;
 					power_supply_set_property(pd->usb_psy,
 					     POWER_SUPPLY_PROP_PD_CURRENT_MAX,
 					     &val);
@@ -4747,6 +4761,7 @@ EXPORT_SYMBOL(usbpd_destroy);
 
 static int __init usbpd_init(void)
 {
+	pearl_fixed_pdo_limit = of_machine_is_pearl();
 	usbpd_ipc_log = ipc_log_context_create(NUM_LOG_PAGES, "usb_pd", 0);
 	return class_register(&usbpd_class);
 }

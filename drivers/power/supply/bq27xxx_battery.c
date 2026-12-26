@@ -1538,6 +1538,7 @@ void bq27xxx_battery_update(struct bq27xxx_device_info *di)
 	struct bq27xxx_reg_cache cache = {0, };
 	bool has_ci_flag = di->opts & BQ27XXX_O_ZERO;
 	bool has_singe_flag = di->opts & BQ27XXX_O_ZERO;
+	bool changed;
 
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if ((cache.flags & 0xff) == 0xff)
@@ -1591,66 +1592,58 @@ void bq27xxx_battery_update(struct bq27xxx_device_info *di)
 			di->charge_design_full = bq27xxx_battery_read_dcap(di);
 	}
 
-	if ((di->cache.capacity != cache.capacity)
-			|| (di->cache.temperature != cache.temperature))
-		power_supply_changed(di->bat);
-
-	if (memcmp(&di->cache, &cache, sizeof(cache)) != 0)
-		di->cache = cache;
-	dev_err(di->dev, "cap:%d,temp:%d,health:%d\n",di->cache.capacity,di->cache.temperature,di->cache.health);
-
+	changed = di->cache.capacity != cache.capacity ||
+		  di->cache.temperature != cache.temperature;
+	/* Gauge updates must not overwrite the two debug fields. */
+	memcpy(&di->cache, &cache,
+	       offsetof(struct bq27xxx_reg_cache, cycle_count_debug));
+	di->cache.charge_voltage = cache.charge_voltage;
 	di->last_update = jiffies;
+	if (changed)
+		power_supply_changed(di->bat);
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_update);
 
 void bq27xxx_battery_maintenance(struct bq27xxx_device_info *di)
 {
 	struct power_supply *main_psy;
-	union power_supply_propval val = {0, };
+	union power_supply_propval val;
 	int cycle_count = di->cache.cycle_count;
-	int charge_voltage, charge_voltage_mv;
+	int charge_voltage_mv, ret;
+
+	/* A failed read must not reset an aged pack to the new-pack FV. */
+	if (di->cache.flags < 0 || cycle_count < 0 ||
+	    di->regs[BQ27XXX_REG_CYCT] == INVALID_REG_ADDR ||
+	    !di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] ||
+	    di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] == INVALID_REG_ADDR)
+		return;
 
 	main_psy = power_supply_get_by_name("main");
 	if (!main_psy) {
-		dev_err(di->dev, "fail to get main_psy\n");
+		dev_dbg(di->dev, "main power supply not ready\n");
 		return;
 	}
 
-	if (main_psy->desc && main_psy->desc->get_property)
-		main_psy->desc->get_property(main_psy,
-				POWER_SUPPLY_PROP_VOLTAGE_MAX, &val);
-	dev_err(di->dev,
-		"battery maintenance debug log cycle_count:%d\tmm8013 charge_voltage:%d,pmic charge_voltage:%d\n",
-		cycle_count, di->cache.charge_voltage, val.intval);
-
-	if (cycle_count >= 150 && cycle_count <= 399) {
-		charge_voltage = 4350000;
-		charge_voltage_mv = 4350;
-	} else if (cycle_count >= 400 && cycle_count <= 409) {
-		charge_voltage = 4300000;
-		charge_voltage_mv = 4300;
-	} else if (cycle_count >= 410) {
-		charge_voltage = 4200000;
+	if (cycle_count >= 410)
 		charge_voltage_mv = 4200;
-	} else {
-		charge_voltage = 4400000;
+	else if (cycle_count >= 400)
+		charge_voltage_mv = 4300;
+	else if (cycle_count >= 150)
+		charge_voltage_mv = 4350;
+	else
 		charge_voltage_mv = 4400;
-	}
 
-	if (di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] &&
-	    di->regs[BQ27XXX_REG_CHARGE_VOLTAGE] != INVALID_REG_ADDR)
+	/* Retry on each poll until the gauge reports the target. */
+	if (di->cache.charge_voltage != charge_voltage_mv)
 		bq27xxx_write(di, BQ27XXX_REG_CHARGE_VOLTAGE,
 			      charge_voltage_mv, false);
 
-	val.intval = charge_voltage;
-	if (main_psy->desc && main_psy->desc->set_property)
-		main_psy->desc->set_property(main_psy,
-				POWER_SUPPLY_PROP_MAX_FV, &val);
-
-	if (cycle_count >= 410)
-		dev_err(di->dev, "battery maintenance set 4.2v\n");
-	else if (cycle_count < 150)
-		dev_err(di->dev, "error value for battery maintenance\n");
+	/* Keep the PMIC vote independent of the gauge write. */
+	val.intval = charge_voltage_mv * 1000;
+	ret = power_supply_set_property(main_psy, POWER_SUPPLY_PROP_MAX_FV,
+					&val);
+	if (ret < 0)
+		dev_err_ratelimited(di->dev, "MAX_FV vote failed: %d\n", ret);
 
 	power_supply_put(main_psy);
 }
@@ -1896,8 +1889,6 @@ static int bq27xxx_battery_set_property(struct power_supply *psy,
 					const union power_supply_propval *val)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
-
-	dev_err(di->dev, "set property psp:%d,value:%d\n", psp, val->intval);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:

@@ -30,6 +30,7 @@
 #include <linux/usb/ch9.h>
 #include <linux/usb/composite.h>
 #include <linux/usb/gadget.h>
+#include <soc/qcom/pearl.h>
 
 #include "debug.h"
 #include "core.h"
@@ -2256,6 +2257,20 @@ static int dwc3_gadget_vbus_draw(struct usb_gadget *g, unsigned int mA)
 	return 0;
 }
 
+static int dwc3_gadget_stop_timeout(struct dwc3 *dwc)
+{
+	/* Try the ROW VBUS disconnect reset before a full platform restart. */
+	if (of_machine_is_pearl() && !dwc3_device_core_soft_reset(dwc) &&
+	    (dwc3_readl(dwc->regs, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT))
+		return 0;
+
+	dwc->err_evt_seen = true;
+	if (dwc3_notify_event(dwc, DWC3_CONTROLLER_ERROR_EVENT, 0))
+		dwc->err_evt_seen = false;
+	dwc3_notify_event(dwc, DWC3_CONTROLLER_NOTIFY_CLEAR_DB, 0);
+	return -ETIMEDOUT;
+}
+
 static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 {
 	struct dwc3		*dwc = gadget_to_dwc(g);
@@ -2325,17 +2340,8 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 
 	ret = dwc3_gadget_run_stop(dwc, is_on, false);
 	spin_unlock_irqrestore(&dwc->lock, flags);
-	if (!is_on && ret == -ETIMEDOUT) {
-		/*
-		 * If we fail to stop the controller then mark it as an error
-		 * event since it can lead the controller to go into an unknown
-		 * state.
-		 */
-		dbg_log_string("%s: error event seen\n", __func__);
-		dwc->err_evt_seen = true;
-		dwc3_notify_event(dwc, DWC3_CONTROLLER_ERROR_EVENT, 0);
-		dwc3_notify_event(dwc, DWC3_CONTROLLER_NOTIFY_CLEAR_DB, 0);
-	}
+	if (!is_on && ret == -ETIMEDOUT)
+		ret = dwc3_gadget_stop_timeout(dwc);
 	enable_irq(dwc->irq);
 
 	pm_runtime_mark_last_busy(dwc->dev);

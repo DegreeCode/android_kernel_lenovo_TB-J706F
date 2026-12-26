@@ -9,6 +9,7 @@
 #include <linux/irqdesc.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <soc/qcom/pearl.h>
 
 static int __init pearl_swr_init(void)
 {
@@ -17,14 +18,8 @@ static int __init pearl_swr_init(void)
 	u32 id, wake;
 	int irq;
 
-	if (!of_machine_is_compatible("qcom,sdmmagpiep-idp") &&
-	    !of_machine_is_compatible("qcom,sdmmagpie-idp"))
+	if (!of_machine_is_pearl())
 		return 0;
-
-	np = of_find_compatible_node(NULL, NULL, "lenovo,hardware_info");
-	if (!np)
-		return 0;
-	of_node_put(np);
 
 	/* Leave the normal SoundWire interrupt and other masters alone. */
 	for_each_compatible_node(np, NULL, "qcom,swr-mstr") {
