@@ -117,6 +117,13 @@ struct ac108_result {
 	u8 checks;
 };
 
+/* Stop and suspend outcomes are independent of later recovery. */
+struct ac108_outcome {
+	unsigned int count;
+	unsigned int failures;
+	int error;
+};
+
 struct ac108_priv {
 	struct i2c_client *i2c;
 	struct snd_soc_codec *codec;
@@ -127,6 +134,8 @@ struct ac108_priv {
 	bool debug_registered;
 	struct ac108_result probe;
 	struct ac108_result last;
+	struct ac108_outcome stop;
+	struct ac108_outcome suspend;
 	unsigned int successes;
 	unsigned int failures;
 };
@@ -1065,16 +1074,28 @@ void ac108_start(void)
 	mutex_unlock(&ac108_lock);
 }
 
+/* Keep the machine driver's void API and report errors via init_status. */
 void ac108_stop(void)
 {
 	struct ac108_priv *ac108;
+	int ret;
 
 	mutex_lock(&ac108_lock);
-	if (i2c_clt[0]) {
-		ac108 = i2c_get_clientdata(i2c_clt[0]);
-		if (!ac108->suspended && ac108->enabled == AC108_ALL_RAILS)
-			ac108_reset(ac108, NULL);
+	if (!i2c_clt[0])
+		goto out;
+	ac108 = i2c_get_clientdata(i2c_clt[0]);
+	if (ac108->suspended || ac108->enabled != AC108_ALL_RAILS)
+		goto out;
+
+	ret = ac108_reset(ac108, NULL);
+	ac108->stop.count++;
+	ac108->stop.error = ret;
+	if (ret) {
+		ac108->stop.failures++;
+		dev_err_ratelimited(&ac108->i2c->dev,
+				    "stop reset failed: %d\n", ret);
 	}
+out:
 	mutex_unlock(&ac108_lock);
 }
 EXPORT_SYMBOL_GPL(ac108_start);
@@ -1713,9 +1734,17 @@ ssize_t ac108_get_init_status(char *buf, size_t size)
 			 " id=0x%02x writes=%u checks=%u attempts=%u",
 			 r->chip_id, r->writes, r->checks, r->attempts);
 	len += scnprintf(buf + len, size - len,
-			 " successes=%u failures=%u ready=%u suspended=%u\n",
+			 " successes=%u failures=%u ready=%u suspended=%u",
 			 ac108->successes, ac108->failures,
 			 ac108->initialized, ac108->suspended);
+	len += scnprintf(buf + len, size - len,
+			 " stops=%u stop_failures=%u stop_err=%d",
+			 ac108->stop.count, ac108->stop.failures,
+			 ac108->stop.error);
+	len += scnprintf(buf + len, size - len,
+			 " suspends=%u suspend_failures=%u suspend_err=%d\n",
+			 ac108->suspend.count, ac108->suspend.failures,
+			 ac108->suspend.error);
 out:
 	mutex_unlock(&ac108_lock);
 	return len;
@@ -1979,12 +2008,16 @@ static int ac108_i2c_suspend(struct device *dev)
 			goto restore;
 	}
 	ac108->suspended = true;
-	goto out;
+	goto record;
 
 restore:
 	/* PM aborts on failure and won't resume this device for us. */
 	if (ac108_power_up(ac108, before, initialized ? "restore" : NULL))
 		dev_err(dev, "failed to restore power after suspend error\n");
+	ac108->suspend.failures++;
+record:
+	ac108->suspend.count++;
+	ac108->suspend.error = ret;
 out:
 	mutex_unlock(&ac108_lock);
 	return ret;

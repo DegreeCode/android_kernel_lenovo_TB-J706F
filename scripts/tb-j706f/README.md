@@ -70,6 +70,10 @@ The bound device also exposes a read-only `init_status` file under
 * `ready` is the driver's current initialized flag. A stop or suspend
   clears it without erasing the last result. `suspended` records the PM
   state. A missing status line or `bound=0` cannot confirm a usable device.
+* `stops` and `suspends` count attempts separately. Check `stop_err` and
+  `suspend_err` for the last outcome of each, and `stop_failures` and
+  `suspend_failures` for cumulative errors. A successful restore after
+  a failed suspend does not mean the device entered suspend.
 
 These checks cover control transfers and selected register fields.
 Microphone routing, captured audio quality and PLL lock require separate
