@@ -35,6 +35,8 @@ struct reg_cooling_device {
 	bool				retry;
 };
 
+static DEFINE_MUTEX(rail_lock);
+
 static int reg_get_max_state(struct thermal_cooling_device *cdev,
 				 unsigned long *state)
 {
@@ -95,6 +97,9 @@ static int reg_set_min_state(struct thermal_cooling_device *cdev,
 	}
 	reg_dev->min_reg_state = state;
 	reg_dev->retry = false;
+	mutex_lock(&rail_lock);
+	list_del_init(&reg_dev->pending);
+	mutex_unlock(&rail_lock);
 
 	return ret;
 }
@@ -119,7 +124,6 @@ static struct thermal_cooling_device_ops reg_device_ops = {
  * binding of the same device. Never force another consumer's supply off.
  */
 static LIST_HEAD(pending_rails);
-static DEFINE_MUTEX(rail_lock);
 static void reg_retry_release(struct work_struct *work);
 static DECLARE_DELAYED_WORK(release_work, reg_retry_release);
 
@@ -149,7 +153,8 @@ static void reg_retry_release(struct work_struct *work)
 
 	mutex_lock(&rail_lock);
 	list_for_each_entry_safe(rail, tmp, &pending_rails, pending) {
-		if (rail->attempts >= 3)
+		/* A rebound consumer owns the vote until replay succeeds. */
+		if (rail->lvl || rail->attempts >= 3)
 			continue;
 		if (reg_release_votes(rail)) {
 			list_del(&rail->pending);
@@ -168,22 +173,27 @@ static void reg_retry_release(struct work_struct *work)
 static void reg_release_rail(struct reg_cooling_device *rail)
 {
 	if (reg_release_votes(rail) || reg_release_votes(rail)) {
+		mutex_lock(&rail_lock);
+		list_del_init(&rail->pending);
+		mutex_unlock(&rail_lock);
 		reg_free_rail(rail);
 		return;
 	}
 
 	dev_warn(rail->dev, "retrying regulator release\n");
+	mutex_lock(&rail_lock);
 	rail->lvl = NULL;
 	rail->cool_dev = NULL;
 	rail->attempts = 0;
 	rail->retry = true;
-	mutex_lock(&rail_lock);
-	list_add_tail(&rail->pending, &pending_rails);
+	if (list_empty(&rail->pending))
+		list_add_tail(&rail->pending, &pending_rails);
 	queue_delayed_work(system_freezable_wq, &release_work, HZ);
 	mutex_unlock(&rail_lock);
 }
 
-static struct reg_cooling_device *reg_get_rail(struct device *dev)
+static struct reg_cooling_device *reg_get_rail(struct device *dev,
+					       unsigned int *levels)
 {
 	struct reg_cooling_device *rail;
 	int ret;
@@ -191,7 +201,7 @@ static struct reg_cooling_device *reg_get_rail(struct device *dev)
 	mutex_lock(&rail_lock);
 	list_for_each_entry(rail, &pending_rails, pending) {
 		if (rail->dev == dev) {
-			list_del(&rail->pending);
+			rail->lvl = levels;
 			mutex_unlock(&rail_lock);
 			return rail;
 		}
@@ -208,6 +218,8 @@ static struct reg_cooling_device *reg_get_rail(struct device *dev)
 		kfree(rail);
 		return ERR_PTR(ret);
 	}
+	INIT_LIST_HEAD(&rail->pending);
+	rail->lvl = levels;
 	rail->dev = get_device(dev);
 	return rail;
 }
@@ -232,11 +244,10 @@ static int reg_cdev_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	rail = reg_get_rail(&pdev->dev);
+	rail = reg_get_rail(&pdev->dev, levels);
 	if (IS_ERR(rail))
 		return PTR_ERR(rail);
 
-	rail->lvl = levels;
 	rail->lvl_ct = count - 1;
 	rail->release_floor = levels[rail->lvl_ct];
 	if (!rail->retry)

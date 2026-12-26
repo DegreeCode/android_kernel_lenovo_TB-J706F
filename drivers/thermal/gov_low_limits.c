@@ -69,7 +69,8 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 
 	mutex_lock(&tz->lock);
 	if (!tz->governor || tz->governor->bind_to_tz != low_limits_bind ||
-	    !tz->governor_data)
+	    !tz->governor_data || tz->temperature == THERMAL_TEMP_INVALID ||
+	    tz->temperature == THERMAL_TEMP_INVALID_LOW)
 		goto out;
 
 	active = tz->governor_data;

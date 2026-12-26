@@ -443,34 +443,16 @@ static void handle_thermal_trip(struct thermal_zone_device *tz, int trip)
 
 static void store_temperature(struct thermal_zone_device *tz, int temp)
 {
-	mutex_lock(&tz->lock);
-	tz->last_temperature = tz->temperature;
-	tz->temperature = temp;
-	mutex_unlock(&tz->lock);
-
-	trace_thermal_temperature(tz);
-	if (tz->last_temperature == THERMAL_TEMP_INVALID ||
-		tz->last_temperature == THERMAL_TEMP_INVALID_LOW)
-		dev_dbg(&tz->device, "last_temperature N/A, current_temperature=%d\n",
-			tz->temperature);
+	lockdep_assert_held(&tz->lock);
+	if (tz->temperature == THERMAL_TEMP_INVALID ||
+	    tz->temperature == THERMAL_TEMP_INVALID_LOW)
+		tz->last_temperature = temp;
 	else
-		dev_dbg(&tz->device, "last_temperature=%d, current_temperature=%d\n",
-			tz->last_temperature, tz->temperature);
-}
-
-static void update_temperature(struct thermal_zone_device *tz)
-{
-	int temp, ret;
-
-	ret = thermal_zone_get_temp(tz, &temp);
-	if (ret) {
-		if (ret != -EAGAIN)
-			dev_warn(&tz->device,
-				 "failed to read out thermal zone (%d)\n",
-				 ret);
-		return;
-	}
-	store_temperature(tz, temp);
+		tz->last_temperature = tz->temperature;
+	tz->temperature = temp;
+	trace_thermal_temperature(tz);
+	dev_dbg(&tz->device, "last_temperature=%d, current_temperature=%d\n",
+		tz->last_temperature, tz->temperature);
 }
 
 static void thermal_zone_device_init(struct thermal_zone_device *tz)
@@ -497,7 +479,9 @@ void thermal_zone_device_update_temp(struct thermal_zone_device *tz,
 		return;
 
 	trace_thermal_device_update(tz, event);
+	mutex_lock(&tz->lock);
 	store_temperature(tz, temp);
+	mutex_unlock(&tz->lock);
 
 	thermal_zone_set_trips(tz);
 
@@ -511,7 +495,7 @@ EXPORT_SYMBOL(thermal_zone_device_update_temp);
 void thermal_zone_device_update(struct thermal_zone_device *tz,
 				enum thermal_notify_event event)
 {
-	int count;
+	int count, temp, ret;
 
 	if (atomic_read(&in_suspend) && (!tz->ops->is_wakeable ||
 		!(tz->ops->is_wakeable(tz))))
@@ -521,7 +505,20 @@ void thermal_zone_device_update(struct thermal_zone_device *tz,
 		return;
 
 	trace_thermal_device_update(tz, event);
-	update_temperature(tz);
+	/* An IRQ must not publish a newer sample between read and store. */
+	mutex_lock(&tz->lock);
+	ret = thermal_zone_get_temp_locked(tz, &temp);
+	if (!ret)
+		store_temperature(tz, temp);
+	mutex_unlock(&tz->lock);
+	if (ret) {
+		if (ret != -EAGAIN)
+			dev_warn_ratelimited(&tz->device,
+					     "temperature read failed: %d\n",
+					     ret);
+		monitor_thermal_zone(tz);
+		return;
+	}
 
 	thermal_zone_set_trips(tz);
 
@@ -897,6 +894,8 @@ int thermal_zone_unbind_cooling_device(struct thermal_zone_device *tz,
 		if (pos->tz == tz && pos->trip == trip && pos->cdev == cdev) {
 			list_del(&pos->tz_node);
 			list_del(&pos->cdev_node);
+			cdev->updated = false;
+			thermal_cdev_update_locked(cdev, false);
 			mutex_unlock(&cdev->lock);
 			mutex_unlock(&tz->lock);
 			goto unbind;

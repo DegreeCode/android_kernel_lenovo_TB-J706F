@@ -65,6 +65,7 @@
 #define LIMITS_TEMP_HIGH_THRESH_MAX	120000
 #define LIMITS_LOW_THRESHOLD_OFFSET	500
 #define LIMITS_POLLING_DELAY_MS		10
+#define LIMITS_OPP_RETRIES		3
 #define LIMITS_CLUSTER_REQ_OFFSET	0x704
 #define LIMITS_CLUSTER_INT_CLR_OFFSET	0x8
 #define LIMITS_CLUSTER_MIN_FREQ_OFFSET	0x3C0
@@ -104,6 +105,8 @@ struct limits_dcvs_hw {
 	struct device_attribute lmh_freq_attr;
 	struct list_head list;
 	bool is_irq_enabled;
+	bool limits_valid;
+	u8 opp_failures;
 	bool is_plat_mit_disabled;
 	struct mutex access_lock;
 	struct __limits_cdev_data *cdev_data;
@@ -115,46 +118,64 @@ struct limits_dcvs_hw {
 LIST_HEAD(lmh_dcvs_hw_list);
 DEFINE_MUTEX(lmh_dcvs_list_access);
 
-static void limits_dcvs_get_freq_limits(struct limits_dcvs_hw *hw)
+static int limits_dcvs_get_freq_limits(struct limits_dcvs_hw *hw)
 {
-	unsigned long freq_ceil = UINT_MAX, freq_floor = 0;
-	struct device *cpu_dev = NULL;
-	uint32_t cpu, idx = 0;
+	struct dev_pm_opp *opp;
+	struct device *cpu_dev;
+	unsigned int cpu, idx = 0;
+
+	lockdep_assert_held(&hw->access_lock);
+	if (hw->limits_valid)
+		return 0;
 
 	for_each_cpu(cpu, &hw->core_map) {
-		freq_ceil = UINT_MAX;
-		freq_floor = 0;
+		unsigned long high = ULONG_MAX, low = 0;
+
 		cpu_dev = get_cpu_device(cpu);
-		if (!cpu_dev) {
-			pr_err("Error in get CPU%d device\n", cpu);
-			idx++;
-			continue;
-		}
+		if (!cpu_dev)
+			return -ENODEV;
 
-		dev_pm_opp_find_freq_floor(cpu_dev, &freq_ceil);
-		dev_pm_opp_find_freq_ceil(cpu_dev, &freq_floor);
+		opp = dev_pm_opp_find_freq_floor(cpu_dev, &high);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+		dev_pm_opp_put(opp);
 
-		hw->max_freq[idx] = freq_ceil / 1000;
-		hw->min_freq[idx] = freq_floor / 1000;
+		opp = dev_pm_opp_find_freq_ceil(cpu_dev, &low);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+		dev_pm_opp_put(opp);
+
+		hw->max_freq[idx] = FREQ_HZ_TO_KHZ(high);
+		hw->min_freq[idx] = FREQ_HZ_TO_KHZ(low);
 		idx++;
 	}
+	hw->limits_valid = true;
+	return 0;
 }
 
-static unsigned long limits_mitigation_notify(struct limits_dcvs_hw *hw)
+static int limits_mitigation_notify(struct limits_dcvs_hw *hw)
 {
 	uint32_t val = 0, max_cpu_ct = 0, max_cpu_limit = 0, idx = 0, cpu = 0;
 	struct device *cpu_dev = NULL;
 	unsigned long freq_val, max_limit = 0;
 	struct dev_pm_opp *opp_entry;
+	int ret;
+
+	/* Leave the scheduler limit intact on OPP errors. */
+	ret = limits_dcvs_get_freq_limits(hw);
+	if (ret) {
+		pr_err_ratelimited("CPU%u OPP limits unavailable: %d\n",
+				   cpumask_first(&hw->core_map), ret);
+		return ret;
+	}
 
 	val = readl_relaxed(hw->osm_hw_reg);
 	dcvsh_get_frequency(val, max_limit);
 	for_each_cpu(cpu, &hw->core_map) {
 		cpu_dev = get_cpu_device(cpu);
 		if (!cpu_dev) {
-			pr_err("Error in get CPU%d device\n",
-				cpumask_first(&hw->core_map));
-			goto notify_exit;
+			pr_err_ratelimited("CPU%u device unavailable\n", cpu);
+			return -ENODEV;
 		}
 
 		pr_debug("CPU:%d max value read:%lu\n",
@@ -168,14 +189,15 @@ static unsigned long limits_mitigation_notify(struct limits_dcvs_hw *hw)
 		 * fail with -ERANGE and we need to match to the lowest
 		 * frequency using freq_ceil.
 		 */
-		if (IS_ERR(opp_entry) && PTR_ERR(opp_entry) == -ERANGE) {
+		if (IS_ERR(opp_entry) && PTR_ERR(opp_entry) == -ERANGE)
 			opp_entry = dev_pm_opp_find_freq_ceil(cpu_dev,
-								&freq_val);
-			if (IS_ERR(opp_entry))
-				dev_err(cpu_dev,
-					"frequency:%lu. opp error:%ld\n",
-					freq_val, PTR_ERR(opp_entry));
+							      &freq_val);
+		if (IS_ERR(opp_entry)) {
+			dev_err_ratelimited(cpu_dev, "OPP lookup failed: %ld\n",
+					    PTR_ERR(opp_entry));
+			return PTR_ERR(opp_entry);
 		}
+		dev_pm_opp_put(opp_entry);
 		if (FREQ_HZ_TO_KHZ(freq_val) == hw->max_freq[idx]) {
 			max_cpu_ct++;
 			if (max_cpu_limit < hw->max_freq[idx])
@@ -194,36 +216,38 @@ static unsigned long limits_mitigation_notify(struct limits_dcvs_hw *hw)
 			max_limit);
 	trace_lmh_dcvs_freq(cpumask_first(&hw->core_map), max_limit);
 
-notify_exit:
 	hw->hw_freq_limit = max_limit;
-	return max_limit;
+	return 0;
 }
 
 static void limits_dcvs_poll(struct work_struct *work)
 {
-	unsigned long max_limit = 0;
 	struct limits_dcvs_hw *hw = container_of(work,
 					struct limits_dcvs_hw,
 					freq_poll_work.work);
-	int cpu_ct = 0, cpu = 0, idx = 0;
+	int cpu, idx = 0;
 
 	mutex_lock(&hw->access_lock);
-	if (hw->max_freq[0] == U32_MAX)
-		limits_dcvs_get_freq_limits(hw);
-	max_limit = limits_mitigation_notify(hw);
-	for_each_cpu(cpu, &hw->core_map) {
-		if (max_limit >= hw->max_freq[idx])
-			cpu_ct++;
-		idx++;
-	}
-	if (cpu_ct >= cpumask_weight(&hw->core_map)) {
-		writel_relaxed(0xFF, hw->int_clr_reg);
-		hw->is_irq_enabled = true;
-		enable_irq(hw->irq_num);
+	if (limits_mitigation_notify(hw)) {
+		if (++hw->opp_failures < LIMITS_OPP_RETRIES)
+			goto retry;
 	} else {
-		mod_delayed_work(system_highpri_wq, &hw->freq_poll_work,
-			 msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
+		hw->opp_failures = 0;
+		for_each_cpu(cpu, &hw->core_map)
+			if (hw->hw_freq_limit < hw->max_freq[idx++])
+				goto retry;
 	}
+
+	hw->opp_failures = 0;
+	writel_relaxed(0xFF, hw->int_clr_reg);
+	hw->is_irq_enabled = true;
+	enable_irq(hw->irq_num);
+	mutex_unlock(&hw->access_lock);
+	return;
+
+retry:
+	mod_delayed_work(system_highpri_wq, &hw->freq_poll_work,
+			 msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
 	mutex_unlock(&hw->access_lock);
 }
 
@@ -379,6 +403,11 @@ static int lmh_set_max_limit(int cpu, u32 freq)
 		return -EINVAL;
 
 	mutex_lock(&hw->access_lock);
+	ret = limits_dcvs_get_freq_limits(hw);
+	if (ret) {
+		mutex_unlock(&hw->access_lock);
+		return ret;
+	}
 	for_each_cpu(cpu_idx, &hw->core_map) {
 		if (cpu_idx == cpu)
 		/*
@@ -404,12 +433,17 @@ static int lmh_set_max_limit(int cpu, u32 freq)
 static int lmh_set_min_limit(int cpu, u32 freq)
 {
 	struct limits_dcvs_hw *hw = get_dcvsh_hw_from_cpu(cpu);
-	int cpu_idx, idx = 0, cpu_ct = 0;
+	int cpu_idx, idx = 0, cpu_ct = 0, ret;
 
 	if (!hw)
 		return -EINVAL;
 
 	mutex_lock(&hw->access_lock);
+	ret = limits_dcvs_get_freq_limits(hw);
+	if (ret) {
+		mutex_unlock(&hw->access_lock);
+		return ret;
+	}
 	for_each_cpu(cpu_idx, &hw->core_map) {
 		if (cpu_idx == cpu)
 			hw->cdev_data[idx].min_freq = freq;
@@ -439,9 +473,6 @@ static void register_cooling_device(struct work_struct *work)
 
 	mutex_lock(&lmh_dcvs_list_access);
 	list_for_each_entry(hw, &lmh_dcvs_hw_list, list) {
-		if (hw->max_freq[0] == U32_MAX)
-			limits_dcvs_get_freq_limits(hw);
-
 		if (cpumask_weight(&hw->online_mask) == 0)
 			continue;
 		idx = 0;
@@ -732,18 +763,21 @@ static int limits_dcvs_probe(struct platform_device *pdev)
 	hw->osm_hw_reg = devm_ioremap(&pdev->dev, request_reg, 0x4);
 	if (!hw->osm_hw_reg) {
 		pr_err("register remap failed\n");
-		goto probe_exit;
+		ret = -ENOMEM;
+		goto unregister_sensor;
 	}
 	hw->int_clr_reg = devm_ioremap(&pdev->dev, clear_reg, 0x4);
 	if (!hw->int_clr_reg) {
 		pr_err("interrupt clear reg remap failed\n");
-		goto probe_exit;
+		ret = -ENOMEM;
+		goto unregister_sensor;
 	}
 
 	hw->irq_num = of_irq_get(pdev->dev.of_node, 0);
-	if (hw->irq_num < 0) {
-		pr_err("Error getting IRQ number. err:%d\n", hw->irq_num);
-		goto probe_exit;
+	if (hw->irq_num <= 0) {
+		ret = hw->irq_num ?: -EINVAL;
+		pr_err("Error getting IRQ number. err:%d\n", ret);
+		goto unregister_sensor;
 	}
 	hw->is_irq_enabled = true;
 	ret = devm_request_threaded_irq(&pdev->dev, hw->irq_num, NULL,
@@ -751,8 +785,7 @@ static int limits_dcvs_probe(struct platform_device *pdev)
 		| IRQF_NO_SUSPEND | IRQF_SHARED, hw->sensor_name, hw);
 	if (ret) {
 		pr_err("Error registering for irq. err:%d\n", ret);
-		ret = 0;
-		goto probe_exit;
+		goto unregister_sensor;
 	}
 	limits_isens_vref_ldo_init(pdev, hw);
 	hw->lmh_freq_attr.attr.name = "lmh_freq_limit";
@@ -760,7 +793,6 @@ static int limits_dcvs_probe(struct platform_device *pdev)
 	hw->lmh_freq_attr.attr.mode = 0444;
 	device_create_file(&pdev->dev, &hw->lmh_freq_attr);
 
-probe_exit:
 	mutex_lock(&lmh_dcvs_list_access);
 	INIT_LIST_HEAD(&hw->list);
 	list_add_tail(&hw->list, &lmh_dcvs_hw_list);
@@ -776,7 +808,8 @@ probe_exit:
 	return ret;
 
 unregister_sensor:
-	thermal_zone_of_sensor_unregister(&pdev->dev, tzdev);
+	if (!IS_ERR_OR_NULL(tzdev))
+		thermal_zone_of_sensor_unregister(&pdev->dev, tzdev);
 
 	return ret;
 }

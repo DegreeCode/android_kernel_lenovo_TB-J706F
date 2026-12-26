@@ -134,7 +134,7 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 	enum thermal_trend trend;
 	struct thermal_instance *instance;
 	bool throttle = false;
-	int old_target;
+	unsigned long old_target;
 
 	if (trip == THERMAL_TRIPS_NONE) {
 		hyst_temp = trip_temp = tz->forced_passive;
@@ -150,17 +150,17 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 		tz->ops->get_trip_type(tz, trip, &trip_type);
 	}
 
+	mutex_lock(&tz->lock);
 	trend = get_tz_trend(tz, trip);
 
 	dev_dbg(&tz->device, "Trip%d[type=%d,temp=%d]:trend=%d,throttle=%d\n",
 				trip, trip_type, trip_temp, trend, throttle);
 
-	mutex_lock(&tz->lock);
-
 	list_for_each_entry(instance, &tz->thermal_instances, tz_node) {
 		if (instance->trip != trip)
 			continue;
 
+		mutex_lock(&instance->cdev->lock);
 		old_target = instance->target;
 		/*
 		 * Step wise has to lower the mitigation only if the
@@ -177,11 +177,13 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 			throttle = false;
 
 		instance->target = get_target_state(instance, trend, throttle);
-		dev_dbg(&instance->cdev->device, "old_target=%d, target=%d\n",
-					old_target, (int)instance->target);
+		dev_dbg(&instance->cdev->device, "old_target=%lu, target=%lu\n",
+			old_target, instance->target);
 
-		if (instance->initialized && old_target == instance->target)
+		if (instance->initialized && old_target == instance->target) {
+			mutex_unlock(&instance->cdev->lock);
 			continue;
+		}
 
 		if (!instance->initialized) {
 			if (instance->target != THERMAL_NO_TARGET) {
@@ -206,7 +208,6 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 		}
 
 		instance->initialized = true;
-		mutex_lock(&instance->cdev->lock);
 		instance->cdev->updated = false; /* cdev needs update */
 		mutex_unlock(&instance->cdev->lock);
 	}

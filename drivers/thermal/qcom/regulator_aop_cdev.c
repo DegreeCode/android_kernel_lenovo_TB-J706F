@@ -79,11 +79,13 @@ static int aop_send_msg(struct reg_cooling_device *reg_dev, int min_state)
 	msg.len = REG_MSG_MAX_LEN;
 	msg.msg = msg_buf;
 	ret = mbox_send_message(reg_dev->qmp_chan, &msg);
-	if (ret >= 0)
+	if (ret >= 0) {
 		reg_dev->release_needed = min_state != REG_CDEV_MAX_STATE;
-	else if ((ret == -ETIME || ret == -ETIMEDOUT) &&
-		 min_state != REG_CDEV_MAX_STATE)
+		clear_bit(reg_dev->rail, &pending_release);
+	} else if ((ret == -ETIME || ret == -ETIMEDOUT) &&
+		   min_state != REG_CDEV_MAX_STATE) {
 		reg_dev->release_needed = true;
+	}
 
 	return (ret < 0) ? ret : 0;
 }
@@ -220,8 +222,9 @@ static int reg_dev_probe(struct platform_device *pdev)
 		goto mbox_free;
 	}
 
-	clear_bit(idx, &pending_release);
 	platform_set_drvdata(pdev, reg_dev);
+	if (READ_ONCE(reg_dev->retry))
+		thermal_cdev_update(reg_dev->cdev);
 	return 0;
 
 mbox_free:

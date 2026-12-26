@@ -13,7 +13,6 @@
 
 #define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
 
-#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
@@ -27,6 +26,7 @@
 
 #define QMI_CDEV_DRIVER		"qmi-cooling-device"
 #define QMI_TMD_RESP_TOUT	msecs_to_jiffies(100)
+#define QMI_DISCOVERY_RETRIES	4
 #define QMI_CLIENT_NAME_LENGTH	40
 
 enum qmi_device_type {
@@ -55,7 +55,8 @@ struct qmi_tmd_instance {
 	struct mutex			mutex;
 	uint32_t			inst_id;
 	struct list_head		tmd_cdev_list;
-	struct work_struct		svc_arrive_work;
+	struct delayed_work		svc_arrive_work;
+	unsigned int			discovery_retries;
 	struct qmi_service		*server;
 	bool				stopping;
 	bool				handle_initialized;
@@ -259,6 +260,11 @@ static int qmi_set_cur_or_min_state(struct thermal_cooling_device *cdev,
 
 	mutex_lock(&tmd->mutex);
 	if (!qmi_cdev->connection_active) {
+		/* A new vote can restart discovery after exhaustion. */
+		if (tmd->server && !tmd->stopping &&
+		    queue_delayed_work(system_highpri_wq,
+				       &tmd->svc_arrive_work, 0))
+			tmd->discovery_retries = 0;
 		ret = -ENOTCONN;
 		goto out;
 	}
@@ -429,19 +435,30 @@ reg_exit:
 
 static void qmi_tmd_svc_arrive(struct work_struct *work)
 {
-	struct qmi_tmd_instance *tmd = container_of(work,
+	struct qmi_tmd_instance *tmd = container_of(to_delayed_work(work),
 						struct qmi_tmd_instance,
 						svc_arrive_work);
 	int ret;
 
 	ret = verify_devices_and_register(tmd);
-	if (ret && ret != -ENOTCONN) {
-		msleep(100);
-		ret = verify_devices_and_register(tmd);
-		if (ret)
-			pr_err("QMI device discovery failed for 0x%x: %d\n",
-			       tmd->inst_id, ret);
+	if (!ret)
+		return;
+
+	mutex_lock(&tmd->mutex);
+	if (tmd->server && !tmd->stopping &&
+	    !delayed_work_pending(&tmd->svc_arrive_work)) {
+		if (tmd->discovery_retries < QMI_DISCOVERY_RETRIES) {
+			unsigned int delay = 100U << tmd->discovery_retries++;
+
+			queue_delayed_work(system_highpri_wq,
+					   &tmd->svc_arrive_work,
+					   msecs_to_jiffies(delay));
+		} else {
+			pr_err_ratelimited("QMI discovery failed for 0x%x: %d\n",
+					   tmd->inst_id, ret);
+		}
 	}
+	mutex_unlock(&tmd->mutex);
 }
 
 static void qmi_tmd_disconnect(struct qmi_tmd_instance *tmd)
@@ -486,7 +503,9 @@ static int thermal_qmi_new_server(struct qmi_handle *qmi,
 				     sizeof(sq), 0);
 		if (!ret) {
 			tmd->server = service;
-			queue_work(system_highpri_wq, &tmd->svc_arrive_work);
+			tmd->discovery_retries = 0;
+			mod_delayed_work(system_highpri_wq,
+					 &tmd->svc_arrive_work, 0);
 		}
 	}
 	mutex_unlock(&tmd->mutex);
@@ -513,7 +532,7 @@ static void qmi_tmd_cleanup(void)
 		qmi_tmd_disconnect(&tmd[idx]);
 		mutex_unlock(&tmd[idx].mutex);
 
-		cancel_work_sync(&tmd[idx].svc_arrive_work);
+		cancel_delayed_work_sync(&tmd[idx].svc_arrive_work);
 		qmi_handle_release(&tmd[idx].handle);
 		list_for_each_entry(qmi_cdev, &tmd[idx].tmd_cdev_list, qmi_node)
 			thermal_cooling_device_unregister(qmi_cdev->cdev);
@@ -555,7 +574,8 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 		tmd[idx].dev = dev;
 		mutex_init(&tmd[idx].mutex);
 		INIT_LIST_HEAD(&tmd[idx].tmd_cdev_list);
-		INIT_WORK(&tmd[idx].svc_arrive_work, qmi_tmd_svc_arrive);
+		INIT_DELAYED_WORK(&tmd[idx].svc_arrive_work,
+				  qmi_tmd_svc_arrive);
 
 		for_each_available_child_of_node(subsys_np, cdev_np) {
 			const char *qmi_name;

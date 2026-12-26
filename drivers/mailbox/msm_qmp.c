@@ -16,6 +16,7 @@
 #include <linux/spinlock.h>
 #include <linux/completion.h>
 #include <linux/platform_device.h>
+#include <linux/mailbox_client.h>
 #include <linux/mailbox_controller.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -131,6 +132,7 @@ struct qmp_core_version {
  * @rx_disabled:	Disable rx if multiple client are sending from this mbox
  * @tx_sent:		True if tx is sent and remote proc has not sent ack
  * @tx_retired:		The transmitting client released its channel
+ * @completing:		Task retiring a blocking request in the mailbox core
  * @tx_deadline:	Timeout of the current transmission
  * @timeout_lock:	Pins the client during a timeout callback
  * @idx_in_flight:	current channel idx whos tx is in flight
@@ -156,6 +158,7 @@ struct qmp_mbox {
 	bool rx_disabled;
 	bool tx_sent;
 	bool tx_retired;
+	struct task_struct *completing;
 	unsigned long tx_deadline;
 	u32 idx_in_flight;
 	u32 mcore_mbox_offset;
@@ -254,6 +257,42 @@ static void memcpy32_fromio(void *dest, void __iomem *src, size_t size)
 		*dest_local++ = ioread32(src_local++);
 }
 
+/* Called with tx_lock held. The core takes chan->lock before tx_lock. */
+static void qmp_finish_tx(struct qmp_mbox *mbox, int status,
+			  unsigned long flags)
+{
+	struct mbox_chan *chan = &mbox->ctrl.chans[mbox->idx_in_flight];
+
+	mbox->tx_sent = false;
+	if (mbox->tx_retired)
+		return;
+
+	/* A caller timeout can clear active_req before txdone runs. */
+	if (chan->cl->tx_block)
+		mbox->completing = current;
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+	mbox_chan_txdone(chan, status);
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (mbox->completing == current)
+		mbox->completing = NULL;
+}
+
+static void qmp_disconnect(struct qmp_mbox *mbox)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	reinit_completion(&mbox->ch_complete);
+	/* A confirmed channel close ends ownership of the old payload. */
+	if (mbox->local_state != LINK_DISCONNECTED && mbox->mcore_mbox_offset)
+		iowrite32(0, mbox->desc + mbox->mcore_mbox_offset);
+	if (mbox->tx_sent) {
+		cancel_delayed_work(&mbox->dwork);
+		qmp_finish_tx(mbox, -ETIME, flags);
+	}
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+}
+
 /**
  * qmp_notify_timeout() - Notify client of tx timeout with -ETIME
  * @work:	Structure for work that was scheduled.
@@ -262,7 +301,6 @@ static void qmp_notify_timeout(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct qmp_mbox *mbox = container_of(dwork, struct qmp_mbox, dwork);
-	struct mbox_chan *chan = NULL;
 	unsigned long flags, now;
 
 	/* Do not hold tx_lock while the core submits a queued message. */
@@ -279,14 +317,10 @@ static void qmp_notify_timeout(struct work_struct *work)
 	}
 
 	QMP_ERR(mbox->mdev->ilc, "tx timeout for %d\n", mbox->idx_in_flight);
-	iowrite32(0, mbox->desc + mbox->mcore_mbox_offset);
-	if (!mbox->tx_retired)
-		chan = &mbox->ctrl.chans[mbox->idx_in_flight];
-	mbox->tx_sent = false;
+	/* Only the remote can acknowledge consumption of the shared slot. */
+	qmp_finish_tx(mbox, -ETIME, flags);
 unlock:
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
-	if (chan)
-		mbox_chan_txdone(chan, -ETIME);
 	mutex_unlock(&mbox->timeout_lock);
 }
 
@@ -399,16 +433,32 @@ static int qmp_send_data(struct mbox_chan *chan, void *data)
 	u32 size;
 	int i;
 
-	if (!mbox || !data || !completion_done(&mbox->ch_complete))
+	if (!mbox || !data)
 		return -EINVAL;
 
 	mdev = mbox->mdev;
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
-	addr = mbox->desc + mbox->mcore_mbox_offset;
-	if (mbox->tx_sent) {
+	/* tx_tick submits the next queued packet before waking the sender. */
+	if (mbox->tx_sent ||
+	    (mbox->completing && mbox->completing != current)) {
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 		return -EAGAIN;
+	}
+
+	/* Preserve completion credits for earlier queued senders. */
+	if (chan->cl->tx_block && !mbox->completing)
+		reinit_completion(&chan->tx_complete);
+
+	addr = mbox->desc + mbox->mcore_mbox_offset;
+	if (!completion_done(&mbox->ch_complete) || ioread32(addr)) {
+		/*
+		 * Do not overwrite an unacknowledged packet. For a blocking
+		 * client let the core time out this request without leaving
+		 * its buffer queued past the caller's return.
+		 */
+		spin_unlock_irqrestore(&mbox->tx_lock, flags);
+		return chan->cl->tx_block ? 0 : -EBUSY;
 	}
 
 	if (pkt->size + sizeof(pkt->size) > mbox->mcore_mbox_size) {
@@ -474,6 +524,9 @@ out:
 	 */
 	mutex_lock(&mbox->timeout_lock);
 	mutex_unlock(&mbox->timeout_lock);
+	spin_lock_irqsave(&chan->lock, flags);
+	reinit_completion(&chan->tx_complete);
+	spin_unlock_irqrestore(&chan->lock, flags);
 }
 
 /**
@@ -652,10 +705,12 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
 		break;
 	case CHANNEL_CONNECTED:
 		if (desc.ucore.ch_state == QMP_MBOX_CH_DISCONNECTED) {
+			qmp_disconnect(mbox);
 			set_ucore_ch_ack(mbox, desc.ucore.ch_state);
 			mbox->local_state = LOCAL_CONNECTED;
 			QMP_INFO(mdev->ilc, "REMOTE DISCONNECT\n");
 			send_irq(mdev);
+			break;
 		}
 
 		msg_len = ioread32(mbox->desc + desc.ucore.mailbox_offset);
@@ -668,19 +723,10 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
 			msg_len = ioread32(mbox->desc +
 						mbox->mcore_mbox_offset);
 			if (msg_len == 0) {
-				mbox->tx_sent = false;
 				cancel_delayed_work(&mbox->dwork);
 				QMP_INFO(mdev->ilc, "TX flag cleared, idx%d\n",
 					 idx);
-
-				if (!mbox->tx_retired) {
-					spin_unlock_irqrestore(&mbox->tx_lock,
-							       flags);
-					mbox_chan_txdone(&mbox->ctrl.chans[idx],
-							 0);
-					spin_lock_irqsave(&mbox->tx_lock,
-							  flags);
-				}
+				qmp_finish_tx(mbox, 0, flags);
 			}
 		}
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
@@ -691,7 +737,7 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
 
 			mbox->local_state = LINK_CONNECTED;
 			QMP_INFO(mdev->ilc, "Channel closed\n");
-			reinit_completion(&mbox->ch_complete);
+			qmp_disconnect(mbox);
 		}
 		break;
 	default:
@@ -1062,10 +1108,10 @@ static int qmp_mbox_resume(struct device *dev)
 	struct qmp_mbox *mbox;
 
 	list_for_each_entry(mbox, &mdev->mboxes, list) {
+		mutex_lock(&mbox->state_lock);
 		mbox->local_state = LINK_DISCONNECTED;
-		init_completion(&mbox->link_complete);
-		init_completion(&mbox->ch_complete);
-		mbox->tx_sent = false;
+		reinit_completion(&mbox->link_complete);
+		qmp_disconnect(mbox);
 		/*
 		 * set suspend flag to indicate self channel open is required
 		 * after restore operation
@@ -1076,6 +1122,7 @@ static int qmp_mbox_resume(struct device *dev)
 			devm_kfree(mdev->dev, mbox->rx_pkt.data);
 			mbox->rx_pkt.data = NULL;
 		}
+		mutex_unlock(&mbox->state_lock);
 	}
 	if (mdev->early_boot)
 		qmp_irq_handler(0, mdev);

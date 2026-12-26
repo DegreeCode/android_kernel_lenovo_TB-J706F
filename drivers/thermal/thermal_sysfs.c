@@ -76,11 +76,11 @@ static int thermal_zone_device_clear(struct thermal_zone_device *tz)
 	tz->passive = 0;
 	list_for_each_entry(pos, &tz->thermal_instances, tz_node) {
 		pos->initialized = false;
-		pos->target = THERMAL_NO_TARGET;
 		mutex_lock(&pos->cdev->lock);
+		pos->target = THERMAL_NO_TARGET;
 		pos->cdev->updated = false; /* cdev needs update */
+		thermal_cdev_update_locked(pos->cdev, false);
 		mutex_unlock(&pos->cdev->lock);
-		thermal_cdev_update(pos->cdev);
 	}
 	mutex_unlock(&tz->lock);
 

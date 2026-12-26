@@ -76,6 +76,7 @@
 #define TSENS_SCM_INTERVAL (5 * HZ)
 #define TSENS_REARM_ATTEMPTS 6
 #define TSENS_REARM_DELAY_MS 20
+#define TSENS_REARM_MAX_BACKOFF 5
 #define TSENS_TM_INT_ENABLE_ALL (TSENS_TM_CRITICAL_INT_EN | \
 				 TSENS_TM_UPPER_INT_EN | TSENS_TM_LOWER_INT_EN)
 
@@ -265,9 +266,11 @@ static void tsens2xxx_request_rearm(struct tsens_controller *ctrl,
 
 static void tsens2xxx_queue_check(struct tsens_controller *ctrl, u32 replay)
 {
-	ctrl->replay |= replay;
-	if (!ctrl->attempts)
+	/* A new missed IRQ must not wait for another slot's slow check. */
+	if (!ctrl->attempts || (ctrl->rearm_error && !ctrl->notifying &&
+				(replay & ~ctrl->replay)))
 		tsens2xxx_request_rearm(ctrl, 0);
+	ctrl->replay |= replay;
 }
 
 /*
@@ -396,6 +399,7 @@ static void tsens2xxx_recovered(struct tsens_controller *ctrl)
 	unsigned long now = jiffies;
 
 	ctrl->attempts = 0;
+	ctrl->rearm_backoff = 0;
 	ctrl->rearm_error = 0;
 	ctrl->busy_retries = 0;
 	ctrl->backoff = 0;
@@ -488,7 +492,7 @@ static int tsens2xxx_read_locked(struct tsens_sensor *sensor, int *temp)
 	void __iomem *sensor_addr = TSENS_TM_SN_STATUS(tmdev->tsens_tm_addr);
 	void __iomem *trdy = TSENS_TM_TRDY(tmdev->tsens_tm_addr);
 	unsigned int code;
-	int last_temp, last_temp2, last_temp3, count, sample;
+	int count, sample;
 
 	if (ctrl->stopping)
 		return -ENODEV;
@@ -513,50 +517,21 @@ static int tsens2xxx_read_locked(struct tsens_sensor *sensor, int *temp)
 sensor_read:
 	if (!tmdev->ops->sensor_en(tmdev, sensor->hw_id))
 		goto offline;
-	tmdev->trdy_fail_ctr = 0;
-
-	code = readl_relaxed_no_log(sensor_addr +
-			(sensor->hw_id << TSENS_STATUS_ADDR_OFFSET));
-	last_temp = code & TSENS_TM_SN_LAST_TEMP_MASK;
-
-	if (code & TSENS_TM_SN_STATUS_VALID_BIT) {
-		msm_tsens_convert_temp(last_temp, &sample);
-		goto dbg;
+	sensor_addr += sensor->hw_id << TSENS_STATUS_ADDR_OFFSET;
+	for (count = 0; count < 3; count++) {
+		code = readl_relaxed_no_log(sensor_addr);
+		if (code & TSENS_TM_SN_STATUS_VALID_BIT)
+			break;
 	}
 
-	code = readl_relaxed_no_log(sensor_addr +
-		(sensor->hw_id << TSENS_STATUS_ADDR_OFFSET));
-	last_temp2 = code & TSENS_TM_SN_LAST_TEMP_MASK;
-	if (code & TSENS_TM_SN_STATUS_VALID_BIT) {
-		last_temp = last_temp2;
-		msm_tsens_convert_temp(last_temp, &sample);
-		goto dbg;
-	}
-
-	code = readl_relaxed_no_log(sensor_addr +
-			(sensor->hw_id <<
-			TSENS_STATUS_ADDR_OFFSET));
-	last_temp3 = code & TSENS_TM_SN_LAST_TEMP_MASK;
-	if (code & TSENS_TM_SN_STATUS_VALID_BIT) {
-		last_temp = last_temp3;
-		msm_tsens_convert_temp(last_temp, &sample);
-		goto dbg;
-	}
-
-	/* Without VALID, accept only a code repeated in the three reads. */
-	if (last_temp != last_temp2 && last_temp != last_temp3) {
-		if (last_temp2 != last_temp3) {
-			tsens2xxx_queue_check(ctrl, BIT(sensor->hw_id));
-			return -EAGAIN;
-		}
-		last_temp = last_temp2;
-	}
-
-	msm_tsens_convert_temp(last_temp, &sample);
-
-dbg:
-	if (!tsens2xxx_controller_enabled(tmdev))
+	if (!tsens2xxx_controller_enabled(tmdev) ||
+	    !(readl_relaxed_no_log(trdy) & TSENS_TM_TRDY_FIRST_ROUND_COMPLETE))
 		goto not_ready;
+	/* A stuck code (including zero) is not a sample without VALID. */
+	if (!(code & TSENS_TM_SN_STATUS_VALID_BIT))
+		goto offline;
+	tmdev->trdy_fail_ctr = 0;
+	msm_tsens_convert_temp(code & TSENS_TM_SN_LAST_TEMP_MASK, &sample);
 	if (!tmdev->ops->sensor_en(tmdev, sensor->hw_id))
 		goto offline;
 	*temp = sample;
@@ -588,8 +563,11 @@ static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
 
 	mutex_lock(&tsens_reinit_lock);
 	rc = tsens2xxx_read_locked(sensor, temp);
+	if (rc == -ENODATA)
+		rc = tsens_controller(sensor->tmdev)->rearm_error ?
+			-EIO : -EAGAIN;
 	mutex_unlock(&tsens_reinit_lock);
-	return rc == -ENODATA ? -EAGAIN : rc;
+	return rc;
 }
 
 void tsens2xxx_rearm(struct work_struct *work)
@@ -647,10 +625,8 @@ void tsens2xxx_rearm(struct work_struct *work)
 			continue;
 		}
 		mutex_unlock(&tsens_reinit_lock);
-		if (replay)
-			of_thermal_handle_trip(sensor->tzd);
-		else
-			of_thermal_handle_trip_temp(sensor->tzd, temp);
+		/* An IRQ can supersede the sample while the lock is dropped. */
+		of_thermal_handle_trip(sensor->tzd);
 		mutex_lock(&tsens_reinit_lock);
 		if (!ctrl->registered || generation != ctrl->generation)
 			break;
@@ -678,12 +654,15 @@ retry:
 		queue_delayed_work(tmdev->tsens_reinit_work, &ctrl->rearm,
 			msecs_to_jiffies(TSENS_REARM_DELAY_MS << shift));
 	} else {
-		/* IRQ-only zones have no periodic reader after a lost trip. */
+		/* Keep a slow health check for IRQ-only zones after retries. */
 		ctrl->attempts = 1;
 		ctrl->rearm_error = rc;
-		queue_delayed_work(tmdev->tsens_reinit_work, &ctrl->rearm, HZ);
-		pr_err_ratelimited("TSENS %pa failed to restore trips: %d\n",
-				   &tmdev->phys_addr_tm, rc);
+		queue_delayed_work(tmdev->tsens_reinit_work, &ctrl->rearm,
+				   HZ << ctrl->rearm_backoff);
+		if (ctrl->rearm_backoff < TSENS_REARM_MAX_BACKOFF)
+			ctrl->rearm_backoff++;
+		pr_crit_ratelimited("TSENS %pa rearm failed: %d, pending %#x\n",
+				    &tmdev->phys_addr_tm, rc, ctrl->replay);
 	}
 out:
 	mutex_unlock(&tsens_reinit_lock);
@@ -735,7 +714,7 @@ static int tsens2xxx_set_trip_temp(struct tsens_sensor *sensor,
 	}
 	rc = tsens2xxx_window(sensor, true);
 	if (rc)
-		tsens2xxx_queue_check(ctrl, 0);
+		tsens2xxx_queue_check(ctrl, BIT(sensor->hw_id));
 out:
 	mutex_unlock(&tsens_reinit_lock);
 	return rc;
@@ -962,7 +941,8 @@ static irqreturn_t tsens_tm_irq_thread(int irq, void *data)
 			/* Use id for multiple controllers */
 			pr_debug("sensor:%d trigger temp (%d degC)\n",
 				tm->sensor[i].hw_id, temp);
-			of_thermal_handle_trip_temp(tm->sensor[i].tzd, temp);
+			/* Resample under each zone's lock after the IRQ ACK. */
+			of_thermal_handle_trip(tm->sensor[i].tzd);
 		}
 	}
 

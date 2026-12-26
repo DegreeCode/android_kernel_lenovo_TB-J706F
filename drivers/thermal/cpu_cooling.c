@@ -684,7 +684,7 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
 	unsigned int clip_freq;
 	struct device *cpu_dev;
-	int ret, cpu;
+	int ret, cpu, isolate_err = 0;
 	bool isolate;
 
 	if (state > cpufreq_cdev->max_level)
@@ -709,7 +709,10 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 			if (ret) {
 				cpumask_clear_cpu(cpu,
 						  &cpus_isolated_by_thermal);
-				return ret;
+				/* Retry isolation with the cap in place. */
+				isolate_err = ret;
+				state = cpufreq_cdev->max_level - 1;
+				goto apply_cap;
 			}
 		}
 		WRITE_ONCE(cpufreq_cdev->cpufreq_state, state);
@@ -720,6 +723,7 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 		return 0;
 	}
 
+apply_cap:
 	/* Install the cap before hotplug or the scheduler can reuse the CPU. */
 	if (cpufreq_cdev->retry_ceiling ||
 	    cpufreq_cdev->cpufreq_state != state) {
@@ -738,6 +742,9 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 		}
 	}
 
+	if (isolate_err)
+		goto report_state;
+
 	mutex_lock(&core_isolate_lock);
 	cpufreq_cdev->max_requested = false;
 	mutex_unlock(&core_isolate_lock);
@@ -755,13 +762,14 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 		if (ret)
 			return ret;
 	}
+report_state:
 	if (cpumask_test_and_clear_cpu(cpu, &cpus_in_max_cooling_level))
 		blocking_notifier_call_chain(&cpu_max_cooling_level_notifer,
 					     0, (void *)(long)cpu);
 
 	cpufreq_cdev->retry_ceiling = false;
 	WRITE_ONCE(cpufreq_cdev->cpufreq_state, state);
-	return 0;
+	return isolate_err;
 }
 
 /**

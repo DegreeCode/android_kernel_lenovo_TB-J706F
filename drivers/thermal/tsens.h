@@ -243,6 +243,7 @@ struct tsens_controller {
 	unsigned int			attempts;
 	unsigned int			generation;
 	int				rearm_error;
+	unsigned int			rearm_backoff;
 	unsigned long			recover_after;
 	u32				replay;
 	unsigned int			busy_retries;

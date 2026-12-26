@@ -354,11 +354,42 @@ static size_t qcom_glink_tx_avail(struct qcom_glink *glink)
 	return glink->tx_pipe->avail(glink->tx_pipe);
 }
 
-static void qcom_glink_tx_write(struct qcom_glink *glink,
-				const void *hdr, size_t hlen,
-				const void *data, size_t dlen)
+struct glink_tx_packet {
+	const void *hdr;
+	size_t hlen;
+	const void *data;
+	size_t dlen;
+};
+
+/* Publish the packet only after the mailbox has accepted the request. */
+static void qcom_glink_tx_prepare(struct mbox_client *client, void *msg)
 {
-	glink->tx_pipe->write(glink->tx_pipe, hdr, hlen, data, dlen);
+	struct qcom_glink *glink = container_of(client, struct qcom_glink,
+					       mbox_client);
+	struct glink_tx_packet *pkt = msg;
+
+	if (pkt)
+		glink->tx_pipe->write(glink->tx_pipe, pkt->hdr, pkt->hlen,
+				      pkt->data, pkt->dlen);
+}
+
+static int qcom_glink_tx_write(struct qcom_glink *glink,
+			       const void *hdr, size_t hlen,
+			       const void *data, size_t dlen)
+{
+	struct glink_tx_packet pkt = { hdr, hlen, data, dlen };
+	int ret;
+
+	/* Serialize through txdone so prepare always runs synchronously. */
+	lockdep_assert_held(&glink->tx_lock);
+	ret = mbox_send_message(glink->mbox_chan, hdr ? &pkt : NULL);
+	if (ret < 0) {
+		dev_err_ratelimited(glink->dev, "mailbox send failed: %d\n",
+				    ret);
+		return ret;
+	}
+	mbox_client_txdone(glink->mbox_chan, 0);
+	return 0;
 }
 
 static void qcom_glink_pipe_reset(struct qcom_glink *glink)
@@ -370,7 +401,7 @@ static void qcom_glink_pipe_reset(struct qcom_glink *glink)
 		glink->rx_pipe->reset(glink->rx_pipe);
 }
 
-static void qcom_glink_send_read_notify(struct qcom_glink *glink)
+static int qcom_glink_send_read_notify(struct qcom_glink *glink)
 {
 	struct glink_msg msg;
 
@@ -380,10 +411,7 @@ static void qcom_glink_send_read_notify(struct qcom_glink *glink)
 
 	GLINK_INFO(glink->ilc, "send READ NOTIFY cmd\n");
 
-	qcom_glink_tx_write(glink, &msg, sizeof(msg), NULL, 0);
-
-	mbox_send_message(glink->mbox_chan, NULL);
-	mbox_client_txdone(glink->mbox_chan, 0);
+	return qcom_glink_tx_write(glink, &msg, sizeof(msg), NULL, 0);
 }
 
 static int qcom_glink_tx(struct qcom_glink *glink,
@@ -410,8 +438,10 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 		}
 
 		if (!glink->sent_read_notify) {
+			ret = qcom_glink_send_read_notify(glink);
+			if (ret)
+				goto out;
 			glink->sent_read_notify = true;
-			qcom_glink_send_read_notify(glink);
 		}
 
 		/* Wait without holding the tx_lock */
@@ -432,10 +462,7 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 			glink->sent_read_notify = false;
 	}
 
-	qcom_glink_tx_write(glink, hdr, hlen, data, dlen);
-
-	mbox_send_message(glink->mbox_chan, NULL);
-	mbox_client_txdone(glink->mbox_chan, 0);
+	ret = qcom_glink_tx_write(glink, hdr, hlen, data, dlen);
 
 out:
 	spin_unlock_irqrestore(&glink->tx_lock, flags);
@@ -1233,8 +1260,9 @@ static irqreturn_t qcom_glink_native_intr(int irq, void *data)
 		case RPM_CMD_READ_NOTIF:
 			qcom_glink_rx_advance(glink, ALIGN(sizeof(msg), 8));
 
-			mbox_send_message(glink->mbox_chan, NULL);
-			mbox_client_txdone(glink->mbox_chan, 0);
+			spin_lock(&glink->tx_lock);
+			qcom_glink_tx_write(glink, NULL, 0, NULL, 0);
+			spin_unlock(&glink->tx_lock);
 			break;
 		case RPM_CMD_INTENT:
 			qcom_glink_handle_intent(glink, param1, param2, avail);
@@ -1525,8 +1553,10 @@ static int __qcom_glink_send(struct glink_channel *channel,
 						break;
 				}
 			}
-			if (intent)
+			if (intent) {
+				iid = intent->id;
 				intent->in_use = true;
+			}
 			spin_unlock_irqrestore(&channel->intent_lock, flags);
 
 			/* We found an available intent */
@@ -1543,8 +1573,6 @@ static int __qcom_glink_send(struct glink_channel *channel,
 			if (ret < 0)
 				return ret;
 		}
-
-		iid = intent->id;
 	}
 
 	if (wait && (chunk_size > SZ_8K)) {
@@ -1559,13 +1587,7 @@ static int __qcom_glink_send(struct glink_channel *channel,
 
 	ret = qcom_glink_tx(glink, &req, sizeof(req), data, chunk_size, wait);
 
-	/* Mark intent available if we failed */
-	if (ret && intent) {
-		intent->in_use = false;
-		return ret;
-	}
-
-	while (left_size > 0) {
+	while (!ret && left_size > 0) {
 		data = (void *)((char *)data + chunk_size);
 		chunk_size = left_size;
 		if (chunk_size > SZ_8K)
@@ -1580,12 +1602,12 @@ static int __qcom_glink_send(struct glink_channel *channel,
 
 		ret = qcom_glink_tx(glink, &req, sizeof(req), data,
 				    chunk_size, wait);
-
-		/* Mark intent available if we failed */
-		if (ret && intent) {
+	}
+	if (ret && intent) {
+		spin_lock_irqsave(&channel->intent_lock, flags);
+		if (idr_find(&channel->riids, iid) == intent)
 			intent->in_use = false;
-			break;
-		}
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
 	}
 	return ret;
 }
@@ -2070,6 +2092,7 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 
 	glink->mbox_client.dev = dev;
 	glink->mbox_client.knows_txdone = true;
+	glink->mbox_client.tx_prepare = qcom_glink_tx_prepare;
 	glink->mbox_chan = mbox_request_channel(&glink->mbox_client, 0);
 	if (IS_ERR(glink->mbox_chan)) {
 		if (PTR_ERR(glink->mbox_chan) != -EPROBE_DEFER)
