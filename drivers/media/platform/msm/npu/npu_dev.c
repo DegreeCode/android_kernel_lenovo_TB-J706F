@@ -48,7 +48,9 @@
  * -------------------------------------------------------------------------
  */
 static int npu_enable_regulators(struct npu_device *npu_dev);
-static void npu_disable_regulators(struct npu_device *npu_dev);
+static int npu_disable_regulators(struct npu_device *npu_dev);
+static int npu_update_power_vote(struct npu_device *npu_dev,
+				 bool enable, bool sysfs);
 static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil);
 static void npu_disable_clocks(struct npu_device *npu_dev, bool post_pil);
 static int npu_enable_core_clocks(struct npu_device *npu_dev);
@@ -276,10 +278,22 @@ static ssize_t npu_show_pwr_state(struct device *dev,
 					 char *buf)
 {
 	struct npu_device *npu_dev = dev_get_drvdata(dev);
-	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
+	bool on;
+	int i;
 
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			(pwr->pwr_vote_num > 0) ? "on" : "off");
+	mutex_lock(&npu_dev->dev_lock);
+	on = npu_dev->pwrctrl.pwr_vote_num > 0;
+	/* With clocks stopped, a retained rail is neither on nor off. */
+	if (!on) {
+		for (i = 0; i < npu_dev->regulator_num; i++) {
+			if (npu_dev->regulators[i].enabled) {
+				mutex_unlock(&npu_dev->dev_lock);
+				return -EIO;
+			}
+		}
+	}
+	mutex_unlock(&npu_dev->dev_lock);
+	return scnprintf(buf, PAGE_SIZE, "%s\n", on ? "on" : "off");
 }
 
 static ssize_t npu_store_pwr_state(struct device *dev,
@@ -288,16 +302,14 @@ static ssize_t npu_store_pwr_state(struct device *dev,
 {
 	struct npu_device *npu_dev = dev_get_drvdata(dev);
 	bool pwr_on = false;
+	int ret;
 
 	if (strtobool(buf, &pwr_on) < 0)
 		return -EINVAL;
 
-	if (pwr_on) {
-		if (npu_enable_core_power(npu_dev))
-			return -EPERM;
-	} else {
-		npu_disable_core_power(npu_dev);
-	}
+	ret = npu_update_power_vote(npu_dev, pwr_on, true);
+	if (ret)
+		return ret;
 
 	return count;
 }
@@ -348,7 +360,7 @@ static ssize_t npu_show_dcvs_mode(struct device *dev,
 	struct npu_device *npu_dev = dev_get_drvdata(dev);
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", pwr->dcvs_mode);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(pwr->dcvs_mode));
 }
 
 static ssize_t npu_store_dcvs_mode(struct device *dev,
@@ -379,8 +391,6 @@ static ssize_t npu_store_dcvs_mode(struct device *dev,
 		pr_err("npu_host_set_fw_property failed %d\n", ret);
 		return ret;
 	}
-
-	npu_dev->pwrctrl.dcvs_mode = val;
 
 	return count;
 }
@@ -623,47 +633,52 @@ int npu_cdsprm_cxlimit_deinit(struct npu_device *npu_dev)
 	return ret;
 }
 
-int npu_enable_core_power(struct npu_device *npu_dev)
+static int npu_update_power_vote(struct npu_device *npu_dev, bool enable,
+				 bool sysfs)
 {
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	int ret = 0;
 
 	mutex_lock(&npu_dev->dev_lock);
-	if (!pwr->pwr_vote_num) {
-		ret = npu_enable_regulators(npu_dev);
-		if (ret)
-			goto fail;
+	if (enable) {
+		if (sysfs && pwr->sysfs_vote)
+			goto out;
+		if (!pwr->pwr_vote_num) {
+			ret = npu_enable_regulators(npu_dev);
+			if (ret)
+				goto out;
 
-		ret = npu_enable_core_clocks(npu_dev);
-		if (ret) {
-			npu_disable_regulators(npu_dev);
-			pwr->pwr_vote_num = 0;
-			goto fail;
+			ret = npu_enable_core_clocks(npu_dev);
+			if (ret) {
+				npu_disable_regulators(npu_dev);
+				goto out;
+			}
+			npu_resume_devbw(npu_dev);
 		}
-		npu_resume_devbw(npu_dev);
+		pwr->pwr_vote_num++;
+		if (sysfs)
+			pwr->sysfs_vote = true;
+		goto out;
 	}
-	pwr->pwr_vote_num++;
-fail:
-	mutex_unlock(&npu_dev->dev_lock);
 
-	return ret;
-}
-
-void npu_disable_core_power(struct npu_device *npu_dev)
-{
-	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
-
-	mutex_lock(&npu_dev->dev_lock);
+	/* A repeated off may retry failed rail releases, never clock puts. */
 	if (!pwr->pwr_vote_num) {
-		mutex_unlock(&npu_dev->dev_lock);
-		return;
+		ret = npu_disable_regulators(npu_dev);
+		goto out;
 	}
 
+	if (sysfs) {
+		if (!pwr->sysfs_vote)
+			goto out;
+		pwr->sysfs_vote = false;
+	} else if (pwr->sysfs_vote && pwr->pwr_vote_num == 1) {
+		goto out;
+	}
 	pwr->pwr_vote_num--;
 	if (!pwr->pwr_vote_num) {
 		npu_suspend_devbw(npu_dev);
 		npu_disable_core_clocks(npu_dev);
-		npu_disable_regulators(npu_dev);
+		ret = npu_disable_regulators(npu_dev);
 		pwr->active_pwrlevel = pwr->default_pwrlevel;
 		pwr->uc_pwrlevel = pwr->max_pwrlevel;
 		pwr->cdsprm_pwrlevel = pwr->max_pwrlevel;
@@ -671,7 +686,19 @@ void npu_disable_core_power(struct npu_device *npu_dev)
 		pr_debug("setting back to power level=%d\n",
 			pwr->active_pwrlevel);
 	}
+out:
 	mutex_unlock(&npu_dev->dev_lock);
+	return ret;
+}
+
+int npu_enable_core_power(struct npu_device *npu_dev)
+{
+	return npu_update_power_vote(npu_dev, true, false);
+}
+
+void npu_disable_core_power(struct npu_device *npu_dev)
+{
+	npu_update_power_vote(npu_dev, false, false);
 }
 
 static int npu_enable_core_clocks(struct npu_device *npu_dev)
@@ -944,9 +971,10 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 	struct npu_clk *core_clks = npu_dev->core_clks;
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	struct npu_pwrlevel *pwrlevel;
+	uint32_t requested = pwr->active_pwrlevel;
 	uint32_t pwrlevel_to_set, pwrlevel_idx;
 
-	pwrlevel_to_set = pwr->active_pwrlevel;
+	pwrlevel_to_set = requested;
 	if (!post_pil) {
 		WRITE_ONCE(pwr->pending_pwrlevel, NPU_PWRLEVEL_OFF);
 		pwrlevel_to_set = npu_notify_cdsprm_cxlimit_corner(
@@ -1007,6 +1035,12 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 			}
 			pr_debug("disabling clock %s\n", core_clks[i].clk_name);
 			clk_disable_unprepare(core_clks[i].clk);
+		}
+		if (!post_pil) {
+			npu_notify_cdsprm_cxlimit_corner(npu_dev,
+							 NPU_PWRLEVEL_OFF);
+			WRITE_ONCE(pwr->pending_pwrlevel, NPU_PWRLEVEL_OFF);
+			pwr->active_pwrlevel = requested;
 		}
 	}
 
@@ -1096,6 +1130,7 @@ static int npu_enable_regulators(struct npu_device *npu_dev)
 	struct npu_regulator *reg;
 	int i, rc;
 
+	lockdep_assert_held(&npu_dev->dev_lock);
 	for (i = 0; i < npu_dev->regulator_num; i++) {
 		reg = &npu_dev->regulators[i];
 		/* A failed disable leaves this consumer's vote in place. */
@@ -1114,11 +1149,12 @@ static int npu_enable_regulators(struct npu_device *npu_dev)
 	return 0;
 }
 
-static void npu_disable_regulators(struct npu_device *npu_dev)
+static int npu_disable_regulators(struct npu_device *npu_dev)
 {
 	struct npu_regulator *reg;
-	int i, rc;
+	int i, rc, ret = 0;
 
+	lockdep_assert_held(&npu_dev->dev_lock);
 	for (i = npu_dev->regulator_num; i > 0; i--) {
 		reg = &npu_dev->regulators[i - 1];
 		if (!reg->enabled)
@@ -1126,12 +1162,20 @@ static void npu_disable_regulators(struct npu_device *npu_dev)
 
 		rc = regulator_disable(reg->regulator);
 		if (rc) {
+			/* Retry once before leaving a rail voted. */
+			usleep_range(1000, 2000);
+			rc = regulator_disable(reg->regulator);
+		}
+		if (rc) {
 			pr_err("%s disable failed: %d\n",
 				reg->regulator_name, rc);
+			if (!ret)
+				ret = rc;
 			continue;
 		}
 		reg->enabled = false;
 	}
+	return ret;
 }
 
 /* -------------------------------------------------------------------------
@@ -2377,13 +2421,12 @@ static int npu_probe(struct platform_device *pdev)
 
 	return rc;
 error_driver_init:
+	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
 	arm_iommu_detach_device(&(npu_dev->pdev->dev));
 	if (!npu_dev->smmu_ctx.mmu_mapping)
 		arm_iommu_release_mapping(npu_dev->smmu_ctx.mmu_mapping);
-	npu_cdsprm_cxlimit_deinit(npu_dev);
 	if (npu_dev->tcdev)
 		thermal_cooling_device_unregister(npu_dev->tcdev);
-	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
 error_res_init:
 	cdev_del(&npu_dev->cdev);
 error_cdev_add:
@@ -2394,6 +2437,9 @@ error_class_create:
 	unregister_chrdev_region(npu_dev->dev_num, 1);
 	npu_mbox_deinit(npu_dev);
 error_get_dev_num:
+	/* Drop a manual vote or retry a failed probe-time rail release. */
+	npu_update_power_vote(npu_dev, false, true);
+	npu_cdsprm_cxlimit_deinit(npu_dev);
 	return rc;
 }
 
@@ -2402,6 +2448,8 @@ static int npu_remove(struct platform_device *pdev)
 	struct npu_device *npu_dev;
 
 	npu_dev = platform_get_drvdata(pdev);
+	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
+	npu_update_power_vote(npu_dev, false, true);
 	npu_host_deinit(npu_dev);
 	arm_iommu_detach_device(&(npu_dev->pdev->dev));
 	arm_iommu_release_mapping(npu_dev->smmu_ctx.mmu_mapping);
@@ -2409,7 +2457,6 @@ static int npu_remove(struct platform_device *pdev)
 	npu_cdsprm_cxlimit_deinit(npu_dev);
 	if (npu_dev->tcdev)
 		thermal_cooling_device_unregister(npu_dev->tcdev);
-	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
 	cdev_del(&npu_dev->cdev);
 	device_destroy(npu_dev->class, npu_dev->dev_num);
 	class_destroy(npu_dev->class);

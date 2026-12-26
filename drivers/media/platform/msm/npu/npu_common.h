@@ -150,6 +150,7 @@ struct npu_reg {
 /**
  * struct npu_pwrctrl - Power control settings for a NPU device
  * @pwr_vote_num - voting information for power enable
+ * @sysfs_vote - one of the power votes belongs to the pwr attribute
  * @pwrlevels - List of supported power levels
  * @active_pwrlevel - The currently active power level
  * @default_pwrlevel - device wake up power level
@@ -169,6 +170,7 @@ struct npu_reg {
  */
 struct npu_pwrctrl {
 	int32_t pwr_vote_num;
+	bool sysfs_vote;
 
 	struct npu_pwrlevel pwrlevels[NPU_MAX_PWRLEVELS];
 	uint32_t active_pwrlevel;

@@ -44,6 +44,8 @@
  */
 static void host_irq_wq(struct work_struct *work);
 static void fw_deinit_wq(struct work_struct *work);
+static void fw_deinit_locked(struct npu_device *npu_dev, bool ssr,
+			     bool fw_alive);
 static void turn_off_fw_logging(struct npu_device *npu_dev);
 static int wait_for_status_ready(struct npu_device *npu_dev,
 	uint32_t status_reg, uint32_t status_bits);
@@ -73,6 +75,28 @@ static int update_dcvs_activity(struct npu_device *npu_dev, uint32_t activity);
 static void npu_destroy_wq(struct npu_host_ctx *host_ctx);
 static struct workqueue_struct *npu_create_wq(struct npu_host_ctx *host_ctx,
 	const char *name);
+
+/* The host lock protects membership and every access by the receiver. */
+struct npu_property_request {
+	struct list_head node;
+	struct completion *done;
+	struct msm_npu_property *property;
+	uint32_t trans_id;
+	uint32_t response;
+	int status;
+};
+
+static void npu_abort_properties(struct npu_host_ctx *host_ctx)
+{
+	struct npu_property_request *req, *next;
+
+	lockdep_assert_held(&host_ctx->lock);
+	list_for_each_entry_safe(req, next, &host_ctx->properties, node) {
+		list_del_init(&req->node);
+		req->status = -EIO;
+		complete(req->done);
+	}
+}
 
 /* -------------------------------------------------------------------------
  * Function Definitions - Init / Deinit
@@ -158,7 +182,7 @@ retry:
 	ret = npu_host_ipc_pre_init(npu_dev);
 	if (ret) {
 		pr_err("npu_host_ipc_pre_init failed %d\n", ret);
-		goto enable_post_clk_fail;
+		goto wait_fw_ready_fail;
 	}
 
 	/* Keep reading ctrl status until NPU is ready */
@@ -182,8 +206,16 @@ retry:
 		goto wait_fw_ready_fail;
 	}
 
-	npu_notify_dsp(npu_dev, true);
+	if (!READ_ONCE(host_ctx->fw_error))
+		npu_notify_dsp(npu_dev, true);
+
+	/* An IRQ may have reported a fault while DSP startup was pending. */
 	host_ctx->fw_state = FW_ENABLED;
+	if (READ_ONCE(host_ctx->fw_error)) {
+		fw_deinit_locked(npu_dev, true, false);
+		mutex_unlock(&host_ctx->lock);
+		return -EIO;
+	}
 	host_ctx->fw_ref_cnt++;
 
 	mutex_unlock(&host_ctx->lock);
@@ -240,6 +272,7 @@ static void fw_deinit_locked(struct npu_device *npu_dev, bool ssr,
 	if ((host_ctx->fw_ref_cnt > 0) && !ssr)
 		return;
 
+	npu_abort_properties(host_ctx);
 	npu_disable_irq(npu_dev);
 
 	if (fw_alive) {
@@ -312,7 +345,7 @@ int npu_host_init(struct npu_device *npu_dev)
 
 	memset(host_ctx, 0, sizeof(*host_ctx));
 	init_completion(&host_ctx->loopback_done);
-	init_completion(&host_ctx->property_done);
+	INIT_LIST_HEAD(&host_ctx->properties);
 	mutex_init(&host_ctx->lock);
 	atomic_set(&host_ctx->ipc_trans_id, 1);
 	host_ctx->npu_dev = npu_dev;
@@ -321,11 +354,6 @@ int npu_host_init(struct npu_device *npu_dev)
 	if (!host_ctx->wq)
 		return -EPERM;
 
-	host_ctx->prop_buf = kzalloc(sizeof(struct msm_npu_property),
-		GFP_KERNEL);
-	if (!host_ctx->prop_buf)
-		return -ENOMEM;
-
 	return 0;
 }
 
@@ -333,7 +361,6 @@ void npu_host_deinit(struct npu_device *npu_dev)
 {
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
-	kfree(host_ctx->prop_buf);
 	npu_destroy_wq(host_ctx);
 	mutex_destroy(&host_ctx->lock);
 }
@@ -740,6 +767,65 @@ static int npu_queue_event(struct npu_client *client, struct npu_kevent *evt)
 	return 0;
 }
 
+static void npu_property_reply(struct npu_host_ctx *host_ctx,
+			       const struct ipc_msg_prop_pkt *reply)
+{
+	struct npu_property_request *req;
+	struct msm_npu_property *prop;
+	uint32_t count;
+
+	lockdep_assert_held(&host_ctx->lock);
+	if (reply->header.size < sizeof(reply->header) ||
+	    READ_ONCE(host_ctx->fw_error))
+		return;
+
+	list_for_each_entry(req, &host_ctx->properties, node) {
+		if (req->trans_id != reply->header.trans_id ||
+		    req->response != reply->header.msg_type)
+			continue;
+
+		prop = req->property;
+		req->status = reply->header.status;
+		if (req->status)
+			goto done;
+
+		/* Some acknowledgements carry only the transaction header. */
+		if (reply->header.size != sizeof(reply->header) &&
+		    (reply->header.size < sizeof(*reply) ||
+		     reply->prop_id != prop->prop_id ||
+		     reply->network_hdl != prop->network_hdl)) {
+			req->status = -EPROTO;
+			goto done;
+		}
+
+		if (req->response == NPU_IPC_MSG_GET_PROPERTY_DONE) {
+			if (reply->header.size == sizeof(reply->header)) {
+				prop->num_of_params = 0;
+				goto done;
+			}
+			count = reply->num_params;
+			if (count > PROP_PARAM_MAX_SIZE ||
+			    count * sizeof(uint32_t) >
+			    reply->header.size - sizeof(*reply)) {
+				req->status = -EPROTO;
+				goto done;
+			}
+			count = min(prop->num_of_params, count);
+			memcpy(prop->prop_param, reply->prop_param,
+			       count * sizeof(uint32_t));
+			prop->num_of_params = count;
+		} else if (prop->num_of_params && !prop->network_hdl &&
+			   prop->prop_id == MSM_NPU_PROP_ID_DCVS_MODE) {
+			WRITE_ONCE(host_ctx->npu_dev->pwrctrl.dcvs_mode,
+				   prop->prop_param[0]);
+		}
+done:
+		list_del_init(&req->node);
+		complete(req->done);
+		return;
+	}
+}
+
 static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 {
 	uint32_t msg_id;
@@ -979,47 +1065,9 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 		break;
 	}
 	case NPU_IPC_MSG_SET_PROPERTY_DONE:
-	{
-		struct ipc_msg_prop_pkt *prop_rsp_pkt =
-			(struct ipc_msg_prop_pkt *)msg;
-		uint32_t *param = (uint32_t *)((uint8_t *)prop_rsp_pkt +
-			sizeof(struct ipc_msg_prop_pkt));
-		pr_debug("NPU_IPC_MSG_SET_PROPERTY_DONE %d:0x%x:%d\n",
-			prop_rsp_pkt->network_hdl,
-			prop_rsp_pkt->prop_id,
-			param[0]);
-
-		host_ctx->cmd_ret_status = prop_rsp_pkt->header.status;
-
-		complete_all(&host_ctx->property_done);
-		break;
-	}
 	case NPU_IPC_MSG_GET_PROPERTY_DONE:
-	{
-		struct ipc_msg_prop_pkt *prop_rsp_pkt =
-			(struct ipc_msg_prop_pkt *)msg;
-		uint32_t prop_size = 0;
-		uint32_t *prop_data = (uint32_t *)((uint8_t *)prop_rsp_pkt +
-			sizeof(struct ipc_msg_header_pkt));
-
-		pr_debug("NPU_IPC_MSG_GET_PROPERTY_DONE %d:0x%x:%d:%d\n",
-			prop_rsp_pkt->network_hdl,
-			prop_rsp_pkt->prop_id,
-			prop_rsp_pkt->num_params,
-			prop_rsp_pkt->prop_param[0]);
-
-		host_ctx->cmd_ret_status = prop_rsp_pkt->header.status;
-
-		if (prop_rsp_pkt->num_params > 0) {
-			/* Copy prop data to kernel buffer */
-			prop_size = prop_rsp_pkt->header.size -
-				sizeof(struct ipc_msg_header_pkt);
-			memcpy(host_ctx->prop_buf, prop_data, prop_size);
-		}
-
-		complete_all(&host_ctx->property_done);
+		npu_property_reply(host_ctx, (struct ipc_msg_prop_pkt *)msg);
 		break;
-	}
 	case NPU_IPC_MSG_GENERAL_NOTIFY:
 	{
 		struct ipc_msg_general_notify_pkt *notify_msg_pkt =
@@ -1053,6 +1101,7 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 static void host_session_msg_hdlr(struct npu_device *npu_dev)
 {
 	uint32_t *msg;
+	int ret;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
 	msg = kzalloc(sizeof(uint32_t) * NPU_IPC_BUF_LENGTH, GFP_KERNEL);
@@ -1065,9 +1114,17 @@ static void host_session_msg_hdlr(struct npu_device *npu_dev)
 		goto skip_read_msg;
 	}
 
-	while (npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_APPS_RSP, msg) == 0) {
+	for (;;) {
+		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_APPS_RSP, msg);
+		if (ret)
+			break;
 		pr_debug("received from msg queue\n");
 		app_msg_proc(host_ctx, msg);
+	}
+
+	if (ret == -EPROTO) {
+		pr_err_ratelimited("invalid firmware response queue\n");
+		host_error_hdlr_locked(npu_dev, !READ_ONCE(host_ctx->fw_error));
 	}
 
 skip_read_msg:
@@ -1099,6 +1156,7 @@ static void log_msg_proc(struct npu_device *npu_dev, uint32_t *msg)
 static void host_session_log_hdlr(struct npu_device *npu_dev)
 {
 	uint32_t *msg;
+	int ret;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
 	msg = kzalloc(sizeof(uint32_t) * NPU_IPC_BUF_LENGTH, GFP_KERNEL);
@@ -1112,10 +1170,16 @@ static void host_session_log_hdlr(struct npu_device *npu_dev)
 		goto skip_read_msg;
 	}
 
-	while (npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_LOG, msg) == 0) {
+	for (;;) {
+		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_LOG, msg);
+		if (ret)
+			break;
 		pr_debug("received from log queue\n");
 		log_msg_proc(npu_dev, msg);
 	}
+
+	if (ret == -EPROTO)
+		pr_err_ratelimited("invalid firmware log queue\n");
 
 skip_read_msg:
 	mutex_unlock(&host_ctx->lock);
@@ -1190,7 +1254,8 @@ static int npu_send_network_cmd(struct npu_device *npu_dev,
 		network->cmd_async = async;
 		network->cmd_ret_status = 0;
 		network->cmd_pending = true;
-		network->trans_id = atomic_read(&host_ctx->ipc_trans_id);
+		network->trans_id =
+			((struct ipc_cmd_header_pkt *)cmd_ptr)->trans_id;
 		ret = npu_host_ipc_send_cmd(npu_dev,
 			IPC_QUEUE_APPS_EXEC, cmd_ptr);
 		if (ret)
@@ -1214,7 +1279,6 @@ static int npu_send_misc_cmd(struct npu_device *npu_dev, uint32_t q_idx,
 	} else {
 		pr_debug("Send cmd %d\n",
 			((struct ipc_cmd_header_pkt *)cmd_ptr)->cmd_type);
-		host_ctx->cmd_ret_status = 0;
 		ret = npu_host_ipc_send_cmd(npu_dev, q_idx, cmd_ptr);
 	}
 	mutex_unlock(&host_ctx->lock);
@@ -1319,157 +1383,86 @@ static int update_dcvs_activity(struct npu_device *npu_dev, uint32_t activity)
 	return set_perf_mode(npu_dev);
 }
 
-int32_t npu_host_set_fw_property(struct npu_device *npu_dev,
-	struct msm_npu_property *property)
+static int npu_request_property(struct npu_device *npu_dev,
+				struct msm_npu_property *property, bool get)
 {
-	int ret = 0, i;
-	uint32_t prop_param, prop_id;
-	struct ipc_cmd_prop_pkt *prop_packet = NULL;
+	DECLARE_COMPLETION_ONSTACK(done);
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
-	uint32_t num_of_params, pkt_size;
+	struct npu_property_request req;
+	struct ipc_cmd_prop_pkt *pkt;
+	uint32_t count, size;
+	int ret;
 
-	prop_id = property->prop_id;
-	num_of_params = min_t(uint32_t, property->num_of_params,
-		(uint32_t)PROP_PARAM_MAX_SIZE);
-	pkt_size = sizeof(*prop_packet) + num_of_params * sizeof(uint32_t);
-	prop_packet = kzalloc(pkt_size, GFP_KERNEL);
-
-	if (!prop_packet)
+	count = min_t(uint32_t, property->num_of_params, PROP_PARAM_MAX_SIZE);
+	size = sizeof(*pkt) + count * sizeof(uint32_t);
+	pkt = kzalloc(size, GFP_KERNEL);
+	if (!pkt)
 		return -ENOMEM;
 
-	switch (prop_id) {
-	case MSM_NPU_PROP_ID_DCVS_MODE:
-		prop_param = min_t(uint32_t, property->prop_param[0],
-			(uint32_t)(npu_dev->pwrctrl.num_pwrlevels - 1));
-		property->prop_param[0] = prop_param;
-		pr_debug("setting dcvs_mode to %d\n", prop_param);
+	pkt->header.cmd_type = get ? NPU_IPC_CMD_GET_PROPERTY :
+				     NPU_IPC_CMD_SET_PROPERTY;
+	pkt->header.size = size;
+	pkt->prop_id = property->prop_id;
+	pkt->num_params = count;
+	pkt->network_hdl = property->network_hdl;
+	memcpy(pkt->prop_param, property->prop_param, count * sizeof(uint32_t));
 
-		if (property->network_hdl == 0) {
-			npu_dev->pwrctrl.dcvs_mode = prop_param;
-			pr_debug("Set global dcvs mode %d\n", prop_param);
-		}
-		break;
-	default:
-		pr_err("unsupported property received %d\n", property->prop_id);
-		goto set_prop_exit;
+	req.done = &done;
+	req.property = property;
+	req.response = get ? NPU_IPC_MSG_GET_PROPERTY_DONE :
+			     NPU_IPC_MSG_SET_PROPERTY_DONE;
+	req.status = -EIO;
+
+	/* Publish the request in the same firmware generation as the send. */
+	mutex_lock(&host_ctx->lock);
+	if (host_ctx->fw_state != FW_ENABLED || READ_ONCE(host_ctx->fw_error)) {
+		ret = -EIO;
+		goto unlock;
 	}
+	req.trans_id = atomic_add_return(1, &host_ctx->ipc_trans_id);
+	pkt->header.trans_id = req.trans_id;
+	ret = npu_host_ipc_send_cmd(npu_dev, IPC_QUEUE_APPS_EXEC, pkt);
+	if (ret)
+		goto unlock;
+	list_add_tail(&req.node, &host_ctx->properties);
+	mutex_unlock(&host_ctx->lock);
 
-	prop_packet->header.cmd_type = NPU_IPC_CMD_SET_PROPERTY;
-	prop_packet->header.size = pkt_size;
-	prop_packet->header.trans_id =
-		atomic_add_return(1, &host_ctx->ipc_trans_id);
-	prop_packet->header.flags = 0;
-
-	prop_packet->prop_id = prop_id;
-	prop_packet->num_params = num_of_params;
-	prop_packet->network_hdl = property->network_hdl;
-	for (i = 0; i < num_of_params; i++)
-		prop_packet->prop_param[i] = property->prop_param[i];
-
-	reinit_completion(&host_ctx->property_done);
-	ret = npu_send_misc_cmd(npu_dev, IPC_QUEUE_APPS_EXEC,
-		prop_packet);
-	pr_debug("NPU_IPC_CMD_SET_PROPERTY sent status: %d\n", ret);
-
-	if (ret) {
-		pr_err("NPU_IPC_CMD_SET_PROPERTY failed\n");
-		goto set_prop_exit;
-	}
-
-	ret = wait_for_completion_interruptible_timeout(
-		&host_ctx->property_done,
+	ret = wait_for_completion_interruptible_timeout(&done,
 		(host_ctx->fw_dbg_mode & FW_DBG_MODE_INC_TIMEOUT) ?
 		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
 
-	if (!ret) {
-		pr_err_ratelimited("npu: NPU_IPC_CMD_SET_PROPERTY time out\n");
-		ret = -ETIMEDOUT;
-		goto set_prop_exit;
-	} else if (ret < 0) {
-		pr_err("Wait for set_property done interrupted by signal\n");
-		goto set_prop_exit;
+	/* Synchronize even a timeout or signal with the last stack access. */
+	mutex_lock(&host_ctx->lock);
+	if (list_empty(&req.node))
+		ret = req.status;
+	else {
+		list_del(&req.node);
+		if (!ret)
+			ret = -ETIMEDOUT;
 	}
-
-	ret = host_ctx->cmd_ret_status;
-	if (ret)
-		pr_err("set fw property failed %d\n", ret);
-
-set_prop_exit:
-	kfree(prop_packet);
+unlock:
+	mutex_unlock(&host_ctx->lock);
+	kfree(pkt);
 	return ret;
+}
+
+int32_t npu_host_set_fw_property(struct npu_device *npu_dev,
+	struct msm_npu_property *property)
+{
+	if (property->prop_id != MSM_NPU_PROP_ID_DCVS_MODE)
+		return -EINVAL;
+
+	if (property->num_of_params)
+		property->prop_param[0] = min_t(uint32_t,
+			property->prop_param[0],
+			npu_dev->pwrctrl.num_pwrlevels - 1);
+	return npu_request_property(npu_dev, property, false);
 }
 
 int32_t npu_host_get_fw_property(struct npu_device *npu_dev,
 	struct msm_npu_property *property)
 {
-	int ret = 0, i;
-	struct ipc_cmd_prop_pkt *prop_packet = NULL;
-	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
-	struct msm_npu_property *prop_from_fw;
-	uint32_t num_of_params, pkt_size;
-
-	num_of_params = min_t(uint32_t, property->num_of_params,
-		(uint32_t)PROP_PARAM_MAX_SIZE);
-	pkt_size = sizeof(*prop_packet) + num_of_params * sizeof(uint32_t);
-	prop_packet = kzalloc(pkt_size, GFP_KERNEL);
-
-	if (!prop_packet)
-		return -ENOMEM;
-
-	prop_packet->header.cmd_type = NPU_IPC_CMD_GET_PROPERTY;
-	prop_packet->header.size = pkt_size;
-	prop_packet->header.trans_id =
-		atomic_add_return(1, &host_ctx->ipc_trans_id);
-	prop_packet->header.flags = 0;
-
-	prop_packet->prop_id = property->prop_id;
-	prop_packet->num_params = num_of_params;
-	prop_packet->network_hdl = property->network_hdl;
-	for (i = 0; i < num_of_params; i++)
-		prop_packet->prop_param[i] = property->prop_param[i];
-
-	reinit_completion(&host_ctx->property_done);
-	ret = npu_send_misc_cmd(npu_dev, IPC_QUEUE_APPS_EXEC,
-		prop_packet);
-	pr_debug("NPU_IPC_CMD_GET_PROPERTY sent status: %d\n", ret);
-
-	if (ret) {
-		pr_err("NPU_IPC_CMD_GET_PROPERTY failed\n");
-		goto get_prop_exit;
-	}
-
-	ret = wait_for_completion_interruptible_timeout(
-		&host_ctx->property_done,
-		(host_ctx->fw_dbg_mode & FW_DBG_MODE_INC_TIMEOUT) ?
-		NW_DEBUG_TIMEOUT : NW_CMD_TIMEOUT);
-
-	if (!ret) {
-		pr_err_ratelimited("npu: NPU_IPC_CMD_GET_PROPERTY time out\n");
-		ret = -ETIMEDOUT;
-		goto get_prop_exit;
-	} else if (ret < 0) {
-		pr_err("Wait for get_property done interrupted by signal\n");
-		goto get_prop_exit;
-	}
-
-	ret = host_ctx->cmd_ret_status;
-	if (!ret) {
-		/* Return prop data retrieved from fw to user */
-		prop_from_fw = (struct msm_npu_property *)(host_ctx->prop_buf);
-		if (property->prop_id == prop_from_fw->prop_id &&
-			property->network_hdl == prop_from_fw->network_hdl) {
-			property->num_of_params = num_of_params;
-			for (i = 0; i < num_of_params; i++)
-				property->prop_param[i] =
-					prop_from_fw->prop_param[i];
-		}
-	} else {
-		pr_err("get fw property failed %d\n", ret);
-	}
-
-get_prop_exit:
-	kfree(prop_packet);
-	return ret;
+	return npu_request_property(npu_dev, property, true);
 }
 
 int32_t npu_host_load_network(struct npu_client *client,

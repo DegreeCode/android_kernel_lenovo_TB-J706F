@@ -206,19 +206,24 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 {
 	int status = 0;
 	struct hfi_queue_header queue;
-	uint32_t packet_size, new_read_idx;
+	uint32_t packet_size, new_read_idx, available;
 	size_t read_ptr;
 	size_t offset = 0;
 
 	offset = (size_t)IPC_ADDR + sizeof(struct hfi_queue_tbl_header) +
 		target_que * sizeof(struct hfi_queue_header);
 
-	if ((packet == NULL) || (is_tx_req_set == NULL))
+	if (!packet || !is_tx_req_set || target_que >= ARRAY_SIZE(npu_q_setup))
 		return -EINVAL;
 
 	/* Read the queue */
 	MEMR(npu_dev, (void *)((size_t)offset), (uint8_t *)&queue,
 		HFI_QUEUE_HEADER_SIZE);
+	if (queue.qhdr_q_size > npu_q_setup[target_que].size ||
+	    queue.qhdr_read_idx >= queue.qhdr_q_size ||
+	    queue.qhdr_write_idx >= queue.qhdr_q_size)
+		return -EPROTO;
+
 	/* check if queue is empty */
 	if (queue.qhdr_read_idx == queue.qhdr_write_idx) {
 		/*
@@ -231,6 +236,15 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 		goto exit;
 	}
 
+	available = queue.qhdr_write_idx;
+	if (available < queue.qhdr_read_idx)
+		available += queue.qhdr_q_size;
+	available -= queue.qhdr_read_idx;
+
+	if (available < sizeof(struct ipc_msg_header_pkt) ||
+	    queue.qhdr_q_size - queue.qhdr_read_idx < sizeof(packet_size))
+		goto malformed;
+
 	read_ptr = ((size_t)(size_t)IPC_ADDR +
 		queue.qhdr_start_offset + queue.qhdr_read_idx);
 
@@ -242,10 +256,11 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 			target_que,
 			packet_size);
 
-	if (packet_size == 0) {
-		status = -EPERM;
-		goto exit;
-	}
+	/* Bound both copies before a wrapped response reaches the parser. */
+	if (packet_size < sizeof(struct ipc_msg_header_pkt) ||
+	    packet_size > sizeof(uint32_t) * NPU_IPC_BUF_LENGTH ||
+	    packet_size > available)
+		goto malformed;
 	new_read_idx = queue.qhdr_read_idx + packet_size;
 
 	if (new_read_idx < (queue.qhdr_q_size)) {
@@ -279,6 +294,14 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 		*is_tx_req_set = 1;
 	else
 		*is_tx_req_set = 0;
+	goto exit;
+
+malformed:
+	/* Discard the corrupt batch and request an IRQ for the next one. */
+	queue.qhdr_read_idx = queue.qhdr_write_idx;
+	queue.qhdr_rx_req = 1;
+	*is_tx_req_set = 0;
+	status = -EPROTO;
 exit:
 	/* Update RX interrupt request -- queue.qhdr_rx_req */
 	MEMW(npu_dev, (void *)((size_t)offset +

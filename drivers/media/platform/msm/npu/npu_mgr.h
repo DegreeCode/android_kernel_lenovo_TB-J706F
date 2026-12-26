@@ -17,6 +17,7 @@
  * Includes
  * -------------------------------------------------------------------------
  */
+#include <linux/list.h>
 #include <linux/spinlock.h>
 #include "npu_hw_access.h"
 #include "npu_common.h"
@@ -84,8 +85,7 @@ struct npu_host_ctx {
 	atomic_t fw_deinit_work_cnt;
 	struct workqueue_struct *wq;
 	struct completion loopback_done;
-	struct completion property_done;
-	void *prop_buf;
+	struct list_head properties;
 	int32_t network_num;
 	struct npu_network networks[MAX_LOADED_NETWORK];
 	bool sys_cache_disable;
@@ -94,7 +94,6 @@ struct npu_host_ctx {
 	uint32_t fw_unload_delay_ms;
 	atomic_t ipc_trans_id;
 	atomic_t network_execute_cnt;
-	int cmd_ret_status;
 
 	uint32_t err_irq_sts;
 	uint32_t wdg_irq_sts;
