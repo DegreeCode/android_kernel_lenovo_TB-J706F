@@ -201,8 +201,9 @@ static void qg_notify_charger(struct qpnp_qg *chip)
 
 	if (is_debug_batt_id(chip)) {
 		prop.intval = 1;
-		power_supply_set_property(chip->batt_psy,
+		rc = power_supply_set_property(chip->batt_psy,
 			POWER_SUPPLY_PROP_DEBUG_BATTERY, &prop);
+		chip->charger_notified = !rc;
 		return;
 	}
 
@@ -227,6 +228,7 @@ static void qg_notify_charger(struct qpnp_qg *chip)
 		return;
 	}
 
+	chip->charger_notified = true;
 	pr_debug("Notified charger on float voltage and FCC\n");
 
 	rc = power_supply_get_property(chip->batt_psy,
@@ -246,9 +248,6 @@ static bool is_batt_available(struct qpnp_qg *chip)
 	chip->batt_psy = power_supply_get_by_name("battery");
 	if (!chip->batt_psy)
 		return false;
-
-	/* batt_psy is initialized, set the fcc and fv */
-	qg_notify_charger(chip);
 
 	return true;
 }
@@ -2557,6 +2556,10 @@ static void qg_status_change_work(struct work_struct *work)
 		pr_debug("batt-psy not available\n");
 		goto out;
 	}
+
+	/* Retry a failed profile on the next battery status event. */
+	if (!chip->charger_notified)
+		qg_notify_charger(chip);
 
 	rc = qg_battery_status_update(chip);
 	if (rc < 0)

@@ -623,23 +623,24 @@ static int handle_jeita(struct step_chg_info *chip)
 {
 	union power_supply_propval pval = {0, };
 	int rc = 0, fcc_ua = 0, fv_uv = 0;
+	int disable_rc = 0, fcc_rc = 0, icl_rc = 0;
 	u64 elapsed_us;
 
 	rc = power_supply_get_property(chip->batt_psy,
 		POWER_SUPPLY_PROP_SW_JEITA_ENABLED, &pval);
 	if (rc < 0)
-		chip->sw_jeita_enable = 0;
-	else
-		chip->sw_jeita_enable = pval.intval;
+		return rc;
+	chip->sw_jeita_enable = pval.intval;
 
 	if (!chip->sw_jeita_enable || !chip->sw_jeita_cfg_valid) {
 		if (chip->fcc_votable)
-			vote(chip->fcc_votable, JEITA_VOTER, false, 0);
+			fcc_rc = vote(chip->fcc_votable, JEITA_VOTER, false, 0);
 		if (chip->fv_votable)
-			vote(chip->fv_votable, JEITA_VOTER, false, 0);
+			rc = vote(chip->fv_votable, JEITA_VOTER, false, 0);
 		if (chip->usb_icl_votable)
-			vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
-		return 0;
+			icl_rc = vote(chip->usb_icl_votable, JEITA_VOTER,
+					false, 0);
+		return fcc_rc ?: rc ?: icl_rc;
 	}
 
 	elapsed_us = ktime_us_delta(ktime_get(), chip->jeita_last_update_time);
@@ -668,7 +669,8 @@ static int handle_jeita(struct step_chg_info *chip)
 		bool chg_disable = false;
 		chg_disable = ((pval.intval <= COLD_TEMP) ||
 				(pval.intval >= HOT_TEMP));
-		vote(chip->jetia_chg_disable_votable, JEITA_VOTER, chg_disable, 0);
+		disable_rc = vote(chip->jetia_chg_disable_votable, JEITA_VOTER,
+					chg_disable, 0);
 	} else {
 		pr_err("Couldn't found chg_disable_votable\n");
 	}
@@ -688,7 +690,7 @@ static int handle_jeita(struct step_chg_info *chip)
 		/* changing FCC is a must */
 		return -EINVAL;
 
-	vote(chip->fcc_votable, JEITA_VOTER, fcc_ua ? true : false, fcc_ua);
+	fcc_rc = vote(chip->fcc_votable, JEITA_VOTER, !!fcc_ua, fcc_ua);
 
 	rc = get_val(chip->jeita_fv_config->fv_cfg,
 			chip->jeita_fv_config->param.hysteresis,
@@ -701,7 +703,7 @@ static int handle_jeita(struct step_chg_info *chip)
 
 	chip->fv_votable = find_votable("FV");
 	if (!chip->fv_votable)
-		goto update_time;
+		return -ENODEV;
 
 	if (!chip->usb_icl_votable)
 		chip->usb_icl_votable = find_votable("USB_ICL");
@@ -713,10 +715,12 @@ static int handle_jeita(struct step_chg_info *chip)
 	 * If JEITA float voltage is same as max-vfloat of battery then
 	 * skip any further VBAT specific checks.
 	 */
-	rc = power_supply_get_property(chip->batt_psy,
+	icl_rc = power_supply_get_property(chip->batt_psy,
 				POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
-	if (rc || (pval.intval == fv_uv)) {
-		vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
+	if (icl_rc < 0)
+		goto set_jeita_fv;
+	if (pval.intval == fv_uv) {
+		icl_rc = vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
 		goto set_jeita_fv;
 	}
 
@@ -725,18 +729,25 @@ static int handle_jeita(struct step_chg_info *chip)
 	 * JEITA VFLOAT threshold.
 	 */
 	if (chip->jeita_arb_en && fv_uv > 0) {
-		rc = power_supply_get_property(chip->batt_psy,
+		icl_rc = power_supply_get_property(chip->batt_psy,
 				POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
-		if (!rc && (pval.intval > fv_uv))
-			vote(chip->usb_icl_votable, JEITA_VOTER, true, 0);
+		if (icl_rc < 0)
+			goto set_jeita_fv;
+		if (pval.intval > fv_uv)
+			icl_rc = vote(chip->usb_icl_votable, JEITA_VOTER,
+					true, 0);
 		else if (pval.intval < (fv_uv - JEITA_SUSPEND_HYST_UV))
-			vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
+			icl_rc = vote(chip->usb_icl_votable, JEITA_VOTER,
+					false, 0);
 	}
 
 set_jeita_fv:
-	vote(chip->fv_votable, JEITA_VOTER, fv_uv ? true : false, fv_uv);
+	/* Apply all limits independently. Only debounce a successful update. */
+	rc = vote(chip->fv_votable, JEITA_VOTER, !!fv_uv, fv_uv);
+	rc = disable_rc ?: fcc_rc ?: icl_rc ?: rc;
+	if (rc < 0)
+		return rc;
 
-update_time:
 	chip->jeita_last_update_time = ktime_get();
 
 	return 0;
@@ -797,14 +808,13 @@ static void status_change_work(struct work_struct *work)
 		pr_err("Couldn't handle step rc = %d\n", rc);
 
 	/* Remove stale votes on USB removal */
-	if (is_usb_available(chip)) {
-		prop.intval = 0;
-		power_supply_get_property(chip->usb_psy,
+	if (chip->usb_icl_votable && is_usb_available(chip)) {
+		rc = power_supply_get_property(chip->usb_psy,
 				POWER_SUPPLY_PROP_PRESENT, &prop);
-		if (!prop.intval) {
-			if (chip->usb_icl_votable)
-				vote(chip->usb_icl_votable, JEITA_VOTER,
-						false, 0);
+		if (!rc && !prop.intval) {
+			rc = vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
+			if (rc < 0)
+				pr_err("JEITA USB unvote failed rc=%d\n", rc);
 		}
 	}
 

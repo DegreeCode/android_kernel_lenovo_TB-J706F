@@ -239,7 +239,8 @@ struct smb5 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 	struct mutex		profile_lock;
-	bool			fv_retry;
+	int			maintenance_fv_uv;
+	int			gauge_fv_uv;
 };
 
 static int __debug_mask;
@@ -1312,30 +1313,76 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 	return rc;
 }
 
-static int smb5_set_profile_fv(struct smb5 *chip, int uv)
+static int smb5_set_profile_fv(struct smb5 *chip, int uv, bool maintenance)
 {
 	struct smb_charger *chg = &chip->chg;
-	int rc;
+	int rc, profile_uv = uv;
 
 	if (!chg->fv_votable)
 		return -ENODEV;
+	if (!maintenance && uv <= 0)
+		return -EINVAL;
 
 	mutex_lock(&chip->profile_lock);
-	rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, uv > 0, uv);
 	/*
-	 * The voter caches the result even if programming the PMIC failed.
-	 * On the next request reapply the effective vote, including any
-	 * lower thermal limit, before acknowledging the profile change.
+	 * Pearl has two gauges. Retain both requested limits, including a
+	 * failed reduction, so a late profile cannot undo pack aging.
 	 */
 	if (chg->wa_flags & PEARL_POWER_WA) {
-		if (!rc && chip->fv_retry)
-			rc = rerun_election(chg->fv_votable);
-		chip->fv_retry = rc < 0;
+		if (maintenance)
+			chip->maintenance_fv_uv = uv;
+		else
+			chip->gauge_fv_uv = uv;
+
+		if (chip->maintenance_fv_uv > 0)
+			profile_uv = chip->maintenance_fv_uv;
+		if (chip->gauge_fv_uv > 0 &&
+		    (profile_uv <= 0 || chip->gauge_fv_uv < profile_uv))
+			profile_uv = chip->gauge_fv_uv;
 	}
-	if (!rc)
-		WRITE_ONCE(chip->dt.batt_profile_fv_uv, uv);
+
+	rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, profile_uv > 0,
+		  profile_uv);
+	if (!rc) {
+		if (maintenance)
+			WRITE_ONCE(chip->dt.batt_profile_fv_uv, uv);
+		else
+			chg->batt_profile_fv_uv = uv;
+	}
 	mutex_unlock(&chip->profile_lock);
 
+	return rc;
+}
+
+/* Keep VBAT recharge tied to a successful main FV write. */
+static int smb5_set_main_fv(struct smb5 *chip, int uv)
+{
+	struct smb_charger *chg = &chip->chg;
+	u32 temp;
+	int rc;
+
+	rc = smblib_set_charge_param(chg, &chg->param.fv, uv);
+	if (rc < 0)
+		return rc;
+
+	if (chip->dt.auto_recharge_soc != -EINVAL ||
+	    chg->last_maint_fv_uv == uv || (uv != 4400000 && uv != 4200000))
+		return 0;
+
+	temp = VBAT_TO_VRAW_ADC((uv == 4400000 ? 4330 : 4130));
+	temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
+	/* A partial write invalidates the old threshold, too. */
+	chg->last_maint_fv_uv = 0;
+	rc = smblib_batch_write(chg, CHGR_ADC_RECHARGE_THRESHOLD_MSB_REG,
+				(u8 *)&temp, 2);
+	if (rc < 0)
+		return rc;
+
+	rc = smblib_masked_write(chg, CHGR_NO_SAMPLE_TERM_RCHG_CFG_REG,
+				 NO_OF_SAMPLE_FOR_RCHG,
+				 2 << NO_OF_SAMPLE_FOR_RCHG_SHIFT);
+	if (!rc)
+		chg->last_maint_fv_uv = uv;
 	return rc;
 }
 
@@ -1351,7 +1398,7 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		rc = smblib_set_charge_param(chg, &chg->param.fv, val->intval);
+		rc = smb5_set_main_fv(chip, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		/* Adjust Main FCC for QC3.0 + SMB1390 */
@@ -1413,8 +1460,10 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		rerun_election(chg->fcc_votable);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_ICL:
-		vote_override(chg->usb_icl_votable, CC_MODE_VOTER,
-				(val->intval < 0) ? false : true, val->intval);
+		rc = vote_override(chg->usb_icl_votable, CC_MODE_VOTER,
+				   val->intval >= 0, val->intval);
+		if (rc < 0)
+			break;
 		/* Main ICL updated re-calculate ILIM */
 		if (real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
 			real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)
@@ -1427,7 +1476,7 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_thermal_overheat(chg, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_MAX_FV:
-		rc = smb5_set_profile_fv(chip, val->intval);
+		rc = smb5_set_profile_fv(chip, val->intval, true);
 		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
@@ -1866,19 +1915,21 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		vote(chg->pl_disable_votable, USER_VOTER, (bool)val->intval, 0);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		chg->batt_profile_fv_uv = val->intval;
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, val->intval);
+		rc = smb5_set_profile_fv(container_of(chg, struct smb5, chg),
+					 val->intval, false);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
-		vote(chg->fv_votable, QNOVO_VOTER, (val->intval >= 0),
-			val->intval);
+		rc = vote(chg->fv_votable, QNOVO_VOTER, val->intval >= 0,
+			  val->intval);
 		break;
 	case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
 		chg->step_chg_enabled = !!val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		chg->batt_profile_fcc_ua = val->intval;
-		vote(chg->fcc_votable, BATT_PROFILE_VOTER, true, val->intval);
+		rc = vote(chg->fcc_votable, BATT_PROFILE_VOTER, true,
+			  val->intval);
+		if (!rc)
+			chg->batt_profile_fcc_ua = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_QNOVO:
 		vote(chg->pl_disable_votable, PL_QNOVO_VOTER,

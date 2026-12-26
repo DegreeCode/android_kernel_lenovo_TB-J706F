@@ -747,22 +747,30 @@ int smblib_set_charge_param(struct smb_charger *chg,
 
 int smblib_set_usb_suspend(struct smb_charger *chg, bool suspend)
 {
-	int rc = 0;
-	if (suspend)
-		vote(chg->icl_irq_disable_votable, USB_SUSPEND_VOTER,
-				true, 0);
+	struct votable *irq = chg->icl_irq_disable_votable;
+	bool was_disabled = false;
+	int rc, irq_rc = 0;
+
+	if (suspend) {
+		was_disabled = is_client_vote_enabled(irq, USB_SUSPEND_VOTER);
+		irq_rc = vote(irq, USB_SUSPEND_VOTER, true, 0);
+	}
 
 	rc = smblib_masked_write(chg, USBIN_CMD_IL_REG, USBIN_SUSPEND_BIT,
 				 suspend ? USBIN_SUSPEND_BIT : 0);
-	if (rc < 0)
+	if (rc < 0) {
 		smblib_err(chg, "Couldn't write %s to USBIN_SUSPEND_BIT rc=%d\n",
 			suspend ? "suspend" : "resume", rc);
+		/* Undo only a new IRQ vote. */
+		if (suspend && !was_disabled)
+			vote(irq, USB_SUSPEND_VOTER, false, 0);
+		return rc;
+	}
 
 	if (!suspend)
-		vote(chg->icl_irq_disable_votable, USB_SUSPEND_VOTER,
-				false, 0);
+		irq_rc = vote(irq, USB_SUSPEND_VOTER, false, 0);
 
-	return rc;
+	return irq_rc;
 }
 
 int smblib_set_dc_suspend(struct smb_charger *chg, bool suspend)
@@ -1479,14 +1487,16 @@ int smblib_set_icl_current(struct smb_charger *chg, int icl_ua)
 		}
 	} else {
 		/*
-		 * Try USB 2.0/3,0 option first on USB path when maximum input
-		 * current limit is 500mA or below for better accuracy; in case
-		 * of error, proceed to use USB high-current mode.
+		 * Prefer USB 2.0/3.0 for supported limits up to 500 mA.
+		 * Use high-current mode for other values, but never mask
+		 * an error partway through programming the USB options.
 		 */
-		if (icl_ua <= USBIN_500MA) {
+		if (icl_ua == USBIN_100MA || icl_ua == USBIN_150MA ||
+		    icl_ua == USBIN_500MA) {
 			rc = set_sdp_current(chg, icl_ua);
-			if (rc >= 0)
-				goto unsuspend;
+			if (rc < 0)
+				return rc;
+			goto unsuspend;
 		}
 
 		rc = smblib_set_charge_param(chg, &chg->param.usb_icl, icl_ua);
@@ -2008,45 +2018,6 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	u8 stat;
 	int rc, suspend = 0;
 
-	if (chg->fv_votable) {
-		int fv_uv = get_effective_result_locked(chg->fv_votable);
-
-		if ((fv_uv == 4400000 || fv_uv == 4200000) &&
-		    chg->last_maint_fv_uv != fv_uv) {
-			u32 temp;
-
-			if (fv_uv == 4400000) {
-				pr_info("reinstall CHGR_ADC_RECHARGE_THRESHOLD to 4330mV\n");
-				temp = VBAT_TO_VRAW_ADC(4330);
-			} else {
-				pr_info("reinstall CHGR_ADC_RECHARGE_THRESHOLD to 4130mV\n");
-				temp = VBAT_TO_VRAW_ADC(4130);
-			}
-
-			temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
-			rc = smblib_batch_write(chg,
-					CHGR_ADC_RECHARGE_THRESHOLD_MSB_REG,
-					(u8 *)&temp, 2);
-			if (rc < 0) {
-				dev_err(chg->dev, "Couldn't configure ADC_RECHARGE_THRESHOLD REG rc=%d\n",
-					rc);
-				return rc;
-			}
-
-			rc = smblib_masked_write(chg,
-					CHGR_NO_SAMPLE_TERM_RCHG_CFG_REG,
-					NO_OF_SAMPLE_FOR_RCHG,
-					2 << NO_OF_SAMPLE_FOR_RCHG_SHIFT);
-			if (rc < 0) {
-				dev_err(chg->dev, "Couldn't configure CHGR_NO_SAMPLE_FOR_TERM_RCHG_CFG rc=%d\n",
-					rc);
-				return rc;
-			}
-
-			chg->last_maint_fv_uv = fv_uv;
-		}
-	}
-
 	if (chg->fake_chg_status_on_debug_batt) {
 		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_DEBUG_BATTERY, &pval);
@@ -2498,7 +2469,7 @@ int smblib_run_aicl(struct smb_charger *chg, int type)
 	if (rc < 0)
 		smblib_err(chg, "Couldn't write to AICL_CMD_REG rc=%d\n",
 				rc);
-	return 0;
+	return rc;
 }
 
 static int smblib_dp_pulse(struct smb_charger *chg)
@@ -4521,6 +4492,7 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 
 	int rc = 0;
 	int sec_charger;
+	bool pearl = chg->wa_flags & PEARL_POWER_WA;
 
 	chg->pd_active = val->intval;
 
@@ -4539,9 +4511,18 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		 * It is guaranteed that pd_active is set prior to
 		 * pd_current_max
 		 */
-		vote(chg->usb_icl_votable, PD_VOTER, true, USBIN_100MA);
-		vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
-		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, false, 0);
+		rc = vote(chg->usb_icl_votable, PD_VOTER, true, USBIN_100MA);
+		if (pearl && rc < 0)
+			goto update_type;
+
+		/* A stricter vote can defer applying 100 mA until removal. */
+		rc = vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+		if (pearl && rc < 0)
+			goto update_type;
+		rc = vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, false, 0);
+		if (pearl && rc < 0)
+			goto update_type;
+		rc = 0;
 
 		/*
 		 * For PPS, Charge Pump is preferred over parallel charger if
@@ -4580,6 +4561,8 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		}
 	}
 
+update_type:
+	/* Keep the 5 V restriction and allow the PD hard reset to suspend. */
 	smblib_usb_pd_adapter_allowance_override(chg,
 			!!chg->pd_active ? FORCE_5V : FORCE_NULL);
 	smblib_update_usb_type(chg);

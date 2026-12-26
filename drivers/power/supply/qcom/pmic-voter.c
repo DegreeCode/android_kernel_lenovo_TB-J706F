@@ -51,6 +51,7 @@ struct votable {
 						const char *effective_client);
 	char			*client_strs[NUM_MAX_CLIENTS];
 	bool			voted_on;
+	bool			apply_failed;
 	struct dentry		*root;
 	struct dentry		*status_ent;
 	u32			force_val;
@@ -393,6 +394,21 @@ const char *get_effective_client(struct votable *votable)
 	return client_str;
 }
 
+/* Election results are requests. Only a successful callback applies one. */
+static int apply_vote_locked(struct votable *votable)
+{
+	int rc;
+
+	if (!votable->callback)
+		return 0;
+
+	rc = votable->callback(votable, votable->data,
+			       get_effective_result_locked(votable),
+			       get_effective_client_locked(votable));
+	votable->apply_failed = rc < 0;
+	return rc;
+}
+
 /**
  * vote() -
  *
@@ -409,8 +425,7 @@ const char *get_effective_client(struct votable *votable)
  *		clients vote value when the enabled is true, this value is
  *		ignored if enabled is false.
  *
- * The callback is called only when there is a change in the election results or
- * if it is the first time someone is voting.
+ * Call back on the first vote, a change in result or a pending retry.
  *
  * Returns:
  *	The return from the callback when present and needs to be called
@@ -456,7 +471,7 @@ int vote(struct votable *votable, const char *client_str, bool enabled, int val)
 	votable->votes[client_id].enabled = enabled;
 	votable->votes[client_id].value = val;
 
-	if (similar_vote && votable->voted_on) {
+	if (similar_vote && votable->voted_on && !votable->apply_failed) {
 		pr_debug("%s: %s,%d Ignoring similar vote %s of val=%d\n",
 			votable->name,
 			client_str, client_id, enabled ? "on" : "off", val);
@@ -478,14 +493,15 @@ int vote(struct votable *votable, const char *client_str, bool enabled, int val)
 				&effective_result, &effective_id);
 		break;
 	default:
-		return -EINVAL;
+		rc = -EINVAL;
+		goto out;
 	}
 
 	/*
 	 * Note that the callback is called with a NULL string and -EINVAL
 	 * result when there are no enabled votes
 	 */
-	if (!votable->voted_on
+	if (!votable->voted_on || votable->apply_failed
 			|| (effective_result != votable->effective_result)) {
 		votable->effective_client_id = effective_id;
 		votable->effective_result = effective_result;
@@ -493,11 +509,9 @@ int vote(struct votable *votable, const char *client_str, bool enabled, int val)
 			votable->name, effective_result,
 			get_client_str(votable, effective_id),
 			effective_id);
-		if (votable->callback && !votable->force_active
-				&& (votable->override_result == -EINVAL))
-			rc = votable->callback(votable, votable->data,
-					effective_result,
-					get_client_str(votable, effective_id));
+		if (votable->apply_failed || (!votable->force_active &&
+				votable->override_result == -EINVAL))
+			rc = apply_vote_locked(votable);
 	}
 
 	votable->voted_on = true;
@@ -537,6 +551,7 @@ int vote_override(struct votable *votable, const char *override_client,
 
 	lock_votable(votable);
 	if (votable->force_active) {
+		votable->override_client = override_client;
 		votable->override_result = enabled ? val : -EINVAL;
 		goto out;
 	}
@@ -544,15 +559,14 @@ int vote_override(struct votable *votable, const char *override_client,
 	if (enabled) {
 		rc = votable->callback(votable, votable->data,
 					val, override_client);
+		votable->apply_failed = rc < 0;
 		if (!rc) {
 			votable->override_client = override_client;
 			votable->override_result = val;
 		}
 	} else {
-		rc = votable->callback(votable, votable->data,
-			votable->effective_result,
-			get_client_str(votable, votable->effective_client_id));
 		votable->override_result = -EINVAL;
+		rc = apply_vote_locked(votable);
 	}
 
 out:
@@ -562,19 +576,13 @@ out:
 
 int rerun_election(struct votable *votable)
 {
-	int rc = 0;
-	int effective_result;
+	int rc;
 
 	if (!votable)
 		return -EINVAL;
 
 	lock_votable(votable);
-	effective_result = get_effective_result_locked(votable);
-	if (votable->callback)
-		rc = votable->callback(votable,
-			votable->data,
-			effective_result,
-			get_client_str(votable, votable->effective_client_id));
+	rc = apply_vote_locked(votable);
 	unlock_votable(votable);
 	return rc;
 }
@@ -619,33 +627,11 @@ static int force_active_get(void *data, u64 *val)
 static int force_active_set(void *data, u64 val)
 {
 	struct votable *votable = data;
-	int rc = 0;
-	int effective_result;
-	const char *client;
+	int rc;
 
 	lock_votable(votable);
 	votable->force_active = !!val;
-
-	if (!votable->callback)
-		goto out;
-
-	if (votable->force_active) {
-		rc = votable->callback(votable, votable->data,
-			votable->force_val,
-			DEBUG_FORCE_CLIENT);
-	} else {
-		if (votable->override_result != -EINVAL) {
-			effective_result = votable->override_result;
-			client = votable->override_client;
-		} else {
-			effective_result = votable->effective_result;
-			client = get_client_str(votable,
-					votable->effective_client_id);
-		}
-		rc = votable->callback(votable, votable->data, effective_result,
-					client);
-	}
-out:
+	rc = apply_vote_locked(votable);
 	unlock_votable(votable);
 	return rc;
 }

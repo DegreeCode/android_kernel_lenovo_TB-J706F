@@ -77,6 +77,10 @@ struct pl_data {
 	struct delayed_work	fcc_stepper_work;
 	bool			taper_work_running;
 	struct power_supply	*main_psy;
+	bool			main_votes_started;
+	bool			retry_icl;
+	bool			retry_fcc;
+	bool			retry_fv;
 	struct power_supply	*pl_psy;
 	struct power_supply	*batt_psy;
 	struct power_supply	*usb_psy;
@@ -938,7 +942,7 @@ static int pl_fcc_main_vote_callback(struct votable *votable, void *data,
 	union power_supply_propval pval = {0,};
 
 	if (!is_main_available(chip))
-		return 0;
+		return -EAGAIN;
 
 	pval.intval = fcc_main_ua;
 	return  power_supply_set_property(chip->main_psy,
@@ -958,7 +962,7 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 		return 0;
 
 	if (!chip->main_psy)
-		return 0;
+		return -EAGAIN;
 
 	if (!chip->cp_disable_votable)
 		chip->cp_disable_votable = find_votable("CP_DISABLE");
@@ -1014,21 +1018,18 @@ static int pl_fcc_vote_callback(struct votable *votable, void *data,
 		get_fcc_split(chip, total_fcc_ua, &master_fcc_ua,
 				&slave_fcc_ua);
 
-		if (slave_fcc_ua > MINIMUM_PARALLEL_FCC_UA) {
-			vote(chip->pl_disable_votable, PL_FCC_LOW_VOTER,
-							false, 0);
-		} else {
-			vote(chip->pl_disable_votable, PL_FCC_LOW_VOTER,
-							true, 0);
-		}
+		rc = vote(chip->pl_disable_votable, PL_FCC_LOW_VOTER,
+			  slave_fcc_ua <= MINIMUM_PARALLEL_FCC_UA, 0);
+		if (rc < 0)
+			return rc;
 	}
 
-	rerun_election(chip->pl_disable_votable);
+	rc = rerun_election(chip->pl_disable_votable);
 	/* When FCC changes, trigger psy changed event for CC mode */
 	if (chip->cp_master_psy)
 		power_supply_changed(chip->cp_master_psy);
 
-	return 0;
+	return rc;
 }
 
 static void fcc_stepper_work(struct work_struct *work)
@@ -1226,7 +1227,7 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 		return 0;
 
 	if (!chip->main_psy)
-		return 0;
+		return -EAGAIN;
 
 	pval.intval = fv_uv;
 
@@ -1280,13 +1281,13 @@ static int pl_fv_vote_callback(struct votable *votable, void *data,
 static int usb_icl_vote_callback(struct votable *votable, void *data,
 			int icl_ua, const char *client)
 {
-	int rc;
+	int rc, cleanup_rc, suspend_rc;
 	struct pl_data *chip = data;
 	union power_supply_propval pval = {0, };
 	bool rerun_aicl = false;
 
 	if (!chip->main_psy)
-		return 0;
+		return -EAGAIN;
 
 	if (client == NULL)
 		icl_ua = INT_MAX;
@@ -1296,7 +1297,20 @@ static int usb_icl_vote_callback(struct votable *votable, void *data,
 	 * ensure that all the input current limit gets assigned to the main
 	 * charger.
 	 */
-	vote(chip->pl_disable_votable, ICL_CHANGE_VOTER, true, 0);
+	rc = vote(chip->pl_disable_votable, ICL_CHANGE_VOTER, true, 0);
+	/* Suspend must reach main even if parallel control failed. */
+	if (!icl_ua) {
+		suspend_rc = vote(chip->pl_enable_votable_indirect,
+				  USBIN_I_VOTER, false, 0);
+		rc = rc ?: suspend_rc;
+		pval.intval = 0;
+		suspend_rc = power_supply_set_property(chip->main_psy,
+				POWER_SUPPLY_PROP_CURRENT_MAX, &pval);
+		rc = rc ?: suspend_rc;
+		goto release_vote;
+	}
+	if (rc < 0)
+		goto release_vote;
 
 	/*
 	 * if (ICL < 1400)
@@ -1307,11 +1321,12 @@ static int usb_icl_vote_callback(struct votable *votable, void *data,
 	 *	unvote USBIN_I_VOTER) the status_changed_work enables
 	 *	USBIN_I_VOTER based on settled current.
 	 */
-	if (icl_ua <= 1400000)
-		vote(chip->pl_enable_votable_indirect, USBIN_I_VOTER, false, 0);
-	else
-		schedule_delayed_work(&chip->status_change_work,
-						msecs_to_jiffies(PL_DELAY_MS));
+	if (icl_ua <= 1400000) {
+		rc = vote(chip->pl_enable_votable_indirect, USBIN_I_VOTER,
+			  false, 0);
+		if (rc < 0)
+			goto release_vote;
+	}
 
 	/* rerun AICL */
 	/* get the settled current */
@@ -1320,7 +1335,7 @@ static int usb_icl_vote_callback(struct votable *votable, void *data,
 			       &pval);
 	if (rc < 0) {
 		pr_err("Couldn't get aicl settled value rc=%d\n", rc);
-		return rc;
+		goto release_vote;
 	}
 
 	/* rerun AICL if new ICL is above settled ICL */
@@ -1330,18 +1345,27 @@ static int usb_icl_vote_callback(struct votable *votable, void *data,
 	if (rerun_aicl && (chip->wa_flags & AICL_RERUN_WA_BIT)) {
 		/* set a lower ICL */
 		pval.intval = max(pval.intval - ICL_STEP_UA, ICL_STEP_UA);
-		power_supply_set_property(chip->main_psy,
-				POWER_SUPPLY_PROP_CURRENT_MAX,
-				&pval);
+		rc = power_supply_set_property(chip->main_psy,
+				POWER_SUPPLY_PROP_CURRENT_MAX, &pval);
+		if (rc < 0)
+			goto release_vote;
 	}
 
 	/* set the effective ICL */
 	pval.intval = icl_ua;
-	power_supply_set_property(chip->main_psy,
-			POWER_SUPPLY_PROP_CURRENT_MAX,
-			&pval);
+	rc = power_supply_set_property(chip->main_psy,
+			POWER_SUPPLY_PROP_CURRENT_MAX, &pval);
 
-	vote(chip->pl_disable_votable, ICL_CHANGE_VOTER, false, 0);
+release_vote:
+	cleanup_rc = vote(chip->pl_disable_votable, ICL_CHANGE_VOTER, false, 0);
+	if (rc < 0)
+		return rc;
+	if (cleanup_rc < 0)
+		return cleanup_rc;
+
+	if (icl_ua > 1400000)
+		schedule_delayed_work(&chip->status_change_work,
+					msecs_to_jiffies(PL_DELAY_MS));
 
 	/* Configure ILIM based on AICL result only if input mode is USBMID */
 	if (cp_get_parallel_mode(chip, PARALLEL_INPUT_MODE)
@@ -1460,8 +1484,10 @@ static int pl_disable_vote_callback(struct votable *votable,
 			 *	Set slave ICL then main FCC.
 			 */
 			if (slave_fcc_ua > chip->slave_fcc_ua) {
-				vote(chip->fcc_main_votable, MAIN_FCC_VOTER,
-							true, master_fcc_ua);
+				rc = vote(chip->fcc_main_votable,
+					  MAIN_FCC_VOTER, true, master_fcc_ua);
+				if (rc < 0)
+					return rc;
 				pval.intval = slave_fcc_ua;
 				rc = power_supply_set_property(chip->pl_psy,
 				POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
@@ -1485,8 +1511,10 @@ static int pl_disable_vote_callback(struct votable *votable,
 				}
 
 				chip->slave_fcc_ua = slave_fcc_ua;
-				vote(chip->fcc_main_votable, MAIN_FCC_VOTER,
-							true, master_fcc_ua);
+				rc = vote(chip->fcc_main_votable,
+					  MAIN_FCC_VOTER, true, master_fcc_ua);
+				if (rc < 0)
+					return rc;
 			}
 
 			/*
@@ -1548,8 +1576,10 @@ static int pl_disable_vote_callback(struct votable *votable,
 			}
 
 			/* main psy gets all share */
-			vote(chip->fcc_main_votable, MAIN_FCC_VOTER, true,
-								total_fcc_ua);
+			rc = vote(chip->fcc_main_votable, MAIN_FCC_VOTER,
+				  true, total_fcc_ua);
+			if (rc < 0)
+				return rc;
 			cp_ilim = total_fcc_ua - get_effective_result_locked(
 							chip->fcc_main_votable);
 			if (cp_ilim > 0)
@@ -1590,9 +1620,7 @@ static int pl_enable_indirect_vote_callback(struct votable *votable,
 {
 	struct pl_data *chip = data;
 
-	vote(chip->pl_disable_votable, PL_INDIRECT_VOTER, !pl_enable, 0);
-
-	return 0;
+	return vote(chip->pl_disable_votable, PL_INDIRECT_VOTER, !pl_enable, 0);
 }
 
 static int pl_awake_vote_callback(struct votable *votable,
@@ -1869,27 +1897,37 @@ static void handle_usb_change(struct pl_data *chip)
 	}
 }
 
+/* Retry a failed initialization once on the next external status event. */
+static void apply_initial_vote(struct votable *votable, const char *name,
+			       bool first, bool *retry)
+{
+	int rc;
+
+	if (!first && !*retry)
+		return;
+
+	rc = rerun_election(votable);
+	*retry = first && rc < 0;
+	if (rc < 0)
+		pr_err("Couldn't apply initial %s rc=%d\n", name, rc);
+}
+
 static void status_change_work(struct work_struct *work)
 {
 	struct pl_data *chip = container_of(work,
 			struct pl_data, status_change_work.work);
+	bool first = !chip->main_votes_started;
 
-	if (!chip->main_psy && is_main_available(chip)) {
-		/*
-		 * re-run election for FCC/FV/ICL once main_psy
-		 * is available to ensure all votes are reflected
-		 * on hardware
-		 */
-		rerun_election(chip->usb_icl_votable);
-		rerun_election(chip->fcc_votable);
-		rerun_election(chip->fv_votable);
-	}
-
-	if (!chip->main_psy)
+	/* The ICL callback may need battery properties to disable parallel. */
+	if (!is_main_available(chip) || !is_batt_available(chip))
 		return;
 
-	if (!is_batt_available(chip))
-		return;
+	/* Another callback may already have acquired main_psy. */
+	chip->main_votes_started = true;
+	apply_initial_vote(chip->usb_icl_votable, "USB ICL", first,
+			   &chip->retry_icl);
+	apply_initial_vote(chip->fcc_votable, "FCC", first, &chip->retry_fcc);
+	apply_initial_vote(chip->fv_votable, "FV", first, &chip->retry_fv);
 
 	is_parallel_available(chip);
 
