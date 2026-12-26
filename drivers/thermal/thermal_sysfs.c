@@ -815,12 +815,18 @@ thermal_cooling_device_cur_state_store(struct device *dev,
 				       const char *buf, size_t count)
 {
 	struct thermal_cooling_device *cdev = to_cooling_device(dev);
-	unsigned long state;
+	unsigned long state, max_state;
+	int ret;
 
-	if (sscanf(buf, "%ld\n", &state) != 1)
-		return -EINVAL;
+	ret = kstrtoul(buf, 10, &state);
+	if (ret)
+		return ret;
 
-	if ((long)state < 0)
+	/* Invalid requests must not mask subsequent governor targets. */
+	ret = cdev->ops->get_max_state(cdev, &max_state);
+	if (ret)
+		return ret;
+	if (state > max_state)
 		return -EINVAL;
 
 	mutex_lock(&cdev->lock);

@@ -227,6 +227,30 @@ int backlight_device_set_brightness(struct backlight_device *bd,
 }
 EXPORT_SYMBOL(backlight_device_set_brightness);
 
+/* Private tracking leaves the exported backlight_device layout intact. */
+struct backlight_data {
+	struct backlight_device bd;
+	int accepted_limit;
+};
+
+/* Serialize user requests and thermal caps before computing the level. */
+static int backlight_apply_request(struct backlight_device *bd)
+{
+	struct backlight_data *data =
+		container_of(bd, struct backlight_data, bd);
+	int rc;
+
+	if (!bd->ops)
+		return -ENXIO;
+
+	bd->props.brightness = min(bd->usr_brightness_req,
+				   bd->thermal_brightness_limit);
+	rc = backlight_update_status(bd);
+	if (!rc)
+		WRITE_ONCE(data->accepted_limit, bd->thermal_brightness_limit);
+	return rc;
+}
+
 static ssize_t brightness_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
@@ -238,12 +262,12 @@ static ssize_t brightness_store(struct device *dev,
 	if (rc)
 		return rc;
 
-	bd->usr_brightness_req = brightness;
-	brightness = (brightness <= bd->thermal_brightness_limit) ?
-				bd->usr_brightness_req :
-				bd->thermal_brightness_limit;
-
-	rc = backlight_device_set_brightness(bd, brightness);
+	mutex_lock(&bd->ops_lock);
+	bd->usr_brightness_req = min_t(unsigned long, brightness,
+				       bd->props.max_brightness);
+	rc = backlight_apply_request(bd);
+	mutex_unlock(&bd->ops_lock);
+	backlight_generate_event(bd, BACKLIGHT_UPDATE_SYSFS);
 
 	return rc ? rc : count;
 }
@@ -322,7 +346,7 @@ static SIMPLE_DEV_PM_OPS(backlight_class_dev_pm_ops, backlight_suspend,
 static void bl_device_release(struct device *dev)
 {
 	struct backlight_device *bd = to_backlight_device(dev);
-	kfree(bd);
+	kfree(container_of(bd, struct backlight_data, bd));
 }
 
 static struct attribute *bl_device_attrs[] = {
@@ -358,41 +382,49 @@ EXPORT_SYMBOL(backlight_force_update);
 static int bd_cdev_get_max_brightness(struct thermal_cooling_device *cdev,
 					unsigned long *state)
 {
-	struct backlight_device *bd = (struct backlight_device *)cdev->devdata;
+	struct backlight_device *bd = cdev->devdata;
 
 	*state = bd->props.max_brightness;
-
 	return 0;
 }
 
 static int bd_cdev_get_cur_brightness(struct thermal_cooling_device *cdev,
 					unsigned long *state)
 {
-	struct backlight_device *bd = (struct backlight_device *)cdev->devdata;
+	struct backlight_device *bd = cdev->devdata;
+	struct backlight_data *data =
+		container_of(bd, struct backlight_data, bd);
 
-	*state = bd->props.max_brightness - bd->thermal_brightness_limit;
-
+	*state = bd->props.max_brightness - READ_ONCE(data->accepted_limit);
 	return 0;
 }
 
 static int bd_cdev_set_cur_brightness(struct thermal_cooling_device *cdev,
 					unsigned long state)
 {
-	struct backlight_device *bd = (struct backlight_device *)cdev->devdata;
-	int brightness_lvl;
+	struct backlight_device *bd = cdev->devdata;
+	struct backlight_data *data =
+		container_of(bd, struct backlight_data, bd);
+	int limit, rc;
 
-	brightness_lvl = bd->props.max_brightness - state;
-	if (brightness_lvl == bd->thermal_brightness_limit)
+	if (state > bd->props.max_brightness)
+		return -EINVAL;
+
+	limit = bd->props.max_brightness - state;
+	mutex_lock(&bd->ops_lock);
+	if (limit == bd->thermal_brightness_limit &&
+	    limit == data->accepted_limit) {
+		mutex_unlock(&bd->ops_lock);
 		return 0;
+	}
 
-	bd->thermal_brightness_limit = brightness_lvl;
-	brightness_lvl = (bd->usr_brightness_req
-				<= bd->thermal_brightness_limit) ?
-				bd->usr_brightness_req :
-				bd->thermal_brightness_limit;
-	backlight_device_set_brightness(bd, brightness_lvl);
+	/* Keep the cap on error, but let a repeated request retry it. */
+	WRITE_ONCE(bd->thermal_brightness_limit, limit);
+	rc = backlight_apply_request(bd);
+	mutex_unlock(&bd->ops_lock);
 
-	return 0;
+	backlight_generate_event(bd, BACKLIGHT_UPDATE_SYSFS);
+	return rc;
 }
 
 static struct thermal_cooling_device_ops bd_cdev_ops = {
@@ -404,11 +436,15 @@ static struct thermal_cooling_device_ops bd_cdev_ops = {
 static void backlight_cdev_register(struct device *parent,
 				    struct backlight_device *bd)
 {
-	if (of_find_property(parent->of_node, "#cooling-cells", NULL)) {
-		bd->cdev = thermal_of_cooling_device_register(parent->of_node,
-				(char *)dev_name(&bd->dev), bd, &bd_cdev_ops);
-		if (!bd->cdev)
-			pr_err("Cooling device register failed\n");
+	if (!parent ||
+	    !of_find_property(parent->of_node, "#cooling-cells", NULL))
+		return;
+
+	bd->cdev = thermal_of_cooling_device_register(parent->of_node,
+			(char *)dev_name(&bd->dev), bd, &bd_cdev_ops);
+	if (IS_ERR_OR_NULL(bd->cdev)) {
+		dev_err(&bd->dev, "Cooling device registration failed\n");
+		bd->cdev = NULL;
 	}
 }
 
@@ -430,13 +466,16 @@ struct backlight_device *backlight_device_register(const char *name,
 	const struct backlight_properties *props)
 {
 	struct backlight_device *new_bd;
+	struct backlight_data *data;
 	int rc;
 
 	pr_debug("backlight_device_register: name=%s\n", name);
 
-	new_bd = kzalloc(sizeof(struct backlight_device), GFP_KERNEL);
-	if (!new_bd)
+	data = kzalloc(sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return ERR_PTR(-ENOMEM);
+
+	new_bd = &data->bd;
 
 	mutex_init(&new_bd->update_lock);
 	mutex_init(&new_bd->ops_lock);
@@ -455,6 +494,7 @@ struct backlight_device *backlight_device_register(const char *name,
 			WARN(1, "%s: invalid backlight type", name);
 			new_bd->props.type = BACKLIGHT_RAW;
 		}
+		data->accepted_limit = props->max_brightness;
 		new_bd->thermal_brightness_limit = props->max_brightness;
 		new_bd->usr_brightness_req = props->brightness;
 	} else {
@@ -473,8 +513,8 @@ struct backlight_device *backlight_device_register(const char *name,
 		return ERR_PTR(rc);
 	}
 
-	backlight_cdev_register(parent, new_bd);
 	new_bd->ops = ops;
+	backlight_cdev_register(parent, new_bd);
 
 #ifdef CONFIG_PMAC_BACKLIGHT
 	mutex_lock(&pmac_backlight_mutex);
@@ -536,6 +576,9 @@ void backlight_device_unregister(struct backlight_device *bd)
 
 	blocking_notifier_call_chain(&backlight_notifier,
 				     BACKLIGHT_UNREGISTERED, bd);
+
+	if (bd->cdev)
+		thermal_cooling_device_unregister(bd->cdev);
 
 	mutex_lock(&bd->ops_lock);
 	bd->ops = NULL;

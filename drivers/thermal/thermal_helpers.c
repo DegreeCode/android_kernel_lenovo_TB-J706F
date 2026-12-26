@@ -167,6 +167,7 @@ void thermal_cdev_update(struct thermal_cooling_device *cdev)
 {
 	struct thermal_instance *instance;
 	unsigned long current_target = 0, min_target = ULONG_MAX;
+	int ret, min_ret = 0;
 
 	mutex_lock(&cdev->lock);
 	/* cooling device is updated*/
@@ -192,10 +193,11 @@ void thermal_cdev_update(struct thermal_cooling_device *cdev)
 		}
 	}
 	trace_cdev_update_start(cdev);
-	cdev->ops->set_cur_state(cdev, current_target);
+	ret = cdev->ops->set_cur_state(cdev, current_target);
 	if (cdev->ops->set_min_state)
-		cdev->ops->set_min_state(cdev, min_target);
-	cdev->updated = true;
+		min_ret = cdev->ops->set_min_state(cdev, min_target);
+	/* Let the next update retry a failed cooling request. */
+	cdev->updated = !ret && !min_ret;
 	mutex_unlock(&cdev->lock);
 	trace_cdev_update(cdev, current_target, min_target);
 	dev_dbg(&cdev->device, "set to state %lu min state %lu\n",

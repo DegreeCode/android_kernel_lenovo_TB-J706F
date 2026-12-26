@@ -211,6 +211,17 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		goto error;
 	}
 
+	/*
+	 * The DSI host silently skips DCS while recovery is pending.
+	 * Return a retryable error so SDE keeps the last applied value.
+	 */
+	if (bl->type == DSI_BACKLIGHT_DCS &&
+	    !panel->host_config.ext_bridge_num &&
+	    atomic_read(&panel->esd_recovery_pending)) {
+		rc = -EAGAIN;
+		goto error;
+	}
+
 	/* scale backlight */
 	bl_scale = bl->bl_scale;
 	bl_temp = bl_lvl * bl_scale / MAX_BL_SCALE_LEVEL;

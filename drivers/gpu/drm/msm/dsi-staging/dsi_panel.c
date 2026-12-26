@@ -352,6 +352,18 @@ int dsi_panel_trigger_esd_attack(struct dsi_panel *panel)
 	return -EINVAL;
 }
 
+static bool dsi_panel_is_pearl_oled(const struct dsi_panel *panel)
+{
+	const char *name = panel->name;
+
+	if (!name)
+		return false;
+
+	return !strcmp(name, "rm692e6 amoled wqxga cmd mode dsi edo panel") ||
+	       !strcmp(name, "rm69380 amoled wqxga cmd mode dsi edo panel") ||
+	       !strcmp(name, "rm69380 amoled wqxga video mode dsi edo panel");
+}
+
 static int dsi_panel_reset(struct dsi_panel *panel)
 {
 	int rc = 0;
@@ -387,8 +399,11 @@ static int dsi_panel_reset(struct dsi_panel *panel)
 
 	if (gpio_is_valid(panel->bl_config.en_gpio)) {
 		rc = gpio_direction_output(panel->bl_config.en_gpio, 1);
-		if (rc)
-			pr_err("unable to set dir for bklt gpio rc=%d\n", rc);
+		if (rc) {
+			pr_err("failed to set backlight GPIO: %d\n", rc);
+			if (dsi_panel_is_pearl_oled(panel))
+				goto exit;
+		}
 	}
 
 	if (gpio_is_valid(panel->reset_config.lcd_mode_sel_gpio)) {
@@ -437,6 +452,7 @@ static int dsi_panel_set_pinctrl_state(struct dsi_panel *panel, bool enable)
 
 static int dsi_panel_power_on(struct dsi_panel *panel)
 {
+	bool pearl = dsi_panel_is_pearl_oled(panel);
 	int rc = 0;
 
 	rc = dsi_pwr_enable_regulator(&panel->power_info, true);
@@ -444,6 +460,10 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 		pr_err("[%s] failed to enable vregs, rc=%d\n", panel->name, rc);
 		goto exit;
 	}
+
+	/* The EDO supplies settle before the GPIO reset sequence. */
+	if (pearl)
+		msleep(1);
 
 	rc = dsi_panel_set_pinctrl_state(panel, true);
 	if (rc) {
@@ -458,14 +478,32 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 	}
 
 #ifdef CONFIG_FAN49103
+	/* The post-reset delay is in addition to the DT reset timings. */
+	if (pearl)
+		msleep(20);
 	rc = fan49103_init_regs();
-	if(rc) {
-		pr_err("[%s] failed to init fan49103 regs, rc=%d\n", panel->name, rc);
+	if (rc && pearl) {
+		/* Both writes are idempotent. Retry a transient bus failure. */
+		msleep(20);
+		rc = fan49103_init_regs();
+	}
+	if (rc) {
+		pr_err("[%s] FAN49103 init failed: %d\n", panel->name, rc);
+		if (pearl)
+			goto error_disable_gpio;
 	}
 #endif
 	return 0;
 
 error_disable_gpio:
+	if (pearl) {
+		struct dsi_panel_reset_config *rst = &panel->reset_config;
+
+		if (gpio_is_valid(rst->reset_gpio))
+			gpio_set_value(rst->reset_gpio, 0);
+		if (gpio_is_valid(rst->lcd_mode_sel_gpio))
+			gpio_set_value(rst->lcd_mode_sel_gpio, 0);
+	}
 	if (gpio_is_valid(panel->reset_config.disp_en_gpio))
 		gpio_set_value(panel->reset_config.disp_en_gpio, 0);
 
@@ -4399,6 +4437,11 @@ int dsi_panel_post_unprepare(struct dsi_panel *panel)
 	}
 
 	mutex_lock(&panel->panel_lock);
+
+	/* Failed LP11 prepare already dropped the panel supply vote. */
+	if (panel->lp11_init && panel->power_info.count &&
+	    !panel->power_info.refcount && dsi_panel_is_pearl_oled(panel))
+		goto error;
 
 	rc = dsi_panel_power_off(panel);
 	if (rc) {

@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/i2c.h>
+#include <linux/mutex.h>
 #include <linux/fb.h>
 #ifdef CONFIG_DRM
 #include <linux/msm_drm_notify.h>
@@ -40,21 +41,21 @@ struct fan49103_data {
 	bool power_status;
 };
 
-//static struct fan49103_data *g_data;
-static struct i2c_client* g_i2c_client = NULL;
+/* Serialize panel writes against client removal. */
+static DEFINE_MUTEX(fan49103_lock);
+static struct i2c_client *g_i2c_client;
 
 static ssize_t fan49103_pwr_good_status_show(struct device *dev,
 				     struct device_attribute *attr, char *buf) {
 	struct fan49103_data *data = dev_get_drvdata(dev);
-	struct fan49103_pdata *pdata = data->pdata;
 	int ret;
 
-	if(pdata != NULL) {
-		if( gpio_is_valid(pdata->pwrgood_gpio)) {
-			ret = gpio_get_value(pdata->pwrgood_gpio);
-		}
-	} else
-		FAN_ERROR("data is null\n");
+	if (!data || !data->pdata || !gpio_is_valid(data->pdata->pwrgood_gpio))
+		return -ENODEV;
+
+	ret = gpio_get_value_cansleep(data->pdata->pwrgood_gpio);
+	if (ret < 0)
+		return ret;
 
 	return scnprintf(buf, PAGE_SIZE, "%d\n", ret);
 }
@@ -70,27 +71,27 @@ static const struct attribute_group fan49103_attr_group = {
 	.attrs = fan49103_attributes,
 };
 
-int fan49103_init_regs() {
+static int fan49103_configure(struct i2c_client *client)
+{
 	int ret;
 
-	if(!g_i2c_client) {
-		FAN_ERROR("g_i2c_client is NULL");
-		return -EINVAL;
-	}
-
-	ret = i2c_smbus_write_byte_data(g_i2c_client, VOUT_REF_REG, 0x5F);	//0x5F:4.0v
-	if(ret) {
-		dev_err(&g_i2c_client->dev, "Fail to set reg[0x%x], ret = %d\n", VOUT_REF_REG, ret);
+	/* 4.0 V reference followed by PWM mode. */
+	ret = i2c_smbus_write_byte_data(client, VOUT_REF_REG, 0x5f);
+	if (ret)
 		return ret;
-	}
 
-	ret = i2c_smbus_write_byte_data(g_i2c_client, CONTROL_REG, 0x04);	//0x04:PWM Mode
-	if(ret) {
-		dev_err(&g_i2c_client->dev, "Fail to set reg[0x%x], ret = %d\n", CONTROL_REG, ret);
-		return ret;
-	}
+	return i2c_smbus_write_byte_data(client, CONTROL_REG, 0x04);
+}
 
-	return 0;
+int fan49103_init_regs(void)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&fan49103_lock);
+	if (g_i2c_client)
+		ret = fan49103_configure(g_i2c_client);
+	mutex_unlock(&fan49103_lock);
+	return ret;
 }
 
 static int fan49103_request_io_port(struct fan49103_data *data)
@@ -208,9 +209,7 @@ static int fan49103_probe(struct i2c_client *client, const struct i2c_device_id 
 	}
 	FAN_INFO("device id: 0x%x", ret);
 
-	g_i2c_client = client;
-
-	ret = fan49103_init_regs();
+	ret = fan49103_configure(client);
 	if(ret) {
 		dev_err(&client->dev, "fan49103 init regs failed, ret = %d\n", ret);
 		goto exit_free_io_port;
@@ -232,6 +231,9 @@ static int fan49103_probe(struct i2c_client *client, const struct i2c_device_id 
 	}
 #endif
 
+	mutex_lock(&fan49103_lock);
+	g_i2c_client = client;
+	mutex_unlock(&fan49103_lock);
 	return 0;
 
 #ifdef FAN_ENABLE_IRQ
@@ -242,8 +244,6 @@ exit_free_io_port:
 	fan49103_free_io_port(pdata);
 exit_free_client_data:
 	i2c_set_clientdata(client, NULL);
-	g_i2c_client = NULL;
-
 	return ret;
 }
 
@@ -251,17 +251,17 @@ static int fan49103_remove(struct i2c_client *client)
 {
 	struct fan49103_data *data = i2c_get_clientdata(client);
 
+	mutex_lock(&fan49103_lock);
+	if (g_i2c_client == client)
+		g_i2c_client = NULL;
+	mutex_unlock(&fan49103_lock);
+
 	sysfs_remove_group(&client->dev.kobj, &fan49103_attr_group);
-#ifdef CONFIG_DRM
-	msm_drm_unregister_client(&data->drm_notifier);
+#ifdef FAN_ENABLE_IRQ
+	free_irq(data->irq, data);
 #endif
 	fan49103_free_io_port(data->pdata);
-#ifdef FAN_ENABLE_IRQ
-	free_irq(client->irq, data);
-#endif
 	i2c_set_clientdata(client, NULL);
-	g_i2c_client = NULL;
-	kfree(data);
 
 	return 0;
 }
