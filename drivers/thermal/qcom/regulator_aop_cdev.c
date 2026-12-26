@@ -26,6 +26,7 @@
 struct reg_cooling_device {
 	struct thermal_cooling_device	*cdev;
 	unsigned int			min_state;
+	bool				retry;
 	const char			*resource_name;
 	struct mbox_chan		*qmp_chan;
 	struct mbox_client		*client;
@@ -101,10 +102,11 @@ static int reg_send_min_state(struct thermal_cooling_device *cdev,
 	if (state > REG_CDEV_MAX_STATE)
 		state = REG_CDEV_MAX_STATE;
 
-	if (reg_dev->min_state == state)
+	if (!reg_dev->retry && reg_dev->min_state == state)
 		return ret;
 
 	ret = aop_send_msg(reg_dev, state);
+	reg_dev->retry = !!ret;
 	if (ret) {
 		pr_err("regulator:%s switching to floor %lu error. err:%d\n",
 			reg_dev->resource_name, state, ret);
@@ -124,16 +126,9 @@ static int reg_get_cur_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static int reg_send_cur_state(struct thermal_cooling_device *cdev,
-				unsigned long state)
-{
-	return 0;
-}
-
 static struct thermal_cooling_device_ops reg_dev_ops = {
 	.get_max_state = reg_get_max_state,
 	.get_cur_state = reg_get_cur_state,
-	.set_cur_state = reg_send_cur_state,
 	.set_min_state = reg_send_min_state,
 	.get_min_state = reg_get_min_state,
 };
@@ -198,15 +193,27 @@ static int reg_dev_probe(struct platform_device *pdev)
 				pdev->dev.of_node,
 				(char *)reg_dev->resource_name,
 				reg_dev, &reg_dev_ops);
-	if (IS_ERR(reg_dev->cdev))
+	if (IS_ERR(reg_dev->cdev)) {
+		ret = PTR_ERR(reg_dev->cdev);
 		goto mbox_free;
+	}
 
-	return ret;
+	platform_set_drvdata(pdev, reg_dev);
+	return 0;
 
 mbox_free:
 	mbox_free_channel(reg_dev->qmp_chan);
 
 	return ret;
+}
+
+static int reg_dev_remove(struct platform_device *pdev)
+{
+	struct reg_cooling_device *reg_dev = platform_get_drvdata(pdev);
+
+	thermal_cooling_device_unregister(reg_dev->cdev);
+	mbox_free_channel(reg_dev->qmp_chan);
+	return 0;
 }
 
 static const struct of_device_id reg_dev_of_match[] = {
@@ -220,5 +227,6 @@ static struct platform_driver reg_dev_driver = {
 		.of_match_table = reg_dev_of_match,
 	},
 	.probe = reg_dev_probe,
+	.remove = reg_dev_remove,
 };
 builtin_platform_driver(reg_dev_driver);

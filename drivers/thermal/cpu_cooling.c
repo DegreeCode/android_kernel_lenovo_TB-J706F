@@ -107,6 +107,9 @@ struct cpufreq_cooling_device {
 	u32 last_load;
 	int cpu_id;
 	unsigned int cpufreq_state;
+	bool max_requested;
+	bool retry_ceiling;
+	bool retry_floor;
 	unsigned int clipped_freq;
 	unsigned int cpufreq_floor_state;
 	unsigned int floor_freq;
@@ -191,8 +194,7 @@ static int cpufreq_cooling_pm_notify(struct notifier_block *nb,
 			if (cpufreq_cdev->cpu_id == -1)
 				continue;
 			mutex_lock(&core_isolate_lock);
-			if (cpufreq_cdev->cpufreq_state ==
-				cpufreq_cdev->max_level) {
+			if (cpufreq_cdev->max_requested) {
 				cpu = cpufreq_cdev->cpu_id;
 				/*
 				 * Unlock this lock before calling
@@ -238,7 +240,7 @@ static int cpufreq_hp_offline(unsigned int offline_cpu)
 			continue;
 
 		mutex_lock(&core_isolate_lock);
-		if ((cpufreq_cdev->cpufreq_state == cpufreq_cdev->max_level) &&
+		if (cpufreq_cdev->max_requested &&
 			(cpumask_test_and_clear_cpu(offline_cpu,
 			&cpus_isolated_by_thermal)))
 			sched_unisolate_cpu_unlocked(offline_cpu);
@@ -268,7 +270,7 @@ static int cpufreq_hp_online(unsigned int online_cpu)
 			continue;
 
 		mutex_lock(&core_isolate_lock);
-		if (cpufreq_cdev->cpufreq_state == cpufreq_cdev->max_level) {
+		if (cpufreq_cdev->max_requested) {
 			cpumask_set_cpu(online_cpu, &cpus_pending_online);
 			ret = NOTIFY_BAD;
 		}
@@ -577,7 +579,7 @@ static int cpufreq_get_min_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
 
-	*state = cpufreq_cdev->cpufreq_floor_state;
+	*state = READ_ONCE(cpufreq_cdev->cpufreq_floor_state);
 
 	return 0;
 }
@@ -598,37 +600,36 @@ static int cpufreq_set_min_state(struct thermal_cooling_device *cdev,
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
 	unsigned int cpu = cpufreq_cdev->policy->cpu;
 	unsigned int floor_freq;
+	unsigned long index;
+	int ret;
 
 	if (state > cpufreq_cdev->max_level)
 		state = cpufreq_cdev->max_level;
 
-	if (cpufreq_cdev->cpufreq_floor_state == state)
+	if (!cpufreq_cdev->retry_floor &&
+	    cpufreq_cdev->cpufreq_floor_state == state)
 		return 0;
 
-	cpufreq_cdev->cpufreq_floor_state = state;
-
-	/*
-	 * Check if the device has a platform mitigation function that
-	 * can handle the CPU freq mitigation, if not, notify cpufreq
-	 * framework.
-	 */
-	if (cpufreq_cdev->plat_ops &&
-		cpufreq_cdev->plat_ops->floor_limit) {
-		/*
-		 * Last level is core isolation so use the frequency
-		 * of previous state.
-		 */
-		if (state == cpufreq_cdev->max_level)
-			state--;
-		floor_freq = cpufreq_cdev->freq_table[state].frequency;
+	index = state;
+	if (cpufreq_cdev->plat_ops && cpufreq_cdev->plat_ops->floor_limit) {
+		/* The last level is isolation, not a platform frequency. */
+		if (index == cpufreq_cdev->max_level)
+			index--;
+		floor_freq = cpufreq_cdev->freq_table[index].frequency;
+		ret = cpufreq_cdev->plat_ops->floor_limit(cpu, floor_freq);
+		if (ret) {
+			cpufreq_cdev->retry_floor = true;
+			return ret;
+		}
 		cpufreq_cdev->floor_freq = floor_freq;
-		cpufreq_cdev->plat_ops->floor_limit(cpu, floor_freq);
 	} else {
-		floor_freq = cpufreq_cdev->freq_table[state].frequency;
-		cpufreq_cdev->floor_freq = floor_freq;
+		cpufreq_cdev->floor_freq =
+			cpufreq_cdev->freq_table[index].frequency;
 		cpufreq_update_policy(cpu);
 	}
 
+	cpufreq_cdev->retry_floor = false;
+	WRITE_ONCE(cpufreq_cdev->cpufreq_floor_state, state);
 	return 0;
 }
 
@@ -647,7 +648,7 @@ static int cpufreq_get_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
 
-	*state = cpufreq_cdev->cpufreq_state;
+	*state = READ_ONCE(cpufreq_cdev->cpufreq_state);
 
 	return 0;
 }
@@ -667,71 +668,84 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
 	unsigned int clip_freq;
-	unsigned long prev_state;
 	struct device *cpu_dev;
-	int ret = 0;
-	int cpu = 0;
+	int ret, cpu;
+	bool isolate;
 
-	/* Request state should be less than max_level */
-	if (WARN_ON(state > cpufreq_cdev->max_level))
+	if (state > cpufreq_cdev->max_level)
 		return -EINVAL;
 
-	/* Check if the old cooling action is same as new cooling action */
-	if (cpufreq_cdev->cpufreq_state == state)
-		return 0;
-
+	/*
+	 * Hotplug needs the request before the scheduler can take its lock.
+	 * Report the new state only once the operation has succeeded.
+	 */
+	isolate = state == cpufreq_cdev->max_level;
 	mutex_lock(&core_isolate_lock);
 	cpu = (cpufreq_cdev->cpu_id == -1) ?
 		cpufreq_cdev->policy->cpu : cpufreq_cdev->cpu_id;
-	prev_state = cpufreq_cdev->cpufreq_state;
-	cpufreq_cdev->cpufreq_state = state;
+	if (isolate)
+		cpufreq_cdev->max_requested = true;
 	mutex_unlock(&core_isolate_lock);
-	/* If state is the last, isolate the CPU */
-	if (state == cpufreq_cdev->max_level) {
+
+	if (isolate) {
 		if (cpu_online(cpu) &&
-			(!cpumask_test_and_set_cpu(cpu,
-			&cpus_isolated_by_thermal))) {
-			if (sched_isolate_cpu(cpu))
+		    !cpumask_test_and_set_cpu(cpu, &cpus_isolated_by_thermal)) {
+			ret = sched_isolate_cpu(cpu);
+			if (ret) {
 				cpumask_clear_cpu(cpu,
-					&cpus_isolated_by_thermal);
+						  &cpus_isolated_by_thermal);
+				return ret;
+			}
 		}
-		cpumask_set_cpu(cpu, &cpus_in_max_cooling_level);
-		blocking_notifier_call_chain(&cpu_max_cooling_level_notifer,
-					     1, (void *)(long)cpu);
-		return ret;
-	} else if ((prev_state == cpufreq_cdev->max_level)
-			&& (state < cpufreq_cdev->max_level)) {
-		if (cpumask_test_and_clear_cpu(cpu, &cpus_pending_online)) {
-			cpu_dev = get_cpu_device(cpu);
-			ret = device_online(cpu_dev);
+		WRITE_ONCE(cpufreq_cdev->cpufreq_state, state);
+		if (!cpumask_test_and_set_cpu(cpu, &cpus_in_max_cooling_level))
+			blocking_notifier_call_chain(
+				&cpu_max_cooling_level_notifer, 1,
+				(void *)(long)cpu);
+		return 0;
+	}
+
+	/* Install the cap before hotplug or the scheduler can reuse the CPU. */
+	if (cpufreq_cdev->retry_ceiling ||
+	    cpufreq_cdev->cpufreq_state != state) {
+		cpufreq_cdev->retry_ceiling = true;
+		clip_freq = cpufreq_cdev->freq_table[state].frequency;
+		if (cpufreq_cdev->plat_ops &&
+		    cpufreq_cdev->plat_ops->ceil_limit) {
+			ret = cpufreq_cdev->plat_ops->ceil_limit(cpu,
+								clip_freq);
 			if (ret)
-				pr_err("CPU:%d online error:%d\n", cpu, ret);
-			goto update_frequency;
-		} else if (cpumask_test_and_clear_cpu(cpu,
-			&cpus_isolated_by_thermal)) {
-			sched_unisolate_cpu(cpu);
+				return ret;
+			cpufreq_cdev->clipped_freq = clip_freq;
+		} else {
+			cpufreq_cdev->clipped_freq = clip_freq;
+			cpufreq_update_policy(cpu);
 		}
-		cpumask_clear_cpu(cpu, &cpus_in_max_cooling_level);
+	}
+
+	mutex_lock(&core_isolate_lock);
+	cpufreq_cdev->max_requested = false;
+	mutex_unlock(&core_isolate_lock);
+	if (cpumask_test_and_clear_cpu(cpu, &cpus_pending_online)) {
+		cpu_dev = get_cpu_device(cpu);
+		ret = cpu_dev ? device_online(cpu_dev) : -ENODEV;
+		/* A positive result means the CPU was already online. */
+		if (ret < 0) {
+			cpumask_set_cpu(cpu, &cpus_pending_online);
+			return ret;
+		}
+	}
+	if (cpumask_test_and_clear_cpu(cpu, &cpus_isolated_by_thermal)) {
+		ret = sched_unisolate_cpu(cpu);
+		if (ret)
+			return ret;
+	}
+	if (cpumask_test_and_clear_cpu(cpu, &cpus_in_max_cooling_level))
 		blocking_notifier_call_chain(&cpu_max_cooling_level_notifer,
 					     0, (void *)(long)cpu);
-	}
-update_frequency:
-	clip_freq = cpufreq_cdev->freq_table[state].frequency;
-	cpufreq_cdev->cpufreq_state = state;
-	cpufreq_cdev->clipped_freq = clip_freq;
 
-	/* Check if the device has a platform mitigation function that
-	 * can handle the CPU freq mitigation, if not, notify cpufreq
-	 * framework.
-	 */
-	if (cpufreq_cdev->plat_ops) {
-		if (cpufreq_cdev->plat_ops->ceil_limit)
-			cpufreq_cdev->plat_ops->ceil_limit(cpu,
-						clip_freq);
-	} else {
-		cpufreq_update_policy(cpu);
-	}
-
+	cpufreq_cdev->retry_ceiling = false;
+	WRITE_ONCE(cpufreq_cdev->cpufreq_state, state);
 	return 0;
 }
 
@@ -1069,16 +1083,16 @@ __cpufreq_cooling_register(struct device_node *np,
 	}
 
 	cpufreq_cdev->plat_ops = plat_ops;
+	cpufreq_cdev->clipped_freq = cpufreq_cdev->freq_table[0].frequency;
+	cpufreq_cdev->floor_freq =
+		cpufreq_cdev->freq_table[cpufreq_cdev->max_level].frequency;
+	cpufreq_cdev->cpufreq_floor_state = cpufreq_cdev->max_level;
 
 	cdev = thermal_of_cooling_device_register(np, dev_name, cpufreq_cdev,
 						  cooling_ops);
 	if (IS_ERR(cdev))
 		goto remove_ida;
 
-	cpufreq_cdev->clipped_freq = cpufreq_cdev->freq_table[0].frequency;
-	cpufreq_cdev->floor_freq =
-		cpufreq_cdev->freq_table[cpufreq_cdev->max_level].frequency;
-	cpufreq_cdev->cpufreq_floor_state = cpufreq_cdev->max_level;
 	cpufreq_cdev->cdev = cdev;
 
 	mutex_lock(&cooling_list_lock);

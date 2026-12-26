@@ -58,8 +58,10 @@ static unsigned long get_target_state(struct thermal_instance *instance,
 	 * Otherwise, we use the current state of the
 	 * cdev in use to determine the next_target.
 	 */
-	cdev->ops->get_cur_state(cdev, &cur_state);
 	next_target = instance->target;
+	/* During a remote restart continue voting from the last request. */
+	if (cdev->ops->get_cur_state(cdev, &cur_state))
+		cur_state = next_target == THERMAL_NO_TARGET ? 0 : next_target;
 	dev_dbg(&cdev->device, "cur_state=%ld\n", cur_state);
 
 	if (!instance->initialized) {

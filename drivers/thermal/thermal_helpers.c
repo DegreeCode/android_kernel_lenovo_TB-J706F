@@ -198,7 +198,10 @@ int thermal_cdev_update_locked(struct thermal_cooling_device *cdev, bool retry)
 		}
 	}
 	trace_cdev_update_start(cdev);
-	ret = cdev->ops->set_cur_state(cdev, current_target);
+	if (cdev->ops->set_cur_state)
+		ret = cdev->ops->set_cur_state(cdev, current_target);
+	else
+		ret = current_target ? -EOPNOTSUPP : 0;
 	if (cdev->ops->set_min_state)
 		min_ret = cdev->ops->set_min_state(cdev, min_target);
 	cdev->updated = !ret && !min_ret;

@@ -27,6 +27,7 @@ struct reg_cooling_device {
 	unsigned int			lvl_ct;
 	char				reg_name[THERMAL_NAME_LENGTH];
 	bool				reg_enable;
+	bool				retry;
 };
 
 static int reg_get_max_state(struct thermal_cooling_device *cdev,
@@ -56,9 +57,11 @@ static int reg_set_min_state(struct thermal_cooling_device *cdev,
 	if (state > reg_dev->lvl_ct)
 		state = reg_dev->lvl_ct;
 
-	if (reg_dev->min_reg_state == state)
+	if (!reg_dev->retry && reg_dev->min_reg_state == state)
 		return ret;
 
+	/* Voltage may change even if the following enable/disable fails. */
+	reg_dev->retry = true;
 	ret = regulator_set_voltage(reg_dev->reg,
 			reg_dev->lvl[state], INT_MAX);
 	if (ret) {
@@ -85,6 +88,7 @@ static int reg_set_min_state(struct thermal_cooling_device *cdev,
 		reg_dev->reg_enable = true;
 	}
 	reg_dev->min_reg_state = state;
+	reg_dev->retry = false;
 
 	return ret;
 }
@@ -96,17 +100,9 @@ static int reg_get_cur_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static int reg_set_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long state)
-{
-	/* regulator cooling device doesn't support voltage ceil */
-	return 0;
-}
-
 static struct thermal_cooling_device_ops reg_device_ops = {
 	.get_max_state = reg_get_max_state,
 	.get_cur_state = reg_get_cur_state,
-	.set_cur_state = reg_set_cur_state,
 	.set_min_state = reg_set_min_state,
 	.get_min_state = reg_get_min_state,
 };
@@ -130,14 +126,14 @@ static int reg_cdev_probe(struct platform_device *pdev)
 
 	reg_dev->reg = devm_regulator_get(&pdev->dev, "regulator-cdev");
 	if (IS_ERR_OR_NULL(reg_dev->reg)) {
-		ret = PTR_ERR(reg_dev->reg);
+		ret = reg_dev->reg ? PTR_ERR(reg_dev->reg) : -ENODEV;
 		dev_err(&pdev->dev, "regulator register err:%d\n", ret);
 		return ret;
 	}
 	ret = of_property_count_u32_elems(np, "regulator-levels");
 	if (ret <= 0) {
 		dev_err(&pdev->dev, "Invalid levels err:%d\n", ret);
-		return ret;
+		return ret ?: -EINVAL;
 	}
 	reg_dev->lvl_ct = ret;
 	reg_dev->lvl = devm_kcalloc(&pdev->dev, reg_dev->lvl_ct,
@@ -166,7 +162,22 @@ static int reg_cdev_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	return ret;
+	platform_set_drvdata(pdev, reg_dev);
+	return 0;
+}
+
+static int reg_cdev_remove(struct platform_device *pdev)
+{
+	struct reg_cooling_device *reg_dev = platform_get_drvdata(pdev);
+	int ret;
+
+	thermal_cooling_device_unregister(reg_dev->cool_dev);
+	if (reg_dev->reg_enable) {
+		ret = regulator_disable(reg_dev->reg);
+		if (ret)
+			dev_err(&pdev->dev, "floor disable failed: %d\n", ret);
+	}
+	return 0;
 }
 
 static const struct of_device_id reg_cdev_of_match[] = {
@@ -180,5 +191,6 @@ static struct platform_driver reg_cdev_driver = {
 		.of_match_table = reg_cdev_of_match,
 	},
 	.probe = reg_cdev_probe,
+	.remove = reg_cdev_remove,
 };
 builtin_platform_driver(reg_cdev_driver);

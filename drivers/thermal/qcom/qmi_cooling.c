@@ -173,21 +173,23 @@ static int qmi_get_max_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static int qmi_get_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long *state)
+static int qmi_get_accepted_state(struct thermal_cooling_device *cdev,
+				  unsigned long *state)
 {
 	struct qmi_cooling_device *qmi_cdev = cdev->devdata;
+	struct qmi_tmd_instance *tmd = qmi_cdev->tmd;
+	int ret = 0;
 
-	if (!qmi_cdev)
-		return -EINVAL;
-
-	if (qmi_cdev->type == QMI_CDEV_MIN_LIMIT_TYPE) {
-		*state = 0;
-		return 0;
-	}
-	*state = READ_ONCE(qmi_cdev->accepted_state);
-
-	return 0;
+	/* Only a successful request on this connection confirms a level. */
+	mutex_lock(&tmd->mutex);
+	if (!qmi_cdev->connection_active)
+		ret = -ENOTCONN;
+	else if (!qmi_cdev->state_valid)
+		ret = -EAGAIN;
+	else
+		*state = qmi_cdev->accepted_state;
+	mutex_unlock(&tmd->mutex);
+	return ret;
 }
 
 static int qmi_tmd_send_state_request(struct qmi_cooling_device *qmi_cdev,
@@ -244,9 +246,10 @@ static int qmi_tmd_send_state_request(struct qmi_cooling_device *qmi_cdev,
 	return 0;
 }
 
-static int qmi_set_cur_or_min_state(struct qmi_cooling_device *qmi_cdev,
-				   unsigned long state)
+static int qmi_set_cur_or_min_state(struct thermal_cooling_device *cdev,
+				    unsigned long state)
 {
+	struct qmi_cooling_device *qmi_cdev = cdev->devdata;
 	struct qmi_tmd_instance *tmd = qmi_cdev->tmd;
 	unsigned int level;
 	int ret = 0;
@@ -272,71 +275,41 @@ static int qmi_set_cur_or_min_state(struct qmi_cooling_device *qmi_cdev,
 	ret = qmi_tmd_send_state_request(qmi_cdev, level);
 	qmi_cdev->state_valid = !ret;
 	if (!ret)
-		WRITE_ONCE(qmi_cdev->accepted_state, state);
+		qmi_cdev->accepted_state = state;
 out:
 	mutex_unlock(&tmd->mutex);
 	return ret;
 }
 
-static int qmi_set_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long state)
+static int qmi_get_floor_cur_state(struct thermal_cooling_device *cdev,
+				   unsigned long *state)
 {
-	struct qmi_cooling_device *qmi_cdev = cdev->devdata;
-
-	if (!qmi_cdev)
-		return -EINVAL;
-
-	if (qmi_cdev->type == QMI_CDEV_MIN_LIMIT_TYPE)
-		return 0;
-
-	return qmi_set_cur_or_min_state(qmi_cdev, state);
-}
-
-static int qmi_set_min_state(struct thermal_cooling_device *cdev,
-				 unsigned long state)
-{
-	struct qmi_cooling_device *qmi_cdev = cdev->devdata;
-
-	if (!qmi_cdev)
-		return -EINVAL;
-
-	if (qmi_cdev->type == QMI_CDEV_MAX_LIMIT_TYPE)
-		return 0;
-
-	return qmi_set_cur_or_min_state(qmi_cdev, state);
-}
-
-static int qmi_get_min_state(struct thermal_cooling_device *cdev,
-				 unsigned long *state)
-{
-	struct qmi_cooling_device *qmi_cdev = cdev->devdata;
-
-	if (!qmi_cdev)
-		return -EINVAL;
-
-	if (qmi_cdev->type == QMI_CDEV_MAX_LIMIT_TYPE) {
-		*state = 0;
-		return 0;
-	}
-	*state = READ_ONCE(qmi_cdev->accepted_state);
-
+	*state = 0;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops qmi_device_ops = {
+static const struct thermal_cooling_device_ops qmi_max_ops = {
 	.get_max_state = qmi_get_max_state,
-	.get_cur_state = qmi_get_cur_state,
-	.set_cur_state = qmi_set_cur_state,
-	.set_min_state = qmi_set_min_state,
-	.get_min_state = qmi_get_min_state,
+	.get_cur_state = qmi_get_accepted_state,
+	.set_cur_state = qmi_set_cur_or_min_state,
+};
+
+static const struct thermal_cooling_device_ops qmi_min_ops = {
+	.get_max_state = qmi_get_max_state,
+	.get_cur_state = qmi_get_floor_cur_state,
+	.set_min_state = qmi_set_cur_or_min_state,
+	.get_min_state = qmi_get_accepted_state,
 };
 
 static int qmi_register_cooling_device(struct qmi_cooling_device *qmi_cdev)
 {
+	const struct thermal_cooling_device_ops *ops;
 	struct thermal_cooling_device *cdev;
 
+	ops = qmi_cdev->type == QMI_CDEV_MIN_LIMIT_TYPE ?
+		&qmi_min_ops : &qmi_max_ops;
 	cdev = thermal_of_cooling_device_register(qmi_cdev->np,
-			qmi_cdev->cdev_name, qmi_cdev, &qmi_device_ops);
+			qmi_cdev->cdev_name, qmi_cdev, ops);
 	if (IS_ERR(cdev)) {
 		pr_err("Cooling register failed for %s, ret:%ld\n",
 			qmi_cdev->cdev_name, PTR_ERR(cdev));
@@ -400,7 +373,9 @@ static int verify_devices_and_register(struct qmi_tmd_instance *tmd)
 		goto reg_exit;
 	}
 	if (tmd_resp->resp.result != QMI_RESULT_SUCCESS_V01 ||
-	    !tmd_resp->mitigation_device_list_valid) {
+	    !tmd_resp->mitigation_device_list_valid ||
+	    tmd_resp->mitigation_device_list_len >
+		    ARRAY_SIZE(tmd_resp->mitigation_device_list)) {
 		ret = -EREMOTEIO;
 		goto reg_exit;
 	}
@@ -418,9 +393,6 @@ static int verify_devices_and_register(struct qmi_tmd_instance *tmd)
 
 			WRITE_ONCE(qmi_cdev->max_level,
 				   device->max_mitigation_level);
-			if (!qmi_cdev->cdev &&
-			    qmi_cdev->type == QMI_CDEV_MIN_LIMIT_TYPE)
-				qmi_cdev->accepted_state = qmi_cdev->max_level;
 			qmi_cdev->state_valid = false;
 			qmi_cdev->connection_active = true;
 			break;

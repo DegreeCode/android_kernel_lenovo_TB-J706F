@@ -816,7 +816,8 @@ static ssize_t thermal_cooling_device_state_store(struct device *dev,
 	unsigned long state, max_state;
 	int ret;
 
-	if (min_state && !cdev->ops->set_min_state)
+	if ((min_state && !cdev->ops->set_min_state) ||
+	    (!min_state && !cdev->ops->set_cur_state))
 		return -EPERM;
 
 	ret = kstrtoul(buf, 10, &state);

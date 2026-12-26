@@ -1044,7 +1044,7 @@ __thermal_cooling_device_register(struct device_node *np,
 		return ERR_PTR(-EINVAL);
 
 	if (!ops || !ops->get_max_state || !ops->get_cur_state ||
-	    !ops->set_cur_state)
+	    (!ops->set_cur_state && !ops->set_min_state))
 		return ERR_PTR(-EINVAL);
 
 	data = kzalloc(sizeof(*data), GFP_KERNEL);

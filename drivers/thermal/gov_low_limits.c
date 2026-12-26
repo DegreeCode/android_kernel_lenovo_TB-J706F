@@ -28,7 +28,7 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 	enum thermal_trip_type trip_type;
 	struct thermal_instance *instance;
 	bool throttle;
-	int old_target;
+	unsigned long old_target, target;
 
 	tz->ops->get_trip_temp(tz, trip, &trip_temp);
 	tz->ops->get_trip_type(tz, trip, &trip_type);
@@ -57,13 +57,16 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 			trip, trip_type, trip_temp, trip_hyst, throttle);
 
 		old_target = instance->target;
-		instance->target = (throttle) ? instance->upper
-					: THERMAL_NO_TARGET;
-		dev_dbg(&instance->cdev->device, "old_target=%d, target=%d\n",
-					old_target, (int)instance->target);
+		target = throttle ? instance->upper : THERMAL_NO_TARGET;
 
-		if (instance->initialized && old_target == instance->target)
+		if (instance->initialized && old_target == target)
 			continue;
+
+		/* Publish the target after any older retry has finished. */
+		mutex_lock(&instance->cdev->lock);
+		instance->target = target;
+		instance->cdev->updated = false;
+		mutex_unlock(&instance->cdev->lock);
 
 		if (!instance->initialized) {
 			if (instance->target != THERMAL_NO_TARGET) {
@@ -86,7 +89,6 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 		}
 
 		instance->initialized = true;
-		instance->cdev->updated = false; /* cdev needs update */
 	}
 
 	mutex_unlock(&tz->lock);
