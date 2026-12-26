@@ -101,7 +101,8 @@ static LIST_HEAD(pearl_devices);
 static bool pearl_pad_info;
 static bool pearl_kb_info;
 static unsigned int pearl_generation;
-static u8 pearl_snapshot;
+static unsigned long pearl_events;
+static int pearl_cradle_target;
 static char *cradle_enter_env[] = { "cradle_mode=on", NULL };
 static char *cradle_exit_env[] = { "cradle_mode=off", NULL };
 
@@ -206,7 +207,9 @@ struct i2c_hid {
 	struct mutex		reset_lock;
 	bool			pearl;
 	struct list_head	pearl_node;
-	u8			last_status;
+	unsigned long		notified;
+	struct delayed_work	pearl_retry;
+	unsigned int		pearl_retries;
 	u8			early_status[9];
 	unsigned int		early_generation;
 #ifdef CONFIG_DRM
@@ -503,30 +506,32 @@ out_unlock:
 	return ret;
 }
 
-/*
- * A cover report can arrive before one or both input devices exist.
- * Keep the latest shared snapshot separate from each endpoint's last
- * successful notification. Caller holds pearl_lock and driver_input_lock.
- */
-static void i2c_hid_pearl_notify(struct i2c_hid *ihid)
+/* An idle cover may send no more reports. Bound retries per snapshot. */
+static void i2c_hid_pearl_queue_retry(struct i2c_hid *ihid)
 {
-	struct kobject *kobj = &ihid->hid->dev.kobj;
-	u8 status = pearl_snapshot;
-	u8 changed = status ^ ihid->last_status;
-	int ret = 0;
+	if (ihid->pearl_retries < 3 &&
+	    queue_delayed_work(system_freezable_wq, &ihid->pearl_retry,
+			       msecs_to_jiffies(100 << ihid->pearl_retries)))
+		ihid->pearl_retries++;
+}
 
-	if (changed & (BIT(0) | BIT(6)))
-		ret |= kobject_uevent(kobj, tpd_status ?
-				      KOBJ_REMOVE : KOBJ_ADD);
-	if (changed & (BIT(0) | BIT(7)))
-		ret |= kobject_uevent(kobj, hall_status ?
-				      KOBJ_OFFLINE : KOBJ_ONLINE);
-	if (changed & BIT(0) ||
-	    ((ihid->last_status & 0x30) == 0x20) != (kb_status == 2))
-		ret |= kobject_uevent(kobj, kb_status == 2 ?
-				      KOBJ_UNBIND : KOBJ_BIND);
-	if (!ret)
-		ihid->last_status = status;
+/*
+ * Each endpoint can miss a different subset of the three actions. Record
+ * each success immediately so a reversal also undoes a partial update.
+ * Caller holds pearl_lock and driver_input_lock.
+ */
+static void i2c_hid_pearl_notify(struct i2c_hid *ihid,
+				 enum kobject_action on,
+				 enum kobject_action off)
+{
+	enum kobject_action action = pearl_events & BIT(on) ? on : off;
+
+	if (ihid->notified & BIT(action))
+		return;
+	if (kobject_uevent(&ihid->hid->dev.kobj, action))
+		return;
+	ihid->notified &= ~(BIT(on) | BIT(off));
+	ihid->notified |= BIT(action);
 }
 
 /* Caller holds pearl_lock and the HID driver semaphore. */
@@ -534,16 +539,27 @@ static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
 {
 	struct hid_device *hid = ihid->hid;
 
-	if (!hid->driver || !(hid->claimed & HID_CLAIMED_INPUT))
+	if (!hid->driver || !(hid->claimed & HID_CLAIMED_INPUT)) {
+		if (kb_connect)
+			i2c_hid_pearl_queue_retry(ihid);
 		return;
+	}
 
 	if (!hid->inputregister)
-		ihid->last_status = 0;
+		ihid->notified = 0;
 	hidinput_connection_worker(&hid->connection_work);
-	if (!kb_connect || !hid->inputregister)
+	if (!kb_connect)
 		return;
+	if (!hid->inputregister) {
+		i2c_hid_pearl_queue_retry(ihid);
+		return;
+	}
 
-	i2c_hid_pearl_notify(ihid);
+	i2c_hid_pearl_notify(ihid, KOBJ_ADD, KOBJ_REMOVE);
+	i2c_hid_pearl_notify(ihid, KOBJ_ONLINE, KOBJ_OFFLINE);
+	i2c_hid_pearl_notify(ihid, KOBJ_BIND, KOBJ_UNBIND);
+	if (ihid->notified != pearl_events)
+		i2c_hid_pearl_queue_retry(ihid);
 	if (!power_flag && hid->vendor == USB_VENDOR_ID_LENOVO) {
 		pm_wakeup_event(&ihid->client->dev, 200);
 		report_powerkey();
@@ -579,14 +595,51 @@ static void i2c_hid_pearl_update(struct i2c_hid *ihid)
 	up(&hid->driver_input_lock);
 }
 
+static bool i2c_hid_pearl_pending(struct i2c_hid *ihid)
+{
+	struct hid_device *hid = ihid->hid;
+
+	return READ_ONCE(hid->inputregister) != kb_connect ||
+	       ihid->notified != pearl_events ||
+	       (kb_connect && !power_flag &&
+		hid->vendor == USB_VENDOR_ID_LENOVO);
+}
+
+/* Cradle changes are shared and independent of input registration. */
+static void i2c_hid_pearl_cradle(struct i2c_hid *ihid)
+{
+	struct kobject *kobj = &ihid->hid->dev.kobj;
+
+	if (cradle_status == pearl_cradle_target)
+		return;
+	if (kobject_uevent_env(kobj, KOBJ_CHANGE, cradleconnect ?
+			       cradle_enter_env : cradle_exit_env))
+		i2c_hid_pearl_queue_retry(ihid);
+	else
+		cradle_status = pearl_cradle_target;
+}
+
+static void i2c_hid_pearl_retry(struct work_struct *work)
+{
+	struct i2c_hid *ihid = container_of(to_delayed_work(work),
+					    struct i2c_hid, pearl_retry);
+
+	/* Recheck membership and the newest snapshot, including detach. */
+	mutex_lock(&pearl_lock);
+	if (!list_empty(&ihid->pearl_node)) {
+		i2c_hid_pearl_cradle(ihid);
+		if (i2c_hid_pearl_pending(ihid))
+			i2c_hid_pearl_update(ihid);
+	}
+	mutex_unlock(&pearl_lock);
+}
+
 /* Only complete reports can update the shared cover state. */
 static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 {
 	struct i2c_hid *peer;
-	struct kobject *kobj = &ihid->hid->dev.kobj;
 	u8 status = report[3];
 
-	pearl_snapshot = status;
 	WRITE_ONCE(pearl_generation, pearl_generation + 1);
 	WRITE_ONCE(kb_connect, status & BIT(0));
 	tpd_status = (status >> 6) & 1;
@@ -603,20 +656,22 @@ static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
 		pearl_pad_info = !register_hardware_info("padmcu", KBhwinfo);
 	}
 
-	if (cradle_status != (cradleconnect ? 1 : 2)) {
-		if (!kobject_uevent_env(kobj, KOBJ_CHANGE, cradleconnect ?
-					 cradle_enter_env : cradle_exit_env))
-			cradle_status = cradleconnect ? 1 : 2;
-	}
+	pearl_events = 0;
+	if (kb_connect)
+		pearl_events = BIT(tpd_status ? KOBJ_REMOVE : KOBJ_ADD) |
+			       BIT(hall_status ? KOBJ_OFFLINE : KOBJ_ONLINE) |
+			       BIT(kb_status == 2 ? KOBJ_UNBIND : KOBJ_BIND);
+	pearl_cradle_target = cradleconnect ? 1 : 2;
+	ihid->pearl_retries = 0;
+	i2c_hid_pearl_cradle(ihid);
 
 	/* Also reconcile a silent peer. Its status IRQ may never arrive. */
 	list_for_each_entry(peer, &pearl_devices, pearl_node) {
+		if (peer != ihid)
+			peer->pearl_retries = 0;
 		if (!kb_connect)
-			peer->last_status = 0;
-		if (READ_ONCE(peer->hid->inputregister) != kb_connect ||
-		    (kb_connect && peer->last_status != status) ||
-		    (kb_connect && !power_flag &&
-		     peer->hid->vendor == USB_VENDOR_ID_LENOVO))
+			peer->notified = 0;
+		if (i2c_hid_pearl_pending(peer))
 			i2c_hid_pearl_update(peer);
 	}
 
@@ -1437,8 +1492,10 @@ static int i2c_hid_probe(struct i2c_client *client,
 	strlcpy(hid->phys, dev_name(&client->dev), sizeof(hid->phys));
 
 	/* Only Pearl initializes the reserved HID connection work. */
-	if (ihid->pearl)
+	if (ihid->pearl) {
 		INIT_WORK(&hid->connection_work, i2c_hid_pearl_worker);
+		INIT_DELAYED_WORK(&ihid->pearl_retry, i2c_hid_pearl_retry);
+	}
 	ret = hid_add_device(hid);
 	if (ret) {
 		if (ret != -ENODEV)
@@ -1509,6 +1566,8 @@ static int i2c_hid_remove(struct i2c_client *client)
 		if (list_empty(&pearl_devices)) {
 			WRITE_ONCE(kb_connect, 0);
 			WRITE_ONCE(irq_wake_enabled, false);
+			pearl_events = 0;
+			pearl_cradle_target = 0;
 			cradle_status = 0;
 			if (pearl_kb_info)
 				unregister_hardware_info("keyboardmcu");
@@ -1517,8 +1576,16 @@ static int i2c_hid_remove(struct i2c_client *client)
 			pearl_pad_info = false;
 			pearl_kb_info = false;
 			unregister_input_pwkey();
+		} else if (cradle_status != pearl_cradle_target) {
+			struct i2c_hid *peer;
+
+			peer = list_first_entry(&pearl_devices, struct i2c_hid,
+						pearl_node);
+			peer->pearl_retries = 0;
+			i2c_hid_pearl_queue_retry(peer);
 		}
 		mutex_unlock(&pearl_lock);
+		cancel_delayed_work_sync(&ihid->pearl_retry);
 		cancel_work_sync(&hid->connection_work);
 		device_remove_file(&hid->dev, &dev_attr_version);
 	}
@@ -1541,6 +1608,13 @@ static void i2c_hid_shutdown(struct i2c_client *client)
 
 	i2c_hid_set_power(client, I2C_HID_PWR_SLEEP);
 	free_irq(client->irq, ihid);
+	if (ihid->pearl) {
+		mutex_lock(&pearl_lock);
+		list_del_init(&ihid->pearl_node);
+		mutex_unlock(&pearl_lock);
+		cancel_delayed_work_sync(&ihid->pearl_retry);
+		cancel_work_sync(&ihid->hid->connection_work);
+	}
 }
 
 #ifdef CONFIG_PM_SLEEP
