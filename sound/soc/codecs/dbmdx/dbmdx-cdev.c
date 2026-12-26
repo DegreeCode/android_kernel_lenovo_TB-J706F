@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/kfifo.h>
+#include <linux/ktime.h>
 #include <linux/delay.h>
 
 #include "dbmdx-interface.h"
@@ -68,109 +69,65 @@ static int dbmdx_record_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-/*
- * read out of the kfifo as much as was requested or if requested more
- * as much as is in the FIFO
- */
-static ssize_t dbmdx_record_read(struct file *file, char __user *buf,
-				 size_t count_want, loff_t *f_pos)
-{
-	struct dbmdx_private *p = (struct dbmdx_private *)file->private_data;
-	size_t not_copied;
-	ssize_t to_copy = count_want;
-	int avail;
-	unsigned int copied;
-	int ret;
-
-	dev_dbg(p->dbmdx_dev, "%s: count_want:%zu f_pos:%lld\n",
-			__func__, count_want, *f_pos);
-
-	avail = kfifo_len(&p->detection_samples_kfifo);
-
-	if (avail == 0)
-		return 0;
-
-	if (count_want > avail)
-		to_copy = avail;
-
-	ret = kfifo_to_user(&p->detection_samples_kfifo,
-		buf, to_copy, &copied);
-	if (ret)
-		return -EIO;
-
-	not_copied = count_want - copied;
-	*f_pos = *f_pos + (count_want - not_copied);
-
-	return count_want - not_copied;
-}
-
-/*
- * read out of the kfifo as much as was requested and block until all
- * data is available or a timeout occurs
- */
-static ssize_t dbmdx_record_read_blocking(struct file *file, char __user *buf,
-		size_t count_want, loff_t *f_pos)
-{
-	struct dbmdx_private *p = (struct dbmdx_private *)file->private_data;
-
-	size_t not_copied;
-	ssize_t to_copy = count_want;
-	int avail;
-	unsigned int copied, total_copied = 0;
-	int ret;
-	unsigned long timeout = jiffies + msecs_to_jiffies(50);
-
-	dev_dbg(p->dbmdx_dev, "%s: count_want:%zu f_pos:%lld\n",
-			__func__, count_want, *f_pos);
-
-	avail = kfifo_len(&p->detection_samples_kfifo);
-
-	while ((total_copied < count_want) &&
-			time_before(jiffies, timeout) && avail) {
-		to_copy = avail;
-		if (count_want - total_copied < avail)
-			to_copy = count_want - total_copied;
-
-		ret = kfifo_to_user(&p->detection_samples_kfifo,
-			buf + total_copied, to_copy, &copied);
-		if (ret)
-			return -EIO;
-
-		total_copied += copied;
-
-		avail = kfifo_len(&p->detection_samples_kfifo);
-		if (avail == 0) {
-			if (p->va_flags.buffering)
-				usleep_range(19000, 20000);
-			else
-				break;
-		}
-	}
-
-	if (avail && (total_copied < count_want))
-		dev_err(p->dev, "dbmdx: timeout during reading\n");
-
-	not_copied = count_want - total_copied;
-	*f_pos = *f_pos + (count_want - not_copied);
-
-	return count_want - not_copied;
-}
-
-/* Drain any active FIFO access before the driver can free its buffers. */
+/* Minor 0 takes a snapshot. Minor 1 can wait for more buffered samples. */
 static ssize_t dbmdx_cdev_read(struct file *file, char __user *buf,
 			       size_t count, loff_t *pos)
 {
-	ssize_t ret;
+	bool blocking = iminor(file_inode(file)) &&
+			!(file->f_flags & O_NONBLOCK);
+	ktime_t deadline = blocking ? ktime_add_ms(ktime_get(), 50) : 0;
+	ssize_t total = 0;
+	int ret = 0;
 
 	mutex_lock(&record_lock);
-	if (record_file != file)
-		ret = -ENODEV;
-	else if (iminor(file_inode(file)))
-		ret = dbmdx_record_read_blocking(file, buf, count, pos);
-	else
-		ret = dbmdx_record_read(file, buf, count, pos);
+	for (;;) {
+		struct dbmdx_private *p;
+		struct kfifo *fifo;
+		unsigned int copied;
+		s64 remaining;
+
+		if (record_file != file) {
+			ret = -ENODEV;
+			break;
+		}
+		if (!count)
+			break;
+
+		p = file->private_data;
+		fifo = &p->detection_samples_kfifo;
+		if (!kfifo_is_empty(fifo)) {
+			ret = kfifo_to_user(fifo, buf + total,
+					    count - total, &copied);
+			total += copied;
+			if (ret) {
+				ret = -EIO;
+				break;
+			}
+		}
+		if (!blocking || total == count ||
+		    !READ_ONCE(p->va_flags.buffering))
+			break;
+
+		remaining = ktime_us_delta(deadline, ktime_get());
+		if (remaining <= 0)
+			break;
+		if (!kfifo_is_empty(fifo))
+			continue;
+
+		/*
+		 * Removal can invalidate the file while we wait. Recheck
+		 * record_file before touching the device or FIFO again.
+		 */
+		mutex_unlock(&record_lock);
+		usleep_range(min_t(s64, remaining, 19000),
+			     min_t(s64, remaining, 20000));
+		mutex_lock(&record_lock);
+	}
 	mutex_unlock(&record_lock);
-	return ret;
+
+	if (total)
+		*pos += total;
+	return total ?: ret;
 }
 
 static const struct file_operations dbmdx_cdev_fops = {

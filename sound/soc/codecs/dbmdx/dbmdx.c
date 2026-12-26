@@ -19508,7 +19508,7 @@ int dbmdx_dev_probe(struct snd_soc_codec *codec)
 			dev_err(codec->dev,
 				"%s(): adding VA_VE controls failed\n",
 				__func__);
-			ret = -EIO;
+			goto out_err;
 		}
 		dev_info(codec->dev,
 			 "%s: %d VA_VE controls added\n",
@@ -21144,6 +21144,8 @@ static irqreturn_t dbmdx_sv_interrupt_soft(int irq, void *dev)
 struct dbmdx_platform {
 	struct dbmdx_private priv;
 	struct completion boot_done;
+	/* Common, up to three VA/VE groups, VQE and a terminator. */
+	const struct attribute_group *groups[6];
 };
 
 static int dbmdx_load_initial_fw(struct dbmdx_private *p)
@@ -21255,19 +21257,7 @@ static int dbmdx_get_va_resources(struct dbmdx_private *p)
 				__func__);
 	}
 
-	ret = sysfs_create_group(&p->dbmdx_dev->kobj,
-				 &dbmdx_va_attribute_group);
-	if (ret) {
-		dev_err(p->dbmdx_dev, "%s: failed to create VA sysfs group\n",
-			__func__);
-		goto err_free_irq;
-	}
-
 	return 0;
-err_free_irq:
-	p->va_flags.irq_inuse = 0;
-	irq_set_irq_wake(p->sv_irq, 0);
-	free_irq(p->sv_irq, p);
 err_kfifo_free:
 	kfifo_free(&p->detection_samples_kfifo);
 err_kfifo_pcm_free:
@@ -21298,8 +21288,6 @@ static void dbmdx_quiesce_va(struct dbmdx_private *p)
 static void dbmdx_free_va_resources(struct dbmdx_private *p)
 {
 	dev_dbg(p->dev, "%s\n", __func__);
-	sysfs_remove_group(&p->dbmdx_dev->kobj,
-			   &dbmdx_va_attribute_group);
 	dbmdx_quiesce_va(p);
 	if (p->primary_amodel.amodel_buf)
 		vfree(p->primary_amodel.amodel_buf);
@@ -21311,213 +21299,67 @@ static void dbmdx_free_va_resources(struct dbmdx_private *p)
 #endif
 	kfifo_free(&p->pcm_kfifo);
 	kfifo_free(&p->detection_samples_kfifo);
-#ifdef CONFIG_OF
-	if (p->pdata->va_cfg_values)
-		kfree(p->pdata->va_cfg_value);
-#endif
 }
-
-static int dbmdx_get_vqe_resources(struct dbmdx_private *p)
-{
-	int ret;
-
-	dev_dbg(p->dev, "%s\n", __func__);
-
-	ret = sysfs_create_group(&p->dbmdx_dev->kobj,
-				 &dbmdx_vqe_attribute_group);
-	if (ret) {
-		dev_err(p->dbmdx_dev, "%s: failed to create VQE sysfs group\n",
-			__func__);
-		return ret;
-	}
-
-	return 0;
-}
-
-static void dbmdx_free_vqe_resources(struct dbmdx_private *p)
-{
-	sysfs_remove_group(&p->dbmdx_dev->kobj,
-			   &dbmdx_vqe_attribute_group);
 
 #ifdef CONFIG_OF
-	if (p->pdata->vqe_cfg_values)
-		kfree(p->pdata->vqe_cfg_value);
-	if (p->pdata->vqe_modes_values)
-		kfree(p->pdata->vqe_modes_value);
-#endif
-}
-
+static void dbmdx_free_devtree_pdata(struct dbmdx_platform_data *pdata)
+{
+	kfree(pdata->va_cfg_value);
 #ifdef DBMDX_VA_VE_SUPPORT
-static int dbmdx_get_va_ve_chip_va_resources(struct dbmdx_private *p)
-{
-	int ret;
-
-	dev_dbg(p->dev, "%s\n", __func__);
-
-	atomic_set(&p->audio_owner, 0);
-
-#if defined(CONFIG_SND_SOC_DBMDX_SND_CAPTURE)
-	if (p->pdata->pcm_streaming_mode == 0)
-		INIT_WORK(&p->pcm_streaming_work,
-			dbmdx_pcm_streaming_work_mod_0);
-	else
-		INIT_WORK(&p->pcm_streaming_work,
-			dbmdx_pcm_streaming_work_mod_1);
-
+	kfree(pdata->va_ve_cfg_value);
+#endif
+	kfree(pdata->vqe_cfg_value);
+	kfree(pdata->vqe_modes_value);
+	kfree(pdata);
+}
 #endif
 
-	INIT_WORK(&p->sv_work, dbmdx_sv_work);
-	INIT_WORK(&p->uevent_work, dbmdx_uevent_work);
+static int dbmdx_create_sysfs_groups(struct dbmdx_platform *platform)
+{
+	struct dbmdx_private *p = &platform->priv;
+	const struct attribute_group **groups = platform->groups;
+	int n = 0;
 
-	ret = kfifo_alloc(&p->pcm_kfifo, MAX_KFIFO_BUFFER_SIZE_MONO,
-		GFP_KERNEL);
-
-	if (ret)  {
-		dev_err(p->dev, "%s: no kfifo memory\n", __func__);
-		ret = -ENOMEM;
-		goto err;
+	groups[n++] = &dbmdx_common_attribute_group;
+	if (p->pdata->feature_va) {
+		groups[n++] = &dbmdx_va_attribute_group;
+#ifdef DBMDX_VA_VE_SUPPORT
+	} else if (p->pdata->feature_va_ve) {
+		groups[n++] = &dbmdx_va_ve_common_attribute_group;
+		if (p->va_chip_enabled)
+			groups[n++] = &dbmdx_va_ve_chip_va_attribute_group;
+		if (p->va_ve_chip_enabled)
+			groups[n++] = &dbmdx_va_ve_chip_va_ve_attribute_group;
+#endif
 	}
+	if (p->pdata->feature_vqe)
+		groups[n++] = &dbmdx_vqe_attribute_group;
+	groups[n] = NULL;
 
-	p->detection_samples_kfifo_buf_size = MAX_KFIFO_BUFFER_SIZE;
-
-	p->detection_samples_kfifo_buf =
-	kmalloc(MAX_KFIFO_BUFFER_SIZE, GFP_KERNEL);
-
-	if (!p->detection_samples_kfifo_buf) {
-		dev_err(p->dev, "%s: no kfifo memory\n", __func__);
-		ret = -ENOMEM;
-		goto err_kfifo_pcm_free;
-	}
-
-	kfifo_init(&p->detection_samples_kfifo,
-		p->detection_samples_kfifo_buf, MAX_KFIFO_BUFFER_SIZE);
-
-	/* Switch ON capture backlog by default */
-	p->va_capture_on_detect = true;
-
-	/* default mode is PCM mode */
-	p->audio_mode = DBMDX_AUDIO_MODE_PCM;
-	p->audio_pcm_rate = 16000;
-	p->bytes_per_sample = 2;
-
-	p->va_flags.irq_inuse = 0;
-	if (p->sv_irq != -1) {
-		ret = request_threaded_irq(p->sv_irq,
-					  dbmdx_sv_interrupt_hard,
-					  dbmdx_sv_interrupt_soft,
-					  IRQF_TRIGGER_RISING,
-					  "dbmdx_sv", p);
-
-		if (ret < 0) {
-			dev_err(p->dev, "%s: cannot get irq\n", __func__);
-			goto err_kfifo_free;
-		}
-		ret = irq_set_irq_wake(p->sv_irq, 1);
-		if (ret < 0)
-			dev_err(p->dev, "%s: cannot set irq_set_irq_wake\n",
-				__func__);
-	}
-
-	ret = sysfs_create_group(&p->dbmdx_dev->kobj,
-				 &dbmdx_va_ve_chip_va_attribute_group);
-	if (ret) {
-		dev_err(p->dbmdx_dev, "%s: failed to create VA sysfs group\n",
-			__func__);
-		goto err_free_irq;
-	}
-
-	return 0;
-err_free_irq:
-	p->va_flags.irq_inuse = 0;
-	irq_set_irq_wake(p->sv_irq, 0);
-	free_irq(p->sv_irq, p);
-err_kfifo_free:
-	kfifo_free(&p->detection_samples_kfifo);
-err_kfifo_pcm_free:
-	kfifo_free(&p->pcm_kfifo);
-err:
-	return ret;
+	return sysfs_create_groups(&p->dbmdx_dev->kobj, groups);
 }
 
-static int dbmdx_get_va_ve_common_resources(struct dbmdx_private *p)
+static void dbmdx_free_resources(struct dbmdx_private *p)
 {
-	int ret;
-
-	dev_dbg(p->dev, "%s\n", __func__);
-
-
-	ret = sysfs_create_group(&p->dbmdx_dev->kobj,
-				 &dbmdx_va_ve_common_attribute_group);
-	if (ret) {
-		dev_err(p->dbmdx_dev,
-			"%s: failed to create VA_VE common sysfs group\n",
-			__func__);
-		return ret;
-	}
-
-	return 0;
-}
-
-static int dbmdx_get_va_ve_chip_va_ve_resources(struct dbmdx_private *p)
-{
-	int ret;
-
-	dev_dbg(p->dev, "%s\n", __func__);
-
-
-	ret = sysfs_create_group(&p->dbmdx_dev->kobj,
-				 &dbmdx_va_ve_chip_va_ve_attribute_group);
-	if (ret) {
-		dev_err(p->dbmdx_dev,
-			"%s: failed to create VA_VE chip va_ve sysfs group\n",
-			__func__);
-		return ret;
-	}
-
-	return 0;
-}
-
-static void dbmdx_free_va_ve_common_resources(struct dbmdx_private *p)
-{
-	dev_dbg(p->dev, "%s\n", __func__);
-	sysfs_remove_group(&p->dbmdx_dev->kobj,
-			   &dbmdx_va_ve_common_attribute_group);
-
-	if (p->external_usecase_loaded)
+	p->device_ready = false;
+	cancel_delayed_work_sync(&p->delayed_pm_work);
+	if (p->va_chip_enabled)
+		dbmdx_free_va_resources(p);
+#ifdef DBMDX_VA_VE_SUPPORT
+	if (p->pdata->feature_va_ve && p->external_usecase_loaded)
 		free_external_usecase_memory(&config_usecase_external);
-}
-
-static void dbmdx_free_va_ve_chip_va_resources(struct dbmdx_private *p)
-{
-	dev_dbg(p->dev, "%s\n", __func__);
-	sysfs_remove_group(&p->dbmdx_dev->kobj,
-			   &dbmdx_va_ve_chip_va_attribute_group);
-	dbmdx_quiesce_va(p);
-
-	if (p->primary_amodel.amodel_buf)
-		vfree(p->primary_amodel.amodel_buf);
-	if (p->secondary_amodel.amodel_buf)
-		vfree(p->secondary_amodel.amodel_buf);
-#ifdef DMBDX_OKG_AMODEL_SUPPORT
-	if (p->okg_amodel.amodel_buf)
-		vfree(p->okg_amodel.amodel_buf);
-#endif
-	kfifo_free(&p->pcm_kfifo);
-	kfifo_free(&p->detection_samples_kfifo);
-}
-
-static void dbmdx_free_va_ve_chip_va_ve_resources(struct dbmdx_private *p)
-{
-	dev_dbg(p->dev, "%s\n", __func__);
-	sysfs_remove_group(&p->dbmdx_dev->kobj,
-			   &dbmdx_va_ve_chip_va_ve_attribute_group);
-
-#ifdef CONFIG_OF
-	if (p->pdata->va_ve_cfg_values)
-		kfree(p->pdata->va_ve_cfg_value);
 #endif
 }
-#endif /* DBMDX_VA_VE_SUPPORT */
+
+static void dbmdx_remove_chips(struct dbmdx_private *p)
+{
+#ifdef DBMDX_VA_VE_SUPPORT
+	if (p->va_ve_chip_enabled)
+		dbmdx_va_ve_chip_remove(p);
+#endif
+	if (p->va_chip_enabled || p->pdata->feature_vqe)
+		dbmdx_va_chip_remove(p);
+}
 
 static int dbmdx_common_probe(struct dbmdx_private *p)
 {
@@ -21619,82 +21461,26 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 		goto err_class_destroy;
 	}
 
-	ret = sysfs_create_group(&p->dbmdx_dev->kobj,
-				 &dbmdx_common_attribute_group);
-	if (ret) {
-		dev_err(p->dbmdx_dev, "%s: failed to create sysfs group\n",
-			__func__);
-		goto err_device_unregister;
-	}
-
-	if (p->pdata->feature_va) {
+	if (p->va_chip_enabled || p->pdata->feature_vqe) {
 		ret = dbmdx_va_chip_probe(p);
 		if (ret) {
 			dev_err(p->dev,
 				"%s: could not probe va chip\n", __func__);
-			goto err_sysfs_remove_group;
-		}
-		ret = dbmdx_get_va_resources(p);
-		if (ret) {
-			dev_err(p->dev,
-				"%s: could not get VA resources\n", __func__);
-			goto err_chip_remove;
+			goto err_device_unregister;
 		}
 	}
 #ifdef DBMDX_VA_VE_SUPPORT
-	else if (p->pdata->feature_va_ve) {
-		if (p->va_chip_enabled) {
-			ret = dbmdx_va_chip_probe(p);
-			if (ret) {
-				dev_err(p->dev,
-					"%s: could not probe va chip\n",
-					__func__);
-				goto err_sysfs_remove_group;
-			}
-		}
+	if (p->pdata->feature_va_ve) {
 		if (p->va_ve_chip_enabled) {
 			ret = dbmdx_va_ve_chip_probe(p);
 			if (ret) {
 				dev_err(p->dev,
 					"%s: could not probe va_ve chip\n",
 					__func__);
-				if (p->va_chip_enabled)
+				if (p->va_chip_enabled || p->pdata->feature_vqe)
 					dbmdx_va_chip_remove(p);
-				goto err_sysfs_remove_group;
+				goto err_device_unregister;
 			}
-		}
-
-		ret = dbmdx_get_va_ve_common_resources(p);
-		if (ret) {
-			dev_err(p->dev,
-				"%s: could not get VA_VE common resources\n",
-				__func__);
-			goto err_chip_remove;
-		}
-
-		if (p->va_chip_enabled) {
-			ret = dbmdx_get_va_ve_chip_va_resources(p);
-			if (ret) {
-				dev_err(p->dev,
-				"%s: couldn't get VA_VE chip VA resources\n",
-					__func__);
-				dbmdx_free_va_ve_common_resources(p);
-				goto err_chip_remove;
-			}
-		}
-
-		if (p->va_ve_chip_enabled) {
-			ret = dbmdx_get_va_ve_chip_va_ve_resources(p);
-			if (ret) {
-				dev_err(p->dev,
-				"%s: couldn't get VA_VE chip VA_VE resources\n",
-					__func__);
-				dbmdx_free_va_ve_common_resources(p);
-				if (p->va_chip_enabled)
-					dbmdx_free_va_ve_chip_va_resources(p);
-				goto err_chip_remove;
-			}
-
 		}
 
 		p->qed_expiration_time_ms = 0xffff;
@@ -21709,30 +21495,22 @@ static int dbmdx_common_probe(struct dbmdx_private *p)
 #endif
 	}
 #endif
-	if (p->pdata->feature_vqe) {
-		if (!p->pdata->feature_va) {
-			ret = dbmdx_va_chip_probe(p);
-			if (ret) {
-				dev_err(p->dev,
-					"%s: could not probe va chip\n",
-					__func__);
-				goto err_sysfs_remove_group;
-			}
-		}
-		ret = dbmdx_get_vqe_resources(p);
-		if (ret) {
-			dev_err(p->dev,
-				"%s: could not get VQE resources\n", __func__);
-			goto err_free_resources;
-		}
+	if (p->va_chip_enabled) {
+		ret = dbmdx_get_va_resources(p);
+		if (ret)
+			goto err_chip_remove;
 	}
+
+	ret = dbmdx_create_sysfs_groups(platform);
+	if (ret)
+		goto err_free_resources;
 
 	p->cur_reset_gpio = p->pdata->gpio_reset;
 	p->cur_wakeup_gpio = p->pdata->gpio_wakeup;
 
 	ret = dbmdx_register_cdev(p);
 	if (ret)
-		goto err_free_resources;
+		goto err_remove_groups;
 #ifndef ALSA_SOC_INTERFACE_NOT_SUPPORTED
 	ret = dbmdx_get_dai_drivers(p);
 	if (ret)
@@ -21787,33 +21565,12 @@ err_free_dais:
 #endif
 err_deregister_cdev:
 	dbmdx_deregister_cdev(p);
+err_remove_groups:
+	sysfs_remove_groups(&p->dbmdx_dev->kobj, platform->groups);
 err_free_resources:
-	if (p->pdata->feature_va)
-		dbmdx_free_va_resources(p);
-	if (p->pdata->feature_vqe)
-		dbmdx_free_vqe_resources(p);
-#ifdef DBMDX_VA_VE_SUPPORT
-	if (p->pdata->feature_va_ve) {
-		if (p->va_chip_enabled)
-			dbmdx_free_va_ve_chip_va_resources(p);
-		if (p->va_ve_chip_enabled)
-			dbmdx_free_va_ve_chip_va_ve_resources(p);
-		dbmdx_free_va_ve_common_resources(p);
-	}
-#endif
+	dbmdx_free_resources(p);
 err_chip_remove:
-	if (p->pdata->feature_va || p->pdata->feature_vqe)
-		dbmdx_va_chip_remove(p);
-#ifdef DBMDX_VA_VE_SUPPORT
-	if (p->pdata->feature_va_ve) {
-		if (p->va_chip_enabled)
-			dbmdx_va_chip_remove(p);
-		if (p->va_ve_chip_enabled)
-			dbmdx_va_ve_chip_remove(p);
-	}
-#endif
-err_sysfs_remove_group:
-	sysfs_remove_group(&p->dbmdx_dev->kobj, &dbmdx_common_attribute_group);
+	dbmdx_remove_chips(p);
 err_device_unregister:
 	device_unregister(p->dbmdx_dev);
 err_class_destroy:
@@ -21843,30 +21600,11 @@ static void dbmdx_common_remove(struct dbmdx_private *p)
 	snd_soc_unregister_codec(p->dev);
 #endif
 	dbmdx_deregister_cdev(p);
-	sysfs_remove_group(&p->dbmdx_dev->kobj, &dbmdx_common_attribute_group);
+	/* Drain all callbacks that can rearm PM before stopping VA workers. */
+	sysfs_remove_groups(&p->dbmdx_dev->kobj, platform->groups);
 	dbmdx_data = NULL;
-	p->device_ready = false;
-	cancel_delayed_work_sync(&p->delayed_pm_work);
-
-	if (p->pdata->feature_va) {
-		dbmdx_free_va_resources(p);
-		dbmdx_va_chip_remove(p);
-	}
-#ifdef DBMDX_VA_VE_SUPPORT
-	else if (p->pdata->feature_va_ve) {
-		if (p->va_chip_enabled) {
-			dbmdx_free_va_ve_chip_va_resources(p);
-			dbmdx_va_chip_remove(p);
-		}
-		if (p->va_ve_chip_enabled) {
-			dbmdx_free_va_ve_chip_va_ve_resources(p);
-			dbmdx_va_ve_chip_remove(p);
-		}
-		dbmdx_free_va_ve_common_resources(p);
-	}
-#endif
-	if (p->pdata->feature_vqe)
-		dbmdx_free_vqe_resources(p);
+	dbmdx_free_resources(p);
+	dbmdx_remove_chips(p);
 
 #ifndef CONFIG_SND_SOC_DBMDX
 	dbmdx_deinit_interface();
@@ -21897,7 +21635,7 @@ static void dbmdx_common_remove(struct dbmdx_private *p)
 	kfree(p->interface_types);
 	kfree(p->interfaces);
 #ifdef CONFIG_OF
-	kfree(p->pdata);
+	dbmdx_free_devtree_pdata(p->pdata);
 #endif
 	kfree(platform);
 }
@@ -21956,7 +21694,7 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 		if (ret < 0) {
 			dev_err(p->dev, "%s: error requesting sv gpio\n",
 				__func__);
-			goto err_gpio_free;
+			goto err_free_reset;
 		}
 		gpio_direction_input(p->pdata->gpio_sv);
 
@@ -21965,7 +21703,7 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 		if (ret < 0) {
 			dev_err(p->dev, "%s: cannot map gpio to irq\n",
 				__func__);
-			goto err_gpio_free;
+			goto err_free_sv;
 		}
 	}
 	/* d2 strap 1 - only on some boards */
@@ -21981,14 +21719,15 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 		if (ret < 0) {
 			dev_err(p->dev, "%s: error requesting d2 strap1 gpio\n",
 				__func__);
-			goto err_gpio_free;
+			goto err_free_sv;
 		} else {
 			/* keep it as input */
-			if (gpio_direction_input(p->pdata->gpio_d2strap1)) {
+			ret = gpio_direction_input(p->pdata->gpio_d2strap1);
+			if (ret) {
 				dev_err(p->dev,
 					"%s: error setting d2 strap1 gpio to input\n",
 					__func__);
-				goto err_gpio_free;
+				goto err_free_strap;
 			}
 #ifdef CONFIG_OF
 			ret = of_property_read_u32(np, "d2-strap1-rst-val",
@@ -22025,7 +21764,7 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 		if (ret < 0) {
 			dev_err(p->dev, "%s: error requesting wakeup gpio\n",
 				__func__);
-			goto err_gpio_free;
+			goto err_free_strap;
 		}
 		/* keep the wakeup pin high */
 		gpio_direction_output(p->pdata->gpio_wakeup, 1);
@@ -22034,15 +21773,14 @@ static int dbmdx_va_chip_probe(struct dbmdx_private *p)
 
 	return 0;
 
-err_gpio_free:
-	if (p->pdata->gpio_wakeup >= 0)
-		gpio_free(p->pdata->gpio_wakeup);
+err_free_strap:
 	if (p->pdata->gpio_d2strap1 >= 0)
 		gpio_free(p->pdata->gpio_d2strap1);
+err_free_sv:
 	if (p->pdata->gpio_sv >= 0)
 		gpio_free(p->pdata->gpio_sv);
-	if (p->pdata->gpio_reset >= 0)
-		gpio_free(p->pdata->gpio_reset);
+err_free_reset:
+	gpio_free(p->pdata->gpio_reset);
 err:
 	return ret;
 }
@@ -22162,9 +21900,7 @@ static int dbmdx_va_ve_chip_probe(struct dbmdx_private *p)
 	return 0;
 
 err_gpio_free:
-	if (p->pdata->gpio_wakeup_va_ve >= 0)
-		gpio_free(p->pdata->gpio_wakeup_va_ve);
-	if (p->pdata->gpio_reset_va_ve >= 0)
+	if (!p->pdata->reset_gpio_shared)
 		gpio_free(p->pdata->gpio_reset_va_ve);
 err:
 	return ret;
@@ -22174,7 +21910,7 @@ static void dbmdx_va_ve_chip_remove(struct dbmdx_private *p)
 {
 	if (p->pdata->gpio_wakeup_va_ve >= 0)
 		gpio_free(p->pdata->gpio_wakeup_va_ve);
-	if (p->pdata->gpio_reset_va_ve >= 0)
+	if (!p->pdata->reset_gpio_shared && p->pdata->gpio_reset_va_ve >= 0)
 		gpio_free(p->pdata->gpio_reset_va_ve);
 }
 #endif /* DBMDX_VA_VE_SUPPORT */
@@ -22459,7 +22195,7 @@ static int dbmdx_get_va_devtree_pdata(struct device *dev,
 			dev_err(dev, "%s: Could not read VA configuration\n",
 				__func__);
 			ret = -EIO;
-			goto out_free_va_resources;
+			goto out_err;
 		}
 		dev_info(dev,
 			"%s: using %u VA configuration values from dev-tree\n",
@@ -22476,7 +22212,7 @@ static int dbmdx_get_va_devtree_pdata(struct device *dev,
 	if (ret != 0) {
 		dev_err(p->dev, "%s: invalid or missing 'va-mic-config'\n",
 			__func__);
-		goto out_free_va_resources;
+		goto out_err;
 	}
 	dev_info(dev,
 		"%s: using %u VA mic configuration values from device-tree\n",
@@ -22491,7 +22227,7 @@ static int dbmdx_get_va_devtree_pdata(struct device *dev,
 	if (ret != 0) {
 		dev_err(p->dev, "%s: invalid or missing 'va-mic-mode'\n",
 			__func__);
-		goto out_free_va_resources;
+		goto out_err;
 	}
 	dev_info(dev, "%s: VA default mic config: 0x%8.8x\n",
 		 __func__, pdata->va_initial_mic_config);
@@ -22576,20 +22312,17 @@ static int dbmdx_get_va_devtree_pdata(struct device *dev,
 			(p->pdata->pcm_streaming_mode != 0 &&
 				p->pdata->pcm_streaming_mode != 1)) {
 		dev_err(p->dev, "%s: invalid 'pcm_streaming_mode'\n", __func__);
-		goto out_free_va_resources;
+		ret = -EINVAL;
+		goto out_err;
 	}
 
 	ret = dbmdx_get_fw_interfaces(p, "va-interfaces",
 		p->pdata->va_interfaces);
 	if (ret)
-		goto out_free_va_resources;
+		goto out_err;
 
 	return 0;
 
-out_free_va_resources:
-	if (pdata->va_cfg_values)
-		kfree(pdata->va_cfg_value);
-	pdata->va_cfg_values = 0;
 out_err:
 	return ret;
 }
@@ -22656,7 +22389,7 @@ static int dbmdx_get_va_ve_devtree_pdata(struct device *dev,
 			dev_err(dev, "%s: Could not read VA_VE configuration\n",
 				__func__);
 			ret = -EIO;
-			goto out_free_va_ve_resources;
+			goto out_err;
 		}
 		dev_info(dev,
 			"%s: using %u VA_VE conf. values from dev-tree\n",
@@ -22687,14 +22420,10 @@ static int dbmdx_get_va_ve_devtree_pdata(struct device *dev,
 	ret = dbmdx_get_fw_interfaces(p, "va_ve-interfaces",
 						p->pdata->va_ve_interfaces);
 	if (ret)
-		goto out_free_va_ve_resources;
+		goto out_err;
 
 	return 0;
 
-out_free_va_ve_resources:
-	if (pdata->va_ve_cfg_values)
-		kfree(pdata->va_ve_cfg_value);
-	pdata->va_ve_cfg_values = 0;
 out_err:
 	return ret;
 }
@@ -22760,7 +22489,7 @@ static int dbmdx_get_vqe_devtree_pdata(struct device *dev,
 			dev_err(dev, "%s: Could not read VQE configuration\n",
 				__func__);
 			ret = -EIO;
-			goto out_free_vqe_resources;
+			goto out_err;
 		}
 
 		dev_info(dev,
@@ -22780,7 +22509,7 @@ static int dbmdx_get_vqe_devtree_pdata(struct device *dev,
 
 		if (!pdata->vqe_modes_value) {
 			ret = -ENOMEM;
-			goto out_free_vqe_resources;
+			goto out_err;
 		}
 
 		pdata->vqe_modes_values /= sizeof(u32);
@@ -22792,7 +22521,7 @@ static int dbmdx_get_vqe_devtree_pdata(struct device *dev,
 			dev_err(dev, "%s: Could not read VQE modes\n",
 				__func__);
 			ret = -EIO;
-			goto out_free_vqe_resources_2;
+			goto out_err;
 		}
 		dev_info(dev,
 			"%s: using %u VQE modes values from device-tree\n",
@@ -22812,18 +22541,10 @@ static int dbmdx_get_vqe_devtree_pdata(struct device *dev,
 	ret = dbmdx_get_fw_interfaces(p, "vqe-interfaces",
 		p->pdata->vqe_interfaces);
 	if (ret)
-		goto out_free_vqe_resources_2;
+		goto out_err;
 
 	return 0;
 
-out_free_vqe_resources_2:
-	if (pdata->vqe_modes_values)
-		kfree(pdata->vqe_modes_value);
-	pdata->vqe_modes_values = 0;
-out_free_vqe_resources:
-	if (pdata->vqe_cfg_values)
-		kfree(pdata->vqe_cfg_value);
-	pdata->vqe_cfg_values = 0;
 out_err:
 	return ret;
 }
@@ -22964,7 +22685,6 @@ static int dbmdx_get_devtree_pdata(struct device *dev,
 		if (ret != 0) {
 			dev_err(dev, "%s: Error reading VA device tree data\n",
 				__func__);
-			ret = -EINVAL;
 			goto out_err;
 		}
 	}
@@ -22977,7 +22697,6 @@ static int dbmdx_get_devtree_pdata(struct device *dev,
 				dev_err(dev,
 				"%s: Error reading VA device tree data\n",
 					__func__);
-				ret = -EINVAL;
 				goto out_err;
 			}
 		}
@@ -22988,7 +22707,6 @@ static int dbmdx_get_devtree_pdata(struct device *dev,
 				dev_err(dev,
 				"%s: Error reading VA_VE device tree data\n",
 				__func__);
-				ret = -EINVAL;
 				goto out_err;
 			}
 		}
@@ -23000,7 +22718,6 @@ static int dbmdx_get_devtree_pdata(struct device *dev,
 		if (ret != 0) {
 			dev_err(dev, "%s: Error reading VQE device tree data\n",
 				__func__);
-			ret = -EINVAL;
 			goto out_err;
 		}
 	}
@@ -23610,6 +23327,7 @@ static int dbmdx_find_chip_interface(struct device_node *np,
 	if (i2c_client) {
 		/* got I2C command interface */
 		c = i2c_get_clientdata(i2c_client);
+		put_device(&i2c_client->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 
@@ -23620,6 +23338,7 @@ static int dbmdx_find_chip_interface(struct device_node *np,
 	if (uart_client) {
 		/* got UART command interface */
 		c = dev_get_drvdata(&uart_client->dev);
+		put_device(&uart_client->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 		*active_interface = DBMDX_INTERFACE_UART;
@@ -23629,6 +23348,7 @@ static int dbmdx_find_chip_interface(struct device_node *np,
 	if (spi_dev) {
 		/* got spi command interface */
 		c = spi_get_drvdata(spi_dev);
+		put_device(&spi_dev->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 
@@ -23637,7 +23357,7 @@ static int dbmdx_find_chip_interface(struct device_node *np,
 
 	*chip = c;
 
-	return c ? 0 : -EINVAL;
+	return c ? 0 : -EPROBE_DEFER;
 }
 
 static int dbmdx_get_fw_interfaces(struct dbmdx_private *p,
@@ -23713,6 +23433,7 @@ static int dbmdx_interface_probe_single(struct dbmdx_private *p)
 	}
 
 	ret = dbmdx_find_chip_interface(interface_np, &chip, &active_interface);
+	of_node_put(interface_np);
 	if (ret == -EPROBE_DEFER)
 		goto out;
 	if (ret != 0) {
@@ -23753,94 +23474,6 @@ out:
 	kfree(p->interfaces);
 	kfree(p->interface_types);
 	return ret;
-}
-
-static int dbmdx_interface_probe_multi(struct dbmdx_private *p)
-{
-	int ret = 0;
-	unsigned int nr_interfaces = 0;
-	int i = 0;
-	struct device_node *np = p->dev->of_node;
-	struct device_node *interface_np;
-	struct chip_interface *chip;
-	struct chip_interface **interfaces = NULL;
-	enum dbmdx_bus_interface	*interface_types = NULL;
-	enum dbmdx_bus_interface	*new_interface_types;
-	struct chip_interface **new_interfaces;
-	enum dbmdx_bus_interface active_interface = DBMDX_INTERFACE_NONE;
-
-	do {
-		interface_np = of_parse_phandle(np, "cd-interfaces", i++);
-		if (!interface_np)
-			continue;
-
-		ret = dbmdx_find_chip_interface(interface_np, &chip,
-							&active_interface);
-		if (ret == -EPROBE_DEFER)
-			goto out;
-		if (ret != 0) {
-			dev_err(p->dev, "%s: invalid interface phandle\n",
-				__func__);
-			goto out;
-		}
-
-		new_interfaces = krealloc(interfaces,
-					  sizeof(struct chip_interface *) *
-					  (nr_interfaces + 1),
-					  GFP_KERNEL);
-		if (!new_interfaces) {
-			dev_err(p->dev, "%s: no memory for interfaces\n",
-				__func__);
-			goto out;
-		}
-
-		new_interface_types = krealloc(interface_types,
-					  sizeof(enum dbmdx_bus_interface) *
-					  (nr_interfaces + 1),
-					  GFP_KERNEL);
-		if (!new_interface_types) {
-			dev_err(p->dev, "%s: no memory for interface types\n",
-				__func__);
-			goto out;
-		}
-
-		interfaces = new_interfaces;
-		interfaces[nr_interfaces] = chip;
-		interface_types = new_interface_types;
-		interface_types[nr_interfaces] = active_interface;
-		nr_interfaces++;
-
-	} while (interface_np);
-
-	if (!nr_interfaces) {
-		dev_err(p->dev, "%s: invalid nr of interfaces\n",
-			__func__);
-		ret = -EINVAL;
-		goto out_free_interfaces;
-	}
-
-	p->nr_of_interfaces = nr_interfaces;
-	p->interfaces = interfaces;
-	p->interface_types = interface_types;
-
-	dev_info(p->dev, "%s: found %u interfaces\n", __func__, nr_interfaces);
-
-
-	return 0;
-out_free_interfaces:
-	kfree(interfaces);
-	kfree(interface_types);
-out:
-	return ret;
-}
-
-static int dbmdx_interface_probe(struct dbmdx_private *p)
-{
-	/* check for features */
-	if (p->pdata->multi_interface_support)
-		return dbmdx_interface_probe_multi(p);
-
-	return dbmdx_interface_probe_single(p);
 }
 
 #else
@@ -24414,6 +24047,7 @@ static int dbmdx_find_chip_interface(struct chip_interface **chip,
 	if (i2c_client) {
 		/* got I2C command interface */
 		c = i2c_get_clientdata(i2c_client);
+		put_device(&i2c_client->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 
@@ -24438,6 +24072,7 @@ static int dbmdx_find_chip_interface(struct chip_interface **chip,
 	if (uart_client) {
 		/* got UART command interface */
 		c = dev_get_drvdata(&uart_client->dev);
+		put_device(&uart_client->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 		*active_interface = DBMDX_INTERFACE_UART;
@@ -24464,6 +24099,7 @@ static int dbmdx_find_chip_interface(struct chip_interface **chip,
 
 		/* got spi command interface */
 		c = spi_get_drvdata(spi_dev);
+		put_device(&spi_dev->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 
@@ -24472,7 +24108,7 @@ static int dbmdx_find_chip_interface(struct chip_interface **chip,
 
 	*chip = c;
 
-	return c ? 0 : -EINVAL;
+	return c ? 0 : -EPROBE_DEFER;
 }
 static int dbmdx_find_chip_interface_by_name(const char *iface_name,
 				struct chip_interface **chip,
@@ -24490,6 +24126,7 @@ static int dbmdx_find_chip_interface_by_name(const char *iface_name,
 	if (i2c_client) {
 		/* got I2C command interface */
 		c = i2c_get_clientdata(i2c_client);
+		put_device(&i2c_client->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 
@@ -24502,6 +24139,7 @@ static int dbmdx_find_chip_interface_by_name(const char *iface_name,
 	if (uart_client) {
 		/* got UART command interface */
 		c = dev_get_drvdata(&uart_client->dev);
+		put_device(&uart_client->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 		*active_interface = DBMDX_INTERFACE_UART;
@@ -24517,6 +24155,7 @@ static int dbmdx_find_chip_interface_by_name(const char *iface_name,
 
 		/* got spi command interface */
 		c = spi_get_drvdata(spi_dev);
+		put_device(&spi_dev->dev);
 		if (!c)
 			return -EPROBE_DEFER;
 
@@ -24526,7 +24165,7 @@ static int dbmdx_find_chip_interface_by_name(const char *iface_name,
 out:
 	*chip = c;
 
-	return c ? 0 : -EINVAL;
+	return c ? 0 : -EPROBE_DEFER;
 }
 
 static int dbmdx_interface_probe_single(struct dbmdx_private *p)
@@ -24578,93 +24217,63 @@ out:
 	return ret;
 }
 
+#endif
+
 static int dbmdx_interface_probe_multi(struct dbmdx_private *p)
 {
-	int ret = 0;
-	unsigned int nr_interfaces = 0;
-	int interface_ind;
-	struct chip_interface *chip;
-	struct chip_interface **interfaces = NULL;
-	enum dbmdx_bus_interface	*interface_types = NULL;
-	enum dbmdx_bus_interface	*new_interface_types;
-	struct chip_interface **new_interfaces;
-	enum dbmdx_bus_interface active_interface = DBMDX_INTERFACE_NONE;
+	struct chip_interface **interfaces;
+	enum dbmdx_bus_interface *types;
+	int count, i, ret;
+#ifdef CONFIG_OF
+	struct device_node *np = p->dev->of_node;
+	struct device_node *interface_np;
 
-	if (!p->pdata->cd_interfaces) {
-		dev_err(p->dev, "%s: invalid interfaces array\n", __func__);
-		ret = -EINVAL;
+	count = of_property_count_u32_elems(np, "cd-interfaces");
+#else
+	for (count = 0; count < ARRAY_SIZE(p->pdata->cd_interfaces); count++)
+		if (!p->pdata->cd_interfaces[count])
+			break;
+#endif
+	if (count <= 0)
+		return -EINVAL;
+
+	interfaces = kcalloc(count, sizeof(*interfaces), GFP_KERNEL);
+	if (!interfaces)
+		return -ENOMEM;
+	types = kcalloc(count, sizeof(*types), GFP_KERNEL);
+	if (!types) {
+		ret = -ENOMEM;
 		goto out;
 	}
 
-	for (interface_ind = 0; p->pdata->cd_interfaces[interface_ind];
-		++interface_ind) {
-
-		const char *interface_name =
-				p->pdata->cd_interfaces[interface_ind];
-
-		if (!interface_name)
-			break;
-
-		ret = dbmdx_find_chip_interface_by_name(interface_name, &chip,
-							&active_interface);
-		if (ret == -EPROBE_DEFER)
-			goto out;
-		if (ret != 0) {
-			dev_err(p->dev, "%s: invalid interface phandle [%s]\n",
-				__func__, interface_name);
+	for (i = 0; i < count; i++) {
+#ifdef CONFIG_OF
+		interface_np = of_parse_phandle(np, "cd-interfaces", i);
+		if (!interface_np) {
+			ret = -EINVAL;
 			goto out;
 		}
-
-		new_interfaces = krealloc(interfaces,
-					  sizeof(struct chip_interface *) *
-					  (nr_interfaces + 1),
-					  GFP_KERNEL);
-		if (!new_interfaces) {
-			dev_err(p->dev, "%s: no memory for interfaces\n",
-				__func__);
+		ret = dbmdx_find_chip_interface(interface_np, &interfaces[i],
+						&types[i]);
+		of_node_put(interface_np);
+#else
+		ret = dbmdx_find_chip_interface_by_name(
+			p->pdata->cd_interfaces[i], &interfaces[i], &types[i]);
+#endif
+		if (ret)
 			goto out;
-		}
-
-		new_interface_types = krealloc(interface_types,
-					  sizeof(enum dbmdx_bus_interface) *
-					  (nr_interfaces + 1),
-					  GFP_KERNEL);
-		if (!new_interface_types) {
-			dev_err(p->dev, "%s: no memory for interface types\n",
-				__func__);
-			goto out;
-		}
-
-		interfaces = new_interfaces;
-		interfaces[nr_interfaces] = chip;
-		interface_types = new_interface_types;
-		interface_types[nr_interfaces] = active_interface;
-		nr_interfaces++;
-
 	}
 
-	if (!nr_interfaces) {
-		dev_err(p->dev, "%s: invalid nr of interfaces\n",
-			__func__);
-		ret = -EINVAL;
-		goto out_free_interfaces;
-	}
-
-	p->nr_of_interfaces = nr_interfaces;
 	p->interfaces = interfaces;
-	p->interface_types = interface_types;
-
-	dev_info(p->dev, "%s: found %u interfaces\n", __func__, nr_interfaces);
-
-
+	p->interface_types = types;
+	p->nr_of_interfaces = count;
 	return 0;
-out_free_interfaces:
-	kfree(interfaces);
-	kfree(interface_types);
+
 out:
+	kfree(types);
+	kfree(interfaces);
 	return ret;
 }
-
 
 static int dbmdx_interface_probe(struct dbmdx_private *p)
 {
@@ -24674,7 +24283,6 @@ static int dbmdx_interface_probe(struct dbmdx_private *p)
 
 	return dbmdx_interface_probe_single(p);
 }
-#endif
 
 static int dbmdx_platform_probe(struct platform_device *pdev)
 {
@@ -24737,11 +24345,8 @@ static int dbmdx_platform_probe(struct platform_device *pdev)
 #endif
 
 	ret = dbmdx_interface_probe(p);
-	if (ret) {
-		ret = -EPROBE_DEFER;
+	if (ret)
 		goto out_err_free_pdata;
-	}
-
 
 	p->dev = &pdev->dev;
 
@@ -24839,7 +24444,7 @@ out_err_free_pdata:
 		if (p->clocks[i])
 			clk_put(p->clocks[i]);
 #ifdef CONFIG_OF
-	kfree(pdata);
+	dbmdx_free_devtree_pdata(pdata);
 #endif
 out_err_free_private:
 	kfree(platform);
