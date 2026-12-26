@@ -362,6 +362,7 @@ static int min_sink_current = 900;
 module_param(min_sink_current, int, 0600);
 
 #define PEARL_FIXED_SINK_MAX_MW	18000
+#define PEARL_SMB5_MAX_MV	12000
 static bool pearl_fixed_pdo_limit __ro_after_init;
 
 static const u32 default_src_caps[] = { 0x36019096 };	/* VSafe5V @ 1.5A */
@@ -828,8 +829,10 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 	type = PD_SRC_PDO_TYPE(pdo);
 	if (type == PD_SRC_PDO_TYPE_FIXED) {
 		int mv = PD_SRC_PDO_FIXED_VOLTAGE(pdo) * 50;
+		int max_mv = pearl_fixed_pdo_limit ? PEARL_SMB5_MAX_MV : 20000;
 
-		if (mv < 5000 || mv > 20000 || (pdo_pos == 1 && mv != 5000))
+		/* Reject unsupported voltages before the source sees an RDO. */
+		if (mv < 5000 || mv > max_mv || (pdo_pos == 1 && mv != 5000))
 			return -EINVAL;
 
 		curr = max_current = PD_SRC_PDO_FIXED_MAX_CURR(pdo) * 10;
@@ -857,6 +860,18 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 			usbpd_err(&pd->dev, "uv (%d) and ua (%d) out of range of APDO\n",
 					uv, ua);
 			return -EINVAL;
+		}
+
+		if (pearl_fixed_pdo_limit) {
+			/* Check PPS limits before rounding. */
+			if (uv < 5000000 || uv > PEARL_SMB5_MAX_MV * 1000 ||
+			    uv > PD_APDO_MAX_VOLT(pdo) * 100000 ||
+			    ua > PD_APDO_MAX_CURR(pdo) * 50000)
+				return -EINVAL;
+
+			/* Program SMB5 with the same 20 mV / 50 mA steps. */
+			uv -= uv % 20000;
+			ua -= ua % 50000;
 		}
 
 		curr = ua / 1000;
@@ -1704,7 +1719,9 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 		break;
 
 	case PE_SNK_EVALUATE_CAPABILITY:
-		pd->hard_reset_count = 0;
+		/* Reset retries only after Pearl applies the contract. */
+		if (!pearl_fixed_pdo_limit)
+			pd->hard_reset_count = 0;
 
 		/* evaluate PDOs and select one */
 		ret = pd_eval_src_caps(pd);
@@ -2507,6 +2524,65 @@ static inline bool is_sink_tx_ok(struct usbpd *pd)
 	return true;
 }
 
+/*
+ * Widen the allowed voltage range on ACCEPT and narrow it on PS_RDY.
+ * Keep the sink in standby during a voltage change outside the same APDO.
+ */
+static int pd_apply_sink_limits(struct usbpd *pd, bool ready)
+{
+	union power_supply_propval val = { .intval = pd->requested_voltage };
+	bool set_max = pd->requested_voltage >= pd->current_voltage;
+	int ua = pd->requested_current * 1000;
+	bool same_pps;
+	u32 pdo;
+	int ret;
+
+	if (!pd->requested_pdo || pd->requested_pdo > PD_MAX_DATA_OBJ)
+		return -EINVAL;
+
+	pdo = pd->received_pdos[pd->requested_pdo - 1];
+	same_pps = pd->selected_pdo == pd->requested_pdo &&
+		   PD_SRC_PDO_TYPE(pdo) == PD_SRC_PDO_TYPE_AUGMENTED;
+
+	if (ready)
+		set_max = !set_max;
+	ret = power_supply_set_property(pd->usb_psy,
+			set_max ? POWER_SUPPLY_PROP_PD_VOLTAGE_MAX :
+				  POWER_SUPPLY_PROP_PD_VOLTAGE_MIN, &val);
+	if (ret && pearl_fixed_pdo_limit)
+		return ret;
+
+	if (ready) {
+		val.intval = ua;
+	} else if (!same_pps && pd->requested_voltage != pd->current_voltage) {
+		int mv = max(pd->requested_voltage, pd->current_voltage) / 1000;
+
+		val.intval = (2500000 / mv) * 1000;
+	} else {
+		/* At the same voltage only decrease current before PS_RDY. */
+		ret = power_supply_get_property(pd->usb_psy,
+					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
+		if (ret)
+			return pearl_fixed_pdo_limit ? ret : 0;
+		if (ua >= val.intval)
+			return 0;
+		val.intval = ua;
+	}
+
+	ret = power_supply_set_property(pd->usb_psy,
+					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
+	return pearl_fixed_pdo_limit ? ret : 0;
+}
+
+static void pd_sink_limit_failed(struct usbpd *pd, int ret)
+{
+	/* The source accepted. Return to vSafe5V and fail the request. */
+	usbpd_err(&pd->dev, "Failed to apply sink limits: %d\n", ret);
+	pd->selected_pdo = 0;
+	usbpd_set_state(pd, PE_SNK_HARD_RESET);
+	complete(&pd->is_ready);
+}
+
 /* Handles current state and determines transitions */
 static void usbpd_sm(struct work_struct *w)
 {
@@ -2950,7 +3026,8 @@ static void usbpd_sm(struct work_struct *w)
 		power_supply_set_property(pd->usb_psy,
 				POWER_SUPPLY_PROP_PR_SWAP, &val);
 
-		if (IS_DATA(rx_msg, MSG_SOURCE_CAPABILITIES)) {
+		if (IS_DATA(rx_msg, MSG_SOURCE_CAPABILITIES) &&
+		    (!pearl_fixed_pdo_limit || pd->hard_reset_count < 3)) {
 			val.intval = 0;
 			power_supply_set_property(pd->usb_psy,
 					POWER_SUPPLY_PROP_PD_IN_HARD_RESET,
@@ -2983,50 +3060,17 @@ static void usbpd_sm(struct work_struct *w)
 
 	case PE_SNK_SELECT_CAPABILITY:
 		if (IS_CTRL(rx_msg, MSG_ACCEPT)) {
-			u32 pdo = pd->received_pdos[pd->requested_pdo - 1];
-			bool same_pps = (pd->selected_pdo == pd->requested_pdo)
-				&& (PD_SRC_PDO_TYPE(pdo) ==
-						PD_SRC_PDO_TYPE_AUGMENTED);
-
 			usbpd_set_state(pd, PE_SNK_TRANSITION_SINK);
-
-			/* prepare for voltage increase/decrease */
-			val.intval = pd->requested_voltage;
-			power_supply_set_property(pd->usb_psy,
-				pd->requested_voltage >= pd->current_voltage ?
-					POWER_SUPPLY_PROP_PD_VOLTAGE_MAX :
-					POWER_SUPPLY_PROP_PD_VOLTAGE_MIN,
-					&val);
-
-			/*
-			 * if changing voltages (not within the same PPS PDO),
-			 * we must lower input current to pSnkStdby (2.5W).
-			 * Calculate it and set PD_CURRENT_MAX accordingly.
-			 */
-			if (!same_pps &&
-				pd->requested_voltage != pd->current_voltage) {
-				int mv = max(pd->requested_voltage,
-						pd->current_voltage) / 1000;
-				val.intval = (2500000 / mv) * 1000;
-				power_supply_set_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
-			} else {
-				int requested_ua = pd->requested_current * 1000;
-
-				/* Decreases only until PS_RDY. */
-				ret = power_supply_get_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
-				if (!ret && requested_ua < val.intval) {
-					val.intval = requested_ua;
-					power_supply_set_property(pd->usb_psy,
-					     POWER_SUPPLY_PROP_PD_CURRENT_MAX,
-					     &val);
-				}
-			}
-
-			pd->selected_pdo = pd->requested_pdo;
+			ret = pd_apply_sink_limits(pd, false);
+			if (ret)
+				pd_sink_limit_failed(pd, ret);
+			else if (!pearl_fixed_pdo_limit)
+				pd->selected_pdo = pd->requested_pdo;
 		} else if (IS_CTRL(rx_msg, MSG_REJECT) ||
 				IS_CTRL(rx_msg, MSG_WAIT)) {
+			/* A new current can reuse the active PDO. */
+			if (pearl_fixed_pdo_limit)
+				pd->requested_pdo = 0;
 			if (pd->in_explicit_contract)
 				usbpd_set_state(pd, PE_SNK_READY);
 			else
@@ -3043,18 +3087,16 @@ static void usbpd_sm(struct work_struct *w)
 
 	case PE_SNK_TRANSITION_SINK:
 		if (IS_CTRL(rx_msg, MSG_PS_RDY)) {
-			val.intval = pd->requested_voltage;
-			power_supply_set_property(pd->usb_psy,
-				pd->requested_voltage >= pd->current_voltage ?
-					POWER_SUPPLY_PROP_PD_VOLTAGE_MIN :
-					POWER_SUPPLY_PROP_PD_VOLTAGE_MAX, &val);
+			ret = pd_apply_sink_limits(pd, true);
+			if (ret) {
+				pd_sink_limit_failed(pd, ret);
+				break;
+			}
+
 			pd->current_voltage = pd->requested_voltage;
-
-			/* resume charging */
-			val.intval = pd->requested_current * 1000; /* mA->uA */
-			power_supply_set_property(pd->usb_psy,
-					POWER_SUPPLY_PROP_PD_CURRENT_MAX, &val);
-
+			pd->selected_pdo = pd->requested_pdo;
+			if (pearl_fixed_pdo_limit)
+				pd->hard_reset_count = 0;
 			usbpd_set_state(pd, PE_SNK_READY);
 		} else {
 			/* timed out; go to hard reset */
@@ -4159,8 +4201,10 @@ static ssize_t select_pdo_store(struct device *dev,
 	}
 
 	/* determine if request was accepted/rejected */
-	if (pd->selected_pdo != pd->requested_pdo ||
-			pd->current_voltage != pd->requested_voltage) {
+	if (pd->current_state != PE_SNK_READY || pd->src_cap_id != src_cap_id ||
+	    pd->send_request || pd->requested_pdo != pdo ||
+	    pd->selected_pdo != pdo ||
+	    pd->current_voltage != pd->requested_voltage) {
 		usbpd_err(&pd->dev, "select_pdo: request rejected\n");
 		ret = -ECONNREFUSED;
 	}
