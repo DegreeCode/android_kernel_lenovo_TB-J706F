@@ -83,14 +83,14 @@ static struct input_dev *kb_input_dev;
 #endif
 void report_powerkey(void )
 {
-	if (irq_wake_enabled) {
+	if (READ_ONCE(irq_wake_enabled)) {
 		if (kb_input_dev) {
 			input_report_key(kb_input_dev, KEY_POWER, 1);
 			input_sync(kb_input_dev);
 			input_report_key(kb_input_dev, KEY_POWER, 0);
 			input_sync(kb_input_dev);
-			irq_wake_enabled = false;
-			printk("hid connect report power key 120.\n");
+			WRITE_ONCE(irq_wake_enabled, false);
+			pr_debug("HID cover wake key sent\n");
 		} else {
 			printk("null point causes report fail\n");
 		}
@@ -1360,26 +1360,17 @@ void hidinput_hid_event(struct hid_device *hid, struct hid_field *field, struct 
 	    usage->usage_index < field->maxusage &&
 	    value == field->value[usage->usage_index])
 		return;
-//printk("hidinput_hid_event  input usage->code 0x%x ,input->key 0x%x. \n",usage->code, input->key);
-/* report the usage code as scancode if the key status has changed */
-//add for wakeup by anykey
-if (irq_wake_enabled && power_flag == 1)
-{
-if(usage->code!=0x98)
-{
-input_report_key(input,KEY_POWER,1);
-input_sync(input);
-input_report_key(input,KEY_POWER,0);
-input_sync(input);
-printk("hidinput_hid_event report power key.\n");
-irq_wake_enabled=false;
-return;
-}
-else{
-//irq_wake_enabled=false;
-printk("hidinput_hid_event coffe .\n");
-}
-}//add for wakeup by anykey
+	/* KEY_COFFEE is handled normally even during keyboard wake. */
+	if (hid->bus == BUS_I2C && hid->connection_work.func &&
+	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
+	    usage->code != KEY_COFFEE) {
+		input_report_key(input, KEY_POWER, 1);
+		input_sync(input);
+		input_report_key(input, KEY_POWER, 0);
+		input_sync(input);
+		WRITE_ONCE(irq_wake_enabled, false);
+		return;
+	}
 	if (usage->type == EV_KEY &&
 	    (!test_bit(usage->code, input->key)) == value)
 		input_event(input, EV_MSC, MSC_SCAN, usage->hid);
@@ -1658,34 +1649,22 @@ static void hidinput_detach_reports(struct hid_input *hidinput)
 {
 	struct hid_report *report, *next;
 
-	list_for_each_entry_safe(report, next, &hidinput->reports, hidinput_list)
+	list_for_each_entry_safe(report, next, &hidinput->reports,
+				 hidinput_list) {
+		unsigned int i;
+
+		for (i = 0; i < report->maxfield; i++)
+			if (report->field[i]->hidinput == hidinput)
+				report->field[i]->hidinput = NULL;
 		list_del_init(&report->hidinput_list);
+	}
 }
 
-static void hidinput_cleanup_hidinput(struct hid_device *hid,
-		struct hid_input *hidinput)
+static void hidinput_cleanup_hidinput(struct hid_input *hidinput)
 {
-	struct hid_report *report;
-	int i, k;
-
 	hidinput_detach_reports(hidinput);
 	list_del(&hidinput->list);
 	input_free_device(hidinput->input);
-
-	for (k = HID_INPUT_REPORT; k <= HID_OUTPUT_REPORT; k++) {
-		if (k == HID_OUTPUT_REPORT &&
-			hid->quirks & HID_QUIRK_SKIP_OUTPUT_REPORTS)
-			continue;
-
-		list_for_each_entry(report, &hid->report_enum[k].report_list,
-				    list) {
-
-			for (i = 0; i < report->maxfield; i++)
-				if (report->field[i]->hidinput == hidinput)
-					report->field[i]->hidinput = NULL;
-		}
-	}
-
 	kfree(hidinput);
 }
 
@@ -1781,7 +1760,7 @@ int hidinput_connect(struct hid_device *hid, unsigned int force)
 		if ((hid->quirks & HID_QUIRK_NO_EMPTY_INPUT) &&
 		    !hidinput_has_been_populated(hidinput)) {
 			/* no need to register an input device not populated */
-			hidinput_cleanup_hidinput(hid, hidinput);
+			hidinput_cleanup_hidinput(hidinput);
 			continue;
 		}
 
@@ -1791,7 +1770,7 @@ int hidinput_connect(struct hid_device *hid, unsigned int force)
 		if (input_register_device(hidinput->input))
 			goto out_unwind;
 		hidinput->registered = true;
-		hid->inputregister=true;
+		WRITE_ONCE(hid->inputregister, true);
 	}
 	if (list_empty(&hid->inputs)) {
 		hid_err(hid, "No inputs registered, leaving\n");
@@ -1817,17 +1796,12 @@ void hidinput_disconnect(struct hid_device *hid)
 	list_for_each_entry_safe(hidinput, next, &hid->inputs, list) {
 		hidinput_detach_reports(hidinput);
 		list_del(&hidinput->list);
-		if (hidinput->registered)
-			{
-		pr_err(" hid unregister input device .\n");
-		hid->inputregister=false;
+		if (hidinput->registered) {
+			WRITE_ONCE(hid->inputregister, false);
 			input_unregister_device(hidinput->input);
-			}
-		else
-			{
-			pr_err(" hid free input device .\n");
+		} else {
 			input_free_device(hidinput->input);
-			}
+		}
 		if (hidinputall == hidinput)
 			hidinputall = NULL;
 		kfree(hidinput);
@@ -1846,12 +1820,24 @@ void hidinput_connection_worker(struct work_struct *work)
 	struct hid_device *hid =
 		container_of(work, struct hid_device, connection_work);
 
-	printk("archermind_hid : hidinput connection work start,vendor:0x%x\n",
-	       hid->vendor);
-
 	if (!hid->inputregister && kb_connect)
 		hidinput_connect(hid, 0);
-	else if (hid->inputregister && !kb_connect)
+	else if (hid->inputregister && !kb_connect) {
+		struct hid_report_enum *in =
+			&hid->report_enum[HID_INPUT_REPORT];
+		struct hid_report *report;
+		unsigned int i;
+
 		hidinput_disconnect(hid);
+		/* The same key can still be down on the next attachment. */
+		list_for_each_entry(report, &in->report_list, list) {
+			for (i = 0; i < report->maxfield; i++) {
+				struct hid_field *field = report->field[i];
+
+				memset(field->value, 0, field->report_count *
+				       sizeof(*field->value));
+			}
+		}
+	}
 }
 EXPORT_SYMBOL_GPL(hidinput_connection_worker);

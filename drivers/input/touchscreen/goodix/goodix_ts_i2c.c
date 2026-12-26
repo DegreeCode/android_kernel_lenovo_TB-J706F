@@ -253,25 +253,37 @@ int goodix_i2c_test(struct goodix_ts_device *dev)
 	return -EINVAL;
 }
 
+static int goodix_reset_pulse(struct goodix_ts_device *dev, unsigned int usecs)
+{
+	int gpio = dev->board_data.reset_gpio;
+	int ret, release_ret;
+
+	ret = gpio_direction_output(gpio, 0);
+	usleep_range(usecs, usecs + 500);
+	/* Always try to leave reset deasserted. */
+	release_ret = gpio_direction_output(gpio, 1);
+	return ret ?: release_ret;
+}
+
 /* confirm current device is goodix or not.
  * If confirmed 0 will return.
  */
 int goodix_ts_dev_confirm(struct goodix_ts_device *ts_dev)
 {
 #define DEV_CONFIRM_RETRY 3
-	int retry;
+	int retry, ret;
 
 	for (retry = 0; retry < DEV_CONFIRM_RETRY; retry++) {
-		gpio_direction_output(ts_dev->board_data.reset_gpio, 0);
-		udelay(12000);
-		gpio_direction_output(ts_dev->board_data.reset_gpio, 1);
-		mdelay(440);
-		if (!goodix_i2c_test(ts_dev)) {
+		ret = goodix_reset_pulse(ts_dev, 12000);
+		msleep(440);
+		if (!ret)
+			ret = goodix_i2c_test(ts_dev);
+		if (!ret) {
 			msleep(5);
 			return 0;
 		}
 	}
-	return -EINVAL;
+	return ret;
 }
 
 /**
@@ -981,24 +993,20 @@ exit:
  */
 int goodix_init_esd(struct goodix_ts_device *dev)
 {
-	u8 data[2] = {0x00};
-	int r = 0;
-	
-	// init static esd
-	data[0] = GOODIX_ESD_TICK_WRITE_DATA;
-	r = goodix_i2c_write(dev,TS_REG_STATIC_ESD, data, 1);
-	if (r < 0)
-		ts_err("static ESD init failed\n");
+	u8 tick = GOODIX_ESD_TICK_WRITE_DATA;
+	int ret, dynamic_ret = 0;
 
-	/*init dynamic esd*/
+	ret = goodix_i2c_write(dev, TS_REG_STATIC_ESD, &tick, 1);
+	if (ret < 0)
+		ts_err("static ESD init failed: %d", ret);
+
+	/* Attempt both writes, but keep the first error. */
 	if (dev->reg.esd) {
-		r = goodix_i2c_write(dev, dev->reg.esd, data, 1);
-		if (r < 0)
-			ts_err("IC reset, init dynamic esd FAILED");
-	} else {
-		ts_debug("reg.esd is NULL, skip dynamic esd init");
+		dynamic_ret = goodix_i2c_write(dev, dev->reg.esd, &tick, 1);
+		if (dynamic_ret < 0)
+			ts_err("dynamic ESD init failed: %d", dynamic_ret);
 	}
-	return 0;
+	return ret ?: dynamic_ret;
 }
 
 /**
@@ -1009,21 +1017,17 @@ int goodix_init_esd(struct goodix_ts_device *dev)
  */
 int goodix_hw_reset(struct goodix_ts_device *dev)
 {
-	ts_info("HW reset");
+	int ret;
 
-	gpio_direction_output(dev->board_data.reset_gpio, 0);
-	udelay(10000);
-	gpio_direction_output(dev->board_data.reset_gpio, 1);
-	if (reset_delay_time == 1){
-	msleep(250);
-	reset_delay_time=0;
-	}
-    else
-	{
-	msleep(440);
+	ret = goodix_reset_pulse(dev, 10000);
+	if (reset_delay_time == 1) {
+		msleep(250);
+		reset_delay_time = 0;
+	} else {
+		msleep(440);
 	}
 
-	return goodix_init_esd(dev);
+	return ret ?: goodix_init_esd(dev);
 }
 
 /**
@@ -1034,36 +1038,32 @@ int goodix_hw_reset(struct goodix_ts_device *dev)
  */
 int goodix_reset(struct goodix_ts_device *dev)
 {
-	ts_info("goodix reset");
+	int ret;
 
-	gpio_direction_output(dev->board_data.reset_gpio, 0);
-	udelay(10000);
-	gpio_direction_output(dev->board_data.reset_gpio, 1);
+	ret = goodix_reset_pulse(dev, 10000);
 	msleep(400);
 
-	return goodix_init_esd(dev);
+	return ret ?: goodix_init_esd(dev);
 }
 
 /**
  * goodix_tp_reset - reset touch device on hall FAR event when resumed
  *
- * Returns 0 - succeed
+ * Returns 0 on success or when suspended, or a negative reset error.
  */
 int goodix_tp_reset(void)
 {
-	int cur_esd_flag = READ_ONCE(esd_flag);
-
-	ts_info("goodix_hall reset esd_flag==%d\n", cur_esd_flag);
+	int ret = 0;
 
 	mutex_lock(&goodix_tp_reset_lock);
-	if (READ_ONCE(esd_flag) == 4 && tp_core && tp_device) {
+	if (READ_ONCE(esd_flag) == NOTIFY_RESUME && tp_core && tp_device) {
 		goodix_ts_esd_off(tp_core);
-		goodix_reset(tp_device);
+		ret = goodix_reset(tp_device);
 		goodix_ts_esd_on(tp_core);
 	}
 	mutex_unlock(&goodix_tp_reset_lock);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(goodix_tp_reset);
 
@@ -1574,9 +1574,7 @@ static int goodix_hw_suspend(struct goodix_ts_device *dev)
  */
 static int goodix_hw_resume(struct goodix_ts_device *dev)
 {
-	goodix_hw_reset(dev);
-
-	return 0;
+	return goodix_hw_reset(dev);
 }
 
 static int goodix_esd_check(struct goodix_ts_device *dev)

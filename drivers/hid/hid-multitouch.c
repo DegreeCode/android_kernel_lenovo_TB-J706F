@@ -394,6 +394,10 @@ static void mt_feature_mapping(struct hid_device *hdev,
 {
 	struct mt_device *td = hid_get_drvdata(hdev);
 
+	/* Features were collected at probe, before cover input rebinds. */
+	if (!td->fields)
+		return;
+
 	switch (usage->hid) {
 	case HID_DG_INPUTMODE:
 		/* Ignore if value index is out of bounds. */
@@ -464,7 +468,8 @@ static void mt_store_field(struct hid_usage *usage, struct mt_device *td,
 {
 	struct mt_fields *f = td->fields;
 
-	if (f->length >= HID_MAX_FIELDS)
+	/* Reattaching the same HID reuses its parsed slot layout. */
+	if (!f || f->length >= HID_MAX_FIELDS)
 		return;
 
 	f->usages[f->length++] = usage->hid;
@@ -492,7 +497,7 @@ static int mt_touch_input_mapping(struct hid_device *hdev, struct hid_input *hi,
 	}
 
 	/* count the buttons on touchpads */
-	if ((usage->hid & HID_USAGE_PAGE) == HID_UP_BUTTON)
+	if (td->fields && (usage->hid & HID_USAGE_PAGE) == HID_UP_BUTTON)
 		td->buttons_count++;
 
 	if (usage->usage_index)
@@ -560,7 +565,8 @@ static int mt_touch_input_mapping(struct hid_device *hdev, struct hid_input *hi,
 			return 1;
 		case HID_DG_CONTACTID:
 			mt_store_field(usage, td, hi);
-			td->touches_by_report++;
+			if (td->fields)
+				td->touches_by_report++;
 			td->mt_report_id = field->report->id;
 			return 1;
 		case HID_DG_WIDTH:
@@ -905,9 +911,19 @@ static int mt_touch_input_configured(struct hid_device *hdev,
 	if (!td->maxcontacts)
 		td->maxcontacts = MT_DEFAULT_MAXCONTACT;
 
-	mt_post_parse(td);
-	if (td->serial_maybe)
-		mt_post_parse_default_settings(td);
+	if (td->fields) {
+		mt_post_parse(td);
+		if (td->serial_maybe)
+			mt_post_parse_default_settings(td);
+	} else {
+		/* A new input device must start with an empty frame. */
+		del_timer_sync(&td->release_timer);
+		td->num_received = 0;
+		td->num_expected = 0;
+		td->curvalid = false;
+		memset(&td->curdata, 0, sizeof(td->curdata));
+		td->mt_io_flags = 0;
+	}
 
 	if (cls->is_indirect)
 		td->mt_flags |= INPUT_MT_POINTER;
@@ -1036,21 +1052,20 @@ static void mt_report(struct hid_device *hid, struct hid_report *report)
 {
 	struct mt_device *td = hid_get_drvdata(hid);
 	struct hid_field *field = report->field[0];
-//printk("hid mt_report . \n");
-	//add for wakeup by anykey
-if (irq_wake_enabled && power_flag == 1)
-{
-  if (field && field->hidinput && field->hidinput->input){
-	input_report_key(field->hidinput->input,KEY_POWER,1);
-	input_sync(field->hidinput->input);
-	input_report_key(field->hidinput->input,KEY_POWER,0);
-	input_sync(field->hidinput->input);
-	irq_wake_enabled=false;
-	printk("mt_report report power key .\n");
-	return;
-  }
 
-}//add for wakeup by anykey
+	if (hid->bus == BUS_I2C && hid->connection_work.func &&
+	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
+	    field && field->hidinput && field->hidinput->input) {
+		struct input_dev *input = field->hidinput->input;
+
+		input_report_key(input, KEY_POWER, 1);
+		input_sync(input);
+		input_report_key(input, KEY_POWER, 0);
+		input_sync(input);
+		WRITE_ONCE(irq_wake_enabled, false);
+		return;
+	}
+
 	if (!(hid->claimed & HID_CLAIMED_INPUT))
 		return;
 
@@ -1289,8 +1304,17 @@ static void mt_expired_timeout(unsigned long arg)
 	 */
 	if (test_and_set_bit(MT_IO_FLAGS_RUNNING, &td->mt_io_flags))
 		return;
-	if (test_bit(MT_IO_FLAGS_PENDING_SLOTS, &td->mt_io_flags))
-		mt_release_contacts(hdev);
+	if (test_bit(MT_IO_FLAGS_PENDING_SLOTS, &td->mt_io_flags)) {
+		/* Serialize Pearl input registration with this timer. */
+		if (hdev->bus == BUS_I2C && hdev->connection_work.func) {
+			if (!down_trylock(&hdev->driver_input_lock)) {
+				mt_release_contacts(hdev);
+				up(&hdev->driver_input_lock);
+			}
+		} else {
+			mt_release_contacts(hdev);
+		}
+	}
 	clear_bit(MT_IO_FLAGS_RUNNING, &td->mt_io_flags);
 }
 

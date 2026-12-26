@@ -41,6 +41,7 @@
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/platform_data/i2c-hid.h>
+#include <soc/qcom/pearl.h>
 
 #include "../hid-ids.h"
 #include "i2c-hid.h"
@@ -68,7 +69,7 @@ extern void report_powerkey(void);
 #define I2C_HID_PWR_SLEEP	0x01
 
 /* debug option */
-static bool debug=1;
+static bool debug;
 //extern bool hidinputreg;
 int tpd_ver =0;
 int kb_ver =0;
@@ -88,11 +89,14 @@ EXPORT_SYMBOL_GPL(kb_input_dev);
 char KBhwinfo[64];
 char tpdhwinfo[64];
 char cradleconnect;
-static struct wakeup_source kbwakesource;
-struct delayed_work connectwake_work;
+/* Both Pearl endpoints report the state of the same detachable cover. */
+static DEFINE_MUTEX(pearl_lock);
+static LIST_HEAD(pearl_devices);
+static bool pearl_pad_info;
+static bool pearl_kb_info;
+static unsigned int pearl_generation;
 static char *cradle_enter_env[] = { "cradle_mode=on", NULL };
 static char *cradle_exit_env[] = { "cradle_mode=off", NULL };
-static atomic_t i2c_hid_clients = ATOMIC_INIT(0);
 
 module_param(debug, bool, 0444);
 MODULE_PARM_DESC(debug, "print a lot of debug information");
@@ -167,8 +171,6 @@ static const struct i2c_hid_cmd hid_no_cmd =		{ .length = 0 };
  * static const struct i2c_hid_cmd hid_set_protocol_cmd = { I2C_HID_CMD(0x07) };
  */
 
-static DEFINE_MUTEX(i2c_hid_open_mut);
-
 /* The main device structure */
 struct i2c_hid {
 	struct i2c_client	*client;	/* i2c client */
@@ -195,9 +197,14 @@ struct i2c_hid {
 
 	bool			irq_wake_enabled;
 	struct mutex		reset_lock;
-    #ifdef CONFIG_FB
-    struct notifier_block fb_notifier;
-    #endif
+	bool			pearl;
+	struct list_head	pearl_node;
+	u8			last_status;
+	u8			early_status[9];
+	unsigned int		early_generation;
+#ifdef CONFIG_DRM
+	struct notifier_block	fb_notifier;
+#endif
 };
 
 static const struct i2c_hid_quirks {
@@ -489,6 +496,140 @@ out_unlock:
 	return ret;
 }
 
+/* Caller holds pearl_lock and the HID driver semaphore. */
+static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
+{
+	struct hid_device *hid = ihid->hid;
+
+	if (!hid->driver || !(hid->claimed & HID_CLAIMED_INPUT))
+		return;
+
+	hidinput_connection_worker(&hid->connection_work);
+	if (kb_connect && hid->inputregister && !power_flag &&
+	    hid->vendor == USB_VENDOR_ID_LENOVO) {
+		pm_wakeup_event(&ihid->client->dev, 200);
+		report_powerkey();
+		WRITE_ONCE(power_flag, 1);
+	}
+}
+
+static void i2c_hid_pearl_worker(struct work_struct *work)
+{
+	struct hid_device *hid = container_of(work, struct hid_device,
+					     connection_work);
+	struct i2c_hid *ihid = i2c_get_clientdata(hid->driver_data);
+
+	/* Probe can wait for the IRQ thread, which also takes pearl_lock. */
+	down(&hid->driver_input_lock);
+	mutex_lock(&pearl_lock);
+	if (!list_empty(&ihid->pearl_node))
+		i2c_hid_pearl_sync(ihid);
+	mutex_unlock(&pearl_lock);
+	up(&hid->driver_input_lock);
+}
+
+/* Reconcile immediately when possible; never block an IRQ on HID probe. */
+static void i2c_hid_pearl_update(struct i2c_hid *ihid)
+{
+	struct hid_device *hid = ihid->hid;
+
+	if (down_trylock(&hid->driver_input_lock)) {
+		schedule_work(&hid->connection_work);
+		return;
+	}
+	i2c_hid_pearl_sync(ihid);
+	up(&hid->driver_input_lock);
+}
+
+/* Only a complete, local status report can generate state notifications. */
+static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report)
+{
+	struct i2c_hid *peer;
+	struct kobject *kobj = &ihid->hid->dev.kobj;
+	u8 status = report[3];
+	u8 changed = status ^ ihid->last_status;
+
+	WRITE_ONCE(pearl_generation, pearl_generation + 1);
+	WRITE_ONCE(kb_connect, status & BIT(0));
+	tpd_status = (status >> 6) & 1;
+	kb_status = (status >> 4) & 3;
+	hall_status = status >> 7;
+	cradleconnect = (status >> 3) & 1;
+	host_mcuver = report[4];
+	kb_ver = report[5];
+	tpd_ver = report[6];
+	adc_value = report[8] << 8 | report[7];
+
+	if (!pearl_pad_info) {
+		snprintf(KBhwinfo, sizeof(KBhwinfo), "mcu:%d", host_mcuver);
+		pearl_pad_info = !register_hardware_info("padmcu", KBhwinfo);
+	}
+
+	if (cradle_status != (cradleconnect ? 1 : 2)) {
+		kobject_uevent_env(kobj, KOBJ_CHANGE, cradleconnect ?
+				   cradle_enter_env : cradle_exit_env);
+		cradle_status = cradleconnect ? 1 : 2;
+	}
+
+	/* Also reconcile a silent peer. Its status IRQ may never arrive. */
+	list_for_each_entry(peer, &pearl_devices, pearl_node) {
+		if (!kb_connect)
+			peer->last_status = 0;
+		if (READ_ONCE(peer->hid->inputregister) != kb_connect ||
+		    (kb_connect && !power_flag &&
+		     peer->hid->vendor == USB_VENDOR_ID_LENOVO))
+			i2c_hid_pearl_update(peer);
+	}
+
+	if (!kb_connect) {
+		WRITE_ONCE(power_flag, 0);
+		if (pearl_kb_info) {
+			unregister_hardware_info("keyboardmcu");
+			pearl_kb_info = false;
+		}
+		return;
+	}
+
+	if (!pearl_kb_info) {
+		snprintf(tpdhwinfo, sizeof(tpdhwinfo),
+			 "mcu:%d,tp:%d,kb:%d,online:%d",
+			 host_mcuver, tpd_ver, kb_ver, kb_connect);
+		pearl_kb_info = !register_hardware_info("keyboardmcu",
+						       tpdhwinfo);
+	}
+
+	/* Send the full snapshot on attach, then only changed actions. */
+	if (changed & (BIT(0) | BIT(6))) {
+		if (tpd_status == 0) {
+			kobject_uevent(kobj, KOBJ_ADD);
+			dev_dbg(&ihid->client->dev, "touchpad enabled\n");
+		} else {
+			kobject_uevent(kobj, KOBJ_REMOVE);
+			dev_dbg(&ihid->client->dev, "touchpad disabled\n");
+		}
+	}
+	if (changed & (BIT(0) | BIT(7))) {
+		if (hall_status == 1) {
+			kobject_uevent(kobj, KOBJ_OFFLINE);
+			dev_dbg(&ihid->client->dev, "cover offline\n");
+		} else {
+			kobject_uevent(kobj, KOBJ_ONLINE);
+			dev_dbg(&ihid->client->dev, "cover online\n");
+		}
+	}
+	if (changed & BIT(0) ||
+	    ((ihid->last_status & 0x30) == 0x20) != (kb_status == 2)) {
+		if (kb_status == 2) {
+			kobject_uevent(kobj, KOBJ_UNBIND);
+			dev_dbg(&ihid->client->dev, "keyboard disabled\n");
+		} else {
+			kobject_uevent(kobj, KOBJ_BIND);
+			dev_dbg(&ihid->client->dev, "keyboard enabled\n");
+		}
+	}
+	ihid->last_status = status;
+}
+
 static void i2c_hid_get_input(struct i2c_hid *ihid)
 {
 	int ret;
@@ -522,119 +663,36 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 			__func__, size, ret_size);
 		return;
 	}
-	//add for keyboard &tpd version &adc value
-	if (ret_size > 2 && ihid->inbuf[2] == 0x06) {
-		if (ret_size < 9)
-			return;
-	kb_connect=ihid->inbuf[3]&0x01;
-	tpd_status =( ihid->inbuf[3]>>6) &0x01;
-	kb_status= (ihid->inbuf[3] >>4)&0x03;
-	hall_status = (ihid->inbuf[3] >>7)&0x01;
-	cradleconnect =(ihid->inbuf[3] >>3)&0x01;
-	host_mcuver=ihid->inbuf[4];
-	kb_ver =ihid->inbuf[5];
-	tpd_ver =ihid->inbuf[6];
-		
-	adc_value=(ihid->inbuf[8]<<8)+ihid->inbuf[7];
-	printk("i2c_hid_getinput kb_connect 0x%x,otherconnect 0x%x,hostmcuver 0x%x,kbver 0x%x,tpdver0x%x,adc 0x%x,tpd_status 0x%x,kb_status 0x%x, hall_status 0x%x,buf3 0x%x, inputreg %d.\n",kb_connect,cradleconnect,host_mcuver,kb_ver,tpd_ver,adc_value,tpd_status,kb_status,hall_status,ihid->inbuf[3],ihid->hid->inputregister);
-if(ihid->hid->kbhwinforeg==0)
-{
-	sprintf(KBhwinfo,"mcu:%d",host_mcuver);
-	register_hardware_info("padmcu", KBhwinfo);
-	ihid->hid->kbhwinforeg=1;
-}
 
-	if (cradleconnect == 1) {
-		if (cradle_status != 1) {
-			kobject_uevent_env(&ihid->hid->dev.kobj, KOBJ_CHANGE,
-					   cradle_enter_env);
-			printk("cradle mode enter\n");
-			cradle_status = 1;
+	if (ihid->pearl) {
+		mutex_lock(&pearl_lock);
+		if (ret_size > 2 && ihid->inbuf[2] == 0x06) {
+			if (ret_size < 9)
+				goto out;
+			if (list_empty(&ihid->pearl_node)) {
+				ihid->early_generation = pearl_generation;
+				memcpy(ihid->early_status, ihid->inbuf,
+				       sizeof(ihid->early_status));
+			} else {
+				i2c_hid_pearl_status(ihid, ihid->inbuf);
+			}
+			goto out;
 		}
-	} else if (cradle_status != 2) {
-		kobject_uevent_env(&ihid->hid->dev.kobj, KOBJ_CHANGE,
-				   cradle_exit_env);
-		printk("cradle mode exit\n");
-		cradle_status = 2;
+
+		if (list_empty(&ihid->pearl_node))
+			goto out;
+		if (READ_ONCE(ihid->hid->inputregister) != kb_connect)
+			i2c_hid_pearl_update(ihid);
+		if (!READ_ONCE(ihid->hid->inputregister))
+			goto out;
 	}
-
-	if(kb_connect ==0)
-		{
-		power_flag = 0;
-		if(ihid->hid->inputregister==true)
-			{
-		printk("hid kbconnect disconnect .\n");
-		hidinput_disconnect(ihid->hid);
-		if(ihid->hid->tpdhwinforeg==1)
-			{
-		unregister_hardware_info("keyboardmcu");
-		ihid->hid->tpdhwinforeg=0;
-			}
-			}
-		}
-	else
-		{
-		if(ihid->hid->inputregister==false)
-			{
-		printk("hid kbconnect connect .\n");	
-		hidinput_connect(ihid->hid,0);
-
-			if(strcmp(ihid->hid->name,"hid-over-i2c 17EF:610B") == 0)
-			{
-		schedule_delayed_work(&connectwake_work, 0);
-		printk("hid wake up-----200. \n");
-		__pm_wakeup_event(&kbwakesource, 200);//200->150
-			}
-
-			}
-		if (tpd_status == 0) {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_ADD);
-			printk("touchpad enable shortcutkey .\n");
-		} else {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_REMOVE);
-			printk("touchpad disable shortcutkey .\n");
-		}
-		if (hall_status == 1) {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_OFFLINE);
-			pr_info("touchpad hall disable .\n");
-		} else {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_ONLINE);
-			pr_info("touchpad hall enable .\n");
-		}
-		if (kb_status == 2) {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_UNBIND);
-			printk("keyboard disable\n");
-		} else {
-			kobject_uevent(&ihid->hid->dev.kobj, KOBJ_BIND);
-			printk("keyboard enable\n");
-		}
-		if(ihid->hid->tpdhwinforeg==0)
-			{
-	sprintf(tpdhwinfo,"mcu:%d,tp:%d,kb:%d,online:%d",host_mcuver,tpd_ver,kb_ver,kb_connect);
-	register_hardware_info("keyboardmcu", tpdhwinfo);
-	ihid->hid->tpdhwinforeg=1;
-			}
-	}
-	return;
-	}
-/*	if(ihid->inbuf[2]==0x09)
-	{
-	lr=ihid->inbuf[3]&0x3;
-	if(lr)
-		report_mousekey(lr);
-	else 
-		printk("hid lr no .\n");
-	return;
-	}*/
-
-	//add for keyboard &tpd version &adc value
-//	i2c_hid_dbg(ihid, "input: %*ph ,id  0x%x\n", ret_size, ihid->inbuf,ihid->inbuf[2]);
 
 	if (test_bit(I2C_HID_STARTED, &ihid->flags))
 		hid_input_report(ihid->hid, HID_INPUT_REPORT, ihid->inbuf + 2,
-				ret_size - 2, 1);
-
-	return;
+				 ret_size - 2, 1);
+out:
+	if (ihid->pearl)
+		mutex_unlock(&pearl_lock);
 }
 
 static irqreturn_t i2c_hid_irq(int irq, void *dev_id)
@@ -1081,28 +1139,23 @@ static inline int i2c_hid_acpi_pdata(struct i2c_client *client,
 
 static inline void i2c_hid_acpi_fix_up_power(struct device *dev) {}
 #endif
-#if defined (CONFIG_DRM)
-int hid_drm_notifier_callback(struct notifier_block *self,unsigned long event, void *data)
+#ifdef CONFIG_DRM
+static int hid_drm_notifier_callback(struct notifier_block *self,
+				     unsigned long event, void *data)
 {
-	 struct i2c_hid *core_data =container_of(self, struct i2c_hid, fb_notifier);
-     struct fb_event *fb_event = data;
-	 printk("hid_drm_notifier_callback. \n");
-     if (fb_event && fb_event->data && core_data) {
-	 	int *blank = fb_event->data;
-	 	if (event == MSM_DRM_EARLY_EVENT_BLANK) {
-			if (*blank == MSM_DRM_BLANK_POWERDOWN){
-				irq_wake_enabled = true;
-			printk("hid-drm notifier callback suspend irq wake.\n");
-			/* before fb blank */
-				 }} else if (event == MSM_DRM_EVENT_BLANK) {
-				 if (*blank == MSM_DRM_BLANK_UNBLANK)
-				 {
-					 irq_wake_enabled = false;
-					printk("hid-drm notifier callback resume.\n");
-				 }
-				 }
-			 }
-		       return 0;
+	const struct msm_drm_notifier *ev = data;
+	const int *blank;
+
+	if (!ev || ev->id != MSM_DRM_PRIMARY_DISPLAY || !ev->data)
+		return 0;
+	blank = ev->data;
+	if (event == MSM_DRM_EARLY_EVENT_BLANK &&
+	    *blank == MSM_DRM_BLANK_POWERDOWN)
+		WRITE_ONCE(irq_wake_enabled, true);
+	else if (event == MSM_DRM_EVENT_BLANK &&
+		 *blank == MSM_DRM_BLANK_UNBLANK)
+		WRITE_ONCE(irq_wake_enabled, false);
+	return 0;
 }
 #endif
 
@@ -1147,22 +1200,19 @@ static inline int i2c_hid_of_probe(struct i2c_client *client,
 }
 #endif
 static ssize_t hid_show_version(struct device *dev,
-				struct device_attribute
-				*attr, char *buf)
+				struct device_attribute *attr, char *buf)
 {
+	ssize_t len;
 
-	return snprintf(buf, PAGE_SIZE, "%d:%d:%d:%d:%d \n", 	host_mcuver,tpd_ver,kb_ver,kb_connect,tpd_status);
+	mutex_lock(&pearl_lock);
+	len = snprintf(buf, PAGE_SIZE, "%d:%d:%d:%d:%d %c",
+		       host_mcuver, tpd_ver, kb_ver, kb_connect,
+		       tpd_status, '\n');
+	mutex_unlock(&pearl_lock);
+	return len;
 }
 
-
-static DEVICE_ATTR(version, 0444,
-		hid_show_version, NULL);
-static void hid_connectwake_work(struct work_struct *work)
-{
-	report_powerkey();
-	power_flag = 1;
-	printk("hid_connectwake_work power_flag==%d\n", power_flag);
-}
+static DEVICE_ATTR(version, 0444, hid_show_version, NULL);
 
 int register_input_pwkey(void)
 {
@@ -1200,10 +1250,12 @@ static void unregister_input_pwkey(void)
 }
 
 #ifdef CONFIG_PM_SLEEP
-static int hid_i2c_read(struct i2c_client *client)
+#define PEARL_STATUS_SIZE 15
+
+static int hid_i2c_read(struct i2c_client *client, u8 *reply)
 {
 	u8 cmd[2] = { 0, 0 };
-	u8 buf[15];
+	u8 buf[PEARL_STATUS_SIZE];
 	struct i2c_msg msgs[2] = {
 		{
 			.addr = client->addr,
@@ -1226,6 +1278,8 @@ static int hid_i2c_read(struct i2c_client *client)
 			usleep_range(10000, 12000);
 		ret = i2c_transfer(client->adapter, msgs, 2);
 		if (ret == 2) {
+			if (reply)
+				memcpy(reply, buf, sizeof(buf));
 			if (attempt)
 				dev_info_ratelimited(&client->dev,
 					"%s: status read recovered on attempt %d\n",
@@ -1338,6 +1392,12 @@ static int i2c_hid_probe(struct i2c_client *client,
 	if (ret < 0)
 		goto err_pm;
 
+	ihid->quirks = i2c_hid_lookup_quirk(
+			le16_to_cpu(ihid->hdesc.wVendorID),
+			le16_to_cpu(ihid->hdesc.wProductID));
+	ihid->pearl = (ihid->quirks & I2C_HID_QUIRK_RETRY_RESUME) &&
+		      of_machine_is_pearl();
+	INIT_LIST_HEAD(&ihid->pearl_node);
 	ret = i2c_hid_init_irq(client);
 	if (ret < 0)
 		goto err_pm;
@@ -1362,52 +1422,43 @@ static int i2c_hid_probe(struct i2c_client *client,
 		 client->name, hid->vendor, hid->product);
 	strlcpy(hid->phys, dev_name(&client->dev), sizeof(hid->phys));
 
-	ihid->quirks = i2c_hid_lookup_quirk(hid->vendor, hid->product);
-	if(strcmp(hid->name,"hid-over-i2c 17EF:610B") == 0)
-		{
-		INIT_DELAYED_WORK(&connectwake_work,hid_connectwake_work);
-		wakeup_source_init(&kbwakesource, "keyboardwake");
-		}
+	/* Only Pearl initializes the reserved HID connection work. */
+	if (ihid->pearl)
+		INIT_WORK(&hid->connection_work, i2c_hid_pearl_worker);
 	ret = hid_add_device(hid);
 	if (ret) {
 		if (ret != -ENODEV)
 			hid_err(client, "can't add hid device: %d\n", ret);
-		goto err_mem_free;
+		goto err_irq;
 	}
-	ret = device_create_file(&hid->dev, &dev_attr_version);
+	if (ihid->pearl) {
+		ret = device_create_file(&hid->dev, &dev_attr_version);
 		if (ret)
-			hid_err(hid,"can't create version attribute err: %d\n",ret);
-
-	if (power_status != 1) {
-		int pwkey_ret;
-
-		pwkey_ret = register_input_pwkey();
-		if (pwkey_ret)
-			printk(KERN_ERR "failed to register_input_pwkey\n");
-		else
+			hid_warn(hid, "version attribute failed: %d\n", ret);
+		mutex_lock(&pearl_lock);
+		if (!power_status && !register_input_pwkey())
 			power_status = 1;
+		list_add_tail(&ihid->pearl_node, &pearl_devices);
+		if (ihid->early_status[2] == 0x06 &&
+		    ihid->early_generation == pearl_generation)
+			i2c_hid_pearl_status(ihid, ihid->early_status);
+		else
+			i2c_hid_pearl_update(ihid);
+		mutex_unlock(&pearl_lock);
+#ifdef CONFIG_DRM
+		ihid->fb_notifier.notifier_call = hid_drm_notifier_callback;
+		if (msm_drm_register_client(&ihid->fb_notifier))
+			hid_warn(hid, "DRM notifier registration failed\n");
+#endif
 	}
 
-	INIT_WORK(&hid->connection_work, hidinput_connection_worker);
-	schedule_work(&hid->connection_work);
-	
-#ifdef CONFIG_DRM
-	 ihid->fb_notifier.notifier_call = hid_drm_notifier_callback;
-		if(msm_drm_register_client(&ihid->fb_notifier))
-			hid_err(hid," Unable to register hid  msm_drm_fb_notifier.\n");
-
-#endif
-
-//printk("hid i2c-hid-probe %s.\n",hid->name);
-	atomic_inc(&i2c_hid_clients);
 	pm_runtime_put(&client->dev);
 	return 0;
 
-err_mem_free:
-	hid_destroy_device(hid);
-
 err_irq:
 	free_irq(client->irq, ihid);
+	if (ihid->hid)
+		hid_destroy_device(ihid->hid);
 
 err_pm:
 	pm_runtime_put_noidle(&client->dev);
@@ -1433,23 +1484,37 @@ static int i2c_hid_remove(struct i2c_client *client)
 	pm_runtime_put_noidle(&client->dev);
 
 	free_irq(client->irq, ihid);
-	cancel_work_sync(&hid->connection_work);
-
-	if (strcmp(hid->name, "hid-over-i2c 17EF:610B") == 0) {
-		cancel_delayed_work_sync(&connectwake_work);
-		wakeup_source_trash(&kbwakesource);
+	if (ihid->pearl) {
+#ifdef CONFIG_DRM
+		msm_drm_unregister_client(&ihid->fb_notifier);
+#endif
+		mutex_lock(&pearl_lock);
+		list_del_init(&ihid->pearl_node);
+		if (hid->vendor == USB_VENDOR_ID_LENOVO)
+			WRITE_ONCE(power_flag, 0);
+		if (list_empty(&pearl_devices)) {
+			WRITE_ONCE(kb_connect, 0);
+			WRITE_ONCE(irq_wake_enabled, false);
+			cradle_status = 0;
+			if (pearl_kb_info)
+				unregister_hardware_info("keyboardmcu");
+			if (pearl_pad_info)
+				unregister_hardware_info("padmcu");
+			pearl_pad_info = false;
+			pearl_kb_info = false;
+			unregister_input_pwkey();
+		}
+		mutex_unlock(&pearl_lock);
+		cancel_work_sync(&hid->connection_work);
+		device_remove_file(&hid->dev, &dev_attr_version);
 	}
 
-	device_remove_file(&hid->dev, &dev_attr_version);
 	hid_destroy_device(hid);
 
 	if (ihid->bufsize)
 		i2c_hid_free_buffers(ihid);
 
 	regulator_disable(ihid->pdata.supply);
-
-	if (atomic_dec_and_test(&i2c_hid_clients))
-		unregister_input_pwkey();
 
 	kfree(ihid);
 
@@ -1546,29 +1611,40 @@ static int i2c_hid_pearl_wake_cmd(struct i2c_client *client,
 
 static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 {
-	int ret;
+	unsigned int generation;
+	u8 report[PEARL_STATUS_SIZE];
+	int ret, reset, status;
 
 	mutex_lock(&ihid->reset_lock);
 	usleep_range(4000, 5000);
 	ret = i2c_hid_pearl_wake_cmd(ihid->client, &hid_set_power_cmd);
-	if (!ret) {
-		/* Match the power-on settling time used by i2c_hid_hwreset. */
-		usleep_range(1000, 5000);
-		ret = i2c_hid_pearl_wake_cmd(ihid->client,
-					      &hid_reset_nowait_cmd);
-		if (ret)
-			dev_warn(&ihid->client->dev,
-				 "pearl resume reset failed (%d), reading status anyway\n",
-				 ret);
-		ret = hid_i2c_read(ihid->client);
-		if (ret) {
-			dev_warn(&ihid->client->dev,
-				 "pearl resume status read failed (%d)\n", ret);
-			ret = 0;
-		}
+	if (ret) {
+		mutex_unlock(&ihid->reset_lock);
+		return ret;
 	}
+
+	usleep_range(1000, 5000);
+	reset = i2c_hid_pearl_wake_cmd(ihid->client, &hid_reset_nowait_cmd);
+	generation = READ_ONCE(pearl_generation);
+	status = hid_i2c_read(ihid->client, report);
 	mutex_unlock(&ihid->reset_lock);
 
+	/*
+	 * The transfer may consume the very status IRQ we need. Do not
+	 * overwrite a newer IRQ snapshot, or mistake an unrelated report
+	 * for a detach. Input teardown can wait on LED work using reset_lock.
+	 */
+	mutex_lock(&pearl_lock);
+	if (!status && generation == pearl_generation && report[2] == 0x06) {
+		unsigned int len = report[0] | report[1] << 8;
+
+		if (len >= 9 && len <= sizeof(report))
+			i2c_hid_pearl_status(ihid, report);
+	}
+	/* A detached keyboard MCU may not respond to the status request. */
+	if (kb_connect)
+		ret = reset ?: status;
+	mutex_unlock(&pearl_lock);
 	return ret;
 }
 
@@ -1601,7 +1677,7 @@ static int i2c_hid_power_on_reset(struct i2c_hid *ihid)
 	if (ret)
 		dev_err(&client->dev, "failed to reset device (%d).\n", ret);
 
-	ret = hid_i2c_read(client);
+	ret = hid_i2c_read(client, NULL);
 	if (ret) {
 		dev_warn(&client->dev,
 			 "failed to read status after reset (%d).\n", ret);
@@ -1643,19 +1719,21 @@ dbg_hid("i2c_hid_resume .\n");
 	pm_runtime_enable(dev);
 
 	enable_irq(client->irq);
-	if (ihid->quirks & I2C_HID_QUIRK_RETRY_RESUME)
+	if (ihid->pearl)
 		ret = i2c_hid_pearl_resume(ihid);
 	else
 		ret = i2c_hid_power_on_reset(ihid);
 	if (ret)
 		return ret;
 
-	if (hid->driver && hid->driver->reset_resume) {
+	/* The multitouch callback walks hid->inputs during reset. */
+	if (ihid->pearl)
+		mutex_lock(&pearl_lock);
+	if (hid->driver && hid->driver->reset_resume)
 		ret = hid->driver->reset_resume(hid);
-		return ret;
-	}
-
-	return 0;
+	if (ihid->pearl)
+		mutex_unlock(&pearl_lock);
+	return ret;
 }
 #endif
 

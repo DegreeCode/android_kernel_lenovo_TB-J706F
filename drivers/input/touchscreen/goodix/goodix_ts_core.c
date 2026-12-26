@@ -1665,6 +1665,8 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 	struct goodix_ts_esd *ts_esd = container_of(nb,
 			struct goodix_ts_esd, esd_notifier);
 
+	/* A lid-open reset must finish before suspend or a firmware update. */
+	mutex_lock(&goodix_tp_reset_lock);
 	WRITE_ONCE(esd_flag, (int)action);
 
 	switch (action) {
@@ -1682,6 +1684,7 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 	default:
 		break;
 	}
+	mutex_unlock(&goodix_tp_reset_lock);
 
 	return 0;
 }

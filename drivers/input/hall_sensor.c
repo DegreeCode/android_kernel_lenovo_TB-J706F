@@ -56,34 +56,19 @@ struct hall_data {
 static irqreturn_t hall_interrupt_handler(int irq, void *dev)
 {
 	int value;
-	const char *status;
-	char *envp[2];
+	char *envp[2] = { NULL, NULL };
 	struct hall_data *data = dev;
 
-	printk("hall_interrupt_handler enter\n");
 	value = (gpio_get_value_cansleep(data->gpio) ? 1 : 0) ^
 		data->active_low;
-	if (value) {
-		input_report_switch(data->hall_dev, SW_LID, 0);
-		hall_disable_fp_pk = false;
-		if (goodix_tp_reset())
-			printk("hall far away tp reset file\n");
-		status = "FAR";
-		printk("hall switch far\n");
-	} else {
-		input_report_switch(data->hall_dev, SW_LID, 1);
-		hall_disable_fp_pk = false;
-		status = "NEAR";
-		printk("hall switch near\n");
-	}
+	input_report_switch(data->hall_dev, SW_LID, !value);
+	hall_disable_fp_pk = false;
+	if (value && goodix_tp_reset())
+		dev_warn(&data->hall_dev->dev, "Touch reset failed on lid open\n");
 	input_sync(data->hall_dev);
 
-	envp[0] = kasprintf(GFP_KERNEL, "HALL_STATUS=%s", status);
-	envp[1] = NULL;
-	if (envp[0])
-		kobject_uevent_env(&data->hall_dev->dev.kobj, KOBJ_CHANGE,
-				envp);
-	kfree(envp[0]);
+	envp[0] = value ? "HALL_STATUS=FAR" : "HALL_STATUS=NEAR";
+	kobject_uevent_env(&data->hall_dev->dev.kobj, KOBJ_CHANGE, envp);
 
 	return IRQ_HANDLED;
 }
@@ -228,13 +213,13 @@ static ssize_t hall_int_store(struct device *dev, struct device_attribute *attr,
 	return -EPERM;
 }
 
-static ssize_t hall_int_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t hall_int_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
 {
-	ssize_t num_read_chars = 0;
 	struct hall_data *data = dev_get_drvdata(dev);
-	num_read_chars = snprintf(buf, 25,"%d\n",gpio_get_value(data->gpio));
-	printk("hall int show gpio %d \n",gpio_get_value(data->gpio));
-	return num_read_chars;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 gpio_get_value_cansleep(data->gpio));
 }
 
 static DEVICE_ATTR(hall_int_gpio, S_IRUGO|S_IWUSR, hall_int_show, hall_int_store);
