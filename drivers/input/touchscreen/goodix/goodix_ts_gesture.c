@@ -72,34 +72,25 @@ static struct gesture_module *gsx_gesture; /*allocated in gesture init module*/
 static ssize_t gsx_gesture_type_show(struct goodix_ext_module *module,
 				char *buf)
 {
-	int count = 0, i, ret = 0;
-	unsigned char *type;
+	unsigned int count = 0, i;
 
 	if (atomic_read(&gsx_gesture->registered) != 1) {
 		ts_info("Gesture module not register!");
 		return -EPERM;
 	}
-	type = kzalloc(256, GFP_KERNEL);
-	if (!type)
-		return -ENOMEM;
+	/* Like the write side, return one byte per ID, including ID zero. */
 	read_lock(&gsx_gesture->rwlock);
-	for (i = 0; i < 256; i++) {
-		if (QUERYBIT(gsx_gesture->gesture_type, i)) {
-			type[count] = i;
-			count++;
-		}
+	for (i = 0; i < GSX_GESTURE_TYPE_LEN * 8; i++) {
+		if (QUERYBIT(gsx_gesture->gesture_type, i))
+			buf[count++] = i;
 	}
-	type[count] = '\0';
-	if (count > 0)
-		ret = scnprintf(buf, PAGE_SIZE, "%s", type);
 	read_unlock(&gsx_gesture->rwlock);
 
-	kfree(type);
-	return ret;
+	return count;
 }
 
 /**
- * gsx_gesture_type_store - set vailed gesture
+ * gsx_gesture_type_store - replace the set of allowed gesture IDs
  *
  * @module: pointer to goodix_ext_module struct
  * @buf: pointer to valid gesture type
@@ -109,17 +100,20 @@ static ssize_t gsx_gesture_type_show(struct goodix_ext_module *module,
 static ssize_t gsx_gesture_type_store(struct goodix_ext_module *module,
 		const char *buf, size_t count)
 {
-	int i;
+	size_t i;
 
-	if (count <= 0 || count > 256 || buf == NULL) {
+	if (!buf || !count || count > GSX_GESTURE_TYPE_LEN * 8) {
 		ts_err("Parameter error");
 		return -EINVAL;
 	}
 
 	write_lock(&gsx_gesture->rwlock);
 	memset(gsx_gesture->gesture_type, 0, GSX_GESTURE_TYPE_LEN);
-	for (i = 0; i < count; i++)
-		gsx_gesture->gesture_type[buf[i]/8] |= (0x1 << buf[i]%8);
+	for (i = 0; i < count; i++) {
+		u8 id = buf[i];
+
+		gsx_gesture->gesture_type[id / 8] |= 1U << (id % 8);
+	}
 	write_unlock(&gsx_gesture->rwlock);
 
 	return count;
@@ -169,23 +163,21 @@ static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
 static ssize_t gsx_gesture_data_show(struct goodix_ext_module *module,
 				char *buf)
 {
-	ssize_t count;
+	u8 id;
 
 	if (atomic_read(&gsx_gesture->registered) != 1) {
 		ts_info("Gesture module not register!");
 		return -EPERM;
 	}
-	if (!buf || !gsx_gesture->gesture_data[2]) {
+	read_lock(&gsx_gesture->rwlock);
+	id = gsx_gesture->gesture_data[2];
+	read_unlock(&gsx_gesture->rwlock);
+	if (!buf || !id) {
 		ts_info("Parameter error!");
 		return -EPERM;
 	}
-	read_lock(&gsx_gesture->rwlock);
 
-	count = scnprintf(buf, PAGE_SIZE, "Previous gesture type:0x%x\n",
-			  gsx_gesture->gesture_data[2]);
-	read_unlock(&gsx_gesture->rwlock);
-
-	return count;
+	return scnprintf(buf, PAGE_SIZE, "Previous gesture type:0x%x\n", id);
 }
 
 const struct goodix_ext_attribute gesture_attrs[] = {
@@ -247,13 +239,10 @@ static int gsx_gesture_init(struct goodix_ts_core *core_data,
 		goto exit_gesture_init;
 	}
 
-	memset(gsx_gesture->gesture_type, 0, GSX_GESTURE_TYPE_LEN);
+	write_lock(&gsx_gesture->rwlock);
 	memset(gsx_gesture->gesture_data, 0xff,
 	       sizeof(gsx_gesture->gesture_data));
-
-	ts_debug("Set gesture type manually");
-	/* set all bit to 1 to enable all gesture wakeup */
-	memset(gsx_gesture->gesture_type, 0xff, GSX_GESTURE_TYPE_LEN);
+	write_unlock(&gsx_gesture->rwlock);
 
 	if (gsx_gesture->kobj_initialized) {
 		ret = 0;
@@ -338,6 +327,7 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 	u8 clear_reg = 0;
 	u8 checksum = 0;
 	u8 gsx_type = 0;
+	bool allowed;
 	u8 temp_data[GSX_MAX_KEY_DATA_LEN];
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 
@@ -369,13 +359,13 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 	ts_debug("data[0-4]0x%x, 0x%x, 0x%x, 0x%x", temp_data[0], temp_data[1],
 		 temp_data[2], temp_data[3]);
 
+	gsx_type = temp_data[2];
 	write_lock(&gsx_gesture->rwlock);
 	memcpy(gsx_gesture->gesture_data, temp_data, key_data_len);
+	allowed = QUERYBIT(gsx_gesture->gesture_type, gsx_type);
 	write_unlock(&gsx_gesture->rwlock);
 
-	gsx_type = temp_data[2];
-
-	if (QUERYBIT(gsx_gesture->gesture_type, gsx_type)) {
+	if (allowed) {
 		/* do resume routine */
 		ts_info("Gesture match success, resume IC");
 		input_report_key(core_data->input_dev, KEY_POWER, 1);
@@ -520,6 +510,8 @@ static int __init goodix_gsx_gesture_init(void)
 	gesture->module.priority = EXTMOD_PRIO_GESTURE;
 	gesture->module.name = "Goodix_gsx_gesture";
 	gesture->module.priv_data = gesture;
+	/* Registration repeats on enable and rebind. Set defaults only once. */
+	memset(gesture->gesture_type, 0xff, sizeof(gesture->gesture_type));
 	rwlock_init(&gesture->rwlock);
 
 	mutex_lock(&gesture_bind_lock);
