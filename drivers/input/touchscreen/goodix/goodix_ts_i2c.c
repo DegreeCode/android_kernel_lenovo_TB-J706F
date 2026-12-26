@@ -1365,6 +1365,7 @@ static void goodix_parse_pen(struct goodix_ts_device *dev,
 	id = coor_data[0] & 0x80;
 	pen_data->coords.x = le16_to_cpup((__be16 *)(coor_data + 1));
 	pen_data->coords.y = le16_to_cpup((__be16 *)(coor_data + 3));
+	goodix_swap_coords(dev, &pen_data->coords.x, &pen_data->coords.y);
 	pen_data->coords.p = le16_to_cpup((__be16 *)(coor_data + 5));
 	x_angle = le16_to_cpup((__le16 *)&coor_data[7]);
 	y_angle = le16_to_cpup((__le16 *)&coor_data[9]);
