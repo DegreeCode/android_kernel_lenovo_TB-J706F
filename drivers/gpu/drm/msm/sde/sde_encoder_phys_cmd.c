@@ -448,15 +448,15 @@ static void sde_encoder_phys_cmd_cont_splash_mode_set(
 		return;
 	}
 
-	phys_enc->cached_mode = *adj_mode;
-	phys_enc->enable_state = SDE_ENC_ENABLED;
-
 	if (!phys_enc->hw_ctl || !phys_enc->hw_pp) {
 		SDE_DEBUG("invalid ctl:%d pp:%d\n",
 			(phys_enc->hw_ctl == NULL),
 			(phys_enc->hw_pp == NULL));
 		return;
 	}
+
+	phys_enc->cached_mode = *adj_mode;
+	phys_enc->enable_state = SDE_ENC_ENABLED;
 
 	if (sde_encoder_phys_cmd_is_master(phys_enc)) {
 		cmd_enc = to_sde_encoder_phys_cmd(phys_enc);
@@ -1504,8 +1504,12 @@ static int sde_encoder_phys_cmd_wait_for_commit_done(
 	cmd_enc = to_sde_encoder_phys_cmd(phys_enc);
 
 	/* only required for master controller */
-	if (sde_encoder_phys_cmd_is_master(phys_enc))
+	if (sde_encoder_phys_cmd_is_master(phys_enc)) {
+		/* A skipped IRQ wait cannot confirm a replacement scanout. */
+		if (phys_enc->irq[INTR_IDX_CTL_START].irq_idx < 0)
+			return -EWOULDBLOCK;
 		rc = _sde_encoder_phys_cmd_wait_for_ctl_start(phys_enc);
+	}
 
 	if (!rc && sde_encoder_phys_cmd_is_master(phys_enc) &&
 			cmd_enc->autorefresh.cfg.enable)

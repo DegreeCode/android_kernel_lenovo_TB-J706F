@@ -1244,12 +1244,12 @@ static int _sde_rm_make_next_rsvp(
 	 * - Check mixers without Split Display
 	 * - Only then allow to grab from CTLs with split display capability
 	 */
-	_sde_rm_reserve_ctls(rm, rsvp, reqs, reqs->topology, NULL);
+	ret = _sde_rm_reserve_ctls(rm, rsvp, reqs, reqs->topology, NULL);
 	if (ret && !reqs->topology->needs_split_display &&
 			reqs->topology->num_ctl > SINGLE_CTL) {
 		memcpy(&topology, reqs->topology, sizeof(topology));
 		topology.needs_split_display = true;
-		_sde_rm_reserve_ctls(rm, rsvp, reqs, &topology, NULL);
+		ret = _sde_rm_reserve_ctls(rm, rsvp, reqs, &topology, NULL);
 	}
 	if (ret) {
 		SDE_ERROR("unable to find appropriate CTL\n");
@@ -1421,7 +1421,6 @@ static int _sde_rm_make_next_rsvp_for_cont_splash(
 		struct sde_rm_requirements *reqs)
 {
 	int ret;
-	struct sde_rm_topology_def topology;
 	struct msm_drm_private *priv;
 	struct sde_kms *sde_kms;
 	struct sde_splash_display *splash_display = NULL;
@@ -1453,9 +1452,8 @@ static int _sde_rm_make_next_rsvp_for_cont_splash(
 		SDE_DEBUG("splash_data.lm_ids[%d] = %d\n",
 			i, splash_display->lm_ids[i]);
 
-	if (splash_display->lm_cnt !=
-			reqs->topology->num_lm)
-		SDE_DEBUG("Configured splash screen LMs != needed LM cnt\n");
+	if (splash_display->lm_cnt != reqs->topology->num_lm)
+		return -ENAVAIL;
 
 	/* Create reservation info, tag reserved blocks with it as we go */
 	rsvp->seq = ++rm->rsvp_next_seq;
@@ -1491,14 +1489,11 @@ static int _sde_rm_make_next_rsvp_for_cont_splash(
 		SDE_DEBUG("splash_data.ctl_ids[%d] = %d\n",
 			i, splash_display->ctl_ids[i]);
 
-	_sde_rm_reserve_ctls(rm, rsvp, reqs, reqs->topology,
-			splash_display->ctl_ids);
-	if (ret && !reqs->topology->needs_split_display) {
-		memcpy(&topology, reqs->topology, sizeof(topology));
-		topology.needs_split_display = true;
-		_sde_rm_reserve_ctls(rm, rsvp, reqs, &topology,
-				splash_display->ctl_ids);
-	}
+	/* A split fallback cannot change the bootloader's fixed CTLs. */
+	if (reqs->topology->num_ctl > splash_display->ctl_cnt)
+		return -ENAVAIL;
+	ret = _sde_rm_reserve_ctls(rm, rsvp, reqs, reqs->topology,
+				   splash_display->ctl_ids);
 	if (ret) {
 		SDE_ERROR("unable to find appropriate CTL\n");
 		return ret;
@@ -1716,6 +1711,15 @@ static void _sde_rm_release_rsvp(
 	}
 
 	kfree(rsvp);
+}
+
+/* The boot connector does not have a legacy encoder link until modeset. */
+void sde_rm_abort_splash(struct sde_rm *rm, struct drm_encoder *enc,
+			 struct drm_connector *conn)
+{
+	mutex_lock(&rm->rm_lock);
+	_sde_rm_release_rsvp(rm, _sde_rm_get_rsvp(rm, enc), conn);
+	mutex_unlock(&rm->rm_lock);
 }
 
 void sde_rm_release(struct sde_rm *rm, struct drm_encoder *enc)

@@ -126,6 +126,9 @@ void sde_fence_deinit(struct sde_fence_context *fence);
  * Returns: Zero on success
  */
 void sde_fence_prepare(struct sde_fence_context *fence);
+void sde_fence_prepare_output(struct sde_fence_context *ctx, u32 delay);
+void sde_fence_cancel_pending(struct sde_fence_context *ctx);
+
 /**
  * sde_fence_create - create output fence object
  * @fence: Pointer fence container
@@ -215,6 +218,15 @@ static inline void sde_fence_signal(struct sde_fence_context *fence,
 static inline void sde_fence_prepare(struct sde_fence_context *fence)
 {
 	/* do nothing */
+}
+
+static inline void sde_fence_prepare_output(struct sde_fence_context *ctx,
+					    u32 delay)
+{
+}
+
+static inline void sde_fence_cancel_pending(struct sde_fence_context *ctx)
+{
 }
 
 static inline int sde_fence_create(struct sde_fence_context *fence,

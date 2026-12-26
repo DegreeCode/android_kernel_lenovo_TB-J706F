@@ -395,6 +395,7 @@ struct sde_crtc_respool {
  * @sbuf_clk_rate : previous and current user specified inline rotator clock
  * @sbuf_clk_shifted : whether or not sbuf_clk_rate has been shifted as part
  *	of crtc atomic check
+ * @kickoff_aborted: this submission ended before hardware kickoff
  * @padding_height: panel height after line padding
  * @padding_active: active lines in panel stacking pattern
  * @padding_dummy: dummy lines in panel stacking pattern
@@ -431,6 +432,7 @@ struct sde_crtc_state {
 	u32 sbuf_prefill_line;
 	u64 sbuf_clk_rate[2];
 	bool sbuf_clk_shifted;
+	bool kickoff_aborted;
 
 	u32 padding_height;
 	u32 padding_active;
@@ -556,6 +558,8 @@ int sde_crtc_vblank(struct drm_crtc *crtc, bool en);
  */
 void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 		struct drm_crtc_state *old_state);
+
+void sde_crtc_abort_commit(struct drm_crtc *crtc, bool release_bw);
 
 /**
  * sde_crtc_prepare_commit - callback to prepare for output fences

@@ -2001,10 +2001,8 @@ static int dsi_display_phy_idle_on(struct dsi_display *display,
 		return -EINVAL;
 	}
 
-	if (mmss_clamp && !display->phy_idle_power_off) {
-		dsi_display_phy_enable(display);
-		return 0;
-	}
+	if (mmss_clamp && !display->phy_idle_power_off)
+		return dsi_display_phy_enable(display);
 
 	m_ctrl = &display->ctrl[display->cmd_master_idx];
 	rc = dsi_phy_idle_ctrl(m_ctrl->phy, true);
@@ -2020,7 +2018,8 @@ static int dsi_display_phy_idle_on(struct dsi_display *display,
 
 		rc = dsi_phy_idle_ctrl(ctrl->phy, true);
 		if (rc) {
-			pr_err("DSI controller setup failed\n");
+			dsi_phy_idle_ctrl(m_ctrl->phy, false);
+			pr_err("DSI PHY idle restore failed\n");
 			return rc;
 		}
 	}
@@ -3381,15 +3380,21 @@ int dsi_post_clkon_cb(void *priv,
 		 * controller setup is needed if coming out of idle
 		 * power collapse with clamps enabled.
 		 */
-		if (mmss_clamp)
-			dsi_display_ctrl_setup(display);
+		if (mmss_clamp) {
+			rc = dsi_display_ctrl_setup(display);
+			if (rc)
+				return rc;
+		}
 
 		/*
 		 * Phy setup is needed if coming out of idle
 		 * power collapse with clamps enabled.
 		 */
-		if (display->phy_idle_power_off || mmss_clamp)
-			dsi_display_phy_idle_on(display, mmss_clamp);
+		if (display->phy_idle_power_off || mmss_clamp) {
+			rc = dsi_display_phy_idle_on(display, mmss_clamp);
+			if (rc)
+				return rc;
+		}
 
 		if (display->ulps_enabled && mmss_clamp) {
 			/*
@@ -4056,11 +4061,13 @@ static int dsi_display_update_dsi_bitrate(struct dsi_display *display,
 		ctrl->clk_freq.byte_clk_rate = byte_clk_rate;
 		ctrl->clk_freq.byte_intf_clk_rate = byte_intf_clk_rate;
 		ctrl->clk_freq.pix_clk_rate = pclk_rate;
-		rc = dsi_clk_set_link_frequencies(display->dsi_clk_handle,
-			ctrl->clk_freq, ctrl->cell_index);
-		if (rc) {
-			pr_err("Failed to update link frequencies\n");
-			goto error;
+		/* CMD mode stages the request until the engines are idle. */
+		if (display->panel->panel_mode != DSI_OP_CMD_MODE) {
+			rc = dsi_clk_set_link_frequencies(
+					display->dsi_clk_handle,
+					ctrl->clk_freq, ctrl->cell_index);
+			if (rc)
+				goto error;
 		}
 
 		ctrl->host_config.bit_clk_rate_hz = bit_clk_rate;
@@ -4335,12 +4342,11 @@ static int dsi_display_dynamic_clk_configure_cmd(struct dsi_display *display,
 		return -EINVAL;
 	}
 
-	if (clk_rate == display->cached_clk_rate) {
+	if (!atomic_read(&display->clkrate_change_pending) &&
+	    clk_rate == display->cached_clk_rate) {
 		pr_info("%s: ignore duplicated DSI clk setting\n", __func__);
 		return rc;
 	}
-
-	display->cached_clk_rate = clk_rate;
 
 	rc = dsi_display_update_dsi_bitrate(display, clk_rate);
 	if (!rc) {
@@ -4352,7 +4358,6 @@ static int dsi_display_dynamic_clk_configure_cmd(struct dsi_display *display,
 				__func__, clk_rate, rc);
 		/* Caching clock failed, so don't go on doing so. */
 		atomic_set(&display->clkrate_change_pending, 0);
-		display->cached_clk_rate = 0;
 	}
 
 	return rc;
@@ -4934,19 +4939,16 @@ void dsi_display_abort_splash(struct dsi_display *display)
 	mutex_unlock(&display->display_lock);
 }
 
-static int dsi_display_link_clk_force_update_ctrl(void *handle)
+static int dsi_display_link_clk_force_update_ctrl(struct dsi_display *display)
 {
-	int rc = 0;
-
-	if (!handle) {
-		pr_err("%s: Invalid arg\n", __func__);
-		return -EINVAL;
-	}
+	struct link_clk_freq rates[MAX_DSI_CTRLS_PER_DISPLAY];
+	int rc, i;
 
 	mutex_lock(&dsi_display_clk_mutex);
-
-	rc = dsi_display_link_clk_force_update(handle);
-
+	display_for_each_ctrl(i, display)
+		rates[i] = display->ctrl[i].ctrl->clk_freq;
+	rc = dsi_display_link_clk_force_update(display->dsi_clk_handle,
+					       rates, display->ctrl_count);
 	mutex_unlock(&dsi_display_clk_mutex);
 
 	return rc;
@@ -4975,16 +4977,16 @@ static int dsi_display_force_update_dsi_clk(struct dsi_display *display)
 {
 	int rc = 0;
 
-	rc = dsi_display_link_clk_force_update_ctrl(display->dsi_clk_handle);
+	rc = dsi_display_link_clk_force_update_ctrl(display);
 
 	if (!rc) {
+		display->cached_clk_rate = display->config.bit_clk_rate_hz;
 		pr_info("dsi bit clk has been configured to %d\n",
 			display->cached_clk_rate);
 
 		atomic_set(&display->clkrate_change_pending, 0);
 	} else {
-		pr_err("Failed to configure dsi bit clock '%d'. rc = %d\n",
-			display->cached_clk_rate, rc);
+		pr_err("DSI bit clock update failed, rc=%d\n", rc);
 	}
 
 	return rc;
@@ -5008,7 +5010,7 @@ static ssize_t sysfs_dynamic_dsi_clk_read(struct device *dev,
 
 	m_ctrl = &display->ctrl[display->cmd_master_idx];
 	ctrl = m_ctrl->ctrl;
-	if (ctrl)
+	if (ctrl && !atomic_read(&display->clkrate_change_pending))
 		display->cached_clk_rate = ctrl->clk_freq.byte_clk_rate
 					     * 8;
 
@@ -6833,7 +6835,7 @@ int dsi_display_set_mode(struct dsi_display *display,
 	adj_mode = *mode;
 	adjust_timing_by_ctrl_count(display, &adj_mode);
 
-	/*For dynamic DSI setting, use specified clock rate */
+	/* Only an applied dynamic setting may override the boot mode. */
 	if (display->cached_clk_rate > 0)
 		adj_mode.priv_info->clk_rate_hz = display->cached_clk_rate;
 
@@ -6848,6 +6850,11 @@ int dsi_display_set_mode(struct dsi_display *display,
 		pr_err("[%s] failed to set mode\n", display->name);
 		goto error;
 	}
+
+	/* A full modeset replaced the staged controller frequencies. */
+	if (!(adj_mode.dsi_mode_flags & (DSI_MODE_FLAG_SEAMLESS |
+	      DSI_MODE_FLAG_VRR | DSI_MODE_FLAG_DYN_CLK | DSI_MODE_FLAG_DMS)))
+		atomic_set(&display->clkrate_change_pending, 0);
 
 	if (!display->panel->cur_mode) {
 		display->panel->cur_mode =
@@ -7543,7 +7550,7 @@ int dsi_display_pre_kickoff(struct drm_connector *connector,
 		struct msm_display_kickoff_params *params)
 {
 	int rc = 0;
-	int i;
+	int i, ret;
 
 	/* check and setup MISR */
 	if (display->misr_enable)
@@ -7568,18 +7575,16 @@ int dsi_display_pre_kickoff(struct drm_connector *connector,
 		 */
 		display_for_each_ctrl(i, display) {
 			struct dsi_ctrl *ctrl = display->ctrl[i].ctrl;
-			int ret = 0;
 
 			ret = dsi_ctrl_wait_for_cmd_mode_mdp_idle(ctrl);
 			if (ret)
 				goto wait_failure;
 		}
 
-		/*
-		 * Don't check the return value so as not to impact DRM commit
-		 * when error occurs.
-		 */
-		(void)dsi_display_force_update_dsi_clk(display);
+		/* A deferred update leaves the previous link usable. */
+		ret = dsi_display_force_update_dsi_clk(display);
+		if (ret && ret != -EAGAIN)
+			rc = -EHOSTDOWN;
 wait_failure:
 		/* release panel_lock */
 		dsi_panel_release_panel_lock(display->panel);

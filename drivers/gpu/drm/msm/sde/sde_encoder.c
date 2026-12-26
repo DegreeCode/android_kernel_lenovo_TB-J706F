@@ -135,6 +135,8 @@
 	  clocks and enable RSC.
  *      - If the device is in SDE_ENC_RC_STATE_ON state, it resets the delayed
  *        off work since a new commit is imminent.
+ * @SDE_ENC_RC_EVENT_LINK_FAILED:
+ *	Release the CMD vote when both link restart and rollback failed.
  */
 enum sde_enc_rc_events {
 	SDE_ENC_RC_EVENT_KICKOFF = 1,
@@ -145,6 +147,7 @@ enum sde_enc_rc_events {
 	SDE_ENC_RC_EVENT_POST_MODESET,
 	SDE_ENC_RC_EVENT_ENTER_IDLE,
 	SDE_ENC_RC_EVENT_EARLY_WAKEUP,
+	SDE_ENC_RC_EVENT_LINK_FAILED,
 };
 
 /*
@@ -197,6 +200,8 @@ enum sde_enc_rc_states {
  * @debugfs_root:		Debug file system root file node
  * @enc_lock:			Lock around physical encoder create/destroy and
 				access.
+ * @frame_lock: Protects the split-frame completion mask and events
+ * @frame_events: Combined results of the active physical encoders
  * @frame_busy_mask:		Bitmask tracking which phys_enc we are still
  *				busy processing current command.
  *				Bit0 = phys_encs[0] etc.
@@ -260,6 +265,9 @@ struct sde_encoder_virt {
 
 	struct dentry *debugfs_root;
 	struct mutex enc_lock;
+	/* Serialize split frame events and the busy mask. */
+	spinlock_t frame_lock;
+	u32 frame_events;
 	DECLARE_BITMAP(frame_busy_mask, MAX_PHYS_ENCODERS_PER_VIRTUAL);
 	void (*crtc_frame_event_cb)(void *, u32 event);
 	struct sde_crtc_frame_event_cb_data crtc_frame_event_cb_data;
@@ -2376,6 +2384,7 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 	 */
 	if (!sde_enc->idle_pc_enabled &&
 			(sw_event != SDE_ENC_RC_EVENT_KICKOFF &&
+			sw_event != SDE_ENC_RC_EVENT_LINK_FAILED &&
 			sw_event != SDE_ENC_RC_EVENT_PRE_MODESET &&
 			sw_event != SDE_ENC_RC_EVENT_POST_MODESET &&
 			sw_event != SDE_ENC_RC_EVENT_STOP &&
@@ -2682,6 +2691,7 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 		mutex_unlock(&sde_enc->rc_lock);
 		break;
 
+	case SDE_ENC_RC_EVENT_LINK_FAILED:
 	case SDE_ENC_RC_EVENT_ENTER_IDLE:
 		mutex_lock(&sde_enc->rc_lock);
 
@@ -2698,7 +2708,8 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 		 * if we are in ON but a frame was just kicked off,
 		 * ignore the IDLE event, it's probably a stale timer event
 		 */
-		if (sde_enc->frame_busy_mask[0]) {
+		if (sw_event == SDE_ENC_RC_EVENT_ENTER_IDLE &&
+		    READ_ONCE(sde_enc->frame_busy_mask[0])) {
 			SDE_ERROR_ENC(sde_enc,
 					"sw_event:%d, rc:%d frame pending\n",
 					sw_event, sde_enc->rc_state);
@@ -3369,6 +3380,7 @@ static void sde_encoder_virt_disable(struct drm_encoder *drm_enc)
 	struct msm_drm_private *priv;
 	struct sde_kms *sde_kms;
 	enum sde_intf_mode intf_mode;
+	bool stopped;
 	int i = 0;
 
 	if (!drm_enc) {
@@ -3397,7 +3409,9 @@ static void sde_encoder_virt_disable(struct drm_encoder *drm_enc)
 	SDE_EVT32(DRMID(drm_enc));
 
 	/* wait for idle */
-	sde_encoder_wait_for_event(drm_enc, MSM_ENC_TX_COMPLETE);
+	stopped = !sde_encoder_wait_for_event(drm_enc, MSM_ENC_TX_COMPLETE);
+	if (!sde_enc->num_phys_encs || intf_mode != INTF_MODE_CMD)
+		stopped = false;
 
 	if (sde_enc->input_handler && sde_enc->input_handler_registered) {
 		input_unregister_handler(sde_enc->input_handler);
@@ -3456,12 +3470,20 @@ static void sde_encoder_virt_disable(struct drm_encoder *drm_enc)
 
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
 		if (sde_enc->phys_encs[i]) {
+			struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
+
+			if (phys->enable_state != SDE_ENC_DISABLED ||
+			    atomic_read(&phys->pending_kickoff_cnt))
+				stopped = false;
 			sde_enc->phys_encs[i]->cont_splash_enabled = false;
 			sde_enc->phys_encs[i]->cont_splash_single_flush = 0;
 			sde_enc->phys_encs[i]->connector = NULL;
+		} else {
+			stopped = false;
 		}
 	}
 
+	sde_kms_end_splash(sde_kms, drm_enc, stopped);
 	sde_enc->cur_master = NULL;
 	/*
 	 * clear the cached crtc in sde_enc on use case finish, after all the
@@ -3657,59 +3679,59 @@ void sde_encoder_register_frame_event_callback(struct drm_encoder *drm_enc,
 	spin_unlock_irqrestore(&sde_enc->enc_spinlock, lock_flags);
 }
 
+/* The timeout worker and the peer's IRQ may finish the same frame. */
+static u32 sde_encoder_complete_phys(struct sde_encoder_virt *enc,
+				     struct sde_encoder_phys *phys, u32 event)
+{
+	unsigned long flags;
+	unsigned int i;
+	u32 result = 0;
+
+	spin_lock_irqsave(&enc->frame_lock, flags);
+	for (i = 0; i < enc->num_phys_encs; i++) {
+		if (enc->phys_encs[i] != phys)
+			continue;
+		if (!test_and_clear_bit(i, enc->frame_busy_mask))
+			break;
+		enc->frame_events |= event;
+		if (bitmap_empty(enc->frame_busy_mask,
+				 MAX_PHYS_ENCODERS_PER_VIRTUAL)) {
+			result = enc->frame_events;
+			enc->frame_events = 0;
+			if (result & (SDE_ENCODER_FRAME_EVENT_ERROR |
+				      SDE_ENCODER_FRAME_EVENT_PANEL_DEAD))
+				result &= ~SDE_ENCODER_FRAME_EVENT_DONE;
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&enc->frame_lock, flags);
+	return result;
+}
+
 static void sde_encoder_frame_done_callback(
 		struct drm_encoder *drm_enc,
 		struct sde_encoder_phys *ready_phys, u32 event)
 {
 	struct sde_encoder_virt *sde_enc = to_sde_encoder_virt(drm_enc);
-	unsigned int i;
 
-	if (!drm_enc || !sde_enc->cur_master) {
-		SDE_ERROR("invalid param: drm_enc %lx, cur_master %lx\n",
-			  (unsigned long)drm_enc, drm_enc ?
-			  (unsigned long)sde_enc->cur_master : 0);
+	if (!drm_enc || !sde_enc->cur_master || !ready_phys)
 		return;
+
+	if (event & (SDE_ENCODER_FRAME_EVENT_DONE |
+		     SDE_ENCODER_FRAME_EVENT_ERROR |
+		     SDE_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+		event = sde_encoder_complete_phys(sde_enc, ready_phys, event);
+		if (!event)
+			return;
+		sde_encoder_resource_control(drm_enc,
+					     SDE_ENC_RC_EVENT_FRAME_DONE);
 	}
 
 	sde_enc->crtc_frame_event_cb_data.connector =
 				sde_enc->cur_master->connector;
-
-	if (event & (SDE_ENCODER_FRAME_EVENT_DONE
-			| SDE_ENCODER_FRAME_EVENT_ERROR
-			| SDE_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
-
-		if (!sde_enc->frame_busy_mask[0]) {
-			/**
-			 * suppress frame_done without waiter,
-			 * likely autorefresh
-			 */
-			SDE_EVT32(DRMID(drm_enc), event, ready_phys->intf_idx);
-			return;
-		}
-
-		/* One of the physical encoders has become idle */
-		for (i = 0; i < sde_enc->num_phys_encs; i++) {
-			if (sde_enc->phys_encs[i] == ready_phys) {
-				clear_bit(i, sde_enc->frame_busy_mask);
-				SDE_EVT32_VERBOSE(DRMID(drm_enc), i,
-					sde_enc->frame_busy_mask[0]);
-			}
-		}
-
-		if (!sde_enc->frame_busy_mask[0]) {
-			sde_encoder_resource_control(drm_enc,
-					SDE_ENC_RC_EVENT_FRAME_DONE);
-
-			if (sde_enc->crtc_frame_event_cb)
-				sde_enc->crtc_frame_event_cb(
-					&sde_enc->crtc_frame_event_cb_data,
-					event);
-		}
-	} else {
-		if (sde_enc->crtc_frame_event_cb)
-			sde_enc->crtc_frame_event_cb(
-				&sde_enc->crtc_frame_event_cb_data, event);
-	}
+	if (sde_enc->crtc_frame_event_cb)
+		sde_enc->crtc_frame_event_cb(&sde_enc->crtc_frame_event_cb_data,
+					      event);
 }
 
 static void sde_encoder_get_qsync_fps_callback(
@@ -3982,6 +4004,8 @@ void sde_encoder_helper_hw_reset(struct sde_encoder_phys *phys_enc)
  */
 static void _sde_encoder_kickoff_phys(struct sde_encoder_virt *sde_enc)
 {
+	DECLARE_BITMAP(waiting, MAX_PHYS_ENCODERS_PER_VIRTUAL) = { 0 };
+	unsigned long flags;
 	struct sde_hw_ctl *ctl;
 	uint32_t i;
 	struct sde_ctl_flush_cfg pending_flush = {0,};
@@ -4000,7 +4024,7 @@ static void _sde_encoder_kickoff_phys(struct sde_encoder_virt *sde_enc)
 	is_regdma_blocking = (is_vid_mode ||
 			_sde_encoder_is_autorefresh_enabled(sde_enc));
 
-	/* don't perform flush/start operations for slave encoders */
+	/* Publish every participating half before the first flush. */
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
 		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
 		enum sde_rm_topology_name topology = SDE_RM_TOPOLOGY_NONE;
@@ -4022,7 +4046,23 @@ static void _sde_encoder_kickoff_phys(struct sde_encoder_virt *sde_enc)
 		if (!(topology == SDE_RM_TOPOLOGY_PPSPLIT &&
 				phys->split_role == ENC_ROLE_SLAVE) &&
 				phys->split_role != ENC_ROLE_SKIP)
-			set_bit(i, sde_enc->frame_busy_mask);
+			set_bit(i, waiting);
+	}
+	spin_lock_irqsave(&sde_enc->frame_lock, flags);
+	bitmap_copy(sde_enc->frame_busy_mask, waiting,
+		    MAX_PHYS_ENCODERS_PER_VIRTUAL);
+	sde_enc->frame_events = 0;
+	spin_unlock_irqrestore(&sde_enc->frame_lock, flags);
+
+	for (i = 0; i < sde_enc->num_phys_encs; i++) {
+		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
+
+		if (!phys || phys->enable_state == SDE_ENC_DISABLED)
+			continue;
+
+		ctl = phys->hw_ctl;
+		if (!ctl)
+			continue;
 
 		if (!phys->ops.needs_single_flush ||
 				!phys->ops.needs_single_flush(phys)) {
@@ -4705,7 +4745,8 @@ int sde_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc,
 	rc = sde_encoder_resource_control(drm_enc, SDE_ENC_RC_EVENT_KICKOFF);
 	if (rc) {
 		SDE_ERROR_ENC(sde_enc, "resource kickoff failed rc %d\n", rc);
-		ret = rc;
+		ret = disp_info->intf_type == DRM_MODE_CONNECTOR_DSI ?
+			-EHOSTDOWN : rc;
 		goto end;
 	}
 
@@ -4735,6 +4776,14 @@ int sde_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc,
 	if (sde_enc->cur_master && sde_enc->cur_master->connector) {
 		rc = sde_connector_pre_kickoff(sde_enc->cur_master->connector);
 		if (rc) {
+			if (rc == -EHOSTDOWN &&
+			    disp_info->intf_type == DRM_MODE_CONNECTOR_DSI) {
+				/* Reacquire the link on the next commit. */
+				sde_encoder_resource_control(
+					drm_enc, SDE_ENC_RC_EVENT_LINK_FAILED);
+				ret = rc;
+				goto end;
+			}
 			SDE_ERROR_ENC(sde_enc, "kickoff conn%d failed rc %d\n",
 					sde_enc->cur_master->connector->base.id,
 					rc);
@@ -5486,6 +5535,7 @@ struct drm_encoder *sde_encoder_init_with_ops(
 
 	sde_enc->cur_master = NULL;
 	spin_lock_init(&sde_enc->enc_spinlock);
+	spin_lock_init(&sde_enc->frame_lock);
 	mutex_init(&sde_enc->vblank_ctl_lock);
 	drm_enc = &sde_enc->base;
 	drm_encoder_init(dev, drm_enc, &sde_encoder_funcs, drm_enc_mode, NULL);
@@ -5562,6 +5612,7 @@ int sde_encoder_wait_for_event(struct drm_encoder *drm_enc,
 	int (*fn_wait)(struct sde_encoder_phys *phys_enc) = NULL;
 	struct sde_encoder_virt *sde_enc = NULL;
 	int i, ret = 0;
+	int wait_error = 0;
 	char atrace_buf[32];
 
 	if (!drm_enc) {
@@ -5574,9 +5625,14 @@ int sde_encoder_wait_for_event(struct drm_encoder *drm_enc,
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
 		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
 
+		if (!phys)
+			return -EINVAL;
+
 		switch (event) {
 		case MSM_ENC_COMMIT_DONE:
 			fn_wait = phys->ops.wait_for_commit_done;
+			if (!fn_wait && !wait_error)
+				wait_error = -EWOULDBLOCK;
 			break;
 		case MSM_ENC_TX_COMPLETE:
 			fn_wait = phys->ops.wait_for_tx_complete;
@@ -5593,18 +5649,21 @@ int sde_encoder_wait_for_event(struct drm_encoder *drm_enc,
 			return -EINVAL;
 		};
 
-		if (phys && fn_wait) {
+		if (fn_wait) {
 			snprintf(atrace_buf, sizeof(atrace_buf),
 				"wait_completion_event_%d", event);
 			SDE_ATRACE_BEGIN(atrace_buf);
 			ret = fn_wait(phys);
 			SDE_ATRACE_END(atrace_buf);
-			if (ret)
+			if (ret && event != MSM_ENC_COMMIT_DONE)
 				return ret;
+			/* A split peer still needs to report completion. */
+			if (ret && (!wait_error || wait_error == -EWOULDBLOCK))
+				wait_error = ret;
 		}
 	}
 
-	return ret;
+	return wait_error;
 }
 
 enum sde_intf_mode sde_encoder_get_intf_mode(struct drm_encoder *encoder)
@@ -5688,7 +5747,8 @@ int sde_encoder_update_caps_for_cont_splash(struct drm_encoder *encoder,
 		return ret;
 	}
 
-	if (!splash_display) {
+	if (!splash_display || !sde_enc->num_phys_encs ||
+	    sde_enc->num_phys_encs > ARRAY_SIZE(sde_enc->hw_pp)) {
 		SDE_ERROR_ENC(sde_enc, "invalid splash data\n");
 		return  -EINVAL;
 	}
@@ -5740,42 +5800,6 @@ int sde_encoder_update_caps_for_cont_splash(struct drm_encoder *encoder,
 		return ret;
 	}
 
-	if (sde_conn->encoder) {
-		conn->state->best_encoder = sde_conn->encoder;
-		SDE_DEBUG_ENC(sde_enc,
-			"configured cstate->best_encoder to ID = %d\n",
-			conn->state->best_encoder->base.id);
-	} else {
-		SDE_ERROR_ENC(sde_enc, "No encoder mapped to connector=%d\n",
-				conn->base.id);
-	}
-
-	SDE_DEBUG_ENC(sde_enc, "connector topology = %llu\n",
-			sde_connector_get_topology_name(conn));
-	drm_mode = &encoder->crtc->state->adjusted_mode;
-	SDE_DEBUG_ENC(sde_enc, "hdisplay = %d, vdisplay = %d\n",
-			drm_mode->hdisplay, drm_mode->vdisplay);
-	drm_set_preferred_mode(conn, drm_mode->hdisplay, drm_mode->vdisplay);
-
-	if (encoder->bridge) {
-		SDE_DEBUG_ENC(sde_enc, "Bridge mapped to encoder\n");
-		/*
-		 * For cont-splash use case, we update the mode
-		 * configurations manually. This will skip the
-		 * usually mode set call when actual frame is
-		 * pushed from framework. The bridge needs to
-		 * be updated with the current drm mode by
-		 * calling the bridge mode set ops.
-		 */
-		if (encoder->bridge->funcs) {
-			SDE_DEBUG_ENC(sde_enc, "calling mode_set\n");
-			encoder->bridge->funcs->mode_set(encoder->bridge,
-						drm_mode, drm_mode);
-		}
-	} else {
-		SDE_ERROR_ENC(sde_enc, "No bridge attached to encoder\n");
-	}
-
 	sde_rm_init_hw_iter(&pp_iter, encoder->base.id, SDE_HW_BLK_PINGPONG);
 	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 		sde_enc->hw_pp[i] = NULL;
@@ -5792,44 +5816,36 @@ int sde_encoder_update_caps_for_cont_splash(struct drm_encoder *encoder,
 		sde_enc->hw_dsc[i] = (struct sde_hw_dsc *) dsc_iter.hw;
 	}
 
-	/*
-	 * If we have multiple phys encoders with one controller, make
-	 * sure to populate the controller pointer in both phys encoders.
-	 */
+	/* One CTL can serve both halves of a split panel. */
+	sde_rm_init_hw_iter(&ctl_iter, encoder->base.id, SDE_HW_BLK_CTL);
+	sde_rm_init_hw_iter(&intf_iter, encoder->base.id, SDE_HW_BLK_INTF);
 	for (idx = 0; idx < sde_enc->num_phys_encs; idx++) {
 		phys_enc = sde_enc->phys_encs[idx];
-		phys_enc->hw_ctl = NULL;
+		if (!phys_enc || !sde_enc->hw_pp[idx])
+			goto invalid_splash;
+		if (sde_rm_get_hw(&sde_kms->rm, &ctl_iter))
+			phys_enc->hw_ctl = (struct sde_hw_ctl *)ctl_iter.hw;
+		else if (idx)
+			phys_enc->hw_ctl = sde_enc->phys_encs[0]->hw_ctl;
+		else
+			goto invalid_splash;
 
-		sde_rm_init_hw_iter(&ctl_iter, encoder->base.id,
-				SDE_HW_BLK_CTL);
-		for (i = 0; i < sde_enc->num_phys_encs; i++) {
-			if (sde_rm_get_hw(&sde_kms->rm, &ctl_iter)) {
-				phys_enc->hw_ctl =
-					(struct sde_hw_ctl *) ctl_iter.hw;
-				pr_debug("HW CTL intf_idx:%d hw_ctl:[0x%pK]\n",
-					phys_enc->intf_idx, phys_enc->hw_ctl);
-			}
-		}
-	}
-
-	sde_rm_init_hw_iter(&intf_iter, encoder->base.id, SDE_HW_BLK_INTF);
-	for (i = 0; i < sde_enc->num_phys_encs; i++) {
-		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
-
-		phys->hw_intf = NULL;
 		if (!sde_rm_get_hw(&sde_kms->rm, &intf_iter))
-			break;
-		phys->hw_intf = (struct sde_hw_intf *) intf_iter.hw;
+			goto invalid_splash;
+		phys_enc->hw_intf = (struct sde_hw_intf *)intf_iter.hw;
 	}
+
+	/* Publish the boot mode only after the full reservation succeeds. */
+	conn->state->best_encoder = sde_conn->encoder;
+	drm_mode = &encoder->crtc->state->adjusted_mode;
+	drm_set_preferred_mode(conn, drm_mode->hdisplay, drm_mode->vdisplay);
+	if (encoder->bridge && encoder->bridge->funcs &&
+	    encoder->bridge->funcs->mode_set)
+		encoder->bridge->funcs->mode_set(encoder->bridge, drm_mode,
+						 drm_mode);
 
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
 		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
-
-		if (!phys) {
-			SDE_ERROR_ENC(sde_enc,
-				"phys encoders not initialized\n");
-			return -EINVAL;
-		}
 
 		/* update connector for master and slave phys encoders */
 		phys->connector = conn;
@@ -5845,7 +5861,11 @@ int sde_encoder_update_caps_for_cont_splash(struct drm_encoder *encoder,
 			sde_enc->cur_master = phys;
 	}
 
-	return ret;
+	return 0;
+
+invalid_splash:
+	sde_rm_abort_splash(&sde_kms->rm, encoder, conn);
+	return -ENAVAIL;
 }
 
 int sde_encoder_display_failure_notification(struct drm_encoder *enc,

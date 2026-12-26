@@ -2834,6 +2834,8 @@ void sde_crtc_prepare_commit(struct drm_crtc *crtc,
 	struct drm_connector *conn;
 	struct drm_encoder *encoder;
 	struct drm_connector_list_iter conn_iter;
+	u32 flags, delay;
+	bool video;
 
 	if (!crtc || !crtc->state) {
 		SDE_ERROR("invalid crtc\n");
@@ -2846,8 +2848,16 @@ void sde_crtc_prepare_commit(struct drm_crtc *crtc,
 	SDE_EVT32_VERBOSE(DRMID(crtc));
 
 	SDE_ATRACE_BEGIN("sde_crtc_prepare_commit");
+	cstate->kickoff_aborted = false;
 
-	/* identify connectors attached to this crtc */
+	/*
+	 * The property ioctl can precede encoder selection. Use the
+	 * validated routing and final offset, including the first frame
+	 * after an unsuccessful boot display handoff.
+	 */
+	flags = crtc->state->adjusted_mode.flags;
+	video = flags & DRM_MODE_FLAG_VID_MODE_PANEL;
+	delay = sde_crtc_get_property(cstate, CRTC_PROP_OUTPUT_FENCE_OFFSET);
 	cstate->num_connectors = 0;
 
 	drm_connector_list_iter_begin(dev, &conn_iter);
@@ -2855,19 +2865,24 @@ void sde_crtc_prepare_commit(struct drm_crtc *crtc,
 		if (conn->state && conn->state->crtc == crtc &&
 				cstate->num_connectors < MAX_CONNECTORS) {
 			encoder = conn->state->best_encoder;
-			if (encoder)
+			if (encoder) {
 				sde_encoder_register_frame_event_callback(
 						encoder,
 						sde_crtc_frame_event_cb,
 						crtc);
+				if (!(flags & DRM_MODE_FLAG_CMD_MODE_PANEL) &&
+				    sde_encoder_check_curr_mode(
+					    encoder, MSM_DISPLAY_VIDEO_MODE))
+					video = true;
+			}
 
 			cstate->connectors[cstate->num_connectors++] = conn;
 			sde_connector_prepare_fence(conn);
 		}
 	drm_connector_list_iter_end(&conn_iter);
 
-	/* prepare main output fence */
-	sde_fence_prepare(sde_crtc->output_fence);
+	/* Video scanout keeps its buffer until the next frame update. */
+	sde_fence_prepare_output(sde_crtc->output_fence, delay + video);
 	SDE_ATRACE_END("sde_crtc_prepare_commit");
 }
 
@@ -4293,31 +4308,22 @@ static bool _sde_crtc_prepare_for_kickoff_rot(struct drm_device *dev,
 	return false;
 }
 
-#ifdef CONFIG_DRM_MSM_DSI_STAGING
-static bool sde_crtc_abort_failed_prepare(struct drm_crtc *crtc,
-		struct sde_crtc_state *cstate)
+void sde_crtc_abort_commit(struct drm_crtc *crtc, bool release_bw)
 {
 	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
-	struct drm_encoder *encoder;
+	struct sde_crtc_state *cstate = to_sde_crtc_state(crtc->state);
 	unsigned long flags;
 	ktime_t ts;
 	int i;
-
-	for (i = 0; i < cstate->num_connectors; i++) {
-		encoder = cstate->connectors[i]->encoder;
-		if (encoder && dsi_bridge_prepare_failed(encoder->bridge))
-			break;
-	}
-	if (i == cstate->num_connectors)
-		return false;
 
 	/*
 	 * No frame IRQ will arrive for this CRTC. Complete the fences set
 	 * up by sde_crtc_prepare_commit before starting any hardware work
 	 * or accounting a pending frame. Other CRTCs can still kick off.
 	 */
+	cstate->kickoff_aborted = true;
 	_sde_crtc_flush_event_thread(crtc);
-	if (!atomic_read(&sde_crtc->frame_pending))
+	if (release_bw && !atomic_read(&sde_crtc->frame_pending))
 		sde_core_perf_crtc_release_bw(crtc);
 	ts = ktime_get();
 	sde_fence_signal(sde_crtc->output_fence, ts, SDE_FENCE_ABORT);
@@ -4331,6 +4337,24 @@ static bool sde_crtc_abort_failed_prepare(struct drm_crtc *crtc,
 		crtc->state->event = NULL;
 	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+#ifdef CONFIG_DRM_MSM_DSI_STAGING
+static bool sde_crtc_abort_failed_prepare(struct drm_crtc *crtc,
+					  struct sde_crtc_state *cstate)
+{
+	struct drm_encoder *encoder;
+	int i;
+
+	for (i = 0; i < cstate->num_connectors; i++) {
+		encoder = cstate->connectors[i]->encoder;
+		if (encoder && dsi_bridge_prepare_failed(encoder->bridge))
+			break;
+	}
+	if (i == cstate->num_connectors)
+		return false;
+
+	sde_crtc_abort_commit(crtc, true);
 	return true;
 }
 #endif
@@ -4370,22 +4394,20 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 		return;
 #endif
 
-	/*
-	 * If no mixers has been allocated in sde_crtc_atomic_check(),
-	 * it means we are trying to start a CRTC whose state is disabled:
-	 * nothing else needs to be done.
-	 */
-	if (unlikely(!sde_crtc->num_mixers))
+	/* An active CRTC without mixers will not receive a frame IRQ. */
+	if (unlikely(!sde_crtc->num_mixers)) {
+		if (crtc->state->active)
+			sde_crtc_abort_commit(crtc, true);
 		return;
+	}
 
 	SDE_ATRACE_BEGIN("crtc_commit");
-
-	is_error = _sde_crtc_prepare_for_kickoff_rot(dev, crtc);
 
 	idle_pc_state = sde_crtc_get_property(cstate, CRTC_PROP_IDLE_PC_STATE);
 
 	list_for_each_entry(encoder, &dev->mode_config.encoder_list, head) {
 		struct sde_encoder_kickoff_params params = { 0 };
+		int rc;
 
 		if (encoder->crtc != crtc)
 			continue;
@@ -4397,7 +4419,13 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 		params.inline_rotate_prefill = cstate->sbuf_prefill_line;
 		params.affected_displays = _sde_crtc_get_displays_affected(crtc,
 				crtc->state);
-		if (sde_encoder_prepare_for_kickoff(encoder, &params))
+		rc = sde_encoder_prepare_for_kickoff(encoder, &params);
+		if (rc == -EHOSTDOWN) {
+			sde_crtc_abort_commit(crtc, true);
+			SDE_ATRACE_END("crtc_commit");
+			return;
+		}
+		if (rc)
 			reset_req = true;
 
 		recovery_events =
@@ -4407,6 +4435,9 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 			sde_encoder_control_idle_pc(encoder,
 			    (idle_pc_state == IDLE_PC_ENABLE) ? true : false);
 	}
+
+	/* Do not start inline rotation for an unpowered encoder. */
+	is_error = _sde_crtc_prepare_for_kickoff_rot(dev, crtc);
 
 	/*
 	 * Optionally attempt h/w recovery if any errors were detected while
@@ -4621,6 +4652,7 @@ static struct drm_crtc_state *sde_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* record whether or not the sbuf_clk_rate fifo has been shifted */
 	cstate->sbuf_clk_shifted = false;
+	cstate->kickoff_aborted = false;
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
@@ -5968,69 +6000,6 @@ static void sde_crtc_install_properties(struct drm_crtc *crtc,
 	kfree(info);
 }
 
-static int _sde_crtc_get_output_fence(struct drm_crtc *crtc,
-	const struct drm_crtc_state *state, uint64_t *val)
-{
-	struct sde_crtc *sde_crtc;
-	struct sde_crtc_state *cstate;
-	uint32_t offset, i;
-	struct drm_connector_state *old_conn_state, *new_conn_state;
-	struct drm_connector *conn;
-	bool is_vid = false;
-	struct drm_encoder *encoder;
-
-	sde_crtc = to_sde_crtc(crtc);
-	cstate = to_sde_crtc_state(state);
-
-	drm_for_each_encoder_mask(encoder, crtc->dev, state->encoder_mask) {
-		if (sde_encoder_check_curr_mode(encoder,
-			MSM_DISPLAY_VIDEO_MODE))
-			is_vid = true;
-		if (is_vid)
-			break;
-	}
-
-	/*
-	 * encoder_mask of drm_crtc_state will be zero until atomic_check
-	 * phase completes for first commit of dp. Hence, check for video
-	 * mode capability for current commit from new_connector_state.
-	 */
-	if (!state->encoder_mask) {
-		for_each_oldnew_connector_in_state(state->state, conn,
-				 old_conn_state, new_conn_state, i) {
-			if (!new_conn_state || new_conn_state->crtc != crtc)
-				continue;
-
-			if (sde_encoder_check_curr_mode(encoder,
-				MSM_DISPLAY_VIDEO_MODE))
-				is_vid = true;
-			if (is_vid)
-				break;
-		}
-	}
-
-	offset = sde_crtc_get_property(cstate, CRTC_PROP_OUTPUT_FENCE_OFFSET);
-
-	/*
-	 * Increment trigger offset for vidoe mode alone as its release fence
-	 * can be triggered only after the next frame-update. For cmd mode &
-	 * virtual displays the release fence for the current frame can be
-	 * triggered right after PP_DONE/WB_DONE interrupt
-	 */
-	if (is_vid)
-		offset++;
-
-	/*
-	 * Hwcomposer now queries the fences using the commit list in atomic
-	 * commit ioctl. The offset should be set to next timeline
-	 * which will be incremented during the prepare commit phase
-	 */
-	offset++;
-	SDE_EVT32(DRMID(crtc), is_vid, offset);
-
-	return sde_fence_create(sde_crtc->output_fence, val, offset);
-}
-
 /**
  * sde_crtc_atomic_set_property - atomically set a crtc drm property
  * @crtc: Pointer to drm crtc structure
@@ -6107,7 +6076,7 @@ static int sde_crtc_atomic_set_property(struct drm_crtc *crtc,
 		if (!val)
 			goto exit;
 
-		ret = _sde_crtc_get_output_fence(crtc, state, &fence_fd);
+		ret = sde_fence_create(sde_crtc->output_fence, &fence_fd, 1);
 		if (ret) {
 			SDE_ERROR("fence create failed rc:%d\n", ret);
 			goto exit;

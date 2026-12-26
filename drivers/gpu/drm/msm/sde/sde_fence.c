@@ -89,6 +89,8 @@ uint32_t sde_sync_get_name_prefix(void *fence)
  * @fd: fd attached to this fence - debugging purpose.
  * @submission: commit owning this fence, independent of display latency
  * @trigger: completion count required, excluding intervening aborted frames
+ * @delay: extra frame intervals before the hardware releases the buffer
+ * @failed: error reported by the submission owning this fence
  */
 struct sde_fence {
 	struct dma_fence base;
@@ -98,6 +100,8 @@ struct sde_fence {
 	int fd;
 	u32 submission;
 	u32 trigger;
+	u32 delay;
+	bool failed;
 };
 
 static void sde_fence_destroy(struct kref *kref)
@@ -211,6 +215,7 @@ static int _sde_fence_create_fd(void *fence_ctx, uint32_t val, u32 submission)
 	sde_fence->ctx = fence_ctx;
 	sde_fence->submission = submission;
 	sde_fence->trigger = val;
+	sde_fence->delay = val - submission;
 	snprintf(sde_fence->name, SDE_FENCE_NAME_SIZE, "sde_fence:%s:%u",
 						sde_fence->ctx->name, val);
 	/*
@@ -303,6 +308,30 @@ void sde_fence_prepare(struct sde_fence_context *ctx)
 	}
 }
 
+/* Adjust only the new submission after atomic routing is known. */
+void sde_fence_prepare_output(struct sde_fence_context *ctx, u32 delay)
+{
+	struct sde_fence *fc;
+	unsigned long flags;
+
+	if (!delay) {
+		sde_fence_prepare(ctx);
+		return;
+	}
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	++ctx->commit_count;
+	spin_lock(&ctx->list_lock);
+	list_for_each_entry(fc, &ctx->fence_list_head, fence_list) {
+		if (fc->submission == ctx->commit_count) {
+			fc->delay = delay;
+			fc->trigger = fc->submission + delay;
+		}
+	}
+	spin_unlock(&ctx->list_lock);
+	spin_unlock_irqrestore(&ctx->lock, flags);
+}
+
 /*
  * Called with ctx->lock held. A subsequent ioctl can already have created
  * fences for the next submission while this commit runs on the worker.
@@ -328,9 +357,18 @@ static void sde_fence_collect(struct sde_fence_context *ctx,
 				fc->trigger++;
 				continue;
 			}
-		} else if (event != SDE_FENCE_RESET_TIMELINE &&
-			   (s32)(fc->trigger - ctx->done_count) > 0) {
-			continue;
+			fc->failed = true;
+		} else if (event != SDE_FENCE_RESET_TIMELINE) {
+			/*
+			 * A timeout belongs to the frame being completed, not
+			 * the older buffer released by this frame. Remember it
+			 * until scanout or shutdown permits a safe release.
+			 */
+			if (event == SDE_FENCE_SIGNAL_ERROR &&
+			    fc->trigger - fc->delay == ctx->done_count)
+				fc->failed = true;
+			if ((s32)(fc->trigger - ctx->done_count) > 0)
+				continue;
 		}
 
 		list_move_tail(&fc->fence_list, ready);
@@ -338,7 +376,7 @@ static void sde_fence_collect(struct sde_fence_context *ctx,
 	spin_unlock(&ctx->list_lock);
 }
 
-static void sde_fence_complete(struct list_head *ready, ktime_t ts, bool error)
+static void sde_fence_complete(struct list_head *ready, ktime_t ts)
 {
 	struct sde_fence *fc, *next;
 	unsigned long flags;
@@ -346,13 +384,33 @@ static void sde_fence_complete(struct list_head *ready, ktime_t ts, bool error)
 	list_for_each_entry_safe(fc, next, ready, fence_list) {
 		list_del_init(&fc->fence_list);
 		spin_lock_irqsave(fc->base.lock, flags);
-		if (error)
+		if (fc->failed)
 			dma_fence_set_error(&fc->base, -EBUSY);
 		fc->base.timestamp = ts;
 		dma_fence_signal_locked(&fc->base);
 		spin_unlock_irqrestore(fc->base.lock, flags);
 		dma_fence_put(&fc->base);
 	}
+}
+
+/* Commit rejected before prepare: no frame was added to the timeline. */
+void sde_fence_cancel_pending(struct sde_fence_context *ctx)
+{
+	struct sde_fence *fc, *next;
+	unsigned long flags;
+	LIST_HEAD(ready);
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	spin_lock(&ctx->list_lock);
+	list_for_each_entry_safe(fc, next, &ctx->fence_list_head, fence_list) {
+		if (fc->submission != ctx->commit_count + 1)
+			continue;
+		fc->failed = true;
+		list_move_tail(&fc->fence_list, &ready);
+	}
+	spin_unlock(&ctx->list_lock);
+	spin_unlock_irqrestore(&ctx->lock, flags);
+	sde_fence_complete(&ready, ktime_get());
 }
 
 int sde_fence_create(struct sde_fence_context *ctx, uint64_t *val,
@@ -434,8 +492,7 @@ void sde_fence_signal(struct sde_fence_context *ctx, ktime_t ts,
 	SDE_EVT32(ctx->drm_id, ctx->done_count, ctx->commit_count,
 			ktime_to_us(ts));
 
-	sde_fence_complete(&ready, ts, fence_event == SDE_FENCE_SIGNAL_ERROR ||
-			   fence_event == SDE_FENCE_ABORT);
+	sde_fence_complete(&ready, ts);
 }
 
 void sde_fence_timeline_status(struct sde_fence_context *ctx,

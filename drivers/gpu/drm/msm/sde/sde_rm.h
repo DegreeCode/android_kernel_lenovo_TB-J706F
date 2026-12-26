@@ -215,6 +215,8 @@ int sde_rm_reserve(struct sde_rm *rm,
  * @Return: 0 on Success otherwise -ERROR
  */
 void sde_rm_release(struct sde_rm *rm, struct drm_encoder *enc);
+void sde_rm_abort_splash(struct sde_rm *rm, struct drm_encoder *enc,
+			 struct drm_connector *conn);
 
 /**
  * sde_rm_get_mdp - Retrieve HW block for MDP TOP.

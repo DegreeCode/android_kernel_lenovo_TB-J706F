@@ -428,6 +428,13 @@ int sde_connector_get_info(struct drm_connector *connector,
 	return c_conn->ops.get_info(&c_conn->base, info, c_conn->display);
 }
 
+static bool sde_connector_esd_active(struct sde_connector *conn)
+{
+	return READ_ONCE(conn->dpms_mode) == DRM_MODE_DPMS_ON &&
+		READ_ONCE(conn->lp_mode) == SDE_MODE_DPMS_ON &&
+		READ_ONCE(conn->last_panel_power_mode) == SDE_MODE_DPMS_ON;
+}
+
 void sde_connector_schedule_status_work(struct drm_connector *connector,
 		bool en)
 {
@@ -449,7 +456,8 @@ void sde_connector_schedule_status_work(struct drm_connector *connector,
 		return;
 	}
 
-	if (!c_conn->ops.check_status ||
+	/* Bridge recovery must respect a newer low-power request. */
+	if (!sde_connector_esd_active(c_conn) || !c_conn->ops.check_status ||
 	    sde_connector_get_info(connector, &info) ||
 	    !(info.capabilities & MSM_DISPLAY_ESD_ENABLED))
 		return;
@@ -463,13 +471,14 @@ void sde_connector_schedule_status_work(struct drm_connector *connector,
 static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 {
 	struct drm_connector *connector;
-	void *display;
+	struct dsi_display *display;
 	int (*set_power)(struct drm_connector *, int, void *);
 	int mode, rc = 0;
 
 	if (!c_conn)
 		return -EINVAL;
 	connector = &c_conn->base;
+	display = c_conn->display;
 
 	switch (c_conn->dpms_mode) {
 	case DRM_MODE_DPMS_ON:
@@ -496,20 +505,31 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 			c_conn->dpms_mode, c_conn->lp_mode, mode);
 
 	if (mode != c_conn->last_panel_power_mode && c_conn->ops.set_power) {
-		display = c_conn->display;
 		set_power = c_conn->ops.set_power;
 
 		mutex_unlock(&c_conn->lock);
 		rc = set_power(connector, mode, display);
 		mutex_lock(&c_conn->lock);
 	}
-	c_conn->last_panel_power_mode = mode;
+	if (!rc)
+		WRITE_ONCE(c_conn->last_panel_power_mode, mode);
 
 	mutex_unlock(&c_conn->lock);
-	if (mode != SDE_MODE_DPMS_ON)
+	if (mode != SDE_MODE_DPMS_ON || rc) {
 		sde_connector_schedule_status_work(connector, false);
-	else
+		/*
+		 * A failed read may have set recovery pending just before LP
+		 * cancelled its notification. The worker has now drained.
+		 * Hand off that failure once, without starting another frame.
+		 */
+		if ((mode == SDE_MODE_DPMS_LP1 || mode == SDE_MODE_DPMS_LP2) &&
+		    c_conn->connector_type == DRM_MODE_CONNECTOR_DSI &&
+		    display && display->panel &&
+		    atomic_read(&display->panel->esd_recovery_pending))
+			sde_connector_report_panel_dead(c_conn, true);
+	} else {
 		sde_connector_schedule_status_work(connector, true);
+	}
 	mutex_lock(&c_conn->lock);
 
 	return rc;
@@ -580,8 +600,9 @@ static int _sde_connector_update_dirty_properties(
 {
 	struct sde_connector *c_conn;
 	struct sde_connector_state *c_state;
-	bool scale_handled = false;
-	int idx, rc = 0;
+	bool scale_handled = false, power_handled = false;
+	u32 scale, ad_scale;
+	int idx, lp, rc = 0;
 
 	if (!connector) {
 		SDE_ERROR("invalid argument\n");
@@ -591,15 +612,31 @@ static int _sde_connector_update_dirty_properties(
 	c_conn = to_sde_connector(connector);
 	c_state = to_sde_connector_state(connector->state);
 
+	/*
+	 * Only the installed state may affect hardware. A TEST_ONLY or
+	 * rejected request never becomes connector->state. Compare both
+	 * values as duplicate states do not inherit the dirty list.
+	 */
+	scale = sde_connector_get_property(connector->state,
+					   CONNECTOR_PROP_BL_SCALE);
+	ad_scale = sde_connector_get_property(connector->state,
+					      CONNECTOR_PROP_AD_BL_SCALE);
+	if (c_conn->bl_scale != scale || c_conn->bl_scale_ad != ad_scale) {
+		c_conn->bl_scale = scale;
+		c_conn->bl_scale_ad = ad_scale;
+		WRITE_ONCE(c_conn->bl_scale_dirty, true);
+	}
+	lp = sde_connector_get_property(connector->state, CONNECTOR_PROP_LP);
+
 	while ((idx = msm_property_pop_dirty(&c_conn->property_info,
 					&c_state->property_state)) >= 0) {
 		switch (idx) {
 		case CONNECTOR_PROP_LP:
 			mutex_lock(&c_conn->lock);
-			c_conn->lp_mode = sde_connector_get_property(
-					connector->state, CONNECTOR_PROP_LP);
+			WRITE_ONCE(c_conn->lp_mode, lp);
 			_sde_connector_update_power_locked(c_conn);
 			mutex_unlock(&c_conn->lock);
+			power_handled = true;
 			break;
 		case CONNECTOR_PROP_BL_SCALE:
 		case CONNECTOR_PROP_AD_BL_SCALE:
@@ -613,6 +650,15 @@ static int _sde_connector_update_dirty_properties(
 			/* nothing to do for most properties */
 			break;
 		}
+	}
+
+	/* Retry a failed or skipped transition with the latest LP setting. */
+	if (!power_handled && c_conn->dpms_mode == DRM_MODE_DPMS_ON &&
+	    (lp != c_conn->lp_mode || lp != c_conn->last_panel_power_mode)) {
+		mutex_lock(&c_conn->lock);
+		WRITE_ONCE(c_conn->lp_mode, lp);
+		_sde_connector_update_power_locked(c_conn);
+		mutex_unlock(&c_conn->lock);
 	}
 
 	if (!scale_handled && (READ_ONCE(c_conn->bl_scale_dirty) ||
@@ -1259,19 +1305,6 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 				(void *)(uintptr_t)val);
 		if (rc)
 			SDE_ERROR_CONN(c_conn, "invalid roi_v1, rc: %d\n", rc);
-		break;
-	/* CONNECTOR_PROP_BL_SCALE and CONNECTOR_PROP_AD_BL_SCALE are
-	 * color-processing properties. These two properties require
-	 * special handling since they don't quite fit the current standard
-	 * atomic set property framework.
-	 */
-	case CONNECTOR_PROP_BL_SCALE:
-		WRITE_ONCE(c_conn->bl_scale, val);
-		WRITE_ONCE(c_conn->bl_scale_dirty, true);
-		break;
-	case CONNECTOR_PROP_AD_BL_SCALE:
-		WRITE_ONCE(c_conn->bl_scale_ad, val);
-		WRITE_ONCE(c_conn->bl_scale_dirty, true);
 		break;
 	case CONNECTOR_PROP_QSYNC_MODE:
 		msm_property_set_dirty(&c_conn->property_info,
@@ -1994,7 +2027,7 @@ static void sde_connector_check_status_work(struct work_struct *work)
 
 	mutex_lock(&conn->lock);
 	if (!READ_ONCE(conn->esd_status_check) || !conn->ops.check_status ||
-	    conn->dpms_mode != DRM_MODE_DPMS_ON) {
+	    !sde_connector_esd_active(conn)) {
 		SDE_DEBUG("dpms mode: %d\n", conn->dpms_mode);
 		mutex_unlock(&conn->lock);
 		return;

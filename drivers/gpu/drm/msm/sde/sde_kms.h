@@ -680,5 +680,7 @@ int sde_kms_handle_recovery(struct drm_encoder *encoder);
  */
 void sde_kms_release_splash_resource(struct sde_kms *sde_kms,
 		struct drm_crtc *crtc);
+void sde_kms_end_splash(struct sde_kms *sde_kms,
+			struct drm_encoder *encoder, bool release);
 
 #endif /* __sde_kms_H__ */

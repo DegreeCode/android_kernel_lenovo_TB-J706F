@@ -963,9 +963,13 @@ static int _sde_kms_unmap_all_splash_regions(struct sde_kms *sde_kms)
 	if (!sde_kms)
 		return -EINVAL;
 
-	for (i = 0; i < sde_kms->splash_data.num_splash_displays; i++) {
-		ret = _sde_kms_splash_mem_put(sde_kms,
-				sde_kms->splash_data.splash_display[i].splash);
+	for (i = 0; i < MAX_DSI_DISPLAYS; i++) {
+		struct sde_splash_mem *mem =
+			sde_kms->splash_data.splash_display[i].splash;
+
+		if (!mem || !mem->ref_cnt)
+			continue;
+		ret = _sde_kms_splash_mem_put(sde_kms, mem);
 		if (ret)
 			return ret;
 	}
@@ -994,11 +998,20 @@ static void sde_kms_prepare_commit(struct msm_kms *kms,
 	priv = dev->dev_private;
 
 	SDE_ATRACE_BEGIN("prepare_commit");
-	rc = sde_power_resource_enable(&priv->phandle, sde_kms->core_client,
-			true);
+	if (to_kms_state(state)->modeset_power)
+		to_kms_state(state)->modeset_power = false;
+	else
+		rc = sde_power_resource_enable(&priv->phandle,
+					       sde_kms->core_client, true);
 	if (rc) {
 		SDE_ERROR("failed to enable power resource %d\n", rc);
 		SDE_EVT32(rc, SDE_EVTLOG_ERROR);
+		/* The fences were already prepared before worker dispatch. */
+		to_kms_state(state)->prepare_failed = true;
+		for_each_crtc_in_state(state, crtc, crtc_state, i) {
+			if (crtc->state->active)
+				sde_crtc_abort_commit(crtc, false);
+		}
 		goto end;
 	}
 
@@ -1059,14 +1072,11 @@ static void sde_kms_commit(struct msm_kms *kms,
 void sde_kms_release_splash_resource(struct sde_kms *sde_kms,
 		struct drm_crtc *crtc)
 {
-	struct msm_drm_private *priv;
 	struct sde_splash_display *splash_display;
 	int i;
 
 	if (!sde_kms || !crtc)
 		return;
-
-	priv = sde_kms->dev->dev_private;
 
 	SDE_EVT32(crtc->base.id, crtc->state->active,
 			sde_kms->splash_data.num_splash_displays);
@@ -1080,6 +1090,29 @@ void sde_kms_release_splash_resource(struct sde_kms *sde_kms,
 			break;
 	}
 
+	if (i < MAX_DSI_DISPLAYS) {
+		struct drm_encoder *enc = splash_display->encoder;
+
+		sde_kms_end_splash(sde_kms, enc,
+				   !dsi_bridge_enable_failed(enc->bridge));
+	}
+}
+
+/* Stop reusing boot hardware even if its buffer is still scanned out. */
+void sde_kms_end_splash(struct sde_kms *sde_kms,
+			struct drm_encoder *encoder, bool release)
+{
+	struct msm_drm_private *priv = sde_kms->dev->dev_private;
+	struct sde_splash_display *splash_display;
+	int i;
+
+	if (!encoder || !sde_kms->splash_data.num_splash_displays)
+		return;
+	for (i = 0; i < MAX_DSI_DISPLAYS; i++) {
+		splash_display = &sde_kms->splash_data.splash_display[i];
+		if (splash_display->encoder == encoder)
+			break;
+	}
 	if (i >= MAX_DSI_DISPLAYS)
 		return;
 
@@ -1088,8 +1121,7 @@ void sde_kms_release_splash_resource(struct sde_kms *sde_kms,
 				splash_display, false);
 		splash_display->cont_splash_enabled = false;
 	}
-	/* A failed bridge has yet to replace the bootloader scanout. */
-	if (dsi_bridge_enable_failed(splash_display->encoder->bridge))
+	if (!release)
 		return;
 
 	_sde_kms_splash_mem_put(sde_kms, splash_display->splash);
@@ -1156,6 +1188,10 @@ static void sde_kms_complete_commit(struct msm_kms *kms,
 		if (!c_conn->ops.post_kickoff)
 			continue;
 
+		crtc = connector->state->crtc;
+		if (crtc && to_sde_crtc_state(crtc->state)->kickoff_aborted)
+			continue;
+
 		memset(&params, 0, sizeof(params));
 
 		if (c_conn->qsync_updated &&
@@ -1184,7 +1220,7 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 {
 	struct drm_encoder *encoder;
 	struct drm_device *dev;
-	bool completed = false;
+	bool completed = false, skipped = false;
 	int ret;
 
 	if (!kms || !crtc || !crtc->state) {
@@ -1193,6 +1229,9 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 	}
 
 	dev = crtc->dev;
+
+	if (to_sde_crtc_state(crtc->state)->kickoff_aborted)
+		return;
 
 	if (!crtc->state->enable) {
 		SDE_DEBUG("[crtc:%d] not enable\n", crtc->base.id);
@@ -1220,6 +1259,8 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 		 */
 		SDE_EVT32_VERBOSE(DRMID(crtc));
 		ret = sde_encoder_wait_for_event(encoder, MSM_ENC_COMMIT_DONE);
+		if (ret == -EWOULDBLOCK)
+			skipped = true;
 		if (ret && ret != -EWOULDBLOCK) {
 			SDE_ERROR("wait for commit done returned %d\n", ret);
 			completed = false;
@@ -1231,7 +1272,7 @@ static void sde_kms_wait_for_commit_done(struct msm_kms *kms,
 	}
 
 	/* A skipped wait or encoder timeout must retain the boot scanout. */
-	if (completed)
+	if (completed && !skipped)
 		sde_kms_release_splash_resource(to_sde_kms(kms), crtc);
 
 	SDE_ATRACE_END("sde_ksm_wait_for_commit_done");
@@ -2494,45 +2535,35 @@ static void _sde_kms_post_open(struct msm_kms *kms, struct drm_file *file)
 
 }
 
-static int _sde_kms_update_planes_for_cont_splash(struct sde_kms *sde_kms,
-		struct sde_splash_display *splash_display,
-		struct drm_crtc *crtc)
+static int sde_kms_validate_splash_planes(struct msm_drm_private *priv,
+					  struct sde_splash_display *display)
 {
-	struct msm_drm_private *priv;
-	struct drm_plane *plane;
-	struct sde_splash_mem *splash;
-	enum sde_sspp plane_id;
-	bool is_virtual;
-	int i, j;
+	struct sde_splash_mem *mem = display->splash;
+	int i, j, rc;
 
-	if (!sde_kms || !splash_display || !crtc) {
-		SDE_ERROR("invalid input args\n");
+	if (!mem || !display->pipe_cnt ||
+	    display->pipe_cnt != display->lm_cnt ||
+	    display->pipe_cnt > ARRAY_SIZE(display->pipes))
 		return -EINVAL;
-	}
 
-	priv = sde_kms->dev->dev_private;
-	for (i = 0; i < priv->num_planes; i++) {
-		plane = priv->planes[i];
-		plane_id = sde_plane_pipe(plane);
-		is_virtual = is_sde_plane_virtual(plane);
-		splash = splash_display->splash;
+	for (j = 0; j < display->pipe_cnt; j++) {
+		struct sde_sspp_index_info *pipe = &display->pipes[j];
 
-		for (j = 0; j < splash_display->pipe_cnt; j++) {
-			if ((plane_id != splash_display->pipes[j].sspp) ||
-					(splash_display->pipes[j].is_virtual
-					 != is_virtual))
+		for (i = 0; i < priv->num_planes; i++) {
+			struct drm_plane *plane = priv->planes[i];
+
+			if (sde_plane_pipe(plane) != pipe->sspp ||
+			    is_sde_plane_virtual(plane) != pipe->is_virtual)
 				continue;
-
-			if (splash && sde_plane_validate_src_addr(plane,
-						splash->splash_buf_base,
-						splash->splash_buf_size)) {
-				SDE_ERROR("invalid adr on pipe:%d crtc:%d\n",
-						plane_id, crtc->base.id);
-			}
-
-			SDE_DEBUG("set crtc:%d for plane:%d rect:%d\n",
-					crtc->base.id, plane_id, is_virtual);
+			rc = sde_plane_validate_src_addr(plane,
+							 mem->splash_buf_base,
+					mem->splash_buf_size);
+			if (rc)
+				return rc;
+			break;
 		}
+		if (i == priv->num_planes)
+			return -ENODEV;
 	}
 
 	return 0;
@@ -2659,6 +2690,15 @@ static int sde_kms_cont_splash_config(struct msm_kms *kms)
 			continue;
 		}
 
+		rc = sde_kms_validate_splash_planes(priv, splash_display);
+		if (rc) {
+			SDE_ERROR("splash scanout unconfirmed %d, cold start\n",
+				  rc);
+			splash_display->cont_splash_enabled = false;
+			rc = 0;
+			continue;
+		}
+
 		/*
 		 * Publish the boot mode only after the DSI driver has acquired
 		 * both IRQs, clocks and supplies. On failure the first modeset
@@ -2697,33 +2737,25 @@ static int sde_kms_cont_splash_config(struct msm_kms *kms)
 		crtc->state->encoder_mask = (1 << drm_encoder_index(encoder));
 		crtc->state->active = true;
 		drm_mode_copy(&crtc->state->adjusted_mode, drm_mode);
-		drm_mode_copy(&crtc->mode, drm_mode);
 
-		/* Update encoder structure */
 		rc = sde_encoder_update_caps_for_cont_splash(encoder,
 				splash_display, true);
-		if (rc)
-			goto abort_splash;
-
-		sde_crtc_update_cont_splash_settings(crtc);
-
-		rc = _sde_kms_update_planes_for_cont_splash(sde_kms,
-				splash_display, crtc);
 		if (rc) {
-			SDE_ERROR("Failed: updating plane status rc=%d\n", rc);
-			goto abort_splash;
+			SDE_ERROR("splash reservation failed %d, cold start\n",
+				  rc);
+			sde_kms_end_splash(sde_kms, encoder, false);
+			crtc->state->active = false;
+			crtc->state->encoder_mask = 0;
+			drm_atomic_set_mode_for_crtc(crtc->state, NULL);
+			encoder->crtc = NULL;
+			dsi_display_abort_splash(dsi_display);
+			rc = 0;
+			continue;
 		}
+		drm_mode_copy(&crtc->mode, drm_mode);
+		sde_crtc_update_cont_splash_settings(crtc);
 	}
 
-	return rc;
-
-abort_splash:
-	sde_encoder_update_caps_for_cont_splash(encoder, splash_display, false);
-	crtc->state->active = false;
-	crtc->state->encoder_mask = 0;
-	drm_atomic_set_mode_for_crtc(crtc->state, NULL);
-	encoder->crtc = NULL;
-	dsi_display_abort_splash(dsi_display);
 	return rc;
 }
 
@@ -3084,6 +3116,48 @@ static const struct msm_kms_funcs kms_funcs = {
 	.check_for_splash = sde_kms_check_for_splash,
 	.get_mixer_count = sde_kms_get_mixer_count,
 };
+
+/*
+ * Reserve power before publishing a mode change. A rejected transition
+ * can then be resubmitted without an incorrect active state. Plane-only
+ * work continues to vote after the input fences have completed.
+ */
+int sde_kms_reserve_modeset_power(struct msm_kms *kms,
+				  struct drm_atomic_state *state)
+{
+	struct msm_drm_private *priv = state->dev->dev_private;
+	struct drm_connector_state *conn_state;
+	struct drm_connector *conn;
+	struct drm_crtc_state *crtc_state;
+	struct drm_crtc *crtc;
+	int i, rc;
+
+	to_kms_state(state)->modeset_power = false;
+	if (!kms || kms->funcs != &kms_funcs)
+		return 0;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		if (!drm_atomic_crtc_needs_modeset(crtc_state))
+			continue;
+
+		rc = sde_power_resource_enable(&priv->phandle,
+					       to_sde_kms(kms)->core_client,
+					       true);
+		if (rc)
+			goto cancel;
+		to_kms_state(state)->modeset_power = true;
+		break;
+	}
+	return 0;
+
+cancel:
+	/* Private output properties may have returned fds before validation. */
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+		sde_fence_cancel_pending(to_sde_crtc(crtc)->output_fence);
+	for_each_new_connector_in_state(state, conn, conn_state, i)
+		sde_fence_cancel_pending(to_sde_connector(conn)->retire_fence);
+	return rc;
+}
 
 /* the caller api needs to turn on clock before calling it */
 static inline void _sde_kms_core_hw_rev_init(struct sde_kms *sde_kms)

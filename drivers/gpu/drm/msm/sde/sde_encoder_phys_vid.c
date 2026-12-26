@@ -999,7 +999,12 @@ end:
 static int sde_encoder_phys_vid_wait_for_vblank(
 		struct sde_encoder_phys *phys_enc)
 {
-	return _sde_encoder_phys_vid_wait_for_vblank(phys_enc, true);
+	bool skipped = phys_enc && sde_encoder_phys_vid_is_master(phys_enc) &&
+			phys_enc->irq[INTR_IDX_VSYNC].irq_idx < 0;
+	int rc;
+
+	rc = _sde_encoder_phys_vid_wait_for_vblank(phys_enc, true);
+	return !rc && skipped ? -EWOULDBLOCK : rc;
 }
 
 static int sde_encoder_phys_vid_wait_for_vblank_no_notify(

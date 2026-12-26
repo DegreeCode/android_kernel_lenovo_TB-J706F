@@ -595,7 +595,10 @@ static void complete_commit(struct msm_commit *c)
 
 	drm_atomic_helper_wait_for_fences(dev, state, false);
 
+	to_kms_state(state)->prepare_failed = false;
 	kms->funcs->prepare_commit(kms, state);
+	if (to_kms_state(state)->prepare_failed)
+		goto cleanup;
 
 	msm_atomic_helper_commit_modeset_disables(dev, state);
 
@@ -618,9 +621,12 @@ static void complete_commit(struct msm_commit *c)
 
 	msm_atomic_wait_for_commit_done(dev, state);
 
+cleanup:
 	drm_atomic_helper_cleanup_planes(dev, state);
 
-	kms->funcs->complete_commit(kms, state);
+	/* Only drop the power reference acquired by this transaction. */
+	if (!to_kms_state(state)->prepare_failed)
+		kms->funcs->complete_commit(kms, state);
 
 	drm_atomic_state_put(state);
 
@@ -798,6 +804,13 @@ retry:
 	ret = start_atomic(dev->dev_private, c->crtc_mask, c->plane_mask);
 	if (ret)
 		goto err_free;
+
+	/* A failed modeset must leave the old routing available for retry. */
+	ret = sde_kms_reserve_modeset_power(priv->kms, state);
+	if (ret) {
+		end_atomic(priv, c->crtc_mask, c->plane_mask);
+		goto err_free;
+	}
 
 	BUG_ON(drm_atomic_helper_swap_state(state, false) < 0);
 

@@ -541,13 +541,20 @@ static struct platform_driver dsi_phy_platform_driver = {
 	},
 };
 
-static void dsi_phy_enable_hw(struct msm_dsi_phy *phy)
+static int dsi_phy_enable_hw(struct msm_dsi_phy *phy)
 {
+	int rc;
+
+	if (!phy->hw.ops.enable)
+		return -EOPNOTSUPP;
+
 	if (phy->hw.ops.regulator_enable)
 		phy->hw.ops.regulator_enable(&phy->hw, &phy->cfg.regulators);
 
-	if (phy->hw.ops.enable)
-		phy->hw.ops.enable(&phy->hw, &phy->cfg);
+	rc = phy->hw.ops.enable(&phy->hw, &phy->cfg);
+	if (rc && phy->hw.ops.regulator_disable)
+		phy->hw.ops.regulator_disable(&phy->hw);
+	return rc;
 }
 
 static void dsi_phy_disable_hw(struct msm_dsi_phy *phy)
@@ -951,7 +958,11 @@ int dsi_phy_enable(struct msm_dsi_phy *phy,
 	}
 
 	if (!is_cont_splash_enabled) {
-		dsi_phy_enable_hw(phy);
+		rc = dsi_phy_enable_hw(phy);
+		if (rc) {
+			phy->dsi_phy_state = DSI_PHY_ENGINE_OFF;
+			goto error;
+		}
 		pr_debug("cont splash not enabled, phy enable required\n");
 	}
 	phy->dsi_phy_state = DSI_PHY_ENGINE_ON;
@@ -1052,6 +1063,8 @@ int dsi_phy_set_clamp_state(struct msm_dsi_phy *phy, bool enable)
 
 int dsi_phy_idle_ctrl(struct msm_dsi_phy *phy, bool enable)
 {
+	int rc = 0;
+
 	if (!phy) {
 		pr_err("Invalid params\n");
 		return -EINVAL;
@@ -1064,14 +1077,11 @@ int dsi_phy_idle_ctrl(struct msm_dsi_phy *phy, bool enable)
 		if (phy->hw.ops.phy_idle_on)
 			phy->hw.ops.phy_idle_on(&phy->hw, &phy->cfg);
 
-		if (phy->hw.ops.regulator_enable)
-			phy->hw.ops.regulator_enable(&phy->hw,
-				&phy->cfg.regulators);
-
-		if (phy->hw.ops.enable)
-			phy->hw.ops.enable(&phy->hw, &phy->cfg);
-
-		phy->dsi_phy_state = DSI_PHY_ENGINE_ON;
+		rc = dsi_phy_enable_hw(phy);
+		if (rc && phy->hw.ops.phy_idle_off)
+			phy->hw.ops.phy_idle_off(&phy->hw);
+		phy->dsi_phy_state = rc ? DSI_PHY_ENGINE_OFF :
+					  DSI_PHY_ENGINE_ON;
 	} else {
 		phy->dsi_phy_state = DSI_PHY_ENGINE_OFF;
 
@@ -1083,7 +1093,7 @@ int dsi_phy_idle_ctrl(struct msm_dsi_phy *phy, bool enable)
 	}
 	mutex_unlock(&phy->phy_lock);
 
-	return 0;
+	return rc;
 }
 
 /**

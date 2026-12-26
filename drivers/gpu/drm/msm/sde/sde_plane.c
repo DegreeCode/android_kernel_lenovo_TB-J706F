@@ -3458,14 +3458,12 @@ int sde_plane_validate_src_addr(struct drm_plane *plane,
 		return ret;
 	}
 
-	if (psde->pipe_hw && psde->pipe_hw->ops.get_sourceaddress) {
-		addr = psde->pipe_hw->ops.get_sourceaddress(psde->pipe_hw,
-				is_sde_plane_virtual(plane));
-		if ((addr >= base_addr) && (addr < (base_addr + size)))
-			ret = 0;
-	}
+	if (!psde->pipe_hw || !psde->pipe_hw->ops.get_sourceaddress)
+		return -EOPNOTSUPP;
 
-	return ret;
+	addr = psde->pipe_hw->ops.get_sourceaddress(psde->pipe_hw,
+						   is_sde_plane_virtual(plane));
+	return addr >= base_addr && addr - base_addr < size ? 0 : -ERANGE;
 }
 
 static int _sde_plane_validate_scaler_v2(struct sde_plane *psde,
@@ -3609,7 +3607,7 @@ static int _sde_plane_validate_shared_crtc(struct sde_plane *psde,
 					SDE_ERROR_PLANE(psde,
 					"pipe:%d used in cont-splash on crtc:%d\n",
 					psde->pipe,
-					splash_display->encoder->crtc->base.id);
+					DRMID(splash_display->encoder->crtc));
 					return -EINVAL;
 				}
 			}

@@ -1270,13 +1270,18 @@ int dsi_clk_req_state(void *client, enum dsi_clk_type clk,
 	return rc;
 }
 
-int dsi_display_link_clk_force_update(void *client)
+int dsi_display_link_clk_force_update(void *client,
+				      const struct link_clk_freq *rates,
+				     u32 count)
 {
-	int rc = 0;
+	struct link_clk_freq running[MAX_DSI_CTRL];
 	struct dsi_clk_client_info *c = client;
 	struct dsi_clk_mngr *mngr;
 	struct dsi_link_clks *l_clks;
+	int rc, i;
 
+	if (!c || !rates || !count || count != c->mngr->dsi_ctrl_count)
+		return -EINVAL;
 	mngr = c->mngr;
 	mutex_lock(&mngr->clk_mutex);
 
@@ -1288,21 +1293,48 @@ int dsi_display_link_clk_force_update(void *client)
 	 * dynamic DSI writing interface to defer the reenabling to the next
 	 * drm commit.
 	 */
-	if (mngr->link_clk_state == DSI_CLK_OFF) {
+	if (mngr->link_clk_state != DSI_CLK_ON ||
+	    mngr->core_clk_state != DSI_CLK_ON ||
+	    mngr->is_cont_splash_enabled) {
 		rc = -EAGAIN;
 		goto error;
 	}
 
-	rc = dsi_clk_update_link_clk_state(mngr, l_clks, (DSI_LINK_LP_CLK |
-				DSI_LINK_HS_CLK), DSI_CLK_OFF, false);
+	/* Preserve the rates actually programmed before changing the link. */
+	for (i = 0; i < mngr->dsi_ctrl_count; i++) {
+		struct dsi_link_hs_clk_info *hs = &l_clks[i].hs_clks;
+
+		running[i].byte_clk_rate = clk_get_rate(hs->byte_clk);
+		running[i].pix_clk_rate = clk_get_rate(hs->pixel_clk);
+		running[i].byte_intf_clk_rate = clk_get_rate(hs->byte_intf_clk);
+		running[i].esc_clk_rate =
+			clk_get_rate(l_clks[i].lp_clks.esc_clk);
+		if (!running[i].byte_clk_rate || !running[i].pix_clk_rate ||
+		    !running[i].esc_clk_rate ||
+		    (hs->byte_intf_clk && !running[i].byte_intf_clk_rate)) {
+			rc = -EAGAIN;
+			goto error;
+		}
+	}
+
+	/* Use the normal HS/LP ordering and publish only complete states. */
+	rc = dsi_update_clk_state(mngr, NULL, 0, l_clks, DSI_CLK_OFF);
 	if (rc)
 		goto error;
 
-	rc = dsi_clk_update_link_clk_state(mngr, l_clks, (DSI_LINK_LP_CLK |
-				DSI_LINK_HS_CLK), DSI_CLK_ON, true);
-	if (rc)
+	for (i = 0; i < count; i++)
+		l_clks[i].freq = rates[i];
+	rc = dsi_update_clk_state(mngr, NULL, 0, l_clks, DSI_CLK_ON);
+	if (!rc)
 		goto error;
 
+	/* Normal wakeups must not apply a rejected dynamic request. */
+	for (i = 0; i < mngr->dsi_ctrl_count; i++)
+		l_clks[i].freq = running[i];
+	if (!dsi_update_clk_state(mngr, NULL, 0, l_clks, DSI_CLK_ON))
+		rc = -EAGAIN;
+	else
+		rc = -EIO;
 error:
 	mutex_unlock(&mngr->clk_mutex);
 	return rc;
