@@ -85,12 +85,15 @@ struct goodix_ts_pm {
 	bool esd_disabled;
 	bool restore_irq;
 	bool ready;
+	bool sysfs_ready;
+	bool gesture_active;
 	unsigned int io_users;
 	struct completion io_idle;
 };
 
 static DEFINE_MUTEX(goodix_pm_lock);
 static DEFINE_MUTEX(goodix_init_lock);
+static DEFINE_MUTEX(goodix_esd_io_lock);
 
 static struct goodix_ts_pm *goodix_pm_state(struct goodix_ts_core *core)
 {
@@ -126,6 +129,7 @@ bool goodix_ts_io_put(struct goodix_ts_core *core)
 }
 
 static int goodix_ts_set_irq(struct goodix_ts_core *core, bool enable);
+static void goodix_ts_restore_esd(struct goodix_ts_pm *pm);
 
 /**
  * __do_register_ext_module - register external module
@@ -300,6 +304,12 @@ int goodix_unregister_ext_module(struct goodix_ext_module *module)
 			mutex_unlock(&goodix_modules.mutex);
 			return ret;
 		}
+	}
+	if (module->priority == EXTMOD_PRIO_GESTURE) {
+		struct goodix_ts_pm *pm;
+
+		pm = goodix_pm_state(goodix_modules.core_data);
+		WRITE_ONCE(pm->gesture_active, false);
 	}
 	list_del(&module->list);
 	goodix_modules.count--;
@@ -507,30 +517,56 @@ static ssize_t goodix_ts_chip_info_show(struct device  *dev,
 	return cnt;
 }
 
-int goodix_ts_manual_reset(struct goodix_ts_core *core)
+/* Exclude firmware, lid resets and display transitions from manual I/O. */
+int goodix_ts_command_begin(struct goodix_ts_core *core)
 {
 	struct goodix_ts_pm *pm = goodix_pm_state(core);
-	int ret;
 
 	mutex_lock(&goodix_pm_lock);
 	if (!pm->ready || pm->removing || pm->fw_updating || !pm->screen_on ||
-	    pm->resume_pending || !core->ts_dev->hw_ops->reset) {
+	    pm->resume_pending || atomic_read(&core->suspended)) {
 		mutex_unlock(&goodix_pm_lock);
 		return -EBUSY;
 	}
 	mutex_lock(&goodix_tp_reset_lock);
-	if (core->ts_esd.ts_core)
-		goodix_ts_esd_off(core);
+	/* Serialize with the watchdog without postponing its deadline. */
+	mutex_lock(&goodix_esd_io_lock);
 	goodix_ts_set_irq(core, false);
-	ret = core->ts_dev->hw_ops->reset(core->ts_dev);
+	return 0;
+}
+
+#if IS_MODULE(CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS)
+EXPORT_SYMBOL_GPL(goodix_ts_command_begin);
+#endif
+
+void goodix_ts_command_end(struct goodix_ts_core *core)
+{
+	struct goodix_ts_pm *pm = goodix_pm_state(core);
+
 	if (!pm->irq_blocked && !pm->tool_irq_blocked) {
 		goodix_ts_set_irq(core, true);
-		if (!pm->esd_disabled && !pm->tool_esd_disabled &&
-		    core->ts_esd.ts_core)
-			goodix_ts_esd_on(core);
+		goodix_ts_restore_esd(pm);
 	}
+	mutex_unlock(&goodix_esd_io_lock);
 	mutex_unlock(&goodix_tp_reset_lock);
 	mutex_unlock(&goodix_pm_lock);
+}
+
+#if IS_MODULE(CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS)
+EXPORT_SYMBOL_GPL(goodix_ts_command_end);
+#endif
+
+int goodix_ts_manual_reset(struct goodix_ts_core *core)
+{
+	int ret = goodix_ts_command_begin(core);
+
+	if (ret)
+		return ret;
+	if (core->ts_dev->hw_ops->reset)
+		ret = core->ts_dev->hw_ops->reset(core->ts_dev);
+	else
+		ret = -EOPNOTSUPP;
+	goodix_ts_command_end(core);
 	return ret;
 }
 
@@ -565,10 +601,14 @@ static ssize_t goodix_ts_read_cfg_show(struct device *dev,
 	if (!cfg_buf)
 		return -ENOMEM;
 
-	if (ts_dev->hw_ops->read_config)
-		ret = ts_dev->hw_ops->read_config(ts_dev, cfg_buf);
-	else
-		ret = -EINVAL;
+	ret = goodix_ts_command_begin(core_data);
+	if (!ret) {
+		if (ts_dev->hw_ops->read_config)
+			ret = ts_dev->hw_ops->read_config(ts_dev, cfg_buf);
+		else
+			ret = -EINVAL;
+		goodix_ts_command_end(core_data);
+	}
 
 	if (ret > 0) {
 		offset = 0;
@@ -603,7 +643,7 @@ static u8 ascii2hex(u8 a)
 }
 
 static int goodix_ts_convert_0x_data(const u8 *buf, int buf_size,
-				     unsigned char *out_buf, int *out_buf_len)
+				     unsigned char *out_buf, u32 *out_buf_len)
 {
 	int i, m_size = 0;
 	int temp_index = 0;
@@ -614,7 +654,7 @@ static int goodix_ts_convert_0x_data(const u8 *buf, int buf_size,
 			m_size++;
 	}
 
-	if (m_size <= 1) {
+	if (m_size <= 1 || m_size > GOODIX_CFG_MAX_SIZE) {
 		ts_err("cfg file ERROR, valid data count:%d\n", m_size);
 		return -EINVAL;
 	}
@@ -624,7 +664,7 @@ static int goodix_ts_convert_0x_data(const u8 *buf, int buf_size,
 		if (buf[i] != 'x' && buf[i] != 'X')
 			continue;
 
-		if (temp_index >= m_size) {
+		if (temp_index >= m_size || buf_size - i < 3) {
 			ts_err("exchange cfg data error, overflow,"
 			       "temp_index:%d,m_size:%d\n",
 			       temp_index, m_size);
@@ -642,60 +682,54 @@ static int goodix_ts_convert_0x_data(const u8 *buf, int buf_size,
 	return 0;
 }
 
-static ssize_t goodix_ts_send_cfg_store(struct device *dev,
-				struct device_attribute *attr,
-				const char *buf, size_t count)
+static int goodix_ts_write_config(struct goodix_ts_core *core,
+				  struct goodix_ts_config *config)
 {
-	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
-	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	int en, r;
-	const struct firmware *cfg_img;
-	struct goodix_ts_config *config = NULL;
+	struct goodix_ts_device *dev = core->ts_dev;
+	int ret;
 
-	if (sscanf(buf, "%d", &en) != 1)
-		return -EINVAL;
-
-	if (en != 1)
-		return -EINVAL;
-
-	disable_irq(core_data->irq);
-
-	/*request configuration*/
-	r = request_firmware(&cfg_img, GOODIX_DEFAULT_CFG_NAME, dev);
-	if (r < 0) {
-		ts_err("cfg file [%s] not available,errno:%d",
-		       GOODIX_DEFAULT_CFG_NAME, r);
-		goto exit;
-	} else {
-		ts_info("cfg file [%s] is ready", GOODIX_DEFAULT_CFG_NAME);
-	}
-	config = kzalloc(sizeof(*config), GFP_KERNEL);
-	if (config == NULL)
-		goto exit;
-
-	/*parse cfg data*/
-	if (goodix_ts_convert_0x_data(cfg_img->data, cfg_img->size,
-				      config->data, &config->length)) {
-		ts_err("convert config data FAILED");
-		goto exit;
-	}
-
-	config->reg_base = ts_dev->reg.cfg_addr;
+	if (!dev->hw_ops->send_config)
+		return -EOPNOTSUPP;
+	config->reg_base = dev->reg.cfg_addr;
 	mutex_init(&config->lock);
 	config->initialized = TS_CFG_STABLE;
+	ret = goodix_ts_command_begin(core);
+	if (ret)
+		return ret;
+	ret = dev->hw_ops->send_config(dev, config);
+	goodix_ts_command_end(core);
+	return ret;
+}
 
-	if (ts_dev->hw_ops->send_config)
-		ts_dev->hw_ops->send_config(ts_dev, config);
+static ssize_t goodix_ts_send_cfg_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	const struct firmware *cfg;
+	struct goodix_ts_config *config;
+	int en, ret;
 
-exit:
-	enable_irq(core_data->irq);
-	kfree(config);
-	config = NULL;
-	if (cfg_img) {
-		release_firmware(cfg_img);
-		cfg_img = NULL;
+	if (kstrtoint(buf, 10, &en) || en != 1)
+		return -EINVAL;
+
+	ret = request_firmware(&cfg, GOODIX_DEFAULT_CFG_NAME, dev);
+	if (ret)
+		return ret;
+
+	config = kzalloc(sizeof(*config), GFP_KERNEL);
+	if (!config) {
+		ret = -ENOMEM;
+		goto release;
 	}
-
+	ret = goodix_ts_convert_0x_data(cfg->data, cfg->size, config->data,
+					&config->length);
+	if (!ret)
+		ret = goodix_ts_write_config(dev_get_drvdata(dev), config);
+	kfree(config);
+release:
+	release_firmware(cfg);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -784,7 +818,11 @@ static ssize_t goodix_ts_reg_rw_show(struct device *dev,
 		return -EINVAL;
 	}
 
+	ret = goodix_ts_command_begin(core_data);
+	if (ret)
+		return ret;
 	ret = ts_dev->hw_ops->read(ts_dev, rw_addr, show_buf, rw_len);
+	goodix_ts_command_end(core_data);
 	if (ret) {
 		ts_err("failed read addr(%x) length(%d)\n", rw_addr, rw_len);
 		return snprintf(buf, PAGE_SIZE,
@@ -871,7 +909,11 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
 			ts_info("get data[%d]=0x%x\n", i, store_buf[i]);
 		}
 	}
+	ret = goodix_ts_command_begin(core_data);
+	if (ret)
+		return ret;
 	ret = ts_dev->hw_ops->write(ts_dev, rw_addr, store_buf, rw_len);
+	goodix_ts_command_end(core_data);
 	if (ret) {
 		ts_err("failed write addr(%x) data %*ph\n", rw_addr,
 			rw_len, store_buf);
@@ -902,7 +944,11 @@ static ssize_t goodix_ts_writemode_show(struct device *dev,
 	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->read)
 		return -ENODEV;
 
+	ret = goodix_ts_command_begin(core_data);
+	if (ret)
+		return ret;
 	ret = ts_dev->hw_ops->read(ts_dev, 0x8040, reg_val, sizeof(reg_val));
+	goodix_ts_command_end(core_data);
 	if (ret) {
 		pr_err("read fail\n");
 		return -EINVAL;
@@ -934,13 +980,16 @@ static ssize_t goodix_ts_writemode_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	pr_info("write_mode =%d\n", val);
+	ret = goodix_ts_command_begin(core_data);
+	if (ret)
+		return ret;
 	if (val == 1)
 		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, cmd_on,
 					    sizeof(cmd_on));
 	else
 		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, cmd_off,
 					    sizeof(cmd_off));
+	goodix_ts_command_end(core_data);
 	if (ret) {
 		ts_err("write_mode %d command failed: %d", val, ret);
 		return -EINVAL;
@@ -987,7 +1036,6 @@ static ssize_t goodix_sysfs_config_write(struct file *file,
 	struct platform_device *pdev = container_of(kobj_to_dev(kobj),
 				struct platform_device, dev);
 	struct goodix_ts_core *ts_core = platform_get_drvdata(pdev);
-	struct goodix_ts_device *ts_dev = ts_core->ts_dev;
 	struct goodix_ts_config *config = NULL;
 	int ret;
 
@@ -1002,19 +1050,10 @@ static ssize_t goodix_sysfs_config_write(struct file *file,
 
 	memcpy(config->data, buf, count);
 	config->length = count;
-	config->reg_base = ts_dev->reg.cfg_addr;
-	mutex_init(&config->lock);
-	config->initialized = true;
-
-	ret = ts_dev->hw_ops->send_config(ts_dev, config);
-	if (ret) {
-		count = -EINVAL;
-		ts_err("send config failed %d", ret);
-	} else {
-		ts_info("send config success");
-	}
-
+	ret = goodix_ts_write_config(ts_core, config);
 	kfree(config);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -1033,10 +1072,16 @@ static ssize_t goodix_sysfs_config_read(struct file *file,
 	if (pos != 0)
 		return 0;
 
+	if (size < GOODIX_CFG_LEN)
+		return -EINVAL;
+	ret = goodix_ts_command_begin(ts_core);
+	if (ret)
+		return ret;
 	if (ts_dev->hw_ops->read_config)
 		ret = ts_dev->hw_ops->read_config(ts_dev, buf);
 	else
 		ret = -EINVAL;
+	goodix_ts_command_end(ts_core);
 
 	ts_debug("read config ret %d", ret);
 	return ret;
@@ -1163,16 +1208,10 @@ static void goodix_ts_report_finger(struct input_dev *dev,
 		struct goodix_touch_data *touch_data)
 {
 	unsigned int touch_num = touch_data->touch_num;
-	static u32 pre_fin = 0;
 	int i;
 
-	/*first touch down and last touch up condition*/
-	if (touch_num && !pre_fin)
-		input_report_key(dev, BTN_TOUCH, 1);
-	else if (!touch_num && pre_fin)
-		input_report_key(dev, BTN_TOUCH, 0);
-
-	pre_fin = touch_num;
+	/* The input core suppresses unchanged key states. */
+	input_report_key(dev, BTN_TOUCH, !!touch_num);
 
 	for (i = 0; i < GOODIX_MAX_TOUCH; i++) {
 		if (!touch_data->coords[i].status)
@@ -1239,6 +1278,9 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
 		}
 	}
 	mutex_unlock(&goodix_modules.mutex);
+
+	if (atomic_read(&core_data->suspended))
+		return IRQ_HANDLED;
 
 	/* read touch data from touch device */
 	r = ts_dev->hw_ops->event_handler(ts_dev, ts_event);
@@ -1577,8 +1619,12 @@ static int goodix_ts_input_dev_config(struct goodix_ts_core *core_data)
 
 #ifdef INPUT_TYPE_B_PROTOCOL
 #if LINUX_VERSION_CODE > KERNEL_VERSION(3, 7, 0)
-	input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH,
-			    INPUT_MT_DIRECT);
+	r = input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH, INPUT_MT_DIRECT);
+	if (r) {
+		input_free_device(input_dev);
+		core_data->input_dev = NULL;
+		return r;
+	}
 #else
 	input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH);
 #endif
@@ -1590,6 +1636,7 @@ static int goodix_ts_input_dev_config(struct goodix_ts_core *core_data)
 	if (r < 0) {
 		ts_err("Unable to register input device");
 		input_free_device(input_dev);
+		core_data->input_dev = NULL;
 		return r;
 	}
 
@@ -1637,6 +1684,7 @@ static int goodix_ts_pen_dev_config(struct goodix_ts_core *core_data)
 	if (r < 0) {
 		ts_err("Unable to register pen device");
 		input_free_device(pen_dev);
+		core_data->pen_dev = NULL;
 		return r;
 	}
 
@@ -1645,15 +1693,15 @@ static int goodix_ts_pen_dev_config(struct goodix_ts_core *core_data)
 
 void goodix_ts_input_dev_remove(struct goodix_ts_core *core_data)
 {
-	input_unregister_device(core_data->input_dev);
-	input_free_device(core_data->input_dev);
+	if (core_data->input_dev)
+		input_unregister_device(core_data->input_dev);
 	core_data->input_dev = NULL;
 }
 
 void goodix_ts_pen_dev_remove(struct goodix_ts_core *core_data)
 {
-	input_unregister_device(core_data->pen_dev);
-	input_free_device(core_data->pen_dev);
+	if (core_data->pen_dev)
+		input_unregister_device(core_data->pen_dev);
 	core_data->pen_dev = NULL;
 }
 
@@ -1672,8 +1720,9 @@ static void goodix_ts_esd_work(struct work_struct *work)
 	const struct goodix_ts_hw_ops *hw_ops = ts_hw_ops(core);
 	int r = 0;
 
+	mutex_lock(&goodix_esd_io_lock);
 	if (!atomic_read(&ts_esd->esd_on))
-		return;
+		goto out;
 
 	if (hw_ops->check_hw)
 		r = hw_ops->check_hw(core->ts_dev);
@@ -1712,6 +1761,8 @@ static void goodix_ts_esd_work(struct work_struct *work)
 requeue:
 	if (atomic_read(&ts_esd->esd_on))
 		schedule_delayed_work(&ts_esd->esd_work, 2 * HZ);
+out:
+	mutex_unlock(&goodix_esd_io_lock);
 }
 
 /**
@@ -1780,6 +1831,11 @@ static int goodix_ts_irq_policy(struct goodix_ts_core *core, bool enable,
 		if (core->ts_esd.ts_core)
 			goodix_ts_esd_off(core);
 		goodix_ts_set_irq(core, false);
+	} else if (!pm->screen_on && !pm->fw_updating &&
+		   !pm->suspend_pending && atomic_read(&core->suspended)) {
+		/* Keep the IRQ only for a confirmed gesture entry. */
+		if (READ_ONCE(pm->gesture_active))
+			goodix_ts_set_irq(core, true);
 	} else if (pm->screen_on && !pm->resume_pending && !pm->fw_updating &&
 		   !atomic_read(&core->suspended)) {
 		goodix_ts_set_irq(core, true);
@@ -1897,6 +1953,15 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
 	struct input_mt *mt = input_dev->mt;
 	int i;
 
+	/* A DRM blank need not reach system suspend. Release both tools. */
+	if (core_data->pen_dev) {
+		input_report_abs(core_data->pen_dev, ABS_PRESSURE, 0);
+		input_report_key(core_data->pen_dev, BTN_TOUCH, 0);
+		input_report_key(core_data->pen_dev, BTN_TOOL_PEN, 0);
+		input_report_key(core_data->pen_dev, BTN_STYLUS, 0);
+		input_report_key(core_data->pen_dev, BTN_STYLUS2, 0);
+		input_sync(core_data->pen_dev);
+	}
 	if (mt) {
 		for (i = 0; i < mt->num_slots; i++) {
 			input_mt_slot(input_dev, i);
@@ -1904,10 +1969,10 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
 					MT_TOOL_FINGER,
 					false);
 		}
-		input_report_key(input_dev, BTN_TOUCH, 0);
 		input_mt_sync_frame(input_dev);
-		input_sync(input_dev);
 	}
+	input_report_key(input_dev, BTN_TOUCH, 0);
+	input_sync(input_dev);
 }
 
 /**
@@ -1946,6 +2011,8 @@ static int goodix_ts_do_suspend(struct goodix_ts_core *core_data)
 			r = ext_module->funcs->before_suspend(core_data,
 							      ext_module);
 			if (r == EVT_CANCEL_SUSPEND) {
+				if (ext_module->priority == EXTMOD_PRIO_GESTURE)
+					WRITE_ONCE(pm->gesture_active, true);
 				mutex_unlock(&goodix_modules.mutex);
 				ts_info("Canceled by module:%s",
 					ext_module->name);
@@ -1955,6 +2022,7 @@ static int goodix_ts_do_suspend(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
+	WRITE_ONCE(pm->gesture_active, false);
 	/* disable irq */
 	goodix_ts_set_irq(core_data, false);
 
@@ -1999,9 +2067,10 @@ static int goodix_ts_do_suspend(struct goodix_ts_core *core_data)
 	mutex_unlock(&goodix_modules.mutex);
 
 out:
-	core_data->ts_event.touch_data.touch_num = 0;
-	goodix_ts_report_finger(core_data->input_dev,
-			&core_data->ts_event.touch_data);
+	/* Finish any pre-gesture frame before releasing touch state. */
+	if (atomic_read(&core_data->irq_enabled))
+		synchronize_irq(core_data->irq);
+	goodix_ts_release_connects(core_data);
 	reset_delay_time=1;
 	return ret;
 }
@@ -2039,9 +2108,11 @@ static int goodix_ts_do_resume(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
+	WRITE_ONCE(pm->gesture_active, false);
 	/* Drain the gesture IRQ outside the mutex taken by its thread. */
 	goodix_ts_set_irq(core_data, false);
 	goodix_ts_release_connects(core_data);
+	goodix_reset_contact_history();
 
 #ifdef CONFIG_PINCTRL
 	if (core_data->pinctrl) {
@@ -2200,6 +2271,7 @@ static void goodix_ts_fw_event(struct goodix_ts_core *core,
 	 * update. A skipped update leaves the existing sleep state intact.
 	 */
 	if (reset) {
+		WRITE_ONCE(pm->gesture_active, false);
 		atomic_set(&core->suspended, 0);
 		if (!pm->screen_on)
 			pm->restore_irq = true;
@@ -2216,7 +2288,7 @@ static void goodix_ts_fw_event(struct goodix_ts_core *core,
 			schedule_delayed_work(&pm->resume_work, HZ);
 	} else {
 		if (!pm->irq_blocked && !pm->tool_irq_blocked &&
-		    (pm->restore_irq || pm->screen_on))
+		    (pm->screen_on || READ_ONCE(pm->gesture_active)))
 			goodix_ts_set_irq(core, true);
 		pm->restore_irq = false;
 	}
@@ -2398,6 +2470,7 @@ static int goodix_ts_configure(struct goodix_ts_core *core_data)
 		}
 	}
 	/* request irq line */
+	goodix_reset_contact_history();
 	r = goodix_ts_irq_setup(core_data);
 	if (r < 0) {
 		ts_info("failed set irq");
@@ -2422,8 +2495,8 @@ static int goodix_ts_configure(struct goodix_ts_core *core_data)
 	core_data->early_suspend.suspend = goodix_ts_earlysuspend;
 	register_early_suspend(&core_data->early_suspend);
 #endif
-	/*create sysfs files*/
-	goodix_ts_sysfs_init(core_data);
+	goodix_pm_state(core_data)->sysfs_ready =
+		!goodix_ts_sysfs_init(core_data);
 
 	return 0;
 exit:
@@ -2558,6 +2631,9 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_data->initialized = 1;
 	goodix_modules.core_data = core_data;
 	core_module_prob_sate = CORE_MODULE_PROB_SUCCESS;
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_GESTURE
+	goodix_gesture_attach();
+#endif
 out:
 	if (r) {
 		if (core_data) {
@@ -2565,6 +2641,10 @@ out:
 			if (tp_core == core_data)
 				tp_core = NULL;
 			mutex_unlock(&goodix_tp_reset_lock);
+			if (goodix_ts_power_off(core_data))
+				ts_err("Cannot release touch supply");
+			goodix_modules.core_data = NULL;
+			platform_set_drvdata(pdev, NULL);
 			kfree(pm);
 		}
 		core_data = NULL;
@@ -2614,11 +2694,17 @@ static int goodix_ts_remove(struct platform_device *pdev)
 		goodix_ts_esd_off(core_data);
 	goodix_ts_set_irq(core_data, false);
 	goodix_remove_all_ext_modules();
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_GESTURE
+	goodix_gesture_detach();
+#endif
 #ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_UPDATE
 	goodix_fw_shutdown(core_data);
 #endif
-	if (pm->ready)
+	if (pm->sysfs_ready)
 		goodix_ts_sysfs_exit(core_data);
+	goodix_ts_pen_dev_remove(core_data);
+	goodix_ts_input_dev_remove(core_data);
+	goodix_modules.core_data = NULL;
 	goodix_ts_power_off(core_data);
 	goodix_debugfs_exit();
 	// can't free the memory for tools or gesture module

@@ -153,6 +153,7 @@ struct fw_update_ctrl {
 	struct firmware_data fw_data;
 	struct firmware *upload;
 	bool reset_attempted;
+	bool esd_only;
 	bool sysfs_ready;
 	struct goodix_ts_device *ts_dev;
 	struct goodix_ts_core *core_data;
@@ -216,7 +217,8 @@ static int goodix_parse_firmware(struct firmware_data *fw_data)
 		goto err_size;
 	}
 
-	if (fw_info->subsys_num > FW_SUBSYS_MAX_NUM) {
+	if (fw_info->subsys_num < 2 ||
+	    fw_info->subsys_num > FW_SUBSYS_MAX_NUM) {
 		ts_err("Bad firmware, invalid subsys num: %d",
 		       fw_info->subsys_num);
 		r = -EINVAL;
@@ -625,22 +627,21 @@ static int goodix_update_prepare(struct fw_update_ctrl *fwu_ctrl)
 	struct goodix_ts_device *ts_dev = fwu_ctrl->ts_dev;
 	int reset_gpio = ts_dev->board_data.reset_gpio;
 	int retry_cnt = GOODIX_RETRY_NUM_20;
-	int ret = 0;
+	int ret, release_ret;
 	int i = 0;
 	u8 spi_dis = 0x00;
 	int len;
 
 	ts_info("%s run\n",__func__);
-	/* rest ic */
 	WRITE_ONCE(fwu_ctrl->allow_reset, true);
-	ts_info("fwupdate chip reset\n");
-	gpio_direction_output(reset_gpio, 0);
-	udelay(10000);
-	gpio_direction_output(reset_gpio, 1);
-
-	udelay(10000);
+	ret = gpio_direction_output(reset_gpio, 0);
+	usleep_range(10000, 10100);
+	release_ret = gpio_direction_output(reset_gpio, 1);
+	usleep_range(10000, 10100);
 	WRITE_ONCE(fwu_ctrl->allow_reset, false);
-	
+	if (ret || release_ret)
+		return ret ?: release_ret;
+
 	/* hold dsp */
 	ret = goodix_hold_dsp(ts_dev);
 	if (ret < 0) {
@@ -840,8 +841,8 @@ static int goodix_flash_firmware(struct goodix_ts_device *ts_dev,
 	fw_info = &fw_data->fw_info;
 	fw_num = fw_info->subsys_num;
 
-	/* we have 80% work here */
-	prog_step = 80 / (fw_num - 1);
+	/* Reserve completion until after the final reset and ESD check. */
+	prog_step = 79 / (fw_num - 1);
 
 	for (i = 0; i < fw_num && retry;) {
 		ts_info("---Start to flash subsystem[%d] ---\n", i);
@@ -862,7 +863,8 @@ static int goodix_flash_firmware(struct goodix_ts_device *ts_dev,
 
 		if (ret == 0) {
 			ts_info("--- End flash subsystem[%d]: OK ---\n", i);
-			fw_ctrl->progress += prog_step;
+			fw_ctrl->progress = min(99U,
+						fw_ctrl->progress + prog_step);
 			i++;
 		} else if (ret == -EAGAIN) {
 			retry--;
@@ -875,7 +877,8 @@ static int goodix_flash_firmware(struct goodix_ts_device *ts_dev,
 			goto exit_flash;
 		}
 	}
-	ret = 0;
+	if (i < fw_num)
+		ret = -EIO;
 
 exit_flash:
 
@@ -903,9 +906,14 @@ static int goodix_update_finish(struct goodix_ts_device *ts_dev,
 	if (r || ret)
 		return r ?: ret;
 
-	if (ts_dev->hw_ops->init_esd)
+	if (ts_dev->hw_ops->init_esd) {
 		r = ts_dev->hw_ops->init_esd(ts_dev);
-	
+		if (r && ts_dev->cfg_bin_state == CFG_BIN_STATE_TEMP) {
+			msleep(50);
+			r = ts_dev->hw_ops->init_esd(ts_dev);
+		}
+		fwu_ctrl->esd_only = !!r;
+	}
 	return r;
 }
 
@@ -922,14 +930,7 @@ static int goodix_fw_update_proc(struct fw_update_ctrl *fwu_ctrl)
 	int retry1 = FW_UPDATE_RETRY;
 	int r = 0;
 
-	if (fwu_ctrl->status == UPSTA_PREPARING ||
-			fwu_ctrl->status == UPSTA_UPDATING) {
-		ts_err("Firmware update already in progress");
-		return -EINVAL;
-	}
-
-	fwu_ctrl->progress = 0;
-	fwu_ctrl->status = UPSTA_PREPARING;
+	/* Reservation and PREPARING are published before queuing. */
 
 	r = goodix_parse_firmware(&fwu_ctrl->fw_data);
 	if (r < 0) {
@@ -964,7 +965,6 @@ start_update:
 		goto start_update;
 	} else if (r < 0) {
 		ts_err("Failed to prepare ISP, exit update:%d", r);
-		fwu_ctrl->status = UPSTA_FAILED;
 		goto err_fw_prepare;
 	}
 
@@ -980,21 +980,19 @@ start_update:
 		goto start_update;
 	} else if (r < 0) {
 		ts_err("Fatal error, exit update:%d", r);
-		fwu_ctrl->status = UPSTA_FAILED;
 		goto err_fw_flash;
 	}
-
-	fwu_ctrl->status = UPSTA_SUCCESS;
 
 err_fw_flash:
 err_fw_prepare:
 	{
 		int finish = goodix_update_finish(fwu_ctrl->ts_dev, fwu_ctrl);
 
-		if (!r && finish) {
-			fwu_ctrl->status = UPSTA_FAILED;
+		if (r)
+			fwu_ctrl->esd_only = false;
+		else
 			r = finish;
-		}
+		WRITE_ONCE(fwu_ctrl->status, r ? UPSTA_FAILED : UPSTA_SUCCESS);
 	}
 err_check_update:
 err_parse_fw:
@@ -1065,6 +1063,7 @@ static int goodix_fw_update_thread(void *data)
 	int r = -EINVAL;
 
 	fwu_ctrl->reset_attempted = false;
+	fwu_ctrl->esd_only = false;
 	if (fwu_ctrl->mode & UPDATE_MODE_SRC_HEAD) {
 		ts_info("Firmware header update starts");
 		temp_firmware = kzalloc(sizeof(struct firmware), GFP_KERNEL);
@@ -1136,6 +1135,10 @@ static int goodix_fw_update_thread(void *data)
 out:
 	/* A skipped update sends the same status but does not reset the IC. */
 	reset = fwu_ctrl->reset_attempted ? fwu_ctrl->core_data : NULL;
+	if (r && fwu_ctrl->status == UPSTA_PREPARING) {
+		WRITE_ONCE(fwu_ctrl->status, UPSTA_ABORT);
+		WRITE_ONCE(fwu_ctrl->progress, 100);
+	}
 
 	/* Keep completion ordered before the next update's START. */
 	if (r) {
@@ -1203,7 +1206,7 @@ static ssize_t goodix_sysfs_update_progress_show(
 		char *buf)
 {
 	struct fw_update_ctrl *fw_ctrl = module->priv_data;
-	return scnprintf(buf, PAGE_SIZE, "%d\n", fw_ctrl->progress);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(fw_ctrl->progress));
 }
 
 static ssize_t goodix_sysfs_update_result_show(
@@ -1214,7 +1217,7 @@ static ssize_t goodix_sysfs_update_result_show(
 	struct fw_update_ctrl *fw_ctrl = module->priv_data;
 
 	ts_info("result show");
-	switch (fw_ctrl->status) {
+	switch (READ_ONCE(fw_ctrl->status)) {
 	case UPSTA_NOTWORK:
 		result = "notwork";
 		break;
@@ -1439,12 +1442,15 @@ static int goodix_start_fw_request(int mode, bool during_init)
 		return -ENODEV;
 
 	mutex_lock(&ctrl->mutex);
-	if (!ctrl->initialized)
+	if (!ctrl->initialized) {
 		ret = -ENODEV;
-	else if (ctrl->mode)
+	} else if (ctrl->mode) {
 		ret = -EBUSY;
-	else
+	} else {
 		ctrl->mode = mode;
+		WRITE_ONCE(ctrl->progress, 0);
+		WRITE_ONCE(ctrl->status, UPSTA_PREPARING);
+	}
 	mutex_unlock(&ctrl->mutex);
 	if (ret) {
 		goodix_ts_io_put(ctrl->core_data);
@@ -1456,15 +1462,22 @@ static int goodix_start_fw_request(int mode, bool during_init)
 
 	thread = kthread_run(goodix_fw_update_thread, ctrl, "goodix-fwu");
 	if (IS_ERR(thread)) {
+		WRITE_ONCE(ctrl->status, UPSTA_ABORT);
+		WRITE_ONCE(ctrl->progress, 100);
 		goodix_finish_fw_request(ctrl);
 		return PTR_ERR(thread);
 	}
 	return 0;
 }
 
-int goodix_do_fw_update(int mode)
+/* Only the config worker submits before stage two permits user requests. */
+int goodix_do_fw_update(int mode, bool *esd_only)
 {
-	return goodix_start_fw_request(mode, true);
+	int ret = goodix_start_fw_request(mode, true);
+
+	if (esd_only)
+		*esd_only = ret && goodix_fw_update_ctrl.esd_only;
+	return ret;
 }
 
 static int goodix_fw_update_init(struct goodix_ts_core *core_data,
@@ -1493,6 +1506,9 @@ static int goodix_fw_update_init(struct goodix_ts_core *core_data,
 	goodix_fw_update_ctrl.allow_resume = true;
 	goodix_fw_update_ctrl.core_data = core_data;
 	goodix_fw_update_ctrl.mode = 0;
+	goodix_fw_update_ctrl.esd_only = false;
+	goodix_fw_update_ctrl.status = UPSTA_NOTWORK;
+	goodix_fw_update_ctrl.progress = 0;
 	/* find a valid firmware image name */
 	if (ts_bdata && ts_bdata->fw_name)
 		strlcpy(goodix_fw_update_ctrl.fw_name, ts_bdata->fw_name,

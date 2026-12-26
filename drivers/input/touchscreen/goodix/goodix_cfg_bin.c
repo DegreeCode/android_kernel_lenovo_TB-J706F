@@ -148,18 +148,15 @@ static int goodix_cfg_bin_proc(struct goodix_ts_core *core_data)
 {
 	int r;
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	struct goodix_cfg_bin *cfg_bin = kzalloc(sizeof(struct goodix_cfg_bin),
-						 GFP_KERNEL);
+	struct goodix_cfg_bin *cfg_bin;
+
+	if (!ts_dev)
+		return -EINVAL;
+
+	ts_dev->cfg_bin_state = CFG_BIN_STATE_ERROR;
+	cfg_bin = kzalloc(sizeof(*cfg_bin), GFP_KERNEL);
 	if (!cfg_bin)
 		return -ENOMEM;
-
-	if (!ts_dev) {
-		ts_err("ts device can't be null");
-		return -EINVAL;
-	}
-
-	/* when start init config bin with error state */
-	ts_dev->cfg_bin_state = CFG_BIN_STATE_ERROR;
 
 	/*get cfg_bin from file system*/
 	r = goodix_read_cfg_bin(ts_dev->dev, cfg_bin);
@@ -216,6 +213,7 @@ static int goodix_extract_cfg_pkg(struct goodix_ts_device *ts_dev,
 		struct goodix_cfg_package *cfg_pkg)
 {
 	struct goodix_ts_config *ts_cfg;
+	u32 len;
 
 	if (cfg_pkg->cnst_info.cfg_type == TS_NORMAL_CFG) {
 		ts_cfg = &(ts_dev->normal_cfg);
@@ -226,12 +224,10 @@ static int goodix_extract_cfg_pkg(struct goodix_ts_device *ts_dev,
 		return -EINVAL;
 	}
 
-	ts_cfg->length = cfg_pkg->pkg_len -
-			    TS_PKG_CONST_INFO_LEN - TS_PKG_REG_INFO_LEN;
-	if (ts_cfg->length > sizeof(ts_cfg->data)) {
-		ts_err("illegal cfg length %d", ts_cfg->length);
+	len = cfg_pkg->pkg_len - TS_PKG_HEAD_LEN;
+	if (len > sizeof(ts_cfg->data))
 		return -EINVAL;
-	}
+	ts_cfg->length = len;
 	if (ts_cfg->length) {
 		ts_info("get config type %d, len %d",
 			cfg_pkg->cnst_info.cfg_type, ts_cfg->length);
@@ -389,6 +385,10 @@ static int goodix_get_reg_and_cfg(struct goodix_ts_device *ts_dev,
 	}
 
 get_default_pkg:
+	/* A later optional package must not invalidate the normal one. */
+	if (ts_dev->cfg_bin_state == CFG_BIN_STATE_INITIALIZED &&
+	    ts_dev->normal_cfg.initialized)
+		return 0;
 	if (ts_dev->cfg_bin_state != CFG_BIN_STATE_INITIALIZED) {
 		ts_err("no valid normal cfg, use cfg_pkg 0 as default");
 		/* Foo code for recover dead IC.
@@ -448,8 +448,10 @@ static int goodix_read_cfg_bin(struct device *dev, struct goodix_cfg_bin *cfg_bi
 	cfg_bin->bin_data_len = firmware->size;
 	/*allocate memory for cfg_bin->bin_data*/
 	cfg_bin->bin_data = kzalloc(cfg_bin->bin_data_len, GFP_KERNEL);
-	if (!cfg_bin->bin_data)
+	if (!cfg_bin->bin_data) {
 		r = -ENOMEM;
+		goto exit;
+	}
 
 	memcpy(cfg_bin->bin_data, firmware->data, cfg_bin->bin_data_len);
 
@@ -489,6 +491,33 @@ static void goodix_cfg_pkg_leToCpu(struct goodix_cfg_package *pkg)
 	pkg->reg_info.proximity.addr = le16_to_cpu(pkg->reg_info.proximity.addr);
 }
 
+/* Re-read a recovered controller without reprogramming its flash. */
+static int goodix_recover_config(struct goodix_ts_core *core)
+{
+	bool esd_only = false;
+	int ret, attempt;
+
+	ret = goodix_do_fw_update(UPDATE_MODE_BLOCK | UPDATE_MODE_FORCE |
+				  UPDATE_MODE_SRC_REQUEST, &esd_only);
+	if (ret && !esd_only)
+		return ret;
+
+	/* Stage two initializes the watchdog using the real register map. */
+	if (esd_only)
+		ts_err("ESD setup failed on temporary config: %d", ret);
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			msleep(50);
+		ret = goodix_cfg_bin_proc(core);
+		if (!ret && core->ts_dev->cfg_bin_state ==
+		    CFG_BIN_STATE_INITIALIZED)
+			return 0;
+		if (core->ts_dev->cfg_bin_state != CFG_BIN_STATE_TEMP)
+			break;
+	}
+	return ret ?: -EINVAL;
+}
+
 static int goodix_later_init_thread(void *data)
 {
 	int ret;
@@ -507,40 +536,18 @@ static int goodix_later_init_thread(void *data)
 	}
 
 	ret = goodix_cfg_bin_proc(ts_core);
-	if (ret)
-		ts_err("parse cfg bin encounter error, %d", ret);
-	else
-		ts_info("success get cfg bin");
-//191219 for no upgrade fw
-//	ts_dev->cfg_bin_state =CFG_BIN_STATE_INITIALIZED;
-//
-	if (ts_dev->cfg_bin_state == CFG_BIN_STATE_ERROR) {
-		ts_err("parse cfg bin encounter fatal err");
-		goto release_core;
-	}
-	
 	if (ts_dev->cfg_bin_state == CFG_BIN_STATE_TEMP) {
-		ts_err("failed get valid config data, retry after fwupdate");
-		ret = goodix_do_fw_update(UPDATE_MODE_BLOCK|UPDATE_MODE_FORCE|
-					  UPDATE_MODE_SRC_REQUEST);
-		if (ret) {
-			ts_err("fw update failed, %d", ret);
+		ret = goodix_recover_config(ts_core);
+		if (ret)
 			goto release_core;
-		}
-		ts_info("fw update success retry parse cfg bin");
-		ret = goodix_cfg_bin_proc(ts_core);
-		if (ret) {
-			ts_err("failed parse cfg bin after fw update");
-			goto release_core;
-		}
+	} else if (ret || ts_dev->cfg_bin_state != CFG_BIN_STATE_INITIALIZED) {
+		ret = ret ?: -EINVAL;
+		goto release_core;
 	} else {
-		ts_info("success parse config bin");
-		ret = goodix_do_fw_update(UPDATE_MODE_BLOCK|
-					  UPDATE_MODE_SRC_REQUEST);
-		if (ret) {
-			ts_err("fw update failed, %d[ignore]", ret);
-			ret = 0;
-		}
+		ret = goodix_do_fw_update(UPDATE_MODE_BLOCK |
+					  UPDATE_MODE_SRC_REQUEST, NULL);
+		if (ret)
+			ts_err("Optional firmware update failed: %d", ret);
 	}
 	ret = goodix_ts_stage2_init(ts_core);
 	if (!ret) {

@@ -138,6 +138,8 @@ static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
 	unsigned int tmp;
 	int ret;
 
+	if (READ_ONCE(gsx_gesture->unloading))
+		return -ENODEV;
 	if (sscanf(buf, "%u", &tmp) != 1) {
 		ts_info("Parameter illegal");
 		return -EINVAL;
@@ -273,11 +275,13 @@ static int gsx_gesture_init(struct goodix_ts_core *core_data,
 		goto exit_gesture_init;
 	}
 
+	memset(&module->kobj, 0, sizeof(module->kobj));
 	ret = kobject_init_and_add(&module->kobj, goodix_get_default_ktype(),
 			&core_data->pdev->dev.kobj, "gesture");
 
 	if (ret) {
 		ts_err("Create gesture sysfs node error!");
+		kobject_put(&module->kobj);
 		goto exit_gesture_init;
 	}
 
@@ -287,7 +291,8 @@ static int gsx_gesture_init(struct goodix_ts_core *core_data,
 	if (ret) {
 		ts_err("failed create gst sysfs files");
 		while (--i >= 0)
-			sysfs_remove_file(&module->kobj, &gesture_attrs[i].attr);
+			sysfs_remove_file(&module->kobj,
+					  &gesture_attrs[i].attr);
 
 		kobject_put(&module->kobj);
 		goto exit_gesture_init;
@@ -296,6 +301,7 @@ static int gsx_gesture_init(struct goodix_ts_core *core_data,
 	gsx_gesture->kobj_initialized = 1;
 
 exit_gesture_init:
+	atomic_set(&gsx_gesture->registered, !ret);
 	return ret;
 }
 
@@ -458,48 +464,98 @@ static struct goodix_ext_module_funcs gsx_gesture_funcs = {
 	.before_resume = gsx_gesture_before_resume
 };
 
+/* A built-in extension may initialize before or after its platform device. */
+static DEFINE_MUTEX(gesture_bind_lock);
+static bool gesture_bound = IS_MODULE(CONFIG_TOUCHSCREEN_GOODIX_GT738X_GESTURE);
+
+static void gsx_bind(void)
+{
+	if (!gsx_gesture || !gesture_bound)
+		return;
+	atomic_set(&gsx_gesture->registered, 1);
+	if (goodix_register_ext_module(&gsx_gesture->module))
+		atomic_set(&gsx_gesture->registered, 0);
+}
+
+static void gsx_unbind(void)
+{
+	struct goodix_ext_module *module;
+	int i;
+
+	if (!gsx_gesture)
+		return;
+
+	module = &gsx_gesture->module;
+	cancel_work_sync(&module->work);
+	if (gsx_gesture->kobj_initialized) {
+		for (i = 0; i < ARRAY_SIZE(gesture_attrs); i++)
+			sysfs_remove_file(&module->kobj,
+					  &gesture_attrs[i].attr);
+		/* The enable attribute could have queued a final request. */
+		cancel_work_sync(&module->work);
+		kobject_put(&module->kobj);
+		gsx_gesture->kobj_initialized = 0;
+	}
+	gsx_gesture->cmd.initialized = 0;
+	gsx_gesture->exit_cmd.initialized = 0;
+	atomic_set(&gsx_gesture->registered, 0);
+}
+
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_GESTURE
+void goodix_gesture_attach(void)
+{
+	mutex_lock(&gesture_bind_lock);
+	if (!gesture_bound) {
+		gesture_bound = true;
+		gsx_bind();
+	}
+	mutex_unlock(&gesture_bind_lock);
+}
+
+/* The core has already drained its extension list and blocked new entries. */
+void goodix_gesture_detach(void)
+{
+	mutex_lock(&gesture_bind_lock);
+	if (gesture_bound) {
+		gesture_bound = false;
+		gsx_unbind();
+	}
+	mutex_unlock(&gesture_bind_lock);
+}
+#endif
+
 static int __init goodix_gsx_gesture_init(void)
 {
-	/* initialize core_data->ts_dev->gesture_cmd */
-	int result;
-	ts_info("gesture module init");
-	gsx_gesture = kzalloc(sizeof(struct gesture_module), GFP_KERNEL);
-	if (!gsx_gesture)
-		return -ENOMEM;
-	gsx_gesture->module.funcs = &gsx_gesture_funcs;
-	gsx_gesture->module.priority = EXTMOD_PRIO_GESTURE;
-	gsx_gesture->module.name = "Goodix_gsx_gesture";
-	gsx_gesture->module.priv_data = gsx_gesture;
-	gsx_gesture->kobj_initialized = 0;
-	atomic_set(&gsx_gesture->registered, 0);
-	rwlock_init(&gsx_gesture->rwlock);
-	result = goodix_register_ext_module(&(gsx_gesture->module));
-	if (result == 0)
-		atomic_set(&gsx_gesture->registered, 1);
+	struct gesture_module *gesture;
 
-	return result;
+	gesture = kzalloc(sizeof(*gesture), GFP_KERNEL);
+	if (!gesture)
+		return -ENOMEM;
+	gesture->module.funcs = &gsx_gesture_funcs;
+	gesture->module.priority = EXTMOD_PRIO_GESTURE;
+	gesture->module.name = "Goodix_gsx_gesture";
+	gesture->module.priv_data = gesture;
+	rwlock_init(&gesture->rwlock);
+
+	mutex_lock(&gesture_bind_lock);
+	gsx_gesture = gesture;
+	gsx_bind();
+	mutex_unlock(&gesture_bind_lock);
+	return 0;
 }
 
 static void __exit goodix_gsx_gesture_exit(void)
 {
-	int i;
-
-	ts_info("gesture module exit");
+	mutex_lock(&gesture_bind_lock);
 	WRITE_ONCE(gsx_gesture->unloading, true);
-	cancel_work_sync(&gsx_gesture->module.work);
-	if (atomic_read(&gsx_gesture->registered)) {
+	if (gesture_bound) {
+		cancel_work_sync(&gsx_gesture->module.work);
 		goodix_unregister_ext_module(&gsx_gesture->module);
-		atomic_set(&gsx_gesture->registered, 0);
+		gsx_unbind();
 	}
-	if (gsx_gesture->kobj_initialized) {
-		for (i = 0; i < ARRAY_SIZE(gesture_attrs); i++)
-			sysfs_remove_file(&gsx_gesture->module.kobj,
-					  &gesture_attrs[i].attr);
-
-		kobject_put(&gsx_gesture->module.kobj);
-	}
-
 	kfree(gsx_gesture);
+	gsx_gesture = NULL;
+	mutex_unlock(&gesture_bind_lock);
 }
 
 module_init(goodix_gsx_gesture_init);

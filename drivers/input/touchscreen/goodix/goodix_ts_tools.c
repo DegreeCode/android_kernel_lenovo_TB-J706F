@@ -116,7 +116,12 @@ static int async_read(struct goodix_tools_dev *dev, void __user *arg)
 			return -ENOMEM;
 	}
 
-	if (!hw_ops->read(ts_dev, reg_addr, databuf, length)) {
+	ret = goodix_ts_command_begin(dev->ts_core);
+	if (ret)
+		goto err_out;
+	ret = hw_ops->read(ts_dev, reg_addr, databuf, length);
+	goodix_ts_command_end(dev->ts_core);
+	if (!ret) {
 		if (copy_to_user((u8 *)arg + I2C_MSG_HEAD_LEN, databuf, length)) {
 			ret = -EFAULT;
 			ts_err("Copy_to_user failed");
@@ -133,8 +138,9 @@ err_out:
 }
 
 /* if success return config data length */
-static int read_config_data(struct goodix_ts_device *ts_dev, void __user *arg)
+static int read_config_data(struct goodix_ts_core *core, void __user *arg)
 {
+	struct goodix_ts_device *ts_dev = core->ts_dev;
 	int ret = 0;
 	u32 reg_addr, length;
 	u8 i2c_msg_head[I2C_MSG_HEAD_LEN];
@@ -150,11 +156,16 @@ static int read_config_data(struct goodix_ts_device *ts_dev, void __user *arg)
 	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
 		 + (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
 	ts_info("read config,reg_addr=0x%x, length=%d", reg_addr, length);
+	if (!reg_addr && length < GOODIX_CFG_LEN)
+		return -EINVAL;
 	tmp_buf = kzalloc(length, GFP_KERNEL);
 	if (!tmp_buf) {
 		ts_err("failed alloc memory");
 		return -ENOMEM;
 	}
+	ret = goodix_ts_command_begin(core);
+	if (ret)
+		goto err_out;
 	/* if reg_addr == 0, read config data with specific flow */
 	if (!reg_addr) {
 		if (ts_dev->hw_ops->read_config)
@@ -166,6 +177,7 @@ static int read_config_data(struct goodix_ts_device *ts_dev, void __user *arg)
 		if (!ret)
 			ret = length;
 	}
+	goodix_ts_command_end(core);
 	if (ret <= 0)
 		goto err_out;
 
@@ -265,12 +277,13 @@ static int async_write(struct goodix_tools_dev *dev, void __user *arg)
 		goto err_out;
 	}
 
-	if (hw_ops->write(ts_dev, reg_addr, databuf, length)) {
-		ret = -EBUSY;
-		ts_err("Write data to device failed");
-	} else {
+	ret = goodix_ts_command_begin(dev->ts_core);
+	if (ret)
+		goto err_out;
+	ret = hw_ops->write(ts_dev, reg_addr, databuf, length);
+	goodix_ts_command_end(dev->ts_core);
+	if (!ret)
 		ret = length;
-	}
 
 err_out:
 	kfree(databuf);
@@ -296,6 +309,8 @@ static int init_cfg_data(struct goodix_ts_config *cfg, void __user *arg)
 	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
 			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
 
+	if (!length || length > sizeof(cfg->data))
+		return -EINVAL;
 	ret = copy_from_user(cfg->data, (u8 *)arg + I2C_MSG_HEAD_LEN, length);
 	if (ret) {
 		ret = -EFAULT;
@@ -384,7 +399,11 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 			goto err_out;
 		}
 
+		ret = goodix_ts_command_begin(dev->ts_core);
+		if (ret)
+			break;
 		ret = hw_ops->send_cmd(ts_dev, &temp_cmd);
+		goodix_ts_command_end(dev->ts_core);
 		if (ret) {
 			ts_err("Send command failed");
 			ret = -EAGAIN;
@@ -400,8 +419,16 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 
 		ret = init_cfg_data(temp_cfg, (void __user *)arg);
 
-		if (!ret && hw_ops->send_config) {
+		if (ret)
+			break;
+		if (!hw_ops->send_config) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		ret = goodix_ts_command_begin(dev->ts_core);
+		if (!ret) {
 			ret = hw_ops->send_config(ts_dev, temp_cfg);
+			goodix_ts_command_end(dev->ts_core);
 			if (ret) {
 				ts_err("Failed send config");
 				ret = -EAGAIN;
@@ -412,7 +439,7 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 		}
 		break;
 	case GTP_READ_CONFIG:
-		ret = read_config_data(ts_dev, (void __user *)arg);
+		ret = read_config_data(dev->ts_core, (void __user *)arg);
 		if (ret > 0)
 			ts_info("success read config:len=%d", ret);
 		else

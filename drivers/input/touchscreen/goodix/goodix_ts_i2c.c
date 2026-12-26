@@ -978,10 +978,10 @@ static int goodix_read_config(struct goodix_ts_device *dev,
 	ts_info("success read config, len:%d\n", config_len);
 	/* clear command */
 	goodix_cmds_init(&ts_cmd, TS_CMD_REG_READY, 0, cmd_reg);
-	goodix_send_command(dev, &ts_cmd);
-
+	r = goodix_send_command(dev, &ts_cmd);
+	if (!r)
+		r = config_len;
 exit:
-
 	return r;
 }
 
@@ -1387,6 +1387,16 @@ PEN_KEY_PROCESS:
 	pre_key_map = cur_key_map;
 }
 
+static u8 pre_finger_num;
+static u8 pre_pen_num;
+
+/* Called before IRQ setup or with the IRQ drained on display resume. */
+void goodix_reset_contact_history(void)
+{
+	pre_finger_num = 0;
+	pre_pen_num = 0;
+}
+
 static int goodix_touch_handler(struct goodix_ts_device *dev,
 		struct goodix_ts_event *ts_event,
 		u8 *pre_buf, u32 pre_buf_len)
@@ -1398,8 +1408,6 @@ static int goodix_touch_handler(struct goodix_ts_device *dev,
 	int touch_num = 0, r = -EINVAL;
 	unsigned char chksum = 0;
 
-	static u8 pre_finger_num = 0;
-	static u8 pre_pen_num = 0;
 	bool have_pen = false;
 	int chksum_len = pre_buf_len;
 
@@ -1522,6 +1530,8 @@ static int goodix_event_handler(struct goodix_ts_device *dev,
 	u8 event_sta;
 	int r;
 
+	/* Firmware requests and gestures do not produce touch frames. */
+	ts_event->event_type = 0;
 	pre_read_len = 2 + BYTES_PEN_COORD + 2;
 	
 	r = goodix_i2c_read_nodelay(dev, dev->reg.coor,

@@ -740,6 +740,7 @@ int goodix_ts_power_on(struct goodix_ts_core *core_data);
 int goodix_ts_power_off(struct goodix_ts_core *core_data);
 
 int goodix_ts_irq_setup(struct goodix_ts_core *core_data);
+void goodix_reset_contact_history(void);
 
 int goodix_ts_esd_init(struct goodix_ts_core *core);
 
@@ -756,6 +757,12 @@ bool goodix_ts_io_get(struct goodix_ts_core *core, bool during_init);
 bool goodix_ts_io_put(struct goodix_ts_core *core);
 int goodix_ts_tool_irq(struct goodix_ts_core *core, bool enable);
 int goodix_ts_manual_reset(struct goodix_ts_core *core);
+int goodix_ts_command_begin(struct goodix_ts_core *core);
+void goodix_ts_command_end(struct goodix_ts_core *core);
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_GESTURE
+void goodix_gesture_attach(void);
+void goodix_gesture_detach(void);
+#endif
 int goodix_reset(struct goodix_ts_device *dev);
 int goodix_tp_reset(void);
 
@@ -767,12 +774,12 @@ int goodix_ts_fb_notifier_callback(struct notifier_block *self,
 void goodix_msg_printf(const char *fmt, ...);
 //int goodix_close_hidi2c_mode(struct goodix_ts_device *dev);/*debug for haiquan by yzt*/
 #ifndef CONFIG_TOUCHSCREEN_GOODIX_GT738X_UPDATE
-static inline int goodix_do_fw_update(int mode)
+static inline int goodix_do_fw_update(int mode, bool *esd_only)
 {
 	return -1111;
 }
 #else
-int goodix_do_fw_update(int mode);
+int goodix_do_fw_update(int mode, bool *esd_only);
 int goodix_fw_startup(struct goodix_ts_core *core,
 		      struct goodix_module *modules);
 void goodix_fw_shutdown(struct goodix_ts_core *core);
