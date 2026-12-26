@@ -1065,7 +1065,9 @@ int goodix_tp_reset(void)
 
 	return ret;
 }
+#if IS_MODULE(CONFIG_TOUCHSCREEN_GOODIX_GT738X)
 EXPORT_SYMBOL_GPL(goodix_tp_reset);
+#endif
 
 /**
  * goodix_request_handler - handle firmware request

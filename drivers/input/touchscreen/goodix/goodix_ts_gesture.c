@@ -26,7 +26,6 @@
 #include <linux/delay.h>
 #include <linux/atomic.h>
 #include "goodix_ts_core.h"
-#include <linux/irqnr.h>
 #define GSX_GESTURE_CMD				0x08
 #define GSX_GESTURE_EXIT_CMD			0x0A
 
@@ -49,6 +48,7 @@
  */
 struct gesture_module {
 	atomic_t registered;
+	bool wake_armed;
 	unsigned int kobj_initialized;
 	rwlock_t rwlock;
 	unsigned char gesture_type[GSX_GESTURE_TYPE_LEN];
@@ -297,9 +297,24 @@ exit_gesture_init:
 	return ret;
 }
 
+static void gsx_disarm_wake(struct goodix_ts_core *core_data)
+{
+	int ret;
+
+	if (!gsx_gesture->wake_armed)
+		return;
+
+	ret = disable_irq_wake(core_data->irq);
+	if (ret)
+		ts_err("Failed to disable gesture wake: %d", ret);
+	else
+		gsx_gesture->wake_armed = false;
+}
+
 static int gsx_gesture_exit(struct goodix_ts_core *core_data,
 		struct goodix_ext_module *module)
 {
+	gsx_disarm_wake(core_data);
 	atomic_set(&gsx_gesture->registered, 0);
 	return 0;
 }
@@ -390,49 +405,38 @@ gesture_ist_exit:
 static int gsx_gesture_before_suspend(struct goodix_ts_core *core_data,
 	struct goodix_ext_module *module)
 {
+	const struct goodix_ts_hw_ops *ops = core_data->ts_dev->hw_ops;
 	int ret;
-	const struct goodix_ts_hw_ops *hw_ops = core_data->ts_dev->hw_ops;
 
-	if (hw_ops == NULL) {
-		ts_err("Uninitialized  hw_ops");
-		return 0;
+	if (!ops || !ops->send_cmd ||
+	    !atomic_read(&core_data->irq_enabled))
+		return EVT_CONTINUE;
+
+	if (!gsx_gesture->wake_armed) {
+		ret = enable_irq_wake(core_data->irq);
+		if (ret) {
+			ts_err("Failed to enable gesture wake: %d", ret);
+			return EVT_CONTINUE;
+		}
+		gsx_gesture->wake_armed = true;
 	}
-	ts_info("Try set IC in gesture mode");
-	atomic_set(&core_data->suspended, 1);
-
-	ret = enable_irq_wake(core_data->irq);
-	if (ret)
-		ts_err("enable irq wake fail");
 
 	ret = gsx_switch_gesture_mode(core_data->ts_dev, ENTER_GESTURE_MODE);
-	if (ret != 0)
-		ts_err("failed enter gesture mode");
+	if (ret) {
+		gsx_disarm_wake(core_data);
+		ts_err("Failed to enter gesture mode: %d", ret);
+		return EVT_CONTINUE;
+	}
+	atomic_set(&core_data->suspended, 1);
 	return EVT_CANCEL_SUSPEND;
 }
 
 static int gsx_gesture_before_resume(struct goodix_ts_core *core_data,
 	struct goodix_ext_module *module)
 {
-	int ret;
-	const struct goodix_ts_hw_ops *hw_ops = core_data->ts_dev->hw_ops;
-	struct irq_desc *desc = irq_to_desc(core_data->irq);
-	if (hw_ops == NULL) {
-		ts_err("Uninitialized hw_ops");
-		return 0;
-	}
-	if (desc->wake_depth == 0) {
-			ts_err("goodix Unbalanced IRQ %d wake disable\n", core_data->irq);
-			}
-	else{
-	ret = disable_irq_wake(core_data->irq);
-	if (ret)
-		ts_err("disable irq wake fail");
-	}
-
-	core_data->ts_dev->hw_ops->resume(core_data->ts_dev);
-	ts_info("Exit from gesture mode");
-	atomic_set(&core_data->suspended, 0);
-	return EVT_CANCEL_RESUME;
+	gsx_disarm_wake(core_data);
+	/* The core resets the chip and restarts ESD after a successful wake. */
+	return EVT_CONTINUE;
 }
 
 static struct goodix_ext_module_funcs gsx_gesture_funcs = {
@@ -450,7 +454,7 @@ static int __init goodix_gsx_gesture_init(void)
 	ts_info("gesture module init");
 	gsx_gesture = kzalloc(sizeof(struct gesture_module), GFP_KERNEL);
 	if (!gsx_gesture)
-		result = -ENOMEM;
+		return -ENOMEM;
 	gsx_gesture->module.funcs = &gsx_gesture_funcs;
 	gsx_gesture->module.priority = EXTMOD_PRIO_GESTURE;
 	gsx_gesture->module.name = "Goodix_gsx_gesture";

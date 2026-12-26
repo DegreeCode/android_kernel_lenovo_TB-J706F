@@ -31,7 +31,10 @@
 #define HALL_INPUT	"/dev/input/hall_dev"
 
 bool hall_disable_fp_pk = false;
+#if IS_MODULE(CONFIG_GOODIX_FINGERPRINT) || \
+	IS_MODULE(CONFIG_INPUT_QPNP_POWER_ON)
 EXPORT_SYMBOL_GPL(hall_disable_fp_pk);
+#endif
 
 #if IS_REACHABLE(CONFIG_TOUCHSCREEN_GOODIX_GT738X)
 int goodix_tp_reset(void);
@@ -76,13 +79,12 @@ static irqreturn_t hall_interrupt_handler(int irq, void *dev)
 static int hall_input_init(struct platform_device *pdev,
 		struct hall_data *data)
 {
-	int err = -1;
+	int err;
 
 	data->hall_dev = devm_input_allocate_device(&pdev->dev);
 	if (!data->hall_dev) {
-		dev_err(&data->hall_dev->dev,
-				"input device allocation failed\n");
-		return -EINVAL;
+		dev_err(&pdev->dev, "input device allocation failed\n");
+		return -ENOMEM;
 	}
 	data->hall_dev->name = LID_DEV_NAME;
 	data->hall_dev->phys = HALL_INPUT;
@@ -100,70 +102,55 @@ static int hall_input_init(struct platform_device *pdev,
 	return 0;
 }
 
-static int hall_config_regulator(struct platform_device *dev, bool on)
+static void hall_release_voltage(void *arg)
 {
-	struct hall_data *data = dev_get_drvdata(&dev->dev);
-	int rc = 0;
+	struct hall_data *data = arg;
 
-	if (on) {
-		data->vddio = devm_regulator_get(&dev->dev, "vddio");
-		if (IS_ERR(data->vddio)) {
-			rc = PTR_ERR(data->vddio);
-			dev_err(&dev->dev, "Regulator vddio get failed rc=%d\n",
-					rc);
-			data->vddio = NULL;
-			return rc;
-		}
-
-		if (regulator_count_voltages(data->vddio) > 0) {
-			rc = regulator_set_voltage(
-					data->vddio,
-					data->min_uv,
-					data->max_uv);
-			if (rc) {
-				dev_err(&dev->dev, "Regulator vddio Set voltage failed rc=%d\n",
-						rc);
-				goto deinit_vregs;
-			}
-		}
-		return rc;
-	}
-
-deinit_vregs:
-	if (regulator_count_voltages(data->vddio) > 0)
-		regulator_set_voltage(data->vddio, 0, data->max_uv);
-
-	return rc;
+	regulator_set_voltage(data->vddio, 0, data->max_uv);
 }
 
-static int hall_set_regulator(struct platform_device *dev, bool on)
+static void hall_power_off(void *arg)
 {
-	struct hall_data *data = dev_get_drvdata(&dev->dev);
-	int rc = 0;
+	struct device *dev = arg;
+	struct hall_data *data = dev_get_drvdata(dev);
+	int ret;
 
-	if (on) {
-		if (!IS_ERR_OR_NULL(data->vddio)) {
-			rc = regulator_enable(data->vddio);
-			if (rc) {
-				dev_err(&dev->dev, "Enable regulator vddio failed rc=%d\n",
-					rc);
-				goto disable_regulator;
-			}
-		}
-		return rc;
-	}
-	if (!IS_ERR_OR_NULL(data->vddio)) {
-		rc = regulator_disable(data->vddio);
-		if (rc)
-			dev_err(&dev->dev, "Disable regulator vddio failed rc=%d\n",
-				rc);
-	}
-	return 0;
+	ret = regulator_disable(data->vddio);
+	if (ret)
+		dev_err(dev, "Failed to disable vddio: %d\n", ret);
+}
 
-disable_regulator:
-	if (!IS_ERR_OR_NULL(data->vddio))
-		regulator_disable(data->vddio);
-	return rc;
+static int hall_power_on(struct device *dev, struct hall_data *data)
+{
+	int ret;
+
+	data->vddio = devm_regulator_get(dev, "vddio");
+	if (IS_ERR(data->vddio))
+		return PTR_ERR(data->vddio);
+
+	if (regulator_count_voltages(data->vddio) > 0) {
+		ret = regulator_set_voltage(data->vddio, data->min_uv,
+					    data->max_uv);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, hall_release_voltage, data);
+		if (ret)
+			return ret;
+	}
+
+	ret = regulator_enable(data->vddio);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, hall_power_off, dev);
+}
+
+static void hall_disable_wake(void *arg)
+{
+	struct device *dev = arg;
+	struct hall_data *data = dev_get_drvdata(dev);
+
+	disable_irq_wake(data->irq);
+	device_init_wakeup(dev, false);
 }
 
 #ifdef CONFIG_OF
@@ -178,7 +165,7 @@ static int hall_parse_dt(struct device *dev, struct hall_data *data)
 			"linux,gpio-int", 0, &tmp);
 	if (!gpio_is_valid(data->gpio)) {
 		dev_err(dev, "hall gpio is not valid\n");
-		return -EINVAL;
+		return data->gpio < 0 ? data->gpio : -EINVAL;
 	}
 	data->active_low = tmp & OF_GPIO_ACTIVE_LOW ? 0 : 1;
 
@@ -274,73 +261,53 @@ static int hall_driver_probe(struct platform_device *dev)
 		goto exit;
 	}
 
-	irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING
-		| IRQF_ONESHOT;
-	err = gpio_request_one(data->gpio, GPIOF_DIR_IN, "hall_sensor_irq");
-	if (err) {
-		dev_err(&dev->dev, "unable to request gpio %d\n", data->gpio);
-		goto exit;
-	}
+	err = devm_gpio_request_one(&dev->dev, data->gpio, GPIOF_IN,
+				    "hall_sensor_irq");
+	if (err)
+		return err;
 
 	data->irq = gpio_to_irq(data->gpio);
+	if (data->irq < 0)
+		return data->irq;
+
+	/* Release the threaded IRQ before dropping power or the GPIO. */
+	err = hall_power_on(&dev->dev, data);
+	if (err)
+		return err;
+
+	irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT;
 	err = devm_request_threaded_irq(&dev->dev, data->irq, NULL,
-			hall_interrupt_handler,
-			irq_flags, "hall_sensor", data);
-	if (err < 0) {
-		dev_err(&dev->dev, "request irq failed : %d\n", data->irq);
-		goto free_gpio;
+					hall_interrupt_handler, irq_flags,
+					"hall_sensor", data);
+	if (err)
+		return err;
+
+	if (data->wakeup) {
+		err = device_init_wakeup(&dev->dev, true);
+		if (!err)
+			err = enable_irq_wake(data->irq);
+		if (err) {
+			device_init_wakeup(&dev->dev, false);
+			return err;
+		}
+		err = devm_add_action_or_reset(&dev->dev, hall_disable_wake,
+					       &dev->dev);
+		if (err)
+			return err;
 	}
 
-	device_init_wakeup(&dev->dev, data->wakeup);
-	enable_irq_wake(data->irq);
+	err = devm_device_add_group(&dev->dev, &hall_attribute_group);
+	if (err)
+		return err;
 
-	err = hall_config_regulator(dev, true);
-	if (err < 0) {
-		dev_err(&dev->dev, "Configure power failed: %d\n", err);
-		goto free_irq;
-	}
-
-	err = hall_set_regulator(dev, true);
-	if (err < 0) {
-		dev_err(&dev->dev, "power on failed: %d\n", err);
-		goto err_regulator_init;
-	}
-	/* test mode node */
-	err = sysfs_create_group(&dev->dev.kobj, &hall_attribute_group);
-	if (0 != err) {
-		printk("%s() - ERROR: sysfs_create_group() failed.\n", __func__);
-		sysfs_remove_group(&dev->dev.kobj, &hall_attribute_group);
-		return -EIO;
-	}
-	else {
-		pr_info("hall:%s() - sysfs_create_group() succeeded.\n",__func__);
-	}
-	err=sysfs_create_link(NULL,&dev->dev.kobj,"hall_sensor");
-	/* test mode node */
-	return 0;
-
-err_regulator_init:
-	hall_config_regulator(dev, false);
-free_irq:
-	disable_irq_wake(data->irq);
-	device_init_wakeup(&dev->dev, 0);
-free_gpio:
-	gpio_free(data->gpio);
+	return sysfs_create_link(NULL, &dev->dev.kobj, "hall_sensor");
 exit:
 	return err;
 }
 
 static int hall_driver_remove(struct platform_device *dev)
 {
-	struct hall_data *data = dev_get_drvdata(&dev->dev);
-
-	disable_irq_wake(data->irq);
-	device_init_wakeup(&dev->dev, 0);
-	if (data->gpio)
-		gpio_free(data->gpio);
-	hall_set_regulator(dev, false);
-	hall_config_regulator(dev, false);
-
+	sysfs_remove_link(NULL, "hall_sensor");
 	return 0;
 }
 

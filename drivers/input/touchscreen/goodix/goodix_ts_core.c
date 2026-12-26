@@ -1828,12 +1828,11 @@ out:
 static int goodix_ts_resume(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
-	struct goodix_ts_device *ts_dev =
-				core_data->ts_dev;
-	int r;
-	ts_info("goodix Resume start");
-	//ts_info("Resume start");
-	goodix_ts_release_connects(core_data);
+	struct goodix_ts_device *ts_dev = core_data->ts_dev;
+	int r, ret = 0;
+
+	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->resume)
+		return -ENODEV;
 
 	mutex_lock(&goodix_modules.mutex);
 	if (!list_empty(&goodix_modules.head)) {
@@ -1854,6 +1853,10 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
+	/* Drain the gesture IRQ outside the mutex taken by its thread. */
+	goodix_ts_irq_enable(core_data, false);
+	goodix_ts_release_connects(core_data);
+
 #ifdef CONFIG_PINCTRL
 	if (core_data->pinctrl) {
 		r = pinctrl_select_state(core_data->pinctrl,
@@ -1863,10 +1866,15 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	}
 #endif
 
+	ret = ts_dev->hw_ops->resume(ts_dev);
+	/* A slow first wake may need the full reset delay on a bus error. */
+	if (ret == -EBUS)
+		ret = ts_dev->hw_ops->resume(ts_dev);
+	if (ret) {
+		ts_err("Touch resume failed: %d", ret);
+		goto out;
+	}
 	atomic_set(&core_data->suspended, 0);
-	/* resume device */
-	if (ts_dev && ts_dev->hw_ops->resume)
-		ts_dev->hw_ops->resume(ts_dev);
 
 	mutex_lock(&goodix_modules.mutex);
 	if (!list_empty(&goodix_modules.head)) {
@@ -1893,11 +1901,10 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	 * notify resume event, inform the esd protector
 	 * and charger detector to turn on the work
 	 */
-	ts_info("try notify resume");
 	goodix_ts_blocking_notify(NOTIFY_RESUME, NULL);
 out:
-    reset_delay_time =0;
-	return 0;
+	reset_delay_time = 0;
+	return ret;
 }
 
 #ifdef CONFIG_FB
