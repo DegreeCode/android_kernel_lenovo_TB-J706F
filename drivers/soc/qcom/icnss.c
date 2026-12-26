@@ -286,6 +286,22 @@ out:
 	spin_unlock_irqrestore(&priv->pm_lock, flags);
 }
 
+/* Keep PD_RESTART set so a late FW_READY still runs driver reinit. */
+static void icnss_pd_restart_timeout(struct work_struct *work)
+{
+	icnss_pr_err("Timed out waiting for FW_READY after restart\n");
+	icnss_pm_relax(penv);
+}
+
+static DECLARE_DELAYED_WORK(icnss_restart_work, icnss_pd_restart_timeout);
+
+static void icnss_pd_restart_release(struct icnss_priv *priv)
+{
+	/* Either cancellation or the timeout owns the wake reference. */
+	if (cancel_delayed_work_sync(&icnss_restart_work))
+		icnss_pm_relax(priv);
+}
+
 static void icnss_queue_event_work(struct icnss_priv *priv)
 {
 	/*
@@ -1157,8 +1173,6 @@ static int icnss_pd_restart_complete(struct icnss_priv *priv)
 {
 	int ret = 0;
 
-	icnss_pm_relax(priv);
-
 	icnss_call_driver_shutdown(priv);
 
 	clear_bit(ICNSS_PDR, &priv->state);
@@ -1218,6 +1232,7 @@ static int icnss_driver_event_fw_ready_ind(void *data)
 	if (!penv)
 		return -ENODEV;
 
+	icnss_pd_restart_release(penv);
 	set_bit(ICNSS_FW_READY, &penv->state);
 	clear_bit(ICNSS_MODE_ON, &penv->state);
 	if (penv->clk_monitor_enable)
@@ -1372,15 +1387,19 @@ static int icnss_fw_crashed(struct icnss_priv *priv,
 	icnss_pr_dbg("FW crashed, state: 0x%lx\n", priv->state);
 
 	/* A restart has one FW_READY completion even with multiple reports. */
-	if (!test_and_set_bit(ICNSS_PD_RESTART, &priv->state))
+	if (!test_and_set_bit(ICNSS_PD_RESTART, &priv->state)) {
 		icnss_pm_stay_awake(priv);
+		if (!schedule_delayed_work(&icnss_restart_work,
+					   msecs_to_jiffies(FW_READY_TIMEOUT)))
+			icnss_pm_relax(priv);
+	}
 	clear_bit(ICNSS_FW_READY, &priv->state);
 
 	if (test_bit(ICNSS_DRIVER_PROBED, &priv->state))
 		icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_CRASHED, NULL);
 
 	if (event_data && event_data->fw_rejuvenate)
-		wlfw_rejuvenate_ack_send_sync_msg(priv);
+		return wlfw_rejuvenate_ack_send_sync_msg(priv);
 
 	return 0;
 }
@@ -1414,7 +1433,9 @@ static int icnss_driver_event_pd_service_down(struct icnss_priv *priv,
 	}
 
 	if (!test_bit(ICNSS_PD_RESTART, &priv->state))
-		icnss_fw_crashed(priv, event_data);
+		ret = icnss_fw_crashed(priv, event_data);
+	if (ret)
+		icnss_pd_restart_release(priv);
 
 out:
 	kfree(data);
@@ -1509,6 +1530,8 @@ static void icnss_driver_event_work(struct work_struct *work)
 		switch (event->type) {
 		case ICNSS_DRIVER_EVENT_SERVER_ARRIVE:
 			ret = icnss_driver_event_server_arrive(event->data);
+			if (ret)
+				icnss_pd_restart_release(penv);
 			break;
 		case ICNSS_DRIVER_EVENT_SERVER_EXIT:
 			ret = icnss_driver_event_server_exit(event->data);
@@ -1520,6 +1543,7 @@ static void icnss_driver_event_work(struct work_struct *work)
 			ret = icnss_driver_event_register_driver(event->data);
 			break;
 		case ICNSS_DRIVER_EVENT_UNREGISTER_DRIVER:
+			icnss_pd_restart_release(penv);
 			ret = icnss_driver_event_unregister_driver(event->data);
 			break;
 		case ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN:
@@ -1778,6 +1802,7 @@ static void icnss_esoc_ops_power_off(void *data, unsigned int flags)
 			 msecs_to_jiffies(FW_READY_TIMEOUT));
 		if (!ret) {
 			icnss_fatal_err("Timeout waiting for FW ready notification\n");
+			icnss_pd_restart_release(priv);
 			goto out;
 		}
 	}
@@ -3927,8 +3952,6 @@ static int icnss_remove(struct platform_device *pdev)
 {
 	icnss_pr_info("Removing driver: state: 0x%lx\n", penv->state);
 
-	device_init_wakeup(&penv->pdev->dev, false);
-
 	icnss_debugfs_destroy(penv);
 
 	icnss_sysfs_destroy(penv);
@@ -3948,6 +3971,10 @@ static int icnss_remove(struct platform_device *pdev)
 	icnss_unregister_esoc_client(penv);
 
 	icnss_ext_modem_ssr_unregister_notifier(penv);
+
+	/* No queued crash event can rearm the timeout after this point. */
+	icnss_pd_restart_release(penv);
+	device_init_wakeup(&penv->pdev->dev, false);
 
 	icnss_hw_power_off(penv);
 

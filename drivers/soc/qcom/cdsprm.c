@@ -151,7 +151,7 @@ struct cdsprm_request {
 
 struct cdsprm_reply {
 	struct completion done;
-	unsigned int pending;
+	bool pending;
 	unsigned int value;
 };
 
@@ -190,6 +190,8 @@ struct cdsprm {
 	bool				corner_sent;
 	unsigned int			npu_enable_cnt;
 	enum cdsprm_npu_corner		npu_corner;
+	enum cdsprm_npu_corner		npu_corner_limit;
+	u32				limit_generation;
 	bool				replay_callback;
 	enum cdsprm_npu_corner		requested_corner;
 	bool				applying_grant;
@@ -302,22 +304,16 @@ static void cdsprm_complete_reply(struct rpmsg_device *dev,
 
 	spin_lock_irqsave(&gcdsprm.reply_lock, flags);
 	if (dev == gcdsprm.rpmsgdev && reply->pending) {
-		reply->pending--;
-		if (!reply->pending) {
-			reply->value = value;
-			complete(&reply->done);
-		}
+		reply->pending = false;
+		reply->value = value;
+		complete(&reply->done);
 	}
 	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 }
 
-/*
- * Both locks are held on entry and exit. The wire format has no request
- * number. After timeout, drain the late reply before another increase.
- * Clock-off can still release a vote, but must drain both replies.
- */
+/* npu_activity_lock serializes exchanges, including the wait for a reply. */
 static int cdsprm_exchange_locked(struct sysmon_msg_tx *msg,
-				  struct cdsprm_reply *reply, bool release)
+				  struct cdsprm_reply *reply)
 {
 	u32 generation = gcdsprm.rpmsg_generation;
 	unsigned long flags, left;
@@ -326,29 +322,31 @@ static int cdsprm_exchange_locked(struct sysmon_msg_tx *msg,
 	lockdep_assert_held(&gcdsprm.npu_activity_lock);
 	lockdep_assert_held(&gcdsprm.rpmsg_lock);
 	spin_lock_irqsave(&gcdsprm.reply_lock, flags);
-	if (reply->pending && !release) {
+	/* Untagged replies must drain before reusing this reply slot. */
+	if (reply->pending) {
 		spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 		return -EAGAIN;
 	}
 	reinit_completion(&reply->done);
-	reply->pending++;
+	reply->pending = true;
 	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 
 	ret = cdsprm_send_locked(msg);
 	if (ret) {
 		spin_lock_irqsave(&gcdsprm.reply_lock, flags);
-		if (reply->pending)
-			reply->pending--;
+		reply->pending = false;
 		spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 		return ret;
 	}
 
 	mutex_unlock(&gcdsprm.rpmsg_lock);
-	left = wait_for_completion_timeout(
-			&reply->done, msecs_to_jiffies(CDSPRM_NPU_REPLY_MS));
+	left = wait_for_completion_timeout(&reply->done,
+				msecs_to_jiffies(CDSPRM_NPU_REPLY_MS));
 	mutex_lock(&gcdsprm.rpmsg_lock);
 	if (generation != gcdsprm.rpmsg_generation)
 		return -ENOTCONN;
+
+	/* On timeout leave pending until the late reply or endpoint removal. */
 	return left ? 0 : -ETIMEDOUT;
 }
 
@@ -359,8 +357,7 @@ static int cdsprm_activity_locked(bool enable)
 	msg.feature_id = SYSMON_CDSP_FEATURE_NPU_ACTIVITY_TX;
 	msg.fs.npu_activity.b_enabled = enable;
 	if (enable)
-		return cdsprm_exchange_locked(&msg, &gcdsprm.activity_reply,
-					      false);
+		return cdsprm_exchange_locked(&msg, &gcdsprm.activity_reply);
 	return cdsprm_send_locked(&msg);
 }
 
@@ -417,7 +414,7 @@ static int cdsprm_corner_locked(enum cdsprm_npu_corner corner, bool wait,
 	if (!wait)
 		return cdsprm_send_locked(&msg);
 
-	ret = cdsprm_exchange_locked(&msg, &gcdsprm.corner_reply, !corner);
+	ret = cdsprm_exchange_locked(&msg, &gcdsprm.corner_reply);
 	if (ret || !corner)
 		return ret;
 	if (!gcdsprm.corner_reply.value ||
@@ -690,27 +687,44 @@ bool cdsprm_cxlimit_npu_replaying(void)
 static int cdsprm_apply_replay_limit(u32 generation,
 				     enum cdsprm_npu_corner granted)
 {
-	bool apply;
+	enum cdsprm_npu_corner limit;
 	int ret = 0;
 
-	/*
-	 * Refresh both reduced and restored grants. The built-in NPU reads
-	 * the current grant under dev_lock, so a new vote takes precedence.
-	 * Never overwrite a separate LIMIT ceiling with a temporary grant.
-	 */
 	mutex_lock(&npu_limit_lock);
 	mutex_lock(&gcdsprm.rpmsg_lock);
-	apply = gcdsprm.rpmsgdev && generation == gcdsprm.rpmsg_generation &&
-		granted && granted == gcdsprm.npu_corner;
-	mutex_unlock(&gcdsprm.rpmsg_lock);
-	if (apply) {
-		gcdsprm.replay_callback = true;
-		ret = gcdsprm.set_corner_limit ?
-			gcdsprm.set_corner_limit(granted) : -ENODEV;
-		gcdsprm.replay_callback = false;
-		if (ret)
-			pr_err("Failed to restore NPU limit: %d\n", ret);
+	if (!gcdsprm.rpmsgdev || generation != gcdsprm.rpmsg_generation ||
+	    granted != gcdsprm.npu_corner || !gcdsprm.corner_sent) {
+		mutex_unlock(&gcdsprm.rpmsg_lock);
+		goto out;
 	}
+
+	/* Only a live cooling vote can carry a LIMIT across endpoints. */
+	limit = gcdsprm.npu_corner_limit;
+	mutex_lock(&gcdsprm.thermal_lock);
+	if (gcdsprm.limit_generation != generation &&
+	    !gcdsprm.thermal_request.cdsp_level &&
+	    !gcdsprm.thermal_request.hvx_level)
+		limit = CDSPRM_NPU_TURBO_L1;
+	mutex_unlock(&gcdsprm.thermal_lock);
+	mutex_unlock(&gcdsprm.rpmsg_lock);
+
+	if (!granted && limit == gcdsprm.npu_corner_limit)
+		goto out;
+
+	/* The built-in NPU clamps the ceiling to the grant under dev_lock. */
+	if (IS_BUILTIN(CONFIG_MSM_NPU) || !granted)
+		granted = limit;
+	else
+		granted = min(limit, granted);
+	gcdsprm.replay_callback = true;
+	ret = gcdsprm.set_corner_limit ?
+		gcdsprm.set_corner_limit(granted) : -ENODEV;
+	gcdsprm.replay_callback = false;
+	if (ret)
+		pr_err("Failed to restore NPU limit: %d\n", ret);
+	else
+		gcdsprm.npu_corner_limit = limit;
+out:
 	mutex_unlock(&npu_limit_lock);
 	return ret;
 }
@@ -747,19 +761,22 @@ static void cdsprm_rpmsg_send_details(u32 generation)
 			}
 			gcdsprm.npu_corner = granted;
 			gcdsprm.corner_sent = true;
-			gcdsprm.applying_grant = true;
-			mutex_unlock(&gcdsprm.rpmsg_lock);
-			mutex_unlock(&gcdsprm.npu_activity_lock);
-			ret = cdsprm_apply_replay_limit(generation, granted);
-			mutex_lock(&gcdsprm.npu_activity_lock);
-			mutex_lock(&gcdsprm.rpmsg_lock);
-			if (generation != gcdsprm.rpmsg_generation)
-				goto out;
-			gcdsprm.applying_grant = false;
-			if (ret && gcdsprm.npu_corner == granted) {
-				gcdsprm.corner_sent = false;
-				goto settings;
-			}
+		}
+
+		/* A host request may have restored the grant before VERSION. */
+		granted = gcdsprm.npu_corner;
+		gcdsprm.applying_grant = true;
+		mutex_unlock(&gcdsprm.rpmsg_lock);
+		mutex_unlock(&gcdsprm.npu_activity_lock);
+		ret = cdsprm_apply_replay_limit(generation, granted);
+		mutex_lock(&gcdsprm.npu_activity_lock);
+		mutex_lock(&gcdsprm.rpmsg_lock);
+		if (generation != gcdsprm.rpmsg_generation)
+			goto out;
+		gcdsprm.applying_grant = false;
+		if (ret && gcdsprm.npu_corner == granted) {
+			gcdsprm.corner_sent = false;
+			goto settings;
 		}
 		if (gcdsprm.b_npu_enabled && gcdsprm.npu_corner &&
 		    gcdsprm.corner_sent && !gcdsprm.activity_sent) {
@@ -811,6 +828,11 @@ static void cdsprm_process_npu_limit(struct cdsprm_request *req)
 	if (gcdsprm.set_corner_limit && corner &&
 	    corner <= CDSPRM_NPU_TURBO_L1) {
 		ret = gcdsprm.set_corner_limit(corner);
+		/* A failed reduction still constrains the next clock retry. */
+		if (!ret || corner < gcdsprm.npu_corner_limit) {
+			gcdsprm.npu_corner_limit = corner;
+			gcdsprm.limit_generation = req->rpmsg_generation;
+		}
 	}
 
 	ack.feature_id = SYSMON_CDSP_FEATURE_NPU_LIMIT_TX;
@@ -918,15 +940,14 @@ static void cdsprm_rpmsg_remove(struct rpmsg_device *dev)
 	gcdsprm.applying_grant = false;
 	gcdsprm.activity_sent = false;
 	gcdsprm.corner_sent = false;
-	gcdsprm.activity_reply.pending = 0;
-	gcdsprm.corner_reply.pending = 0;
+	gcdsprm.activity_reply.pending = false;
+	gcdsprm.corner_reply.pending = false;
 	complete_all(&gcdsprm.activity_reply.done);
 	complete_all(&gcdsprm.corner_reply.done);
 	spin_unlock_irqrestore(&gcdsprm.reply_lock, flags);
 	gcdsprm.thermal_valid = false;
 	mutex_unlock(&gcdsprm.thermal_lock);
 	mutex_unlock(&gcdsprm.rpmsg_lock);
-	/* Keep the old ceiling until the new peer confirms its grant. */
 }
 
 static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
@@ -1298,6 +1319,7 @@ static int __init cdsprm_init(void)
 	spin_lock_init(&gcdsprm.reply_lock);
 	init_completion(&gcdsprm.activity_reply.done);
 	init_completion(&gcdsprm.corner_reply.done);
+	gcdsprm.npu_corner_limit = CDSPRM_NPU_TURBO_L1;
 
 	gcdsprm.cdsprm_wq_task = kthread_run(process_cdsp_request_thread,
 					NULL, "cdsprm-wq");

@@ -71,6 +71,8 @@ struct npu_network {
 	u32 generation;
 	int cmd_ret_status;
 	struct completion cmd_done;
+	struct npu_kevent *exec_event;
+	struct npu_kevent *ssr_event;
 	struct npu_client *client;
 };
 
@@ -97,6 +99,8 @@ struct npu_host_ctx {
 	struct workqueue_struct *wq;
 	struct completion loopback_done;
 	struct list_head properties;
+	/* Shared by the response and log readers under lock. */
+	u32 *ipc_msg_buf;
 	int32_t network_num;
 	struct npu_network networks[MAX_LOADED_NETWORK];
 	bool sys_cache_disable;

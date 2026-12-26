@@ -64,14 +64,14 @@ static int network_get(struct npu_network *network);
 static int network_put(struct npu_network *network);
 static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg);
 static void log_msg_proc(struct npu_device *npu_dev, uint32_t *msg);
-static void host_session_msg_hdlr(struct npu_device *npu_dev);
+static void host_session_msg_hdlr_locked(struct npu_host_ctx *host_ctx);
 static void host_session_log_hdlr(struct npu_device *npu_dev);
 static int host_error_hdlr(struct npu_device *npu_dev, bool force);
 static int npu_send_network_cmd(struct npu_device *npu_dev,
 	struct npu_network *network, void *cmd_ptr, bool async);
 static int npu_send_misc_cmd(struct npu_device *npu_dev, uint32_t q_idx,
 	void *cmd_ptr);
-static int npu_queue_event(struct npu_client *client, struct npu_kevent *evt);
+static void npu_queue_event(struct npu_client *client, struct npu_kevent *evt);
 static int npu_notify_dsp(struct npu_device *npu_dev, bool pwr_up);
 static int npu_notify_aop(struct npu_device *npu_dev, bool on);
 static int update_dcvs_activity(struct npu_device *npu_dev, uint32_t activity);
@@ -350,6 +350,7 @@ static void fw_deinit_locked(struct npu_device *npu_dev, bool ssr,
 		cmd_shutdown_pkt.header.trans_id =
 			atomic_add_return(1, &host_ctx->ipc_trans_id);
 		cmd_shutdown_pkt.header.flags = 0xF;
+		cmd_shutdown_pkt.shutdown_flags = NPU_SHUTDOWN_IMMEDIATE;
 		ret = npu_host_ipc_send_cmd(npu_dev,
 			IPC_QUEUE_CMD_HIGH_PRIORITY, &cmd_shutdown_pkt);
 
@@ -420,8 +421,17 @@ int npu_host_init(struct npu_device *npu_dev)
 	atomic_set(&host_ctx->ipc_trans_id, 1);
 	host_ctx->npu_dev = npu_dev;
 
+	host_ctx->ipc_msg_buf = kzalloc(NPU_IPC_APPS_RSP_BYTES, GFP_KERNEL);
+	if (!host_ctx->ipc_msg_buf) {
+		mutex_destroy(&host_ctx->dcvs_lock);
+		mutex_destroy(&host_ctx->lock);
+		return -ENOMEM;
+	}
+
 	host_ctx->wq = npu_create_wq(host_ctx, "npu_wq");
 	if (!host_ctx->wq) {
+		kfree(host_ctx->ipc_msg_buf);
+		host_ctx->ipc_msg_buf = NULL;
 		mutex_destroy(&host_ctx->dcvs_lock);
 		mutex_destroy(&host_ctx->lock);
 		return -ENOMEM;
@@ -435,6 +445,8 @@ void npu_host_deinit(struct npu_device *npu_dev)
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
 	npu_destroy_wq(host_ctx);
+	kfree(host_ctx->ipc_msg_buf);
+	host_ctx->ipc_msg_buf = NULL;
 	mutex_destroy(&host_ctx->dcvs_lock);
 	mutex_destroy(&host_ctx->lock);
 }
@@ -467,7 +479,7 @@ static int host_error_hdlr_locked(struct npu_device *npu_dev, bool force)
 {
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	struct npu_network *network = NULL;
-	struct npu_kevent kevt;
+	struct npu_kevent *kevt;
 	int i;
 
 	lockdep_assert_held(&host_ctx->lock);
@@ -492,8 +504,7 @@ static int host_error_hdlr_locked(struct npu_device *npu_dev, bool force)
 			continue;
 		if (network->cmd_pending) {
 			network->cmd_pending = false;
-			if (!network->cmd_async || network->draining)
-				complete(&network->cmd_done);
+			complete(&network->cmd_done);
 			if (!network->cmd_async)
 				continue;
 		} else if (!network->is_active) {
@@ -501,11 +512,11 @@ static int host_error_hdlr_locked(struct npu_device *npu_dev, bool force)
 		}
 
 		/* Other clients also lose their idle models on this reset. */
-		memset(&kevt, 0, sizeof(kevt));
-		kevt.evt.type = MSM_NPU_EVENT_TYPE_SSR;
-		kevt.evt.u.ssr.network_hdl = network->network_hdl;
-		if (npu_queue_event(network->client, &kevt))
-			pr_err("queue npu event failed\n");
+		kevt = network->ssr_event;
+		network->ssr_event = NULL;
+		kevt->evt.type = MSM_NPU_EVENT_TYPE_SSR;
+		kevt->evt.u.ssr.network_hdl = network->network_hdl;
+		npu_queue_event(network->client, kevt);
 	}
 	complete_all(&host_ctx->loopback_done);
 
@@ -547,7 +558,9 @@ static void host_irq_wq(struct work_struct *work)
 		return;
 
 	host_session_log_hdlr(npu_dev);
-	host_session_msg_hdlr(npu_dev);
+	mutex_lock(&host_ctx->lock);
+	host_session_msg_hdlr_locked(host_ctx);
+	mutex_unlock(&host_ctx->lock);
 }
 
 static void fw_deinit_wq(struct work_struct *work)
@@ -750,7 +763,11 @@ static struct npu_network *alloc_network(struct npu_host_ctx *ctx,
 	network->client = client;
 	network->stats_buf = kzalloc(NPU_MAX_STATS_BUF_SIZE,
 		GFP_KERNEL);
-	if (!network->stats_buf) {
+	/* Even an idle model needs a notification if firmware resets. */
+	network->ssr_event = kzalloc(sizeof(*network->ssr_event), GFP_KERNEL);
+	if (!network->stats_buf || !network->ssr_event) {
+		kfree(network->ssr_event);
+		kfree(network->stats_buf);
 		memset(network, 0, sizeof(struct npu_network));
 		return NULL;
 	}
@@ -825,6 +842,8 @@ static void free_network(struct npu_host_ctx *ctx, struct npu_client *client,
 	if (network) {
 		network_put(network);
 		if (atomic_read(&network->ref_cnt) == 0) {
+			kfree(network->exec_event);
+			kfree(network->ssr_event);
 			kfree(network->stats_buf);
 			memset(network, 0, sizeof(struct npu_network));
 			ctx->network_num--;
@@ -841,21 +860,13 @@ static void free_network(struct npu_host_ctx *ctx, struct npu_client *client,
  * Function Definitions - IPC
  * -------------------------------------------------------------------------
  */
-static int npu_queue_event(struct npu_client *client, struct npu_kevent *evt)
+/* The client owns the reserved event once it is queued. */
+static void npu_queue_event(struct npu_client *client, struct npu_kevent *evt)
 {
-	struct npu_kevent *kevt = kmalloc(sizeof(*kevt), GFP_KERNEL);
-
-	if (!kevt)
-		return -ENOMEM;
-
-	*kevt = *evt;
-	INIT_LIST_HEAD(&kevt->list);
 	mutex_lock(&client->list_lock);
-	list_add_tail(&kevt->list, &client->evt_list);
+	list_add_tail(&evt->list, &client->evt_list);
 	mutex_unlock(&client->list_lock);
 	wake_up_interruptible(&client->wait);
-
-	return 0;
 }
 
 static void npu_property_reply(struct npu_host_ctx *host_ctx,
@@ -963,8 +974,7 @@ static bool npu_claim_response(struct npu_network *network,
 	npu_end_execution(&network->client->npu_dev->host_ctx, network);
 	if (network->cmd_async) {
 		network->cmd_pending = false;
-		if (network->draining)
-			complete(&network->cmd_done);
+		complete(&network->cmd_done);
 	}
 	return true;
 }
@@ -973,7 +983,7 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 {
 	uint32_t msg_id;
 	struct npu_network *network = NULL;
-	struct npu_kevent kevt;
+	struct npu_kevent *kevt;
 	struct npu_device *npu_dev = host_ctx->npu_dev;
 
 	msg_id = msg[1];
@@ -1014,14 +1024,14 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 			complete(&network->cmd_done);
 		} else {
 			pr_debug("async cmd, queue event\n");
-			memset(&kevt, 0, sizeof(kevt));
-			kevt.evt.type = MSM_NPU_EVENT_TYPE_EXEC_DONE;
-			kevt.evt.u.exec_done.network_hdl =
+			kevt = network->exec_event;
+			network->exec_event = NULL;
+			kevt->evt.type = MSM_NPU_EVENT_TYPE_EXEC_DONE;
+			kevt->evt.u.exec_done.network_hdl =
 				exe_rsp_pkt->network_hdl;
-			kevt.evt.u.exec_done.exec_result =
+			kevt->evt.u.exec_done.exec_result =
 				exe_rsp_pkt->header.status;
-			if (npu_queue_event(network->client, &kevt))
-				pr_err("queue npu event failed\n");
+			npu_queue_event(network->client, kevt);
 		}
 		network_put(network);
 
@@ -1066,30 +1076,22 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 			void *stats_copy = NULL;
 
 			pr_debug("async cmd, queue event\n");
-			memset(&kevt, 0, sizeof(kevt));
-			kevt.evt.type = MSM_NPU_EVENT_TYPE_EXEC_V2_DONE;
-			kevt.evt.u.exec_v2_done.network_hdl =
+			kevt = network->exec_event;
+			network->exec_event = NULL;
+			kevt->evt.type = MSM_NPU_EVENT_TYPE_EXEC_V2_DONE;
+			kevt->evt.u.exec_v2_done.network_hdl =
 				exe_rsp_pkt->network_hdl;
-			kevt.evt.u.exec_v2_done.exec_result =
+			kevt->evt.u.exec_v2_done.exec_result =
 				exe_rsp_pkt->header.status;
-			if (stats_size && network->stats_buf) {
+			/* Optional stats must never suppress completion. */
+			if (stats_size)
 				stats_copy = kmemdup(network->stats_buf,
 						     stats_size, GFP_KERNEL);
-				if (stats_copy) {
-					kevt.evt.u.exec_v2_done.stats_buf_size =
-						stats_size;
-					kevt.reserved[0] =
-						(uint64_t)(uintptr_t)stats_copy;
-				} else {
-					pr_err("failed to copy async stats\n");
-					kevt.evt.u.exec_v2_done.stats_buf_size = 0;
-				}
-			}
-			kevt.reserved[1] = (uint64_t)(uintptr_t)network->stats_buf_u;
-			if (npu_queue_event(network->client, &kevt)) {
-				pr_err("queue npu event failed\n");
-				kfree(stats_copy);
-			}
+			kevt->evt.u.exec_v2_done.stats_buf_size =
+				stats_copy ? stats_size : 0;
+			kevt->reserved[0] = (uintptr_t)stats_copy;
+			kevt->reserved[1] = (uintptr_t)network->stats_buf_u;
+			npu_queue_event(network->client, kevt);
 		} else {
 			complete(&network->cmd_done);
 		}
@@ -1215,21 +1217,15 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 	}
 }
 
-static void host_session_msg_hdlr(struct npu_device *npu_dev)
+static void host_session_msg_hdlr_locked(struct npu_host_ctx *host_ctx)
 {
-	uint32_t *msg;
+	struct npu_device *npu_dev = host_ctx->npu_dev;
+	u32 *msg = host_ctx->ipc_msg_buf;
 	int ret;
-	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
-	msg = kzalloc(NPU_IPC_APPS_RSP_BYTES, GFP_KERNEL);
-	if (!msg)
+	lockdep_assert_held(&host_ctx->lock);
+	if (host_ctx->fw_state == FW_DISABLED)
 		return;
-
-	mutex_lock(&host_ctx->lock);
-	if (host_ctx->fw_state == FW_DISABLED) {
-		pr_warn("handle npu session msg when FW is disabled\n");
-		goto skip_read_msg;
-	}
 
 	for (;;) {
 		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_APPS_RSP, msg,
@@ -1249,10 +1245,6 @@ static void host_session_msg_hdlr(struct npu_device *npu_dev)
 		pr_err_ratelimited("invalid firmware response queue\n");
 		host_error_hdlr_locked(npu_dev, !READ_ONCE(host_ctx->fw_error));
 	}
-
-skip_read_msg:
-	mutex_unlock(&host_ctx->lock);
-	kfree(msg);
 }
 
 static void log_msg_proc(struct npu_device *npu_dev, uint32_t *msg)
@@ -1285,10 +1277,7 @@ static void host_session_log_hdlr(struct npu_device *npu_dev)
 	int ret;
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
-	msg = kzalloc(sizeof(uint32_t) * NPU_IPC_BUF_LENGTH, GFP_KERNEL);
-
-	if (!msg)
-		return;
+	msg = host_ctx->ipc_msg_buf;
 
 	mutex_lock(&host_ctx->lock);
 	if (host_ctx->fw_state == FW_DISABLED) {
@@ -1310,7 +1299,6 @@ static void host_session_log_hdlr(struct npu_device *npu_dev)
 
 skip_read_msg:
 	mutex_unlock(&host_ctx->lock);
-	kfree(msg);
 }
 
 /* -------------------------------------------------------------------------
@@ -1424,8 +1412,8 @@ static void npu_expire_execution(struct work_struct *work)
 						exec_timeout);
 
 	/* Collect any replies already queued before processing a timeout. */
-	host_session_msg_hdlr(ctx->npu_dev);
 	mutex_lock(&ctx->lock);
+	host_session_msg_hdlr_locked(ctx);
 	npu_check_deadlines(ctx, true);
 	mutex_unlock(&ctx->lock);
 }
@@ -1463,6 +1451,16 @@ static int npu_send_network_cmd(struct npu_device *npu_dev,
 			break;
 		default:
 			return -EINVAL;
+		}
+		/* Reserve the completion before firmware can accept the job. */
+		if (async && !network->exec_event) {
+			network->exec_event =
+				kzalloc(sizeof(*network->exec_event),
+					GFP_KERNEL);
+			if (!network->exec_event) {
+				network->response = 0;
+				return -ENOMEM;
+			}
 		}
 		if (network->response == NPU_IPC_MSG_EXECUTE_DONE ||
 		    network->response == NPU_IPC_MSG_EXECUTE_V2_DONE) {
@@ -1968,9 +1966,7 @@ static int npu_drain_execution(struct npu_host_ctx *ctx,
 	expired = closing || time_after_eq(jiffies, network->deadline);
 	if (expired && network->cmd_pending) {
 		/* A timely reply can still be queued behind the IRQ worker. */
-		mutex_unlock(&ctx->lock);
-		host_session_msg_hdlr(ctx->npu_dev);
-		mutex_lock(&ctx->lock);
+		host_session_msg_hdlr_locked(ctx);
 	}
 	network->draining = false;
 

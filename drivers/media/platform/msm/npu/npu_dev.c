@@ -555,10 +555,9 @@ static int npu_set_cdsprm_corner_limit(enum cdsprm_npu_corner corner)
 	if (npu_dev) {
 		mutex_lock(&npu_dev->dev_lock);
 #if IS_BUILTIN(CONFIG_MSM_NPU)
-		if (cdsprm_cxlimit_npu_replaying()) {
-			ret = npu_set_power_level(npu_dev, false);
-			goto done;
-		}
+		/* Recheck the freshly negotiated grant under dev_lock. */
+		if (cdsprm_cxlimit_npu_replaying())
+			npu_dev->pwrctrl.corner_unconfirmed = false;
 #endif
 		if (corner == CDSPRM_NPU_CLK_OFF ||
 		    corner > CDSPRM_NPU_TURBO_L1) {
@@ -578,9 +577,6 @@ static int npu_set_cdsprm_corner_limit(enum cdsprm_npu_corner corner)
 				npu_set_power_level(npu_dev, false);
 			}
 		}
-#if IS_BUILTIN(CONFIG_MSM_NPU)
-done:
-#endif
 		mutex_unlock(&npu_dev->dev_lock);
 	}
 	mutex_unlock(&npu_device_lock);
@@ -891,6 +887,14 @@ static int npu_recover_corner(struct npu_device *npu_dev, u32 held, u32 target)
 	u32 level = min(pwr->active_pwrlevel, target);
 	int granted, ret;
 
+	/* Even the recovery vote can be below a partially applied rate. */
+	if (level < held) {
+		pwr->corner_unconfirmed = true;
+		ret = npu_apply_clock_rates(npu_dev, pwr->min_pwrlevel, held);
+		if (ret)
+			return ret;
+	}
+
 	granted = npu_notify_cdsprm_cxlimit_corner(npu_dev, level);
 	pwr->corner_unconfirmed = granted < 0 || granted < pwr->min_pwrlevel;
 	if (pwr->corner_unconfirmed)
@@ -949,6 +953,20 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 		return ret ?: -ERANGE;
 	}
 
+	if (level < pwr->min_pwrlevel)
+		return -ERANGE;
+
+	/*
+	 * A raise relative to the grant can still lower the held vote.
+	 * With uncertain rates, reach the minimum before renegotiating.
+	 */
+	if (notify_cxlimit && level < held &&
+	    (raise || pwr->corner_unconfirmed)) {
+		ret = npu_apply_clock_rates(npu_dev, pwr->min_pwrlevel, held);
+		if (ret)
+			return ret;
+	}
+
 	requested = notify_cxlimit &&
 		    (raise || demand > held || pwr->corner_unconfirmed);
 	if (requested) {
@@ -964,9 +982,6 @@ static int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 		pwr->corner_unconfirmed = false;
 		level = min_t(u32, level, ret);
 	}
-
-	if (level < pwr->min_pwrlevel)
-		return -ERANGE;
 
 	if (level == pwr->active_pwrlevel && pending == NPU_PWRLEVEL_OFF)
 		return 0;
@@ -1820,7 +1835,8 @@ static int npu_process_kevent(struct npu_kevent *kevt)
 	case MSM_NPU_EVENT_TYPE_EXEC_V2_DONE:
 		if (kevt->evt.u.exec_v2_done.stats_buf_size &&
 		    kevt->reserved[0] && kevt->reserved[1]) {
-			ret = copy_to_user((void __user *)(uintptr_t)kevt->reserved[1],
+			ret = copy_to_user(
+				(void __user *)(uintptr_t)kevt->reserved[1],
 				(void *)(uintptr_t)kevt->reserved[0],
 				kevt->evt.u.exec_v2_done.stats_buf_size);
 			if (ret) {
