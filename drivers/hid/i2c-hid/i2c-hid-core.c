@@ -211,6 +211,7 @@ struct i2c_hid {
 	struct i2c_hid_platform_data pdata;
 
 	bool			irq_wake_enabled;
+	bool			supply_off;
 	struct mutex		reset_lock;
 	bool			pearl;
 	struct list_head	pearl_node;
@@ -1523,7 +1524,7 @@ static int hid_i2c_read(struct i2c_client *client, u8 *reply)
 					__func__, attempt + 1);
 			return 0;
 		}
-		if (ret != -ENOTCONN)
+		if (ret != -ENOTCONN && ret != -ENXIO && ret != -EREMOTEIO)
 			break;
 	}
 
@@ -1791,7 +1792,8 @@ static int i2c_hid_remove(struct i2c_client *client)
 	if (ihid->bufsize)
 		i2c_hid_free_buffers(ihid);
 
-	regulator_disable(ihid->pdata.supply);
+	if (!ihid->supply_off)
+		regulator_disable(ihid->pdata.supply);
 
 	kfree(ihid);
 
@@ -1823,6 +1825,10 @@ static int i2c_hid_suspend(struct device *dev)
 	int ret;
 	int wake_status;
 	dbg_hid("i2c_hid_suspend .\n");
+
+	/* A failed resume left both the regulator and IRQ off. */
+	if (ihid->supply_off)
+		return 0;
 
 	if (hid->driver && hid->driver->suspend) {
 		/*
@@ -1858,6 +1864,8 @@ dbg_hid("i2c_hid disable irq .\n");
 		ret = regulator_disable(ihid->pdata.supply);
 		if (ret < 0)
 			hid_warn(hid, "Failed to disable supply: %d\n", ret);
+		else
+			ihid->supply_off = true;
 	}
 
 	return 0;
@@ -1929,6 +1937,15 @@ static int i2c_hid_pearl_resume(struct i2c_hid *ihid)
 	/* A detached keyboard MCU may not respond to the status request. */
 	if (kb_connect)
 		ret = reset ?: status;
+
+	/* A status NACK must not leave pre-suspend contacts active. */
+	if ((!reset || !kb_connect) && ihid->hid->driver &&
+	    ihid->hid->driver->reset_resume) {
+		int rc = ihid->hid->driver->reset_resume(ihid->hid);
+
+		if (!ret)
+			ret = rc;
+	}
 	mutex_unlock(&pearl_lock);
 	return ret;
 }
@@ -1983,10 +2000,13 @@ static int i2c_hid_resume(struct device *dev)
 	int wake_status;
 dbg_hid("i2c_hid_resume .\n");
 
-	if (!device_may_wakeup(&client->dev)) {
+	if (ihid->supply_off) {
 		ret = regulator_enable(ihid->pdata.supply);
-		if (ret < 0)
+		if (ret < 0) {
 			hid_warn(hid, "Failed to enable supply: %d\n", ret);
+			return ret;
+		}
+		ihid->supply_off = false;
 		if (ihid->pdata.post_power_delay_ms)
 			msleep(ihid->pdata.post_power_delay_ms);
 	} else if (ihid->irq_wake_enabled) {
@@ -2005,19 +2025,11 @@ dbg_hid("i2c_hid_resume .\n");
 
 	enable_irq(client->irq);
 	if (ihid->pearl)
-		ret = i2c_hid_pearl_resume(ihid);
-	else
-		ret = i2c_hid_power_on_reset(ihid);
-	if (ret)
-		return ret;
+		return i2c_hid_pearl_resume(ihid);
 
-	/* The multitouch callback walks hid->inputs during reset. */
-	if (ihid->pearl)
-		mutex_lock(&pearl_lock);
-	if (hid->driver && hid->driver->reset_resume)
+	ret = i2c_hid_power_on_reset(ihid);
+	if (!ret && hid->driver && hid->driver->reset_resume)
 		ret = hid->driver->reset_resume(hid);
-	if (ihid->pearl)
-		mutex_unlock(&pearl_lock);
 	return ret;
 }
 #endif

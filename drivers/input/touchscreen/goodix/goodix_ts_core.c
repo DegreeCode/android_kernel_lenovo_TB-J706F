@@ -1269,13 +1269,11 @@ static void goodix_ts_report_finger(struct input_dev *dev,
 	for (i = 0; i < GOODIX_MAX_TOUCH; i++) {
 		if (!touch_data->coords[i].status)
 			continue;
-		if (touch_data->coords[i].status == TS_RELEASE) {
-			input_mt_slot(dev, i);
-			input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
-			continue;
-		}
-
 		input_mt_slot(dev, i);
+		if (touch_data->coords[i].status != TS_TOUCH)
+			input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
+		if (touch_data->coords[i].status == TS_RELEASE)
+			continue;
 		input_mt_report_slot_state(dev, MT_TOOL_FINGER, true);
 		input_report_abs(dev, ABS_MT_POSITION_X,
 				 touch_data->coords[i].x);
@@ -1870,6 +1868,7 @@ static int goodix_ts_irq_policy(struct goodix_ts_core *core, bool enable,
 				bool tool)
 {
 	struct goodix_ts_pm *pm = goodix_pm_state(core);
+	bool blocked, replay = false;
 	int ret = 0;
 
 	mutex_lock(&goodix_pm_lock);
@@ -1878,6 +1877,7 @@ static int goodix_ts_irq_policy(struct goodix_ts_core *core, bool enable,
 		goto out;
 	}
 	mutex_lock(&goodix_tp_reset_lock);
+	blocked = pm->irq_blocked || pm->tool_irq_blocked;
 	if (tool)
 		pm->tool_irq_blocked = !enable;
 	else
@@ -1892,12 +1892,17 @@ static int goodix_ts_irq_policy(struct goodix_ts_core *core, bool enable,
 		/* Keep the IRQ only for a confirmed gesture entry. */
 		if (READ_ONCE(pm->gesture_active))
 			goodix_ts_set_irq(core, true);
+		else if (blocked)
+			replay = true;
 	} else if (pm->screen_on && !pm->resume_pending && !pm->fw_updating &&
 		   !atomic_read(&core->suspended)) {
 		goodix_ts_set_irq(core, true);
 		goodix_ts_restore_esd(pm);
 	}
 	mutex_unlock(&goodix_tp_reset_lock);
+	/* The suspend notifier takes goodix_tp_reset_lock again. */
+	if (replay)
+		goodix_replay_sleep(pm, true);
 out:
 	mutex_unlock(&goodix_pm_lock);
 	return ret;

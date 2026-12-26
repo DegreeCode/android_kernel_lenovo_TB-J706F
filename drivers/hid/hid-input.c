@@ -1369,6 +1369,7 @@ void hidinput_hid_event(struct hid_device *hid, struct hid_field *field, struct 
 	if (hid->bus == BUS_I2C && hid->connection_work.func &&
 	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
 	    field->report->id != 0x06 && usage->code != KEY_COFFEE &&
+	    (usage->type != EV_KEY || value) &&
 	    pearl_can_wake(input)) {
 		input_report_key(input, KEY_POWER, 1);
 		input_sync(input);

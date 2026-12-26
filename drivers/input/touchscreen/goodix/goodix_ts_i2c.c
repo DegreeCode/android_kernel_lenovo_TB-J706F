@@ -1105,12 +1105,12 @@ static int goodix_request_handler(struct goodix_ts_device *dev)
 	return r;
 }
 
-static int goodix_remap_trace_id(
-		u8 *coor_buf, u32 coor_buf_len, int touch_num)
+static int goodix_remap_trace_id(struct goodix_touch_data *touch_data,
+				 u8 *coor_buf, u32 coor_buf_len, int touch_num)
 {
-	static u8 remap_array[20] = {0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff};
+	static u8 remap_array[GOODIX_MAX_TOUCH] = {
+		[0 ... GOODIX_MAX_TOUCH - 1] = 0xff
+	};
 	int i, j;
 	int offset = 0;
 	bool need_leave = false;
@@ -1152,7 +1152,7 @@ static int goodix_remap_trace_id(
 				offset += BYTES_PER_COORD;
 			}
 			if (need_leave == true) {
-				/*ts_info("---leave, trace id:%d:%d", remap_array[i], i);*/
+				touch_data->coords[i].status = TS_RELEASE;
 				remap_array[i] = 0xff;
 			}
 		}
@@ -1312,7 +1312,10 @@ static void goodix_parse_finger(struct goodix_ts_device *dev,
 		
 		goodix_swap_coords(dev, &x, &y);
 		if (w != 0) {
-			touch_data->coords[id].status = TS_TOUCH;
+			if (touch_data->coords[id].status == TS_RELEASE)
+				touch_data->coords[id].status = TS_REPLACE;
+			else
+				touch_data->coords[id].status = TS_TOUCH;
 			cur_finger_map |= (1 << id);
 		} else {
 			touch_data->coords[id].status = TS_RELEASE;
@@ -1448,7 +1451,7 @@ static int goodix_touch_handler(struct goodix_ts_device *dev,
 		}
 	}
 	
-	goodix_remap_trace_id(&buffer[IRQ_HEAD_LEN],
+	goodix_remap_trace_id(touch_data, &buffer[IRQ_HEAD_LEN],
 			      BYTES_PER_COORD * GOODIX_MAX_TOUCH,
 			      touch_num - (have_pen && touch_num));
 

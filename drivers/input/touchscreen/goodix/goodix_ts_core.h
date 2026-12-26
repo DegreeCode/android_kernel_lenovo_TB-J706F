@@ -232,6 +232,7 @@ enum touch_point_status {
 	TS_NONE,
 	TS_RELEASE,
 	TS_TOUCH,
+	TS_REPLACE,
 };
 /* coordinate package */
 struct goodix_ts_coords {

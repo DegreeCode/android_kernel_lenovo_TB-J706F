@@ -146,7 +146,7 @@ exit:
 
 static int goodix_cfg_bin_proc(struct goodix_ts_core *core_data)
 {
-	int r;
+	int r, attempt;
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 	struct goodix_cfg_bin *cfg_bin;
 
@@ -173,12 +173,18 @@ static int goodix_cfg_bin_proc(struct goodix_ts_core *core_data)
 		goto exit;
 	}
 
-	/*get register address and configuration from cfg bin*/
-	r = goodix_get_reg_and_cfg(ts_dev, cfg_bin);
+	/* Retry identification without writing anything to the controller. */
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			msleep(50);
+		r = goodix_get_reg_and_cfg(ts_dev, cfg_bin);
+		if (!r || ts_dev->cfg_bin_state == CFG_BIN_STATE_TEMP)
+			break;
+	}
 	if (!r) {
 		ts_info("success get reg and cfg info from cfg bin");
 	} else {
-		ts_err("failed get cfg and reg info, update fw then retry");
+		ts_err("failed to identify controller: %d", r);
 	}
 
 	/*debug*/
@@ -278,6 +284,7 @@ static int goodix_get_reg_and_cfg(struct goodix_ts_device *ts_dev,
 		return -EINVAL;
 	}
 
+	ts_dev->cfg_bin_state = CFG_BIN_STATE_ERROR;
 	memset(&ts_dev->normal_cfg, 0, sizeof(ts_dev->normal_cfg));
 	memset(&ts_dev->highsense_cfg, 0, sizeof(ts_dev->highsense_cfg));
 
@@ -307,7 +314,7 @@ static int goodix_get_reg_and_cfg(struct goodix_ts_device *ts_dev,
 		r = ts_dev->hw_ops->read(ts_dev, addr, &temp_sensor_id, 1);
 		if (r < 0) {
 			ts_err("failed get sensor of pkg:%d, reg:0x%02x", i, addr);
-			goto get_default_pkg;
+			goto read_error;
 		}
 		ts_info("sensor id is %d", temp_sensor_id);
 		/*sensor.reserved1 is a mask, if it's not ZERO, use it*/
@@ -331,7 +338,7 @@ static int goodix_get_reg_and_cfg(struct goodix_ts_device *ts_dev,
 			if (r < 0) {
 				ts_err("failed read fw_mask pkg:%d, reg:0x%02x",
 				       i, addr);
-				goto get_default_pkg;
+				goto read_error;
 			}
 			if (strncmp(temp_fw_mask, cfg_bin->cfg_pkgs[i].cnst_info.fw_mask,
 				    sizeof(temp_fw_mask))) {
@@ -358,7 +365,7 @@ static int goodix_get_reg_and_cfg(struct goodix_ts_device *ts_dev,
 		r = ts_dev->hw_ops->read(ts_dev, addr, temp_pid, read_len);
 		if (r < 0) {
 			ts_err("failed read pid pkg:%d, pid reg:0x%02x", i, addr);
-			goto get_default_pkg;
+			goto read_error;
 		}
 		if (strncmp(temp_pid, cfg_bin->cfg_pkgs[i].cnst_info.hw_pid, read_len)) {
 			ts_err("pkg:%d, pid contrast FAILED, reg:0x%02x", i, addr);
@@ -384,17 +391,10 @@ static int goodix_get_reg_and_cfg(struct goodix_ts_device *ts_dev,
 		}
 	}
 
-get_default_pkg:
-	/* A later optional package must not invalidate the normal one. */
-	if (ts_dev->cfg_bin_state == CFG_BIN_STATE_INITIALIZED &&
-	    ts_dev->normal_cfg.initialized)
+	if (ts_dev->normal_cfg.initialized)
 		return 0;
 	if (ts_dev->cfg_bin_state != CFG_BIN_STATE_INITIALIZED) {
-		ts_err("no valid normal cfg, use cfg_pkg 0 as default");
-		/* Foo code for recover dead IC.
-		 * force set package 0 config type to normal config, this will
-		 * config will use to recover IC.
-		 */
+		/* Use the fallback map only for a version-checked update. */
 		cfg_bin->cfg_pkgs[0].cnst_info.cfg_type = TS_NORMAL_CFG;
 		if (goodix_extract_cfg_pkg(ts_dev, &cfg_bin->cfg_pkgs[0])) {
 			ts_err("failed get valid config for IC recover");
@@ -403,11 +403,12 @@ get_default_pkg:
 			ts_dev->cfg_bin_state = CFG_BIN_STATE_TEMP;
 			ts_info("get temp config data");
 		}
-
-		r = -EINVAL;
 	}
+	return -EINVAL;
 
-	return r;
+read_error:
+	/* A later optional package must not invalidate the normal one. */
+	return ts_dev->normal_cfg.initialized ? 0 : r;
 }
 
 static int goodix_read_cfg_bin(struct device *dev, struct goodix_cfg_bin *cfg_bin)
@@ -497,7 +498,7 @@ static int goodix_recover_config(struct goodix_ts_core *core)
 	bool esd_only = false;
 	int ret, attempt;
 
-	ret = goodix_do_fw_update(UPDATE_MODE_BLOCK | UPDATE_MODE_FORCE |
+	ret = goodix_do_fw_update(UPDATE_MODE_BLOCK |
 				  UPDATE_MODE_SRC_REQUEST, &esd_only);
 	if (ret && !esd_only)
 		return ret;

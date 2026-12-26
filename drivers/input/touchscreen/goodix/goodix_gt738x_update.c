@@ -1415,7 +1415,12 @@ static int goodix_start_fw_request(int mode, bool during_init)
 /* Only the config worker submits before stage two permits user requests. */
 int goodix_do_fw_update(int mode, bool *esd_only)
 {
-	int ret = goodix_start_fw_request(mode, true);
+	int ret;
+
+	/* Only explicit sysfs requests may override PID and version checks. */
+	if (mode & UPDATE_MODE_FORCE)
+		return -EINVAL;
+	ret = goodix_start_fw_request(mode, true);
 
 	if (esd_only)
 		*esd_only = ret && goodix_fw_update_ctrl.esd_only;
