@@ -50,6 +50,9 @@ struct dsi_vreg {
 	u32 post_off_sleep;
 };
 
+/* The array is followed by one failed-release flag per regulator. */
+#define DSI_VREG_ALLOC_SIZE (sizeof(struct dsi_vreg) + sizeof(bool))
+
 /**
  * struct dsi_regulator_info - set of vregs that are turned on/off together.
  * @vregs:       Array of dsi_vreg structures.
@@ -94,6 +97,9 @@ int dsi_pwr_get_dt_vreg_data(struct device *dev,
  * return: error code in case of failure or 0 for success.
  */
 int dsi_pwr_enable_regulator(struct dsi_regulator_info *regs, bool enable);
+
+/* True while the final release still owes a regulator core vote. */
+bool dsi_pwr_has_pending(struct dsi_regulator_info *regs);
 
 /**
  * dsi_pwr_panel_regulator_mode_set()

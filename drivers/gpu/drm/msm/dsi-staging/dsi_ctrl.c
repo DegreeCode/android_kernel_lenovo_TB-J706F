@@ -953,15 +953,16 @@ static int dsi_ctrl_enable_supplies(struct dsi_ctrl *dsi_ctrl, bool enable)
 					      true);
 		if (rc) {
 			pr_err("failed to enable gdsc, rc=%d\n", rc);
-			(void)dsi_pwr_enable_regulator(
-						&dsi_ctrl->pwr_info.host_pwr,
-						false
-						);
+			if (!dsi_ctrl->current_state.host_initialized)
+				dsi_pwr_enable_regulator(
+					&dsi_ctrl->pwr_info.host_pwr, false);
 			goto error;
 		}
 	} else {
-		rc = dsi_pwr_enable_regulator(&dsi_ctrl->pwr_info.digital,
-					      false);
+		/* Digital may already be off after a host supply failure. */
+		if (dsi_ctrl->pwr_info.digital.refcount)
+			rc = dsi_pwr_enable_regulator(
+				&dsi_ctrl->pwr_info.digital, false);
 		if (rc) {
 			pr_err("failed to disable gdsc, rc=%d\n", rc);
 			goto error;
@@ -2796,18 +2797,21 @@ error:
  * @dsi_ctrl:              DSI controller handle.
  * @enable:		   variable to control register/deregister isr
  */
-void dsi_ctrl_isr_configure(struct dsi_ctrl *dsi_ctrl, bool enable)
+int dsi_ctrl_isr_configure(struct dsi_ctrl *dsi_ctrl, bool enable)
 {
+	int rc = 0;
+
 	if (!dsi_ctrl)
-		return;
+		return -EINVAL;
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
 	if (enable)
-		_dsi_ctrl_setup_isr(dsi_ctrl);
+		rc = _dsi_ctrl_setup_isr(dsi_ctrl);
 	else
 		_dsi_ctrl_destroy_isr(dsi_ctrl);
 
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
+	return rc;
 }
 
 void dsi_ctrl_hs_req_sel(struct dsi_ctrl *dsi_ctrl, bool sel_phy)
@@ -3252,6 +3256,23 @@ int dsi_ctrl_set_power_state(struct dsi_ctrl *dsi_ctrl,
 	}
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
+
+	/* A partial power-off still has an ON state but cannot be reused. */
+	if (state == DSI_CTRL_POWER_VREG_ON &&
+	    dsi_ctrl->current_state.power_state == DSI_CTRL_POWER_VREG_ON &&
+	    (dsi_pwr_has_pending(&dsi_ctrl->pwr_info.digital) ||
+	     dsi_pwr_has_pending(&dsi_ctrl->pwr_info.host_pwr))) {
+		rc = dsi_ctrl_check_state(dsi_ctrl,
+					  DSI_CTRL_OP_POWER_STATE_CHANGE,
+					  DSI_CTRL_POWER_VREG_OFF);
+		if (rc)
+			goto error;
+		rc = dsi_ctrl_enable_supplies(dsi_ctrl, false);
+		if (rc)
+			goto error;
+		dsi_ctrl_update_state(dsi_ctrl, DSI_CTRL_OP_POWER_STATE_CHANGE,
+				      DSI_CTRL_POWER_VREG_OFF);
+	}
 
 	rc = dsi_ctrl_check_state(dsi_ctrl, DSI_CTRL_OP_POWER_STATE_CHANGE,
 				  state);

@@ -861,6 +861,8 @@ static int dsi_clk_update_link_clk_state(struct dsi_clk_mngr *mngr,
 			if (rc) {
 				pr_err("post link clk on cb failed for type %d\n",
 					l_type);
+				dsi_display_link_clk_disable(l_clks, l_type,
+					mngr->dsi_ctrl_count, mngr->master_ndx);
 				goto error;
 			}
 		}
@@ -924,6 +926,12 @@ static int dsi_update_clk_state(struct dsi_clk_mngr *mngr,
 				mngr->master_ndx);
 		if (rc) {
 			pr_err("failed to turn on core clks rc = %d\n", rc);
+			/* OFF -> ON powered the PHY before starting clocks. */
+			if (mngr->core_clk_state == DSI_CLK_OFF &&
+			    mngr->post_clkoff_cb)
+				mngr->post_clkoff_cb(mngr->priv_data,
+					DSI_CORE_CLK, DSI_LINK_NONE,
+					DSI_CLK_OFF);
 			goto error;
 		}
 
@@ -947,8 +955,13 @@ static int dsi_update_clk_state(struct dsi_clk_mngr *mngr,
 
 			rc = dsi_clk_update_link_clk_state(mngr, l_clks,
 				DSI_LINK_HS_CLK, l_state, true);
-			if (rc)
+			if (rc) {
+				/* The manager has yet to publish LINK_ON. */
+				dsi_display_link_clk_disable(l_clks,
+					DSI_LINK_LP_CLK, mngr->dsi_ctrl_count,
+					mngr->master_ndx);
 				goto error;
+			}
 		} else {
 			/*
 			 * Two conditions that need to be checked for Link

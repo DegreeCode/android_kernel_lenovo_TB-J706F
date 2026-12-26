@@ -42,6 +42,9 @@
 #include "sde_power_handle.h"
 #include "sde_core_perf.h"
 #include "sde_trace.h"
+#ifdef CONFIG_DRM_MSM_DSI_STAGING
+#include "dsi_bridge_status.h"
+#endif
 
 #define SDE_PSTATES_MAX (SDE_STAGE_MAX * 4)
 #define SDE_MULTIRECT_PLANE_MAX (SDE_STAGE_MAX * 2)
@@ -4290,6 +4293,48 @@ static bool _sde_crtc_prepare_for_kickoff_rot(struct drm_device *dev,
 	return false;
 }
 
+#ifdef CONFIG_DRM_MSM_DSI_STAGING
+static bool sde_crtc_abort_failed_prepare(struct drm_crtc *crtc,
+		struct sde_crtc_state *cstate)
+{
+	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
+	struct drm_encoder *encoder;
+	unsigned long flags;
+	ktime_t ts;
+	int i;
+
+	for (i = 0; i < cstate->num_connectors; i++) {
+		encoder = cstate->connectors[i]->encoder;
+		if (encoder && dsi_bridge_prepare_failed(encoder->bridge))
+			break;
+	}
+	if (i == cstate->num_connectors)
+		return false;
+
+	/*
+	 * No frame IRQ will arrive for this CRTC. Complete the fences set
+	 * up by sde_crtc_prepare_commit before starting any hardware work
+	 * or accounting a pending frame. Other CRTCs can still kick off.
+	 */
+	_sde_crtc_flush_event_thread(crtc);
+	if (!atomic_read(&sde_crtc->frame_pending))
+		sde_core_perf_crtc_release_bw(crtc);
+	ts = ktime_get();
+	sde_fence_signal(sde_crtc->output_fence, ts, SDE_FENCE_SIGNAL_ERROR);
+	for (i = 0; i < cstate->num_connectors; i++)
+		_sde_crtc_retire_event(cstate->connectors[i], ts,
+				SDE_FENCE_SIGNAL_ERROR);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (crtc->state->event) {
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	return true;
+}
+#endif
+
 void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 		struct drm_crtc_state *old_state)
 {
@@ -4319,6 +4364,11 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 
 	priv = sde_kms->dev->dev_private;
 	cstate = to_sde_crtc_state(crtc->state);
+
+#ifdef CONFIG_DRM_MSM_DSI_STAGING
+	if (sde_crtc_abort_failed_prepare(crtc, cstate))
+		return;
+#endif
 
 	/*
 	 * If no mixers has been allocated in sde_crtc_atomic_check(),

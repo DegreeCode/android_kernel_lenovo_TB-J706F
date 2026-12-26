@@ -456,6 +456,7 @@ int dsi_display_prepare(struct dsi_display *display);
  * Returns:     Zero on success
  */
 int dsi_display_splash_res_cleanup(struct  dsi_display *display);
+void dsi_display_abort_splash(struct dsi_display *display);
 
 /**
  * dsi_display_config_ctrl_for_cont_splash()- Enable engine modes for DSI

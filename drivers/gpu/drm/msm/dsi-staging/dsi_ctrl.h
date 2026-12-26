@@ -774,7 +774,7 @@ int dsi_message_validate_tx_mode(struct dsi_ctrl *dsi_ctrl, u32 cmd_len,
  * @dsi_ctrl:              DSI controller handle.
  * @enable:		   variable to control register/deregister isr
  */
-void dsi_ctrl_isr_configure(struct dsi_ctrl *dsi_ctrl, bool enable);
+int dsi_ctrl_isr_configure(struct dsi_ctrl *dsi_ctrl, bool enable);
 
 /**
  * dsi_ctrl_mask_error_status_interrupts() - API to mask dsi ctrl error status

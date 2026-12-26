@@ -541,7 +541,8 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 
 	rc = dsi_pwr_enable_regulator(&panel->power_info, false);
 	if (rc)
-		pr_err("[%s] failed to enable vregs, rc=%d\n", panel->name, rc);
+		pr_err("[%s] failed to disable vregs, rc=%d\n",
+		       panel->name, rc);
 
 	return rc;
 }

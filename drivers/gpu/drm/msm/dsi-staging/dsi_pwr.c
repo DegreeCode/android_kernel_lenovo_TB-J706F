@@ -126,95 +126,124 @@ error:
 	return rc;
 }
 
-/**
- * dsi_pwr_enable_vregs() - enable/disable regulators
- */
-static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs, bool enable)
+/* All DSI supply arrays reserve this tail with DSI_VREG_ALLOC_SIZE. */
+static bool *dsi_pwr_pending(struct dsi_regulator_info *regs)
+{
+	return (bool *)(regs->vregs + regs->count);
+}
+
+bool dsi_pwr_has_pending(struct dsi_regulator_info *regs)
+{
+	bool *pending;
+	int i;
+
+	if (regs->refcount != 1 || !regs->vregs)
+		return false;
+
+	pending = dsi_pwr_pending(regs);
+	for (i = 0; i < regs->count; i++)
+		if (pending[i])
+			return true;
+	return false;
+}
+
+enum dsi_pwr_release {
+	DSI_PWR_OFF,
+	DSI_PWR_ROLLBACK,
+	DSI_PWR_RETRY,
+};
+
+static int dsi_pwr_disable_vregs(struct dsi_regulator_info *regs, int count,
+				 enum dsi_pwr_release mode)
+{
+	bool *pending = dsi_pwr_pending(regs);
+	int i, ret, rc = 0;
+
+	for (i = count - 1; i >= 0; i--) {
+		struct dsi_vreg *vreg = &regs->vregs[i];
+
+		if (mode == DSI_PWR_RETRY && !pending[i])
+			continue;
+
+		if (vreg->pre_off_sleep)
+			msleep(vreg->pre_off_sleep);
+
+		/* On retry only the regulator core vote is outstanding. */
+		if (mode == DSI_PWR_OFF && vreg->off_min_voltage)
+			regulator_set_voltage(vreg->vreg,
+					      vreg->off_min_voltage,
+					      vreg->max_voltage);
+		if (mode != DSI_PWR_RETRY)
+			regulator_set_load(vreg->vreg, vreg->disable_load);
+		if (mode == DSI_PWR_ROLLBACK &&
+		    regulator_count_voltages(vreg->vreg) > 0)
+			regulator_set_voltage(vreg->vreg, 0, vreg->max_voltage);
+
+		ret = regulator_disable(vreg->vreg);
+		pending[i] = ret != 0;
+		if (ret) {
+			pr_err("disable failed for %s, rc=%d\n",
+			       vreg->vreg_name, ret);
+			if (!rc)
+				rc = ret;
+		}
+
+		if (vreg->post_off_sleep)
+			msleep(vreg->post_off_sleep);
+	}
+
+	return rc;
+}
+
+static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs)
 {
 	int rc = 0, i = 0;
 	struct dsi_vreg *vreg;
 	int num_of_v = 0;
 
-	if (enable) {
-		for (i = 0; i < regs->count; i++) {
-			vreg = &regs->vregs[i];
-			if (vreg->pre_on_sleep)
-				msleep(vreg->pre_on_sleep);
+	for (i = 0; i < regs->count; i++) {
+		vreg = &regs->vregs[i];
+		if (vreg->pre_on_sleep)
+			msleep(vreg->pre_on_sleep);
 
-			rc = regulator_set_load(vreg->vreg,
-						vreg->enable_load);
-			if (rc < 0) {
-				pr_err("Setting optimum mode failed for %s\n",
-				       vreg->vreg_name);
-				goto error;
-			}
-			num_of_v = regulator_count_voltages(vreg->vreg);
-			if (num_of_v > 0) {
-				rc = regulator_set_voltage(vreg->vreg,
-							   vreg->min_voltage,
-							   vreg->max_voltage);
-				if (rc) {
-					pr_err("Set voltage(%s) fail, rc=%d\n",
-						 vreg->vreg_name, rc);
-					goto error_disable_opt_mode;
-				}
-			}
-
-			rc = regulator_enable(vreg->vreg);
+		rc = regulator_set_load(vreg->vreg, vreg->enable_load);
+		if (rc < 0) {
+			pr_err("Setting optimum mode failed for %s\n",
+			       vreg->vreg_name);
+			goto error;
+		}
+		num_of_v = regulator_count_voltages(vreg->vreg);
+		if (num_of_v > 0) {
+			rc = regulator_set_voltage(vreg->vreg,
+						   vreg->min_voltage,
+						   vreg->max_voltage);
 			if (rc) {
-				pr_err("enable failed for %s, rc=%d\n",
+				pr_err("Set voltage(%s) fail, rc=%d\n",
 				       vreg->vreg_name, rc);
-				goto error_disable_voltage;
+				goto error_disable_opt_mode;
 			}
-
-			if (vreg->post_on_sleep)
-				msleep(vreg->post_on_sleep);
 		}
-	} else {
-		for (i = (regs->count - 1); i >= 0; i--) {
-			if (regs->vregs[i].pre_off_sleep)
-				msleep(regs->vregs[i].pre_off_sleep);
 
-			if (regs->vregs[i].off_min_voltage)
-				(void)regulator_set_voltage(regs->vregs[i].vreg,
-						regs->vregs[i].off_min_voltage,
-						regs->vregs[i].max_voltage);
-
-			(void)regulator_set_load(regs->vregs[i].vreg,
-						regs->vregs[i].disable_load);
-			(void)regulator_disable(regs->vregs[i].vreg);
-
-			if (regs->vregs[i].post_off_sleep)
-				msleep(regs->vregs[i].post_off_sleep);
+		rc = regulator_enable(vreg->vreg);
+		if (rc) {
+			pr_err("enable failed for %s, rc=%d\n",
+			       vreg->vreg_name, rc);
+			goto error_disable_voltage;
 		}
+
+		if (vreg->post_on_sleep)
+			msleep(vreg->post_on_sleep);
 	}
 
 	return 0;
 error_disable_voltage:
 	if (num_of_v > 0)
-		(void)regulator_set_voltage(regs->vregs[i].vreg,
-					    0, regs->vregs[i].max_voltage);
+		regulator_set_voltage(vreg->vreg, 0, vreg->max_voltage);
 error_disable_opt_mode:
-	(void)regulator_set_load(regs->vregs[i].vreg,
-				 regs->vregs[i].disable_load);
+	regulator_set_load(vreg->vreg, vreg->disable_load);
 error:
-	for (i--; i >= 0; i--) {
-		if (regs->vregs[i].pre_off_sleep)
-			msleep(regs->vregs[i].pre_off_sleep);
-
-		(void)regulator_set_load(regs->vregs[i].vreg,
-					 regs->vregs[i].disable_load);
-
-		num_of_v = regulator_count_voltages(regs->vregs[i].vreg);
-		if (num_of_v > 0)
-			(void)regulator_set_voltage(regs->vregs[i].vreg,
-					    0, regs->vregs[i].max_voltage);
-
-		(void)regulator_disable(regs->vregs[i].vreg);
-
-		if (regs->vregs[i].post_off_sleep)
-			msleep(regs->vregs[i].post_off_sleep);
-	}
+	if (dsi_pwr_disable_vregs(regs, i, DSI_PWR_ROLLBACK))
+		regs->refcount = 1;
 
 	return rc;
 }
@@ -257,7 +286,7 @@ int dsi_pwr_of_get_vreg_data(struct dsi_parser_utils *utils,
 		return -EINVAL;
 	}
 
-	regs->vregs = kcalloc(regs->count, sizeof(*regs->vregs), GFP_KERNEL);
+	regs->vregs = kcalloc(regs->count, DSI_VREG_ALLOC_SIZE, GFP_KERNEL);
 	if (!regs->vregs) {
 		regs->count = 0;
 		return -ENOMEM;
@@ -319,7 +348,7 @@ int dsi_pwr_get_dt_vreg_data(struct device *dev,
 		return -EINVAL;
 	}
 
-	regs->vregs = devm_kcalloc(dev, regs->count, sizeof(*regs->vregs),
+	regs->vregs = devm_kcalloc(dev, regs->count, DSI_VREG_ALLOC_SIZE,
 				   GFP_KERNEL);
 	if (!regs->vregs) {
 		regs->count = 0;
@@ -362,27 +391,37 @@ int dsi_pwr_enable_regulator(struct dsi_regulator_info *regs, bool enable)
 		return -EINVAL;
 	}
 
+	/*
+	 * A partially released set keeps one cleanup reference. Drain it
+	 * before starting a fresh enable, even if unprepare was skipped.
+	 */
+	if (dsi_pwr_has_pending(regs)) {
+		rc = dsi_pwr_disable_vregs(regs, regs->count, DSI_PWR_RETRY);
+		if (rc)
+			return rc;
+		regs->refcount = 0;
+		if (!enable)
+			return 0;
+	}
+
 	if (enable) {
-		if (regs->refcount == 0) {
-			rc = dsi_pwr_enable_vregs(regs, true);
-			if (rc) {
-				pr_err("failed to enable regulators\n");
+		if (!regs->refcount) {
+			rc = dsi_pwr_enable_vregs(regs);
+			if (rc)
 				return rc;
-			}
 		}
 		regs->refcount++;
+	} else if (!regs->refcount) {
+		pr_err("Unbalanced regulator off:%s\n",
+		       regs->vregs->vreg_name);
 	} else {
-		if (regs->refcount == 0) {
-			pr_err("Unbalanced regulator off:%s\n",
-					regs->vregs->vreg_name);
-		} else {
-			regs->refcount--;
-			if (regs->refcount == 0) {
-				rc = dsi_pwr_enable_vregs(regs, false);
-				if (rc)
-					pr_err("failed to disable vregs\n");
-			}
+		if (regs->refcount == 1) {
+			rc = dsi_pwr_disable_vregs(regs, regs->count,
+						   DSI_PWR_OFF);
+			if (rc)
+				return rc;
 		}
+		regs->refcount--;
 	}
 
 	return rc;

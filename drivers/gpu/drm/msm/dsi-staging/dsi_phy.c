@@ -168,8 +168,7 @@ static int dsi_phy_supplies_init(struct platform_device *pdev,
 	struct regulator *vreg = NULL;
 
 	regs = &phy->pwr_info.digital;
-	regs->vregs = devm_kzalloc(&pdev->dev, sizeof(struct dsi_vreg),
-				   GFP_KERNEL);
+	regs->vregs = devm_kzalloc(&pdev->dev, DSI_VREG_ALLOC_SIZE, GFP_KERNEL);
 	if (!regs->vregs)
 		goto error;
 
@@ -705,6 +704,7 @@ int dsi_phy_validate_mode(struct msm_dsi_phy *dsi_phy,
 int dsi_phy_set_power_state(struct msm_dsi_phy *dsi_phy, bool enable)
 {
 	int rc = 0;
+	bool retry;
 
 	if (!dsi_phy) {
 		pr_err("Invalid params\n");
@@ -713,9 +713,34 @@ int dsi_phy_set_power_state(struct msm_dsi_phy *dsi_phy, bool enable)
 
 	mutex_lock(&dsi_phy->phy_lock);
 
-	if (enable == dsi_phy->power_state) {
+	retry = enable && dsi_phy->power_state &&
+		(dsi_pwr_has_pending(&dsi_phy->pwr_info.phy_pwr) ||
+		 dsi_pwr_has_pending(&dsi_phy->pwr_info.digital));
+	if (enable == dsi_phy->power_state && !retry) {
 		pr_err("[PHY_%d] No state change\n", dsi_phy->index);
 		goto error;
+	}
+
+	/* Finish a failed power-off before taking new votes. */
+	if (dsi_phy->power_state) {
+		if (dsi_phy->dsi_phy_state == DSI_PHY_ENGINE_OFF &&
+		    dsi_phy->regulator_required &&
+		    dsi_phy->pwr_info.phy_pwr.refcount) {
+			rc = dsi_pwr_enable_regulator(
+				&dsi_phy->pwr_info.phy_pwr, false);
+			if (rc) {
+				pr_err("failed to disable phy power\n");
+				goto error;
+			}
+		}
+
+		rc = dsi_pwr_enable_regulator(&dsi_phy->pwr_info.digital,
+					      false);
+		if (rc) {
+			pr_err("failed to disable digital regulator\n");
+			goto error;
+		}
+		dsi_phy->power_state = false;
 	}
 
 	if (enable) {
@@ -735,23 +760,6 @@ int dsi_phy_set_power_state(struct msm_dsi_phy *dsi_phy, bool enable)
 					&dsi_phy->pwr_info.digital, false);
 				goto error;
 			}
-		}
-	} else {
-		if (dsi_phy->dsi_phy_state == DSI_PHY_ENGINE_OFF &&
-				dsi_phy->regulator_required) {
-			rc = dsi_pwr_enable_regulator(
-				&dsi_phy->pwr_info.phy_pwr, false);
-			if (rc) {
-				pr_err("failed to enable digital regulator\n");
-				goto error;
-			}
-		}
-
-		rc = dsi_pwr_enable_regulator(&dsi_phy->pwr_info.digital,
-					      false);
-		if (rc) {
-			pr_err("failed to enable phy power\n");
-			goto error;
 		}
 	}
 

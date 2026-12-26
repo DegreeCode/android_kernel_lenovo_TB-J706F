@@ -237,6 +237,9 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	if (rc) {
 		pr_err("[%s] failed to enable DSI core clocks, rc=%d\n",
 		       dsi_display->name, rc);
+		/* Balance the reference taken by the failed ON request. */
+		dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+				     DSI_CORE_CLK, DSI_CLK_OFF);
 		goto error;
 	}
 
@@ -2175,7 +2178,7 @@ error:
 
 static int dsi_display_ctrl_power_off(struct dsi_display *display)
 {
-	int rc = 0;
+	int rc = 0, ret;
 	int i;
 	struct dsi_display_ctrl *ctrl;
 
@@ -2185,15 +2188,15 @@ static int dsi_display_ctrl_power_off(struct dsi_display *display)
 		if (!ctrl->ctrl)
 			continue;
 
-		rc = dsi_ctrl_set_power_state(ctrl->ctrl,
+		ret = dsi_ctrl_set_power_state(ctrl->ctrl,
 			DSI_CTRL_POWER_VREG_OFF);
-		if (rc) {
+		if (ret) {
 			pr_err("[%s] Failed to power off, rc=%d\n",
-			       ctrl->ctrl->name, rc);
-			goto error;
+			       ctrl->ctrl->name, ret);
+			if (!rc)
+				rc = ret;
 		}
 	}
-error:
 	return rc;
 }
 
@@ -2314,7 +2317,7 @@ error:
 
 static int dsi_display_phy_power_off(struct dsi_display *display)
 {
-	int rc = 0;
+	int rc = 0, ret;
 	int i;
 	struct dsi_display_ctrl *ctrl;
 
@@ -2324,14 +2327,14 @@ static int dsi_display_phy_power_off(struct dsi_display *display)
 		if (!ctrl->phy)
 			continue;
 
-		rc = dsi_phy_set_power_state(ctrl->phy, false);
-		if (rc) {
+		ret = dsi_phy_set_power_state(ctrl->phy, false);
+		if (ret) {
 			pr_err("[%s] Failed to power off, rc=%d\n",
-			       ctrl->ctrl->name, rc);
-			goto error;
+			       ctrl->phy->name, ret);
+			if (!rc)
+				rc = ret;
 		}
 	}
-error:
 	return rc;
 }
 
@@ -3242,20 +3245,24 @@ static int dsi_display_clk_ctrl_cb(void *priv,
 	return 0;
 }
 
-static void dsi_display_ctrl_isr_configure(struct dsi_display *display, bool en)
+static int dsi_display_ctrl_isr_configure(struct dsi_display *display, bool en)
 {
-	int i;
+	int i, rc;
 	struct dsi_display_ctrl *ctrl;
 
 	if (!display)
-		return;
+		return -EINVAL;
 
 	display_for_each_ctrl(i, display) {
 		ctrl = &display->ctrl[i];
-		if (!ctrl)
+		if (!ctrl->ctrl)
 			continue;
-		dsi_ctrl_isr_configure(ctrl->ctrl, en);
+		rc = dsi_ctrl_isr_configure(ctrl->ctrl, en);
+		if (rc)
+			return rc;
 	}
+
+	return 0;
 }
 
 int dsi_pre_clkoff_cb(void *priv,
@@ -3454,7 +3461,7 @@ int dsi_post_clkoff_cb(void *priv,
 			    enum dsi_lclk_type l_type,
 			    enum dsi_clk_state curr_state)
 {
-	int rc = 0;
+	int rc = 0, ret;
 	struct dsi_display *display = priv;
 
 	if (!display) {
@@ -3469,10 +3476,12 @@ int dsi_post_clkoff_cb(void *priv,
 			pr_err("[%s] failed to power off PHY, rc=%d\n",
 				   display->name, rc);
 
-		rc = dsi_display_ctrl_power_off(display);
-		if (rc)
-			pr_err("[%s] failed to power DSI vregs, rc=%d\n",
-				   display->name, rc);
+		ret = dsi_display_ctrl_power_off(display);
+		if (ret)
+			pr_err("[%s] failed to power off DSI vregs, rc=%d\n",
+			       display->name, ret);
+		if (!rc)
+			rc = ret;
 	}
 	return rc;
 }
@@ -3511,6 +3520,7 @@ int dsi_pre_clkon_cb(void *priv,
 
 		rc = dsi_display_phy_power_on(display);
 		if (rc) {
+			(void)dsi_display_ctrl_power_off(display);
 			pr_err("[%s] failed to power on dsi phy, rc = %d\n",
 				   display->name, rc);
 			return rc;
@@ -4814,7 +4824,9 @@ int dsi_display_cont_splash_config(void *dsi_display)
 				display->is_cont_splash_enabled);
 
 	/* Set up ctrl isr before enabling core clk */
-	dsi_display_ctrl_isr_configure(display, true);
+	rc = dsi_display_ctrl_isr_configure(display, true);
+	if (rc)
+		goto clk_manager_update;
 
 	/* Vote for Core clk and link clk. Votes on ctrl and phy
 	 * regulator are inplicit from  pre clk on callback
@@ -4824,7 +4836,7 @@ int dsi_display_cont_splash_config(void *dsi_display)
 	if (rc) {
 		pr_err("[%s] failed to enable DSI link clocks, rc=%d\n",
 		       display->name, rc);
-		goto clk_manager_update;
+		goto clks_disabled;
 	}
 
 	/* Vote on panel regulator will be removed during suspend path */
@@ -4844,7 +4856,7 @@ int dsi_display_cont_splash_config(void *dsi_display)
 	return rc;
 
 clks_disabled:
-	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+	(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_ALL_CLKS, DSI_CLK_OFF);
 
 clk_manager_update:
@@ -4868,7 +4880,7 @@ splash_disabled:
  */
 int dsi_display_splash_res_cleanup(struct  dsi_display *display)
 {
-	int rc = 0;
+	int rc, ret;
 
 	if (!display->is_cont_splash_enabled)
 		return 0;
@@ -4879,18 +4891,31 @@ int dsi_display_splash_res_cleanup(struct  dsi_display *display)
 		pr_err("[%s] failed to disable DSI link clocks, rc=%d\n",
 		       display->name, rc);
 
-	rc = sde_power_resource_enable(display->phandle,
+	ret = sde_power_resource_enable(display->phandle,
 			display->cont_splash_client, false);
-	if (rc)
-		pr_err("failed to remove vote on gdsc for continuous splash, rc=%d\n",
-				rc);
+	if (ret)
+		pr_err("failed to remove continuous splash vote, rc=%d\n",
+		       ret);
 
 	display->is_cont_splash_enabled = false;
 	/* Update splash status for clock manager */
 	dsi_display_clk_mngr_update_splash_status(display->clk_mngr,
 				display->is_cont_splash_enabled);
 
-	return rc;
+	return rc ? rc : ret;
+}
+
+/* Drop only the resources inherited from the boot display. */
+void dsi_display_abort_splash(struct dsi_display *display)
+{
+	mutex_lock(&display->display_lock);
+	if (display->is_cont_splash_enabled) {
+		dsi_display_ctrl_host_disable(display);
+		dsi_display_splash_res_cleanup(display);
+		dsi_display_ctrl_isr_configure(display, false);
+		dsi_panel_post_unprepare(display->panel);
+	}
+	mutex_unlock(&display->display_lock);
 }
 
 static int dsi_display_link_clk_force_update_ctrl(void *handle)
@@ -6802,7 +6827,7 @@ static int dsi_display_pre_switch(struct dsi_display *display)
 	if (rc) {
 		pr_err("[%s] failed to enable DSI core clocks, rc=%d\n",
 		       display->name, rc);
-		goto error;
+		goto error_ctrl_clk_off;
 	}
 
 	rc = dsi_display_ctrl_update(display);
@@ -6824,6 +6849,8 @@ static int dsi_display_pre_switch(struct dsi_display *display)
 	if (rc) {
 		pr_err("[%s] failed to enable DSI link clocks, rc=%d\n",
 			   display->name, rc);
+		(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
+					   DSI_LINK_CLK, DSI_CLK_OFF);
 		goto error_ctrl_deinit;
 	}
 
@@ -7067,19 +7094,19 @@ static int dsi_display_cb_error_handler(void *data,
 	return 0;
 }
 
-static void dsi_display_register_error_handler(struct dsi_display *display)
+static int dsi_display_register_error_handler(struct dsi_display *display)
 {
 	int i = 0;
 	struct dsi_display_ctrl *ctrl;
 	struct dsi_event_cb_info event_info;
 
 	if (!display)
-		return;
+		return -EINVAL;
 
 	display->err_workq = create_singlethread_workqueue("dsi_err_workq");
 	if (!display->err_workq) {
 		pr_err("failed to create dsi workq!\n");
-		return;
+		return -ENOMEM;
 	}
 
 	INIT_WORK(&display->fifo_underflow_work,
@@ -7098,6 +7125,7 @@ static void dsi_display_register_error_handler(struct dsi_display *display)
 		ctrl = &display->ctrl[i];
 		ctrl->ctrl->irq_info.irq_err_cb = event_info;
 	}
+	return 0;
 }
 
 static void dsi_display_unregister_error_handler(struct dsi_display *display)
@@ -7124,8 +7152,9 @@ int dsi_display_prepare(struct dsi_display *display)
 {
 	int rc = 0;
 	struct dsi_display_mode *mode;
+	bool registered = false;
 
-	if (!display) {
+	if (!display || !display->panel) {
 		pr_err("Invalid params\n");
 		return -EINVAL;
 	}
@@ -7140,24 +7169,32 @@ int dsi_display_prepare(struct dsi_display *display)
 
 	mode = display->panel->cur_mode;
 
+	/* DMS reuses the running controller and its interrupt handlers. */
+	if (display->err_workq && !(mode->dsi_mode_flags & DSI_MODE_FLAG_DMS)) {
+		rc = -EBUSY;
+		goto done;
+	}
+
 	dsi_display_set_ctrl_esd_check_flag(display, false);
 
-	/* Set up ctrl isr before enabling core clk */
-	dsi_display_ctrl_isr_configure(display, true);
-
 	if (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) {
-		if (display->is_cont_splash_enabled) {
-			pr_err("DMS is not supposed to be set on first frame\n");
+		if (display->is_cont_splash_enabled || !display->err_workq) {
+			pr_err("DMS requires a running display\n");
 			rc = -EINVAL;
-			goto error;
+			goto done;
 		}
 		/* update dsi ctrl for new mode */
 		rc = dsi_display_pre_switch(display);
 		if (rc)
 			pr_err("[%s] panel pre-prepare-res-switch failed, rc=%d\n",
 					display->name, rc);
-		goto error;
+		goto done;
 	}
+
+	/* Set up ctrl isr before enabling core clk. */
+	rc = dsi_display_ctrl_isr_configure(display, true);
+	if (rc)
+		goto error_isr;
 
 	if (!(mode->dsi_mode_flags & DSI_MODE_FLAG_POMS) &&
 		(!display->is_cont_splash_enabled)) {
@@ -7170,7 +7207,7 @@ int dsi_display_prepare(struct dsi_display *display)
 		if (rc) {
 			pr_err("[%s] panel pre-prepare failed, rc=%d\n",
 					display->name, rc);
-			goto error;
+			goto error_isr;
 		}
 	}
 
@@ -7179,7 +7216,7 @@ int dsi_display_prepare(struct dsi_display *display)
 	if (rc) {
 		pr_err("[%s] failed to enable DSI core clocks, rc=%d\n",
 		       display->name, rc);
-		goto error_panel_post_unprep;
+		goto error_ctrl_clk_off;
 	}
 
 	/*
@@ -7209,17 +7246,20 @@ int dsi_display_prepare(struct dsi_display *display)
 	if (rc) {
 		pr_err("[%s] failed to set DSI link clock source, rc=%d\n",
 			display->name, rc);
-		goto error_phy_disable;
+		goto error_clk_src;
 	}
 
 	rc = dsi_display_ctrl_init(display);
 	if (rc) {
 		pr_err("[%s] failed to setup DSI controller, rc=%d\n",
 		       display->name, rc);
-		goto error_phy_disable;
+		goto error_clk_src;
 	}
 	/* Set up DSI ERROR event callback */
-	dsi_display_register_error_handler(display);
+	rc = dsi_display_register_error_handler(display);
+	if (rc)
+		goto error_ctrl_deinit;
+	registered = true;
 
 	rc = dsi_display_ctrl_host_enable(display);
 	if (rc) {
@@ -7233,7 +7273,7 @@ int dsi_display_prepare(struct dsi_display *display)
 	if (rc) {
 		pr_err("[%s] failed to enable DSI link clocks, rc=%d\n",
 		       display->name, rc);
-		goto error_host_engine_off;
+		goto error_ctrl_link_off;
 	}
 
 	if (!display->is_cont_splash_enabled) {
@@ -7250,32 +7290,45 @@ int dsi_display_prepare(struct dsi_display *display)
 		}
 
 		if (!(mode->dsi_mode_flags & DSI_MODE_FLAG_POMS)) {
-		rc = dsi_panel_prepare(display->panel);
-		if (rc) {
-			pr_err("[%s] panel prepare failed, rc=%d\n",
-					display->name, rc);
-			goto error_ctrl_link_off;
+			rc = dsi_panel_prepare(display->panel);
+			if (rc) {
+				pr_err("[%s] panel prepare failed, rc=%d\n",
+						display->name, rc);
+				goto error_ctrl_link_off;
+			}
 		}
 	}
-	}
-	goto error;
+	goto done;
 
 error_ctrl_link_off:
 	(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_LINK_CLK, DSI_CLK_OFF);
-error_host_engine_off:
-	(void)dsi_display_ctrl_host_disable(display);
+	if (!display->is_cont_splash_enabled)
+		(void)dsi_display_ctrl_host_disable(display);
 error_ctrl_deinit:
 	(void)dsi_display_ctrl_deinit(display);
-error_phy_disable:
+error_clk_src:
+	(void)dsi_display_set_clk_src(display, false);
 	(void)dsi_display_phy_disable(display);
 error_ctrl_clk_off:
 	(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_OFF);
-error_panel_post_unprep:
-	(void)dsi_panel_post_unprepare(display->panel);
-error:
+	if (!display->is_cont_splash_enabled)
+		(void)dsi_panel_post_unprepare(display->panel);
+error_isr:
+	if (!display->is_cont_splash_enabled)
+		dsi_display_ctrl_isr_configure(display, false);
+done:
 	mutex_unlock(&display->display_lock);
+
+	/* Drop the splash vote separately from the prepare clock votes. */
+	if (rc && display->is_cont_splash_enabled)
+		dsi_display_abort_splash(display);
+
+	/* The error workers may be waiting for display_lock. */
+	if (rc && registered)
+		dsi_display_unregister_error_handler(display);
+
 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
 	return rc;
 }
@@ -7564,13 +7617,21 @@ int dsi_display_enable(struct dsi_display *display)
 	 */
 	if (display->is_cont_splash_enabled) {
 
-		dsi_display_config_ctrl_for_cont_splash(display);
+		rc = dsi_display_config_ctrl_for_cont_splash(display);
+		if (rc) {
+			dsi_display_splash_res_cleanup(display);
+			return rc;
+		}
 
 		rc = dsi_display_splash_res_cleanup(display);
 		if (rc) {
 			pr_err("Continuous splash res cleanup failed, rc=%d\n",
 				rc);
-			return -EINVAL;
+			if (display->config.panel_mode == DSI_OP_VIDEO_MODE)
+				dsi_display_vid_engine_disable(display);
+			else
+				dsi_display_cmd_engine_disable(display);
+			return rc;
 		}
 
 		display->panel->panel_initialized = true;
@@ -7605,7 +7666,7 @@ int dsi_display_enable(struct dsi_display *display)
 		if (rc) {
 			pr_err("[%s] panel pps cmd update failed, rc=%d\n",
 				display->name, rc);
-			goto error;
+			goto error_disable_panel;
 		}
 	}
 
@@ -7779,7 +7840,7 @@ int dsi_display_update_pps(char *pps_cmd, void *disp)
 
 int dsi_display_unprepare(struct dsi_display *display)
 {
-	int rc = 0;
+	int rc = 0, ret;
 
 	if (!display) {
 		pr_err("Invalid params\n");
@@ -7832,14 +7893,17 @@ int dsi_display_unprepare(struct dsi_display *display)
 		pr_err("[%s] failed to disable DSI clocks, rc=%d\n",
 		       display->name, rc);
 
-	/* destrory dsi isr set up */
+	/* Stop interrupts before draining the error workqueue. */
 	dsi_display_ctrl_isr_configure(display, false);
 
 	if (!display->poms_pending) {
-	rc = dsi_panel_post_unprepare(display->panel);
-	if (rc)
-		pr_err("[%s] panel post-unprepare failed, rc=%d\n",
-		       display->name, rc);
+		ret = dsi_panel_post_unprepare(display->panel);
+		if (ret) {
+			pr_err("[%s] panel post-unprepare failed, rc=%d\n",
+			       display->name, ret);
+			if (!rc)
+				rc = ret;
+		}
 	}
 
 	mutex_unlock(&display->display_lock);

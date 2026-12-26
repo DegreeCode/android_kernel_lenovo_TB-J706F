@@ -24,6 +24,7 @@
 #include "msm_gem.h"
 #include "msm_fence.h"
 #include "sde_trace.h"
+#include "dsi_bridge_status.h"
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
 
@@ -405,8 +406,8 @@ void msm_atomic_helper_commit_modeset_disables(struct drm_device *dev,
 	msm_crtc_set_mode(dev, old_state);
 }
 
-static void msm_notify_unblank(struct drm_crtc *crtc, bool splash,
-			       unsigned long event)
+static void msm_notify_unblank(struct drm_crtc *crtc, struct drm_bridge *bridge,
+			       bool splash, unsigned long event)
 {
 	int blank = MSM_DRM_BLANK_UNBLANK;
 	struct msm_drm_notifier notifier_data = {
@@ -415,8 +416,13 @@ static void msm_notify_unblank(struct drm_crtc *crtc, bool splash,
 	};
 
 	/* Only the built-in display should wake the Pearl input devices. */
-	if (notifier_data.id != MSM_DRM_PRIMARY_DISPLAY ||
-	    (!splash && !crtc->state->active_changed))
+	if (notifier_data.id != MSM_DRM_PRIMARY_DISPLAY)
+		return;
+
+	if (!dsi_bridge_unblank_pending(bridge,
+			splash || crtc->state->active_changed,
+			event == MSM_DRM_EVENT_BLANK) ||
+	    dsi_bridge_enable_failed(bridge))
 		return;
 
 	DRM_DEBUG_ATOMIC("Notify %sunblank\n",
@@ -513,13 +519,16 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		if (kms && kms->funcs && kms->funcs->check_for_splash)
 			splash = kms->funcs->check_for_splash(kms);
 
-		msm_notify_unblank(new_conn_state->crtc, splash,
-				   MSM_DRM_EARLY_EVENT_BLANK);
 		/*
 		 * Each encoder has at most one connector (since we always steal
 		 * it away), so we won't call enable hooks twice.
 		 */
 		drm_bridge_pre_enable(encoder->bridge);
+		msm_notify_unblank(new_conn_state->crtc, encoder->bridge,
+				   splash, MSM_DRM_EARLY_EVENT_BLANK);
+		if (dsi_bridge_enable_failed(encoder->bridge))
+			continue;
+
 		++bridge_enable_count;
 
 		if (funcs->enable)
@@ -562,10 +571,14 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		DRM_DEBUG_ATOMIC("bridge enable enabling [ENCODER:%d:%s]\n",
 				 encoder->base.id, encoder->name);
 
+		if (dsi_bridge_enable_failed(encoder->bridge))
+			continue;
 		drm_bridge_enable(encoder->bridge);
+		if (dsi_bridge_enable_failed(encoder->bridge))
+			continue;
 
-		msm_notify_unblank(new_conn_state->crtc, splash,
-				   MSM_DRM_EVENT_BLANK);
+		msm_notify_unblank(new_conn_state->crtc, encoder->bridge,
+				   splash, MSM_DRM_EVENT_BLANK);
 	}
 	SDE_ATRACE_END("msm_enable");
 }

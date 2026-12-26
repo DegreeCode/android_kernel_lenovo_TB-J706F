@@ -83,6 +83,31 @@ static int fan49103_configure(struct i2c_client *client)
 	return i2c_smbus_write_byte_data(client, CONTROL_REG, 0x04);
 }
 
+static int fan49103_probe_chip(struct i2c_client *client)
+{
+	int attempt, ret;
+
+	/* Retry the complete sequence once before publishing the client. */
+	for (attempt = 0; attempt < 2; attempt++) {
+		if (attempt)
+			msleep(20);
+
+		ret = i2c_smbus_read_byte_data(client, DEVICE_ID_REG);
+		if (ret >= 0) {
+			FAN_INFO("device id: 0x%x", ret);
+			ret = fan49103_configure(client);
+		}
+
+		/* The Qualcomm GENI controller reports NACK as -ENOTCONN. */
+		if (ret != -ENOTCONN && ret != -EIO && ret != -ETIMEDOUT &&
+		    ret != -EBUSY && ret != -EAGAIN && ret != -EREMOTEIO &&
+		    ret != -ENXIO && ret != -EPROTO)
+			break;
+	}
+
+	return ret;
+}
+
 int fan49103_init_regs(void)
 {
 	int ret = -ENODEV;
@@ -103,10 +128,9 @@ static int fan49103_request_io_port(struct fan49103_data *data)
 	if (gpio_is_valid(pdata->pwrgood_gpio)) {	/* pm6150a_gpio1 */
 		ret = gpio_request_one(pdata->pwrgood_gpio, GPIOF_DIR_IN, "fan49103_pwrgood_gpio");
 		if (ret) {
-			pdata->pwrgood_gpio = -1;
-			dev_err(&client->dev, "Fail to request pwrgood gpio [%d]\n",
-				pdata->pwrgood_gpio);
-			return -EINVAL;
+			dev_err(&client->dev, "Request pwrgood GPIO %d failed: %d\n",
+				pdata->pwrgood_gpio, ret);
+			return ret;
 		}
 	} else {
 		dev_err(&client->dev, "Invalid pwrgood gpio [%d]!\n", pdata->pwrgood_gpio);
@@ -114,6 +138,12 @@ static int fan49103_request_io_port(struct fan49103_data *data)
 	}
 
 	data->irq = gpio_to_irq(pdata->pwrgood_gpio);
+#ifdef FAN_ENABLE_IRQ
+	if (data->irq < 0) {
+		gpio_free(pdata->pwrgood_gpio);
+		return data->irq;
+	}
+#endif
 
 	return 0;
 }
@@ -129,6 +159,9 @@ static int fan49103_parse_dt(struct device *dev,
 	struct device_node *np = dev->of_node;
 
 	pdata->pwrgood_gpio = of_get_named_gpio(np, "onsemi,pwrgood-gpio", 0);
+	if (pdata->pwrgood_gpio < 0)
+		return pdata->pwrgood_gpio;
+
 	if (!gpio_is_valid(pdata->pwrgood_gpio)) {
 		FAN_ERROR("pwrgood gpio is not specified.");
 		return -ENODEV;
@@ -172,10 +205,8 @@ static int fan49103_probe(struct i2c_client *client, const struct i2c_device_id 
 		if (!pdata)
 			return -ENOMEM;
 		ret = fan49103_parse_dt(&client->dev, pdata);
-		if (ret) {
-			dev_err(&client->dev, "Failed to parse dts.\n");
-			return -EINVAL;
-		}
+		if (ret)
+			return ret;
 	} else {
 		pdata = client->dev.platform_data;
 	}
@@ -201,17 +232,9 @@ static int fan49103_probe(struct i2c_client *client, const struct i2c_device_id 
 		goto exit_free_client_data;
 	}
 
-	/* Read the chip id */
-	ret = i2c_smbus_read_byte_data(client, DEVICE_ID_REG);
-	if (ret < 0) {
-		dev_err(&client->dev, "I2C communication ERROR!, ret = %d\n", ret);
-		goto exit_free_io_port;
-	}
-	FAN_INFO("device id: 0x%x", ret);
-
-	ret = fan49103_configure(client);
-	if(ret) {
-		dev_err(&client->dev, "fan49103 init regs failed, ret = %d\n", ret);
+	ret = fan49103_probe_chip(client);
+	if (ret) {
+		dev_err(&client->dev, "FAN49103 init failed: %d\n", ret);
 		goto exit_free_io_port;
 	}
 

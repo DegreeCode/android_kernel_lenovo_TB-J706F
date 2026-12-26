@@ -10,7 +10,7 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/device.h>
-#include <linux/backlight.h>
+#include <linux/backlight-internal.h>
 #include <linux/notifier.h>
 #include <linux/ctype.h>
 #include <linux/err.h>
@@ -227,17 +227,9 @@ int backlight_device_set_brightness(struct backlight_device *bd,
 }
 EXPORT_SYMBOL(backlight_device_set_brightness);
 
-/* Private tracking leaves the exported backlight_device layout intact. */
-struct backlight_data {
-	struct backlight_device bd;
-	int accepted_limit;
-};
-
 /* Serialize user requests and thermal caps before computing the level. */
 static int backlight_apply_request(struct backlight_device *bd)
 {
-	struct backlight_data *data =
-		container_of(bd, struct backlight_data, bd);
 	int rc;
 
 	if (!bd->ops)
@@ -246,8 +238,8 @@ static int backlight_apply_request(struct backlight_device *bd)
 	bd->props.brightness = min(bd->usr_brightness_req,
 				   bd->thermal_brightness_limit);
 	rc = backlight_update_status(bd);
-	if (!rc)
-		WRITE_ONCE(data->accepted_limit, bd->thermal_brightness_limit);
+	if (!rc && !(bd->ops->options & BL_CORE_EXPLICIT_LIMIT))
+		backlight_limit_applied(bd, bd->thermal_brightness_limit);
 	return rc;
 }
 
@@ -421,6 +413,9 @@ static int bd_cdev_set_cur_brightness(struct thermal_cooling_device *cdev,
 	/* Keep the cap on error, but let a repeated request retry it. */
 	WRITE_ONCE(bd->thermal_brightness_limit, limit);
 	rc = backlight_apply_request(bd);
+	/* Queued user writes can still have an unapplied cap. */
+	if (!rc && limit != READ_ONCE(data->accepted_limit))
+		rc = -EAGAIN;
 	mutex_unlock(&bd->ops_lock);
 
 	backlight_generate_event(bd, BACKLIGHT_UPDATE_SYSFS);

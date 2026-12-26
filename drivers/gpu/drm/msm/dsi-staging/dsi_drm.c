@@ -20,6 +20,7 @@
 #include "msm_kms.h"
 #include "sde_connector.h"
 #include "dsi_drm.h"
+#include "dsi_bridge_status.h"
 #include "sde_trace.h"
 #include "sde_encoder.h"
 
@@ -168,6 +169,39 @@ static int dsi_bridge_attach(struct drm_bridge *bridge)
 
 }
 
+/* Preserve the bridge ABI while tracking each display independently. */
+struct dsi_bridge_state {
+	struct dsi_bridge bridge;
+	bool prepare_failed;
+	bool enable_failed;
+	bool unblank_pending;
+};
+
+static struct dsi_bridge_state *dsi_bridge_state(struct drm_bridge *bridge)
+{
+	return container_of(to_dsi_bridge(bridge), struct dsi_bridge_state,
+			    bridge);
+}
+
+static void dsi_bridge_failed(struct drm_bridge *bridge, bool preparing)
+{
+	struct dsi_bridge_state *state = dsi_bridge_state(bridge);
+	struct dsi_display *display = state->bridge.display;
+
+	state->enable_failed = true;
+	state->prepare_failed = preparing;
+	if (!display || !display->panel)
+		return;
+
+	/* A mode-set error may have bypassed prepare entirely. */
+	if (preparing && display->is_cont_splash_enabled)
+		dsi_display_abort_splash(display);
+	atomic_set(&display->panel->esd_recovery_pending, 1);
+	if (display->drm_conn)
+		sde_connector_report_panel_dead(
+				to_sde_connector(display->drm_conn), true);
+}
+
 static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	int rc = 0;
@@ -180,9 +214,19 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 
 	if (!c_bridge || !c_bridge->display || !c_bridge->display->panel) {
 		pr_err("Incorrect bridge details\n");
-		return;
+		goto failed;
 	}
 
+	/* A failed cold start must be retried with a full modeset. */
+	if (dsi_bridge_prepare_failed(bridge) &&
+	    !c_bridge->display->err_workq &&
+	    (c_bridge->dsi_mode.dsi_mode_flags &
+	     (DSI_MODE_FLAG_SEAMLESS | DSI_MODE_FLAG_VRR |
+	      DSI_MODE_FLAG_DYN_CLK | DSI_MODE_FLAG_DMS | DSI_MODE_FLAG_POMS)))
+		goto failed;
+
+	dsi_bridge_state(bridge)->prepare_failed = false;
+	dsi_bridge_state(bridge)->enable_failed = false;
 	atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
 
 	/* By this point mode should have been validated through mode_fixup */
@@ -191,7 +235,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	if (rc) {
 		pr_err("[%d] failed to perform a mode set, rc=%d\n",
 		       c_bridge->id, rc);
-		return;
+		goto failed;
 	}
 
 	if (c_bridge->dsi_mode.dsi_mode_flags &
@@ -207,7 +251,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		pr_err("[%d] DSI display prepare failed, rc=%d\n",
 		       c_bridge->id, rc);
 		SDE_ATRACE_END("dsi_display_prepare");
-		return;
+		goto failed;
 	}
 	SDE_ATRACE_END("dsi_display_prepare");
 
@@ -220,10 +264,18 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	}
 	SDE_ATRACE_END("dsi_display_enable");
 
+	if (rc) {
+		(void)dsi_display_splash_res_cleanup(c_bridge->display);
+		goto failed;
+	}
+
 	rc = dsi_display_splash_res_cleanup(c_bridge->display);
-	if (rc)
-		pr_err("Continuous splash pipeline cleanup failed, rc=%d\n",
-									rc);
+	if (!rc)
+		return;
+
+	pr_err("Continuous splash pipeline cleanup failed, rc=%d\n", rc);
+failed:
+	dsi_bridge_failed(bridge, true);
 }
 
 static void dsi_bridge_enable(struct drm_bridge *bridge)
@@ -237,6 +289,9 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 		return;
 	}
 
+	if (dsi_bridge_enable_failed(bridge))
+		return;
+
 	if (c_bridge->dsi_mode.dsi_mode_flags &
 			(DSI_MODE_FLAG_SEAMLESS | DSI_MODE_FLAG_VRR |
 			 DSI_MODE_FLAG_DYN_CLK)) {
@@ -246,12 +301,19 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 	display = c_bridge->display;
 
 	rc = dsi_display_post_enable(display);
-	if (rc)
+	if (rc) {
 		pr_err("[%d] DSI display post enabled failed, rc=%d\n",
 		       c_bridge->id, rc);
+		dsi_bridge_failed(bridge, false);
+		return;
+	}
 
 	if (display && display->drm_conn) {
-		sde_connector_helper_bridge_enable(display->drm_conn);
+		/* Backlight retries must allow input wakeup. */
+		rc = sde_connector_helper_bridge_enable(display->drm_conn);
+		if (rc)
+			pr_err("[%d] backlight update failed, rc=%d\n",
+			       c_bridge->id, rc);
 		if (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)
 			sde_connector_schedule_status_work(display->drm_conn,
 				true);
@@ -269,6 +331,12 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 		pr_err("Invalid params\n");
 		return;
 	}
+
+	/* DMS reuses a running display that still needs teardown. */
+	if (dsi_bridge_prepare_failed(bridge) &&
+	    (!c_bridge->display || !c_bridge->display->err_workq))
+		return;
+
 	display = c_bridge->display;
 
 	private_flags =
@@ -297,15 +365,17 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		return;
 	}
 
+	/* DMS reuses a running display that still needs teardown. */
+	if (dsi_bridge_prepare_failed(bridge) &&
+	    (!c_bridge->display || !c_bridge->display->err_workq))
+		return;
+
 	SDE_ATRACE_BEGIN("dsi_bridge_post_disable");
 	SDE_ATRACE_BEGIN("dsi_display_disable");
 	rc = dsi_display_disable(c_bridge->display);
-	if (rc) {
+	if (rc)
 		pr_err("[%d] DSI display disable failed, rc=%d\n",
 		       c_bridge->id, rc);
-		SDE_ATRACE_END("dsi_display_disable");
-		return;
-	}
 	SDE_ATRACE_END("dsi_display_disable");
 
 	rc = dsi_display_unprepare(c_bridge->display);
@@ -545,6 +615,34 @@ static const struct drm_bridge_funcs dsi_bridge_ops = {
 	.post_disable = dsi_bridge_post_disable,
 	.mode_set     = dsi_bridge_mode_set,
 };
+
+bool dsi_bridge_prepare_failed(struct drm_bridge *bridge)
+{
+	return bridge && bridge->funcs == &dsi_bridge_ops &&
+		dsi_bridge_state(bridge)->prepare_failed;
+}
+
+bool dsi_bridge_enable_failed(struct drm_bridge *bridge)
+{
+	return bridge && bridge->funcs == &dsi_bridge_ops &&
+		dsi_bridge_state(bridge)->enable_failed;
+}
+
+/* An active-to-active recovery no longer carries active_changed. */
+bool dsi_bridge_unblank_pending(struct drm_bridge *bridge, bool request,
+				bool complete)
+{
+	struct dsi_bridge_state *state;
+	bool pending;
+
+	if (!bridge || bridge->funcs != &dsi_bridge_ops)
+		return request;
+
+	state = dsi_bridge_state(bridge);
+	pending = state->unblank_pending || request;
+	state->unblank_pending = pending && !complete;
+	return pending;
+}
 
 int dsi_conn_set_info_blob(struct drm_connector *connector,
 		void *info, void *display, struct msm_mode_info *mode_info)
@@ -984,6 +1082,9 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 		return 0;
 	}
 
+	if (dsi_bridge_prepare_failed(encoder->bridge))
+		return -EIO;
+
 	c_bridge = to_dsi_bridge(encoder->bridge);
 	adj_mode = c_bridge->dsi_mode;
 	display = c_bridge->display;
@@ -1033,13 +1134,15 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
 {
 	int rc = 0;
 	struct dsi_bridge *bridge;
+	struct dsi_bridge_state *state;
 
-	bridge = kzalloc(sizeof(*bridge), GFP_KERNEL);
-	if (!bridge) {
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (!state) {
 		rc = -ENOMEM;
 		goto error;
 	}
 
+	bridge = &state->bridge;
 	bridge->display = display;
 	bridge->base.funcs = &dsi_bridge_ops;
 	bridge->base.encoder = encoder;
@@ -1053,15 +1156,17 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
 	encoder->bridge = &bridge->base;
 	return bridge;
 error_free_bridge:
-	kfree(bridge);
+	kfree(state);
 error:
 	return ERR_PTR(rc);
 }
 
 void dsi_drm_bridge_cleanup(struct dsi_bridge *bridge)
 {
-	if (bridge && bridge->base.encoder)
+	if (!bridge)
+		return;
+	if (bridge->base.encoder)
 		bridge->base.encoder->bridge = NULL;
 
-	kfree(bridge);
+	kfree(dsi_bridge_state(&bridge->base));
 }

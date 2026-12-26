@@ -17,7 +17,7 @@
 #include "sde_kms.h"
 #include "sde_connector.h"
 #include "sde_encoder.h"
-#include <linux/backlight.h>
+#include <linux/backlight-internal.h>
 #include <linux/string.h>
 #include "dsi_drm.h"
 #include "dsi_display.h"
@@ -64,22 +64,26 @@ static const struct drm_prop_enum_list e_qsync_mode[] = {
 	{SDE_RM_QSYNC_ONE_SHOT_MODE,	"one_shot"},
 };
 
-/* The backlight core or the scale update path holds bd->update_lock. */
+/* Only a successful unblank or its retry may complete panel recovery. */
+#define SDE_BL_UNBLANK_PENDING	BL_CORE_DRIVER1
+
+/* Keep the cap stable from level calculation through hardware completion. */
 static int sde_backlight_apply(struct backlight_device *bd, bool notify)
 {
-	int brightness;
+	int brightness, limit;
 	struct dsi_display *display;
 	struct sde_connector *c_conn;
 	int bl_lvl;
 	struct drm_event event;
+	bool unblanked;
 	int rc;
 
-	brightness = min_t(int, bd->props.brightness,
-			READ_ONCE(bd->thermal_brightness_limit));
+	limit = READ_ONCE(bd->thermal_brightness_limit);
+	brightness = min(bd->props.brightness, limit);
 
-	if (brightness < 0 || (bd->props.power != FB_BLANK_UNBLANK) ||
-			(bd->props.state & BL_CORE_FBBLANK) ||
-			(bd->props.state & BL_CORE_SUSPENDED))
+	unblanked = bd->props.power == FB_BLANK_UNBLANK &&
+		!(bd->props.state & (BL_CORE_FBBLANK | BL_CORE_SUSPENDED));
+	if (brightness < 0 || !unblanked)
 		brightness = 0;
 
 	c_conn = bl_get_data(bd);
@@ -100,6 +104,8 @@ static int sde_backlight_apply(struct backlight_device *bd, bool notify)
 
 	if (!c_conn->allow_bl_update) {
 		WRITE_ONCE(c_conn->unset_bl_level, bl_lvl);
+		/* Replay a pending zero on bridge enable too. */
+		WRITE_ONCE(c_conn->bl_scale_dirty, true);
 		return 0;
 	}
 
@@ -113,10 +119,26 @@ static int sde_backlight_apply(struct backlight_device *bd, bool notify)
 	rc = c_conn->ops.set_backlight(&c_conn->base, c_conn->display,
 			bl_lvl, bd->props.hbm);
 	WRITE_ONCE(c_conn->unset_bl_level, rc ? bl_lvl : 0);
-	if (rc)
+	if (rc) {
 		WRITE_ONCE(c_conn->bl_scale_dirty, true);
+		return rc;
+	}
 
-	return rc;
+	/* A blanking write carries no information about the active cap. */
+	if (!unblanked)
+		return 0;
+
+	if (!display->panel->host_config.ext_bridge_num &&
+	    display->panel->bl_config.type != DSI_BACKLIGHT_EXTERNAL)
+		backlight_limit_applied(bd, limit);
+
+	if ((bd->props.state & SDE_BL_UNBLANK_PENDING) &&
+	    !atomic_read(&display->panel->esd_recovery_pending)) {
+		bd->props.state &= ~SDE_BL_UNBLANK_PENDING;
+		WRITE_ONCE(c_conn->panel_dead, false);
+	}
+
+	return 0;
 }
 
 static int sde_backlight_device_update_status(struct backlight_device *bd)
@@ -133,6 +155,7 @@ static int sde_backlight_device_get_brightness(struct backlight_device *bd)
 }
 
 static const struct backlight_ops sde_backlight_device_ops = {
+	.options = BL_CORE_EXPLICIT_LIMIT,
 	.update_status = sde_backlight_device_update_status,
 	.get_brightness = sde_backlight_device_get_brightness,
 };
@@ -487,6 +510,8 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 	if (!display || !display->panel)
 		return -EINVAL;
 
+	/* Same lock order as a cooling or sysfs write. Retry the latest cap. */
+	mutex_lock(&bd->ops_lock);
 	mutex_lock(&bd->update_lock);
 	bl = &display->panel->bl_config;
 	/* A later request or failed write can rearm the next kickoff. */
@@ -499,6 +524,7 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 	/* Use the latest request, including zero and thermal caps. */
 	rc = sde_backlight_apply(bd, false);
 	mutex_unlock(&bd->update_lock);
+	mutex_unlock(&bd->ops_lock);
 
 	return rc;
 }
@@ -663,6 +689,7 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 {
 	int rc;
 	struct sde_connector *c_conn = NULL;
+	struct backlight_device *bd;
 	struct dsi_display *display;
 	bool poms_pending = false;
 
@@ -688,25 +715,34 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 	/* Disable ESD thread */
 	sde_connector_schedule_status_work(connector, false);
 
-	if (c_conn->bl_device) {
-		c_conn->bl_device->props.power = FB_BLANK_POWERDOWN;
-		c_conn->bl_device->props.state |= BL_CORE_FBBLANK;
-		backlight_update_status(c_conn->bl_device);
+	bd = c_conn->bl_device;
+	if (!bd) {
+		c_conn->allow_bl_update = false;
+		return;
 	}
-
+	mutex_lock(&bd->ops_lock);
+	bd->props.power = FB_BLANK_POWERDOWN;
+	bd->props.state &= ~SDE_BL_UNBLANK_PENDING;
+	bd->props.state |= BL_CORE_FBBLANK;
+	backlight_update_status(bd);
 	c_conn->allow_bl_update = false;
+	mutex_unlock(&bd->ops_lock);
 }
 
-void sde_connector_helper_bridge_enable(struct drm_connector *connector)
+int sde_connector_helper_bridge_enable(struct drm_connector *connector)
 {
 	struct sde_connector *c_conn = NULL;
 	struct dsi_display *display;
+	struct backlight_device *bd;
+	int rc;
 
 	if (!connector)
-		return;
+		return -EINVAL;
 
 	c_conn = to_sde_connector(connector);
 	display = (struct dsi_display *) c_conn->display;
+	if (!display || !display->panel)
+		return -EINVAL;
 
 	/*
 	 * Special handling for some panels which need atleast
@@ -718,14 +754,24 @@ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 				BL_UPDATE_DELAY_UNTIL_FIRST_FRAME)
 		sde_encoder_wait_for_event(c_conn->encoder,
 				MSM_ENC_TX_COMPLETE);
-	c_conn->allow_bl_update = true;
-
-	if (c_conn->bl_device) {
-		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
-		c_conn->bl_device->props.state &= ~BL_CORE_FBBLANK;
-		backlight_update_status(c_conn->bl_device);
+	bd = c_conn->bl_device;
+	if (!bd) {
+		c_conn->allow_bl_update = true;
+		WRITE_ONCE(c_conn->panel_dead, false);
+		return 0;
 	}
-	c_conn->panel_dead = false;
+
+	mutex_lock(&bd->ops_lock);
+	c_conn->allow_bl_update = true;
+	bd->props.power = FB_BLANK_UNBLANK;
+	bd->props.state &= ~BL_CORE_FBBLANK;
+	bd->props.state |= SDE_BL_UNBLANK_PENDING;
+	rc = backlight_update_status(bd);
+	if (!rc && (bd->props.state & SDE_BL_UNBLANK_PENDING))
+		rc = -EAGAIN;
+	mutex_unlock(&bd->ops_lock);
+
+	return rc;
 }
 
 int sde_connector_clk_ctrl(struct drm_connector *connector, bool enable)
@@ -1841,7 +1887,7 @@ static int sde_connector_atomic_check(struct drm_connector *connector,
 	return 0;
 }
 
-static void _sde_connector_report_panel_dead(struct sde_connector *conn,
+void sde_connector_report_panel_dead(struct sde_connector *conn,
 	bool skip_pre_kickoff)
 {
 	struct drm_event event;
@@ -1854,10 +1900,10 @@ static void _sde_connector_report_panel_dead(struct sde_connector *conn,
 	 * 2) Commit thread (if TE stops coming)
 	 * So such case, avoid failure notification twice.
 	 */
-	if (conn->panel_dead)
+	if (READ_ONCE(conn->panel_dead))
 		return;
 
-	conn->panel_dead = true;
+	WRITE_ONCE(conn->panel_dead, true);
 	event.type = DRM_EVENT_PANEL_DEAD;
 	event.length = sizeof(bool);
 	msm_mode_object_event_notify(&conn->base.base,
@@ -1898,7 +1944,7 @@ int sde_connector_esd_status(struct drm_connector *conn)
 	if (ret <= 0) {
 		/* cancel if any pending esd work */
 		sde_connector_schedule_status_work(conn, false);
-		_sde_connector_report_panel_dead(sde_conn, true);
+		sde_connector_report_panel_dead(sde_conn, true);
 		ret = -ETIMEDOUT;
 	} else {
 		SDE_DEBUG("Successfully received TE from panel\n");
@@ -1946,7 +1992,7 @@ static void sde_connector_check_status_work(struct work_struct *work)
 		return;
 	}
 
-	_sde_connector_report_panel_dead(conn, false);
+	sde_connector_report_panel_dead(conn, false);
 }
 
 static const struct drm_connector_helper_funcs sde_connector_helper_ops = {
