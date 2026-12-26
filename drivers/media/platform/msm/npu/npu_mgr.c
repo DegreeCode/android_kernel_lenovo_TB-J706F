@@ -814,7 +814,16 @@ static void app_msg_proc(struct npu_host_ctx *host_ctx, uint32_t *msg)
 		}
 
 		pr_debug("network id : %llu\n", network->id);
-		stats_size = exe_rsp_pkt->header.size - sizeof(*exe_rsp_pkt);
+		if (exe_rsp_pkt->header.size < sizeof(*exe_rsp_pkt) ||
+		    exe_rsp_pkt->header.size >
+		    sizeof(uint32_t) * NPU_IPC_BUF_LENGTH) {
+			pr_err("invalid execute_v2_done size %u\n",
+				exe_rsp_pkt->header.size);
+			stats_size = 0;
+		} else {
+			stats_size = exe_rsp_pkt->header.size -
+				sizeof(*exe_rsp_pkt);
+		}
 		pr_debug("stats_size %d:%d\n", exe_rsp_pkt->header.size,
 			stats_size);
 		stats_size = stats_size < network->stats_buf_size ?
@@ -2135,11 +2144,21 @@ void npu_host_cleanup_networks(struct npu_client *client)
 	struct npu_ion_buf *ion_buf;
 
 	for (i = 0; i < MAX_LOADED_NETWORK; i++) {
+		uint32_t network_hdl = 0;
+		bool need_unload = false;
+
+		mutex_lock(&host_ctx->lock);
 		network = &host_ctx->networks[i];
-		if (network->client == client) {
+		if (network->is_valid && network->client == client) {
+			network_hdl = network->network_hdl;
+			need_unload = true;
+		}
+		mutex_unlock(&host_ctx->lock);
+
+		if (need_unload) {
 			pr_warn("network %d is not unloaded before close\n",
-				network->network_hdl);
-			unload_req.network_hdl = network->network_hdl;
+				network_hdl);
+			unload_req.network_hdl = network_hdl;
 			npu_host_unload_network(client, &unload_req);
 		}
 	}

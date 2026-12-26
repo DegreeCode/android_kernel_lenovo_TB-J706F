@@ -748,6 +748,7 @@ static int gf_probe(struct platform_device *pdev)
 		list_add(&gf_dev->device_entry, &device_list);
 	} else {
 		gf_dev->devt = 0;
+		mutex_unlock(&device_list_lock);
 		goto error_hw;
 	}
 	mutex_unlock(&device_list_lock);
