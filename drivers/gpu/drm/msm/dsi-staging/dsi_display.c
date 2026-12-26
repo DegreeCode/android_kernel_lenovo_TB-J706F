@@ -4952,6 +4952,23 @@ static int dsi_display_link_clk_force_update_ctrl(struct dsi_display *display)
 		rates[i] = display->ctrl[i].ctrl->clk_freq;
 	rc = dsi_display_link_clk_force_update(display->dsi_clk_handle,
 					       rates, display->ctrl_count);
+	if (rc && rc != -EINPROGRESS) {
+		u32 bits = display->panel->host_config.phy_type ==
+			   DSI_PHY_TYPE_DPHY ? 8 : 7;
+
+		/* Mirror the clock manager's rollback in every controller. */
+		display_for_each_ctrl(i, display) {
+			struct dsi_ctrl *ctrl = display->ctrl[i].ctrl;
+
+			mutex_lock(&ctrl->ctrl_lock);
+			ctrl->clk_freq = rates[i];
+			ctrl->host_config.bit_clk_rate_hz =
+				rates[i].byte_clk_rate * bits;
+			mutex_unlock(&ctrl->ctrl_lock);
+		}
+		display->config.bit_clk_rate_hz =
+			rates[display->clk_master_idx].byte_clk_rate * bits;
+	}
 	mutex_unlock(&dsi_display_clk_mutex);
 
 	return rc;
@@ -4996,12 +5013,11 @@ static int dsi_display_force_update_dsi_clk(struct dsi_display *display)
 
 	/* An attempted rate must not survive a later full modeset. */
 	display->requested_clk_rate = 0;
+	atomic_set(&display->clkrate_change_pending, 0);
 	if (!rc) {
 		display->cached_clk_rate = display->config.bit_clk_rate_hz;
 		pr_info("dsi bit clk has been configured to %d\n",
 			display->cached_clk_rate);
-
-		atomic_set(&display->clkrate_change_pending, 0);
 	} else {
 		pr_err("DSI bit clock update failed, rc=%d\n", rc);
 	}
@@ -7587,6 +7603,10 @@ int dsi_display_pre_kickoff(struct drm_connector *connector,
 	/* dynamic DSI clock setting */
 	if (atomic_read(&display->clkrate_change_pending)) {
 		mutex_lock(&display->display_lock);
+		if (!atomic_read(&display->clkrate_change_pending)) {
+			mutex_unlock(&display->display_lock);
+			return rc;
+		}
 		/*
 		 * acquire panel_lock to make sure no commands are in progress
 		 */

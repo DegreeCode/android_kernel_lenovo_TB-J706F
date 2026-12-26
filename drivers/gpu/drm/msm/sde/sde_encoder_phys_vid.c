@@ -1245,16 +1245,13 @@ static void sde_encoder_phys_vid_prepare_for_commit(
 
 }
 
-static void sde_encoder_phys_vid_irq_control(struct sde_encoder_phys *phys_enc,
-		bool enable)
+static int sde_encoder_phys_vid_irq_control(struct sde_encoder_phys *phys_enc,
+					    bool enable)
 {
-	struct sde_encoder_phys_vid *vid_enc;
 	int ret;
 
 	if (!phys_enc)
-		return;
-
-	vid_enc = to_sde_encoder_phys_vid(phys_enc);
+		return -EINVAL;
 
 	SDE_EVT32(DRMID(phys_enc->parent), phys_enc->hw_intf->idx - INTF_0,
 			enable, atomic_read(&phys_enc->vblank_refcount));
@@ -1262,13 +1259,18 @@ static void sde_encoder_phys_vid_irq_control(struct sde_encoder_phys *phys_enc,
 	if (enable) {
 		ret = sde_encoder_phys_vid_control_vblank_irq(phys_enc, true);
 		if (ret)
-			return;
+			return ret;
 
-		sde_encoder_helper_register_irq(phys_enc, INTR_IDX_UNDERRUN);
+		ret = sde_encoder_helper_register_irq(phys_enc,
+						       INTR_IDX_UNDERRUN);
+		if (!ret)
+			return 0;
 	} else {
-		sde_encoder_phys_vid_control_vblank_irq(phys_enc, false);
-		sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_UNDERRUN);
+		ret = sde_encoder_helper_unregister_irq(phys_enc,
+							 INTR_IDX_UNDERRUN);
 	}
+	sde_encoder_phys_vid_control_vblank_irq(phys_enc, false);
+	return ret;
 }
 
 static void sde_encoder_phys_vid_setup_misr(struct sde_encoder_phys *phys_enc,

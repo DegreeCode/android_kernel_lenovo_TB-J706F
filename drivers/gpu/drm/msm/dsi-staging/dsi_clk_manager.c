@@ -1272,7 +1272,7 @@ int dsi_clk_req_state(void *client, enum dsi_clk_type clk,
 }
 
 int dsi_display_link_clk_force_update(void *client,
-				      const struct link_clk_freq *rates,
+				     struct link_clk_freq *rates,
 				     u32 count)
 {
 	struct link_clk_freq running[MAX_DSI_CTRL];
@@ -1321,7 +1321,7 @@ int dsi_display_link_clk_force_update(void *client,
 	/* Use the normal HS/LP ordering and publish only complete states. */
 	rc = dsi_update_clk_state(mngr, NULL, 0, l_clks, DSI_CLK_OFF);
 	if (rc)
-		goto error;
+		goto restore;
 
 	for (i = 0; i < count; i++)
 		l_clks[i].freq = rates[i];
@@ -1329,13 +1329,18 @@ int dsi_display_link_clk_force_update(void *client,
 	if (!rc)
 		goto error;
 
-	/* Normal wakeups must not apply a rejected dynamic request. */
-	for (i = 0; i < mngr->dsi_ctrl_count; i++)
+restore:
+	/* Keep normal wakeups and the controller caches on the old rates. */
+	for (i = 0; i < count; i++) {
 		l_clks[i].freq = running[i];
-	if (!dsi_update_clk_state(mngr, NULL, 0, l_clks, DSI_CLK_ON))
-		rc = -EAGAIN;
-	else
-		rc = -EIO;
+		rates[i] = running[i];
+	}
+	if (mngr->link_clk_state == DSI_CLK_OFF) {
+		if (!dsi_update_clk_state(mngr, NULL, 0, l_clks, DSI_CLK_ON))
+			rc = -EAGAIN;
+		else
+			rc = -EIO;
+	}
 error:
 	mutex_unlock(&mngr->clk_mutex);
 	return rc;

@@ -876,51 +876,59 @@ end:
 	return ret;
 }
 
-void sde_encoder_phys_cmd_irq_control(struct sde_encoder_phys *phys_enc,
-		bool enable)
+static int sde_encoder_phys_cmd_irq_control(struct sde_encoder_phys *phys_enc,
+					    bool enable)
 {
-	struct sde_encoder_phys_cmd *cmd_enc;
+	int ret = 0;
 
 	if (!phys_enc)
-		return;
+		return -EINVAL;
 
-	/**
-	 * pingpong split slaves do not register for IRQs
-	 * check old and new topologies
-	 */
+	/* Pingpong split slaves do not register IRQs in either topology. */
 	if (_sde_encoder_phys_is_ppsplit_slave(phys_enc) ||
-			_sde_encoder_phys_is_disabling_ppsplit_slave(phys_enc))
-		return;
-
-	cmd_enc = to_sde_encoder_phys_cmd(phys_enc);
+	    _sde_encoder_phys_is_disabling_ppsplit_slave(phys_enc))
+		return 0;
 
 	SDE_EVT32(DRMID(phys_enc->parent), phys_enc->hw_pp->idx - PINGPONG_0,
-			enable, atomic_read(&phys_enc->vblank_refcount));
+		  enable, atomic_read(&phys_enc->vblank_refcount));
 
-	if (enable) {
-		sde_encoder_helper_register_irq(phys_enc, INTR_IDX_PINGPONG);
-		sde_encoder_helper_register_irq(phys_enc, INTR_IDX_UNDERRUN);
-		sde_encoder_phys_cmd_control_vblank_irq(phys_enc, true);
-
-		if (sde_encoder_phys_cmd_is_master(phys_enc)) {
-			sde_encoder_helper_register_irq(phys_enc,
-					INTR_IDX_CTL_START);
-			sde_encoder_helper_register_irq(phys_enc,
-					INTR_IDX_AUTOREFRESH_DONE);
-		}
-
-	} else {
-		if (sde_encoder_phys_cmd_is_master(phys_enc)) {
-			sde_encoder_helper_unregister_irq(phys_enc,
-					INTR_IDX_CTL_START);
-			sde_encoder_helper_unregister_irq(phys_enc,
-					INTR_IDX_AUTOREFRESH_DONE);
-		}
-
-		sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_UNDERRUN);
-		sde_encoder_phys_cmd_control_vblank_irq(phys_enc, false);
-		sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_PINGPONG);
+	if (!enable) {
+		if (!sde_encoder_phys_cmd_is_master(phys_enc))
+			goto disable_underrun;
+		sde_encoder_helper_unregister_irq(phys_enc,
+						  INTR_IDX_AUTOREFRESH_DONE);
+		goto disable_ctl;
 	}
+
+	ret = sde_encoder_helper_register_irq(phys_enc, INTR_IDX_PINGPONG);
+	if (ret)
+		return ret;
+	ret = sde_encoder_helper_register_irq(phys_enc, INTR_IDX_UNDERRUN);
+	if (ret)
+		goto disable_pp;
+	ret = sde_encoder_phys_cmd_control_vblank_irq(phys_enc, true);
+	if (ret)
+		goto disable_underrun;
+	if (!sde_encoder_phys_cmd_is_master(phys_enc))
+		return 0;
+
+	ret = sde_encoder_helper_register_irq(phys_enc, INTR_IDX_CTL_START);
+	if (ret)
+		goto disable_vblank;
+	ret = sde_encoder_helper_register_irq(phys_enc,
+					       INTR_IDX_AUTOREFRESH_DONE);
+	if (!ret)
+		return 0;
+
+disable_ctl:
+	sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_CTL_START);
+disable_vblank:
+	sde_encoder_phys_cmd_control_vblank_irq(phys_enc, false);
+disable_underrun:
+	sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_UNDERRUN);
+disable_pp:
+	sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_PINGPONG);
+	return ret;
 }
 
 static int _get_tearcheck_threshold(struct sde_encoder_phys *phys_enc,

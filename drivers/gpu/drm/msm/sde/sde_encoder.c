@@ -2133,26 +2133,34 @@ static int _sde_encoder_update_rsc_client(
 	return ret;
 }
 
-static void _sde_encoder_irq_control(struct drm_encoder *drm_enc, bool enable)
+static int _sde_encoder_irq_control(struct drm_encoder *drm_enc, bool enable)
 {
 	struct sde_encoder_virt *sde_enc;
-	int i;
+	struct sde_encoder_phys *phys;
+	int i, ret;
 
-	if (!drm_enc) {
-		SDE_ERROR("invalid encoder\n");
-		return;
-	}
-
+	if (!drm_enc)
+		return -EINVAL;
 	sde_enc = to_sde_encoder_virt(drm_enc);
 
 	SDE_DEBUG_ENC(sde_enc, "enable:%d\n", enable);
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
-		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
-
-		if (phys && phys->ops.irq_control)
-			phys->ops.irq_control(phys, enable);
+		phys = sde_enc->phys_encs[i];
+		if (!phys || !phys->ops.irq_control)
+			continue;
+		ret = phys->ops.irq_control(phys, enable);
+		if (ret && enable)
+			goto unwind;
 	}
+	return 0;
 
+unwind:
+	while (i--) {
+		phys = sde_enc->phys_encs[i];
+		if (phys && phys->ops.irq_control)
+			phys->ops.irq_control(phys, false);
+	}
+	return ret;
 }
 
 /* keep track of the userspace vblank during modeset */
@@ -2236,7 +2244,7 @@ static int _sde_encoder_resource_control_helper(struct drm_encoder *drm_enc,
 	struct sde_kms *sde_kms;
 	struct sde_encoder_virt *sde_enc;
 	int rc;
-	bool is_cmd_mode = false, is_primary;
+	bool is_cmd_mode = false;
 
 	sde_enc = to_sde_encoder_virt(drm_enc);
 	priv = drm_enc->dev->dev_private;
@@ -2244,8 +2252,6 @@ static int _sde_encoder_resource_control_helper(struct drm_encoder *drm_enc,
 
 	if (sde_encoder_check_curr_mode(drm_enc, MSM_DISPLAY_CMD_MODE))
 		is_cmd_mode = true;
-
-	is_primary = sde_enc->disp_info.is_primary;
 
 	SDE_DEBUG_ENC(sde_enc, "enable:%d\n", enable);
 	SDE_EVT32(DRMID(drm_enc), enable);
@@ -2256,6 +2262,12 @@ static int _sde_encoder_resource_control_helper(struct drm_encoder *drm_enc,
 	}
 
 	if (enable) {
+		/* Video idle retains the clock and power votes. */
+		if (sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE &&
+		    sde_encoder_check_curr_mode(drm_enc,
+						MSM_DISPLAY_VIDEO_MODE))
+			return _sde_encoder_irq_control(drm_enc, true);
+
 		/* enable SDE core clks */
 		rc = sde_power_resource_enable(&priv->phandle,
 				sde_kms->core_client, true);
@@ -2265,7 +2277,6 @@ static int _sde_encoder_resource_control_helper(struct drm_encoder *drm_enc,
 			return rc;
 		}
 
-		sde_enc->elevated_ahb_vote = true;
 		/* enable DSI clks */
 		rc = sde_connector_clk_ctrl(sde_enc->cur_master->connector,
 				true);
@@ -2276,8 +2287,15 @@ static int _sde_encoder_resource_control_helper(struct drm_encoder *drm_enc,
 			return rc;
 		}
 
-		/* enable all the irq */
-		_sde_encoder_irq_control(drm_enc, true);
+		rc = _sde_encoder_irq_control(drm_enc, true);
+		if (rc) {
+			sde_connector_clk_ctrl(sde_enc->cur_master->connector,
+					       false);
+			sde_power_resource_enable(&priv->phandle,
+						  sde_kms->core_client, false);
+			return rc;
+		}
+		sde_enc->elevated_ahb_vote = true;
 
 		if (is_cmd_mode)
 			_sde_encoder_pm_qos_add_request(drm_enc, sde_kms);
@@ -2286,8 +2304,10 @@ static int _sde_encoder_resource_control_helper(struct drm_encoder *drm_enc,
 		if (is_cmd_mode)
 			_sde_encoder_pm_qos_remove_request(drm_enc, sde_kms);
 
-		/* disable all the irq */
-		_sde_encoder_irq_control(drm_enc, false);
+		/* IDLE and MODESET have already released the IRQs. */
+		if (sde_enc->rc_state != SDE_ENC_RC_STATE_IDLE &&
+		    sde_enc->rc_state != SDE_ENC_RC_STATE_MODESET)
+			_sde_encoder_irq_control(drm_enc, false);
 
 		/* disable DSI clks */
 		sde_connector_clk_ctrl(sde_enc->cur_master->connector, false);
@@ -2425,7 +2445,11 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 		}
 
 		if (is_vid_mode && sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE) {
-			_sde_encoder_irq_control(drm_enc, true);
+			ret = _sde_encoder_irq_control(drm_enc, true);
+			if (ret) {
+				mutex_unlock(&sde_enc->rc_lock);
+				return ret;
+			}
 		} else {
 			/* enable all the clks and resources */
 			ret = _sde_encoder_resource_control_helper(drm_enc,
@@ -2531,7 +2555,14 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 
 		if (is_vid_mode &&
 			  sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE) {
-			_sde_encoder_irq_control(drm_enc, true);
+			ret = _sde_encoder_irq_control(drm_enc, true);
+			if (ret) {
+				/* Leave the clocks on until STOP. */
+				_sde_encoder_resource_control_rsc_update(
+						drm_enc, false);
+				mutex_unlock(&sde_enc->rc_lock);
+				return ret;
+			}
 		}
 		/* skip if is already OFF or IDLE, resources are off already */
 		else if (sde_enc->rc_state == SDE_ENC_RC_STATE_OFF ||
@@ -2584,11 +2615,9 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 			return -EINVAL;
 		}
 
-		/**
-		 * expect to arrive here only if in either idle state or pre-off
-		 * and in IDLE state the resources are already disabled
-		 */
-		if (sde_enc->rc_state == SDE_ENC_RC_STATE_PRE_OFF)
+		/* A failed video PRE_STOP leaves clocks on in IDLE. */
+		if (sde_enc->rc_state == SDE_ENC_RC_STATE_PRE_OFF ||
+		    (is_vid_mode && sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE))
 			_sde_encoder_resource_control_helper(drm_enc, false);
 
 		SDE_EVT32(DRMID(drm_enc), sw_event, sde_enc->rc_state,
@@ -2678,10 +2707,21 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 			return -EINVAL;
 		}
 
+		ret = _sde_encoder_irq_control(drm_enc, true);
 		_sde_encoder_modeset_helper_locked(drm_enc, sw_event);
-		_sde_encoder_irq_control(drm_enc, true);
-
-		_sde_encoder_update_rsc_client(drm_enc, NULL, true);
+		if (ret && !is_vid_mode) {
+			_sde_encoder_resource_control_rsc_update(drm_enc,
+								false);
+			_sde_encoder_resource_control_helper(drm_enc, false);
+		} else {
+			_sde_encoder_update_rsc_client(drm_enc, NULL, true);
+		}
+		if (ret) {
+			/* The next kickoff can retry from IDLE. */
+			sde_enc->rc_state = SDE_ENC_RC_STATE_IDLE;
+			mutex_unlock(&sde_enc->rc_lock);
+			return ret;
+		}
 
 		SDE_EVT32(DRMID(drm_enc), sw_event, sde_enc->rc_state,
 				SDE_ENC_RC_STATE_ON, SDE_EVTLOG_FUNC_CASE6);
@@ -3003,10 +3043,13 @@ static void sde_encoder_virt_mode_set(struct drm_encoder *drm_enc,
 	/* update resources after seamless mode change */
 	if (msm_is_mode_seamless_dms(adj_mode) ||
 			(msm_is_mode_seamless_dyn_clk(adj_mode) &&
-			is_cmd_mode))
-		sde_encoder_resource_control(&sde_enc->base,
-						SDE_ENC_RC_EVENT_POST_MODESET);
-	else if (msm_is_mode_seamless_poms(adj_mode))
+			is_cmd_mode)) {
+		ret = sde_encoder_resource_control(drm_enc,
+					SDE_ENC_RC_EVENT_POST_MODESET);
+		if (ret)
+			SDE_ERROR_ENC(sde_enc, "modeset IRQ error %d\n",
+				      ret);
+	} else if (msm_is_mode_seamless_poms(adj_mode))
 		_sde_encoder_modeset_helper_locked(drm_enc,
 			SDE_ENC_RC_EVENT_POST_MODESET);
 }

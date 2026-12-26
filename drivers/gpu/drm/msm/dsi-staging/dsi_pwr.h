@@ -50,8 +50,8 @@ struct dsi_vreg {
 	u32 post_off_sleep;
 };
 
-/* The array is followed by one failed-release flag per regulator. */
-#define DSI_VREG_ALLOC_SIZE (sizeof(struct dsi_vreg) + sizeof(bool))
+/* The array is followed by one pending release mode per regulator. */
+#define DSI_VREG_ALLOC_SIZE (sizeof(struct dsi_vreg) + sizeof(u8))
 
 /**
  * struct dsi_regulator_info - set of vregs that are turned on/off together.

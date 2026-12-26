@@ -240,11 +240,8 @@ static struct sync_file *sync_file_merge(const char *name, struct sync_file *a,
 		goto err;
 
 	/*
-	 * Assume sync_file a and b are both ordered and have no
-	 * duplicates with the same context.
-	 *
-	 * If a sync_file can only be created with sync_file_merge
-	 * and sync_file_create, this is a reasonable assumption.
+	 * Keep each context ordered with the latest dependency first.
+	 * Completed errors can follow it even on the same timeline.
 	 */
 	for (i = i_a = i_b = 0; i_a < a_num_fences && i_b < b_num_fences; ) {
 		struct dma_fence *pt_a = a_fences[i_a];
@@ -264,10 +261,9 @@ static struct sync_file *sync_file_merge(const char *name, struct sync_file *a,
 
 			if (pt_a->seqno - pt_b->seqno > INT_MAX)
 				swap(last, first);
-			if (last != first && dma_fence_get_status(first) < 0 &&
-			    dma_fence_get_status(last) > 0)
-				last = first;
 			add_fence(fences, &i, last);
+			if (last != first && dma_fence_get_status(first) < 0)
+				fences[i++] = dma_fence_get(first);
 
 			i_a++;
 			i_b++;

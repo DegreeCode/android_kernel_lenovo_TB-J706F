@@ -1094,32 +1094,27 @@ static void sde_encoder_phys_wb_done_irq(void *arg, int irq_idx)
  * @phys:	Pointer to physical encoder
  * @enable:	indicates enable or disable interrupts
  */
-static void sde_encoder_phys_wb_irq_ctrl(
+static int sde_encoder_phys_wb_irq_ctrl(
 		struct sde_encoder_phys *phys, bool enable)
 {
 
 	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys);
-	int index = 0, refcount;
-	int ret = 0, pp = 0;
+	int index, pp;
 
 	if (!wb_enc)
-		return;
+		return 0;
 
 	if (wb_enc->bypass_irqreg)
-		return;
+		return 0;
 
 	pp = phys->hw_pp->idx - PINGPONG_0;
 	if ((pp + CRTC_DUAL_MIXERS) >= PINGPONG_MAX) {
 		SDE_ERROR("invalid pingpong index for WB or CWB\n");
-		return;
+		return 0;
 	}
-
-	refcount = atomic_read(&phys->wbirq_refcount);
 
 	if (enable && atomic_inc_return(&phys->wbirq_refcount) == 1) {
 		sde_encoder_helper_register_irq(phys, INTR_IDX_WB_DONE);
-		if (ret)
-			atomic_dec_return(&phys->wbirq_refcount);
 
 		for (index = 0; index < CRTC_DUAL_MIXERS; index++)
 			if (cwb_irq_tbl[index + pp] != SDE_NONE)
@@ -1128,14 +1123,14 @@ static void sde_encoder_phys_wb_irq_ctrl(
 	} else if (!enable &&
 			atomic_dec_return(&phys->wbirq_refcount) == 0) {
 		sde_encoder_helper_unregister_irq(phys, INTR_IDX_WB_DONE);
-		if (ret)
-			atomic_inc_return(&phys->wbirq_refcount);
 
 		for (index = 0; index < CRTC_DUAL_MIXERS; index++)
 			if (cwb_irq_tbl[index + pp] != SDE_NONE)
 				sde_encoder_helper_unregister_irq(phys,
 					cwb_irq_tbl[index + pp]);
 	}
+
+	return 0;
 }
 
 /**

@@ -127,14 +127,14 @@ error:
 }
 
 /* All DSI supply arrays reserve this tail with DSI_VREG_ALLOC_SIZE. */
-static bool *dsi_pwr_pending(struct dsi_regulator_info *regs)
+static u8 *dsi_pwr_pending(struct dsi_regulator_info *regs)
 {
-	return (bool *)(regs->vregs + regs->count);
+	return (u8 *)(regs->vregs + regs->count);
 }
 
 bool dsi_pwr_has_pending(struct dsi_regulator_info *regs)
 {
-	bool *pending;
+	u8 *pending;
 	int i;
 
 	if (regs->refcount != 1 || !regs->vregs)
@@ -148,16 +148,16 @@ bool dsi_pwr_has_pending(struct dsi_regulator_info *regs)
 }
 
 enum dsi_pwr_release {
+	DSI_PWR_RETRY,
 	DSI_PWR_OFF,
 	DSI_PWR_ROLLBACK,
-	DSI_PWR_RETRY,
 };
 
 static int dsi_pwr_disable_vregs(struct dsi_regulator_info *regs, int count,
 				 enum dsi_pwr_release mode)
 {
-	bool *pending = dsi_pwr_pending(regs);
-	int i, ret, rc = 0;
+	u8 *pending = dsi_pwr_pending(regs);
+	int i, ret;
 
 	for (i = count - 1; i >= 0; i--) {
 		struct dsi_vreg *vreg = &regs->vregs[i];
@@ -179,20 +179,23 @@ static int dsi_pwr_disable_vregs(struct dsi_regulator_info *regs, int count,
 		    regulator_count_voltages(vreg->vreg) > 0)
 			regulator_set_voltage(vreg->vreg, 0, vreg->max_voltage);
 
+		/* Resume the original sequence below the failed rail. */
+		if (mode == DSI_PWR_RETRY)
+			mode = pending[i];
 		ret = regulator_disable(vreg->vreg);
-		pending[i] = ret != 0;
 		if (ret) {
 			pr_err("disable failed for %s, rc=%d\n",
 			       vreg->vreg_name, ret);
-			if (!rc)
-				rc = ret;
+			pending[i] = mode;
+			return ret;
 		}
+		pending[i] = 0;
 
 		if (vreg->post_off_sleep)
 			msleep(vreg->post_off_sleep);
 	}
 
-	return rc;
+	return 0;
 }
 
 static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs)

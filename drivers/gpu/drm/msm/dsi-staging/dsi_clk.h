@@ -265,14 +265,14 @@ int dsi_deregister_clk_handle(void *client);
 /**
  * dsi_display_link_clk_force_update() - force to set link clks
  * @handle:     Handle of desired DSI clock client.
- * @rates:      Requested rates in controller order.
+ * @rates:      Requested rates, replaced by running rates on failure.
  * @count:      Number of controllers.
  *
  * return: error code in case of failure or 0 for success.
  */
 
 int dsi_display_link_clk_force_update(void *handle,
-				      const struct link_clk_freq *rates,
+				     struct link_clk_freq *rates,
 				     u32 count);
 
 /**
