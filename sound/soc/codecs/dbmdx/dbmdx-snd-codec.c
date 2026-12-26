@@ -15,6 +15,7 @@
 
 #define DEBUG
 #include <linux/workqueue.h>
+#include <misc/hardware.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -37,127 +38,102 @@ struct snd_dbmdx_runtime_data {
 	bool stop_pending;
 	bool stop_retried;
 	bool running;
+	unsigned int last_usecase;
+	unsigned int starts;
+	unsigned int stops;
+	unsigned int start_failures;
+	unsigned int stop_failures;
+	unsigned int skipped;
+	int last_err;
 };
 
 static struct snd_dbmdx_runtime_data g_runtime_data;
 static DEFINE_SPINLOCK(dbmdx_pcm_lock);
 
-static int start_usecase_streaming(struct dbmdx_private *p)
+static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id)
 {
 #ifdef DBMDX_I2S_BUFFERING_SUPPORTED
-	int ret = 0;
-	struct usecase_config *cur_usecase;
+	struct usecase_config *uc;
+	int mode = DBMDX_BUFFERING;
+	int ret;
 
-	if (!p || !p->device_ready) {
-		dev_err(p->dev, "%s: device not ready\n", __func__);
+	if (!p || !READ_ONCE(p->device_ready))
 		return -EAGAIN;
-	}
 
-	p->va_flags.buffering = 0;
+	WRITE_ONCE(p->va_flags.buffering, 0);
 	flush_work(&p->sv_work);
 
-	cur_usecase = p->va_ve_flags.cur_usecase;
-
-	/* Keep an idle DSP asleep when capture starts with the screen off. */
-	if (!cur_usecase && !READ_ONCE(p->screen_status))
-		return 0;
-
-	if (cur_usecase && cur_usecase->usecase_supports_i2s_buffering) {
-		p->lock(p);
-		dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
-		if (p->pdata->alsa_streaming_options &
-			DBMDX_ALSA_STREAMING_BUFFERING_WITH_HISTORY)
-			ret = dbmdx_set_usecase_mode(p,
-					(DBMDX_BUFFERING_WITH_BACKLOG_MASK |
-					DBMDX_BUFFERING));
-		else
-			ret = dbmdx_set_usecase_mode(p, DBMDX_BUFFERING);
-		p->unlock(p);
-		if (ret) {
-			dev_err(p->dev,
-				"%s: Failed to set Usecase in Buffering mode\n",
-				__func__);
-			return -EIO;
+	p->lock(p);
+	uc = p->va_ve_flags.cur_usecase;
+	/* Leave the idle DSP asleep if the display is already off. */
+	if (!uc && !READ_ONCE(p->screen_status)) {
+		ret = DBMDX_CAPTURE_SKIPPED;
+		goto out;
+	}
+	if (!uc || !uc->usecase_supports_i2s_buffering) {
+		if (!p->pdata->default_streaming_usecase ||
+		    !(p->pdata->alsa_streaming_options &
+		      DBMDX_ALSA_STREAMING_SET_DEFAULT_USECASE)) {
+			ret = -EAGAIN;
+			goto out;
 		}
 
-	} else if (p->pdata->default_streaming_usecase &&
-			(p->pdata->alsa_streaming_options &
-			DBMDX_ALSA_STREAMING_SET_DEFAULT_USECASE)) {
+		p->unlock(p);
 		ret = dbmdx_set_va_usecase_name(p,
 				p->pdata->default_streaming_usecase);
-		if (ret) {
-			dev_err(p->dev,
-				"%s: Failed to configure streaming usecase\n",
-					__func__);
-			return -EIO;
-		}
+		if (ret)
+			return ret;
 		p->lock(p);
-		dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
-		if (p->pdata->alsa_streaming_options &
-			DBMDX_ALSA_STREAMING_BUFFERING_WITH_HISTORY)
-			ret = dbmdx_set_usecase_mode(p,
-					(DBMDX_BUFFERING_WITH_BACKLOG_MASK |
-					DBMDX_BUFFERING));
-		else
-			ret = dbmdx_set_usecase_mode(p, DBMDX_BUFFERING);
-
-		p->unlock(p);
-		if (ret) {
-			dev_err(p->dev,
-				"%s: Failed to set Buffering usecase mode\n",
-				__func__);
-			return -EIO;
-		}
-
-	} else {
-		dev_err(p->dev,
-		"%s: Usecase that supports streaming wasn't configured\n",
-			__func__);
-		return -EAGAIN;
-
+		uc = p->va_ve_flags.cur_usecase;
 	}
+
+	ret = dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
+	if (ret)
+		goto out;
+	if (!p->device_ready || !uc || uc != p->va_ve_flags.cur_usecase ||
+	    !uc->usecase_supports_i2s_buffering) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	*id = uc->id;
+	if (p->pdata->alsa_streaming_options &
+	    DBMDX_ALSA_STREAMING_BUFFERING_WITH_HISTORY)
+		mode |= DBMDX_BUFFERING_WITH_BACKLOG_MASK;
+	ret = dbmdx_set_usecase_mode(p, mode);
+out:
+	p->unlock(p);
+	return ret;
+#else
+	return DBMDX_CAPTURE_SKIPPED;
 #endif
-	return 0;
 }
 
-static int stop_usecase_streaming(struct dbmdx_private *p)
+static int stop_usecase_streaming(struct dbmdx_private *p, unsigned int id)
 {
-	int ret = 0;
 #ifdef DBMDX_I2S_BUFFERING_SUPPORTED
-	struct usecase_config *cur_usecase;
+	int ret;
 
-	if (!p || !p->device_ready) {
-		dev_err(p->dev, "%s: device not ready\n", __func__);
+	if (!p || !READ_ONCE(p->device_ready))
 		return -EAGAIN;
-	}
 
-	cur_usecase = p->va_ve_flags.cur_usecase;
-
-	if (cur_usecase && p->va_ve_flags.usecase_mode == DBMDX_BUFFERING) {
-		p->va_flags.buffering = 0;
-		flush_work(&p->sv_work);
-		if (p->pdata->alsa_streaming_options &
-			DBMDX_ALSA_STREAMING_IDLE_AFTER_BUFFERING) {
-			ret = dbmdx_set_va_usecase_name(p, "idle");
-			if (ret) {
-				dev_err(p->dev,
-					"%s: Failed to set IDLE usecase\n",
-					__func__);
-				return -EIO;
-			}
-		} else {
-			p->lock(p);
-			dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
-			ret = dbmdx_set_usecase_mode(p, DBMDX_DETECTION);
-			if (ret)
-				dev_err(p->dev,
-				"%s: Failed to set Usecase in Detection Mode\n",
-					__func__);
-			p->unlock(p);
-		}
+	p->lock(p);
+	if (!p->va_ve_flags.cur_usecase ||
+	    p->va_ve_flags.cur_usecase->id != id ||
+	    p->va_ve_flags.usecase_mode != DBMDX_BUFFERING) {
+		p->unlock(p);
+		return DBMDX_CAPTURE_SKIPPED;
 	}
-#endif
+	p->va_flags.buffering = 0;
+	p->unlock(p);
+	flush_work(&p->sv_work);
+
+	p->lock(p);
+	ret = dbmdx_finish_i2s_capture(p, id);
+	p->unlock(p);
 	return ret;
+#else
+	return DBMDX_CAPTURE_SKIPPED;
+#endif
 }
 
 /*
@@ -171,47 +147,84 @@ static void dbmdx_pcm_capture_work(struct work_struct *work)
 		container_of(work, struct snd_dbmdx_runtime_data,
 			     capture_work.work);
 	unsigned long flags;
+	unsigned int id;
 	bool start, stop;
-	int ret = 0;
+	int ret;
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
-	if (!prtd->dbmdx_pcm_workq) {
-		spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
-		return;
-	}
-	prtd->running = true;
-	start = prtd->capture_requested;
+	if (!prtd->dbmdx_pcm_workq)
+		goto out;
+	start = prtd->capture_requested && !prtd->capture_in_progress;
 	stop = prtd->stop_pending && prtd->capture_in_progress;
 	prtd->stop_pending = false;
+	if (!start && !stop)
+		goto out;
+	prtd->running = true;
+	id = start ? 0 : prtd->last_usecase;
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
-	if (stop) {
-		ret = stop_usecase_streaming(prtd->p);
-		if (!ret)
-			prtd->capture_in_progress = false;
-	} else if (start && !prtd->capture_in_progress) {
-		ret = start_usecase_streaming(prtd->p);
-		if (!ret)
-			prtd->capture_in_progress = true;
-	}
-	if (ret)
+	if (stop)
+		ret = stop_usecase_streaming(prtd->p, id);
+	else
+		ret = start_usecase_streaming(prtd->p, &id);
+	if (ret < 0)
 		dev_err(prtd->p->dev, "capture %s failed: %d\n",
 			stop ? "stop" : "start", ret);
 
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
 	prtd->running = false;
+	prtd->last_err = ret < 0 ? ret : 0;
+	if (ret < 0) {
+		if (stop)
+			prtd->stop_failures++;
+		else
+			prtd->start_failures++;
+	} else if (ret == DBMDX_CAPTURE_SKIPPED) {
+		prtd->skipped++;
+		prtd->capture_in_progress = false;
+	} else if (start) {
+		prtd->last_usecase = id;
+		prtd->capture_in_progress = true;
+		prtd->starts++;
+	} else {
+		prtd->capture_in_progress = false;
+		prtd->stops++;
+	}
+
 	if (prtd->dbmdx_pcm_workq && stop) {
-		if (ret)
+		if (ret < 0)
 			prtd->stop_pending = true;
-		/* Retry a failed stop once before resuming a restart. */
-		if (prtd->capture_requested && (!ret || !prtd->stop_retried)) {
-			prtd->stop_retried = !!ret;
+		/* Retry a failed stop once, even if no restart is queued. */
+		if ((ret < 0 && !prtd->stop_retried) ||
+		    (ret >= 0 && prtd->capture_requested)) {
+			prtd->stop_retried = ret < 0;
 			queue_delayed_work(prtd->dbmdx_pcm_workq,
 					   &prtd->capture_work,
 					   msecs_to_jiffies(100));
 		}
 	}
+out:
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+}
+
+/* Read cached transition results only. Do not wake or read the DSP. */
+ssize_t dbmdx_get_capture_status(char *buf, size_t size)
+{
+	struct snd_dbmdx_runtime_data *r = &g_runtime_data;
+	unsigned long flags;
+	ssize_t len;
+	bool ready;
+
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	ready = r->dbmdx_pcm_workq && r->p && READ_ONCE(r->p->device_ready);
+	len = scnprintf(buf, size,
+			"dbmdx: ready=%u requested=%u active=%u running=%u stop_pending=%u starts=%u stops=%u start_failures=%u stop_failures=%u skipped=%u last_err=%d last_usecase=0x%x\n",
+			ready, r->capture_requested, r->capture_in_progress,
+			r->running, r->stop_pending, r->starts, r->stops,
+			r->start_failures, r->stop_failures,
+			r->skipped, r->last_err, r->last_usecase);
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+	return len;
 }
 
 static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -303,12 +316,8 @@ int dbmdx_snd_init(struct dbmdx_private *p)
 		destroy_workqueue(wq);
 		return -EBUSY;
 	}
+	memset(prtd, 0, sizeof(*prtd));
 	prtd->p = p;
-	prtd->capture_in_progress = false;
-	prtd->capture_requested = false;
-	prtd->stop_pending = false;
-	prtd->stop_retried = false;
-	prtd->running = false;
 	INIT_DELAYED_WORK(&prtd->capture_work, dbmdx_pcm_capture_work);
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 
@@ -347,12 +356,11 @@ void dbmdx_snd_deinit(struct dbmdx_private *p)
 	/* Both codecs share dev. ASoC unregisters the newest codec first. */
 	snd_soc_unregister_codec(p->dev);
 	cancel_delayed_work_sync(&prtd->capture_work);
-	if (prtd->capture_in_progress) {
-		stop_usecase_streaming(p);
-		prtd->capture_in_progress = false;
-	}
+	if (prtd->capture_in_progress)
+		stop_usecase_streaming(p, prtd->last_usecase);
 	destroy_workqueue(wq);
 	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	prtd->capture_in_progress = false;
 	prtd->p = NULL;
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 }

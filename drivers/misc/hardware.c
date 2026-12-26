@@ -187,6 +187,10 @@ static ssize_t hardwareinfo_show(struct kobject *kobj,
 	/* Keep the codec lock separate from the list lock. */
 	buf_size += ac108_get_init_status(buf + buf_size, PAGE_SIZE - buf_size);
 #endif
+#ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
+	buf_size += dbmdx_get_capture_status(buf + buf_size,
+					     PAGE_SIZE - buf_size);
+#endif
 	return buf_size;
 }
 

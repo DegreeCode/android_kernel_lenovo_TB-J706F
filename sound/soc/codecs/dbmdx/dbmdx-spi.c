@@ -76,15 +76,16 @@ int spi_set_speed(struct dbmdx_private *p, int index)
 	else
 		spi_mode = SPI_MODE_0;
 
-	if (spi->max_speed_hz != spi_rate || spi->mode != spi_mode) {
+	if (spi->max_speed_hz != spi_rate || spi->mode != spi_mode ||
+	    spi->bits_per_word != bits_per_word) {
+		u32 old_rate = spi->max_speed_hz;
+		u16 old_mode = spi->mode;
+		u8 old_bits = spi->bits_per_word;
 
 		spi->max_speed_hz = spi_rate;
 		spi->mode = spi_mode;
 
 		spi->bits_per_word = bits_per_word;
-
-		spi_p->pdata->bits_per_word = spi->bits_per_word;
-		spi_p->pdata->bytes_per_word = spi->bits_per_word / 8;
 
 		dev_info(spi_p->dev,
 			"%s Update SPI Max Speed to %d Hz, bpw: %d, mode: %d\n",
@@ -94,11 +95,20 @@ int spi_set_speed(struct dbmdx_private *p, int index)
 			spi->mode);
 
 		ret = spi_setup(spi);
-		if (ret < 0)
+		if (ret < 0) {
+			/* Let a retry of the same setting reach spi_setup(). */
+			spi->max_speed_hz = old_rate;
+			spi->mode = old_mode;
+			spi->bits_per_word = old_bits;
 			dev_err(spi_p->dev, "%s:failed %x\n", __func__, ret);
+			return ret;
+		}
 	}
 
-	return ret;
+	/* The initial bus settings may already match the requested mode. */
+	spi_p->pdata->bits_per_word = bits_per_word;
+	spi_p->pdata->bytes_per_word = bits_per_word / 8;
+	return 0;
 }
 
 ssize_t send_spi_cmd_vqe(struct dbmdx_private *p,
@@ -188,6 +198,9 @@ ssize_t send_spi_cmd_write_va_32(struct dbmdx_private *p, u16 register_number,
 	u8 send[DBMDX_SPI_WRITE_32_COMMAND_LEN + 1];
 	int ret = 0;
 
+	if (register_number > 0xfff)
+		return -EINVAL;
+
 	/* Write Format:<RRR>W<VVVVVVVV> */
 	ret = snprintf(send, (DBMDX_SPI_WRITE_32_COMMAND_LEN + 1), "%03xW%08x",
 				register_number, value);
@@ -218,6 +231,9 @@ ssize_t send_spi_cmd_read_va_32(struct dbmdx_private *p, u16 register_number,
 	u8 recv[DBMDX_SPI_WRITE_32_RETURN_LEN + 1];
 	u8 send[DBMDX_SPI_READ_REG_COMMAND_LEN + 1];
 	int ret;
+
+	if (register_number > 0xfff)
+		return -EINVAL;
 
 	memset(recv, 0, (DBMDX_SPI_WRITE_32_RETURN_LEN + 1));
 
@@ -380,6 +396,9 @@ ssize_t send_spi_cmd_va_padded(struct dbmdx_private *p,
 	u32 padded_cmd_w_size = spi_p->pdata->dma_min_buffer_size;
 	u32 padded_cmd_r_size = 5;
 
+	if (padded_cmd_w_size < 7 || padded_cmd_w_size > sizeof(send))
+		return -EINVAL;
+
 	dev_dbg(spi_p->dev, "%s: Send 0x%02x\n", __func__, command);
 	if (response) {
 
@@ -476,6 +495,9 @@ ssize_t read_spi_data(struct dbmdx_private *p, void *buf, size_t len)
 	/* if stuck for more than 10s, something is wrong */
 	unsigned long timeout = jiffies + msecs_to_jiffies(10000);
 
+	if (!count || !bytes_per_word)
+		return -EINVAL;
+
 	for (i = 0; i < len; i += count) {
 		if ((i + count) > len) {
 			count = len - i;
@@ -485,11 +507,11 @@ ssize_t read_spi_data(struct dbmdx_private *p, void *buf, size_t len)
 			count = count + pad_size;
 		}
 
-		ret =  spi_read(spi_p->client, recv, count);
-		if (ret < 0) {
+		ret = spi_read(spi_p->client, recv, count);
+		if (ret) {
 			dev_err(spi_p->dev, "%s: spi_read failed\n",
 				__func__);
-			i = -EIO;
+			i = ret < 0 ? ret : -EIO;
 			goto out;
 		}
 		memcpy(d + i, recv, count - pad_size);
@@ -521,7 +543,7 @@ ssize_t write_spi_data(struct dbmdx_private *p, const u8 *buf,
 	if (rc != 0) {
 		dev_err(spi_p->dev, "%s(): error %d writing SR\n",
 				__func__, rc);
-		return rc;
+		return rc < 0 ? rc : -EIO;
 	} else
 		return len;
 }
@@ -541,6 +563,9 @@ ssize_t send_spi_data(struct dbmdx_private *p, const void *buf,
 	size_t cur_send_size = 0;
 	u8 *send = spi_p->pdata->send;
 
+	if (!max_size || !bytes_per_word)
+		return -EINVAL;
+
 	while (to_copy > 0) {
 		if (to_copy < max_size) {
 			memcpy(send, cmds, to_copy);
@@ -558,16 +583,17 @@ ssize_t send_spi_data(struct dbmdx_private *p, const void *buf,
 		}
 
 		ret = write_spi_data(p, send, cur_send_size);
-		if (ret < 0) {
+		/* A short command, including zero bytes, is never success. */
+		if (ret < 0 || ret != cur_send_size) {
 			dev_err(spi_p->dev, "%s: Failed ret=%d\n",
 				__func__, ret);
-			break;
+			return ret < 0 ? ret : -EIO;
 		}
 		to_copy -= (ret - pad_size);
 		cmds += (ret - pad_size);
 	}
 
-	return len - to_copy;
+	return len;
 }
 
 int send_spi_cmd_boot(struct dbmdx_private *p, u32 command)

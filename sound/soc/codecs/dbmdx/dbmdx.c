@@ -1585,6 +1585,9 @@ int dbmdx_set_power_mode(
 			p->power_mode,
 			new_mode);
 
+	/* A failed wake must not be reported as an active DSP. */
+	if (ret)
+		return ret;
 	p->power_mode = new_mode;
 
 	return 0;
@@ -5469,6 +5472,7 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 		dev_err(p->dev, "%s: custom UC_IDLE_CFG_ONINIT error\n",
 			__func__);
 		ret = -EIO;
+		goto out;
 	}
 	if (!(p->va_ve_flags.tdm_is_reset)) {
 		ret = dbmdx_va_ve_reset_tdm(p);
@@ -5697,6 +5701,7 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 		dev_err(p->dev, "%s: custom UC_IDLE_CFG_ONEXIT error\n",
 			__func__);
 		ret = -EIO;
+		goto out;
 	}
 
 
@@ -5713,10 +5718,10 @@ static int dbmdx_va_ve_send_idle_usecase_config(struct dbmdx_private *p,
 		dbmdx_set_power_mode(p, DBMDX_PM_FALLING_ASLEEP);
 	}
 	p->va_ve_flags.idle_usecase_active = 1;
-out:
+	/* Keep the current profile available for a failed stop's retry. */
 	p->va_ve_flags.active_usecase_id = 0;
 	p->va_ve_flags.cur_usecase = NULL;
-
+out:
 	if (p->va_chip_enabled) {
 		ret1 = dbmdx_switch_to_va_chip_interface(p,
 						DBMDX_CMD_INTERFACE);
@@ -6995,10 +7000,11 @@ static int dbmdx_va_ve_start_usecase_in_mode(struct dbmdx_private *p,
 	dev_dbg(p->dev, "%s Starting usecase %d (%s) in mode %d\n", __func__,
 		usecase->id, usecase->usecase_name, mode);
 
-	p->va_flags.mode = DBMDX_IDLE;
-	p->va_ve_flags.mode = DBMDX_IDLE;
-
-	dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
+	if (p->power_mode != DBMDX_PM_ACTIVE) {
+		ret = dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
+		if (ret)
+			goto out;
+	}
 
 	ret = customer_dbmdx_start_usecase_in_mode_on_init(p, usecase);
 	if (ret < 0) {
@@ -7018,24 +7024,21 @@ static int dbmdx_va_ve_start_usecase_in_mode(struct dbmdx_private *p,
 			goto out;
 		}
 
-		if (reconfigure_tdm &&
-			(usecase->va_start_cmd_type == START_CMD_TYPE_TDM)) {
-			ret = dbmdx_send_cmd(p, (DBMDX_REGN_TDM_ACTIVATION_CTL |
-							va_start_cmd), NULL);
-
+		if ((reconfigure_tdm &&
+		     usecase->va_start_cmd_type == START_CMD_TYPE_TDM) ||
+		    (!(p->pdata->alsa_streaming_options &
+		       DBMDX_ALSA_STREAMING_DISABLED) &&
+		     usecase->usecase_supports_i2s_buffering)) {
+			ret = dbmdx_send_cmd(p, DBMDX_REGN_TDM_ACTIVATION_CTL |
+					     va_start_cmd, NULL);
 			if (ret < 0) {
 				dev_err(p->dev,
 					"%s: failed to config va tdm\n",
 					__func__);
-				ret = -EIO;
 				goto out;
 			}
 			p->va_flags.mode = (u32)((va_start_cmd >> 2) & 0x3);
-		} else if (!(p->pdata->alsa_streaming_options &
-				DBMDX_ALSA_STREAMING_DISABLED) &&
-			usecase->usecase_supports_i2s_buffering)	{
-			ret = dbmdx_send_cmd(p, (DBMDX_REGN_TDM_ACTIVATION_CTL |
-							va_start_cmd), NULL);
+			p->va_ve_flags.tdm_is_reset = false;
 		} else {
 			ret = dbmdx_send_cmd(p,
 					DBMDX_REGN_OPERATION_MODE, &cur_mode);
@@ -7065,6 +7068,8 @@ static int dbmdx_va_ve_start_usecase_in_mode(struct dbmdx_private *p,
 			}
 			p->va_flags.mode = va_mode;
 		}
+	} else {
+		p->va_flags.mode = DBMDX_IDLE;
 	}
 
 	if (p->va_ve_chip_enabled && usecase->send_va_ve_start_cmd) {
@@ -7118,6 +7123,8 @@ static int dbmdx_va_ve_start_usecase_in_mode(struct dbmdx_private *p,
 			}
 			p->va_ve_flags.mode = va_ve_mode;
 		}
+	} else {
+		p->va_ve_flags.mode = DBMDX_IDLE;
 	}
 
 	ret = customer_dbmdx_start_usecase_in_mode_on_exit(p, usecase);
@@ -7205,9 +7212,6 @@ int dbmdx_va_usecase_update(struct dbmdx_private *p,
 				"%s: Error Sending Usecase\n", __func__);
 		}
 
-		p->va_ve_flags.active_usecase_id = 0;
-		p->va_ve_flags.cur_usecase = NULL;
-
 		goto out;
 
 	}
@@ -7269,6 +7273,10 @@ int dbmdx_va_usecase_update(struct dbmdx_private *p,
 	p->lock(p);
 
 	ret = dbmdx_va_ve_start_usecase(p, false, usecase);
+	if (!ret) {
+		p->va_ve_flags.active_usecase_id = usecase->id;
+		p->va_ve_flags.cur_usecase = usecase;
+	}
 
 	p->unlock(p);
 
@@ -7277,10 +7285,6 @@ int dbmdx_va_usecase_update(struct dbmdx_private *p,
 			usecase->id);
 		goto out;
 	}
-
-	p->va_ve_flags.active_usecase_id = usecase->id;
-	p->va_ve_flags.cur_usecase = usecase;
-
 
 out:
 	if (p->va_chip_enabled) {
@@ -7311,6 +7315,8 @@ int dbmdx_set_usecase_mode(struct dbmdx_private *p, int mode)
 {
 	int ret = 0;
 	unsigned int cur_opmode = p->va_ve_flags.usecase_mode;
+	u32 backlog = p->va_cur_backlog_length;
+	int irq_inuse = p->va_flags.irq_inuse;
 	bool reconfigure_tdm = false;
 	int usecase_mode = (mode & DBMDX_USECASE_MODE_MASK);
 	bool buffering_with_backlog = false;
@@ -7392,8 +7398,6 @@ int dbmdx_set_usecase_mode(struct dbmdx_private *p, int mode)
 		 * if buffering with backlog flag is not set
 		 */
 		if (!buffering_with_backlog) {
-			p->va_cur_backlog_length = 0;
-
 			ret = dbmdx_switch_to_va_chip_interface(p,
 							DBMDX_CMD_INTERFACE);
 
@@ -7416,6 +7420,7 @@ int dbmdx_set_usecase_mode(struct dbmdx_private *p, int mode)
 				ret = -EIO;
 				goto out;
 			}
+			p->va_cur_backlog_length = 0;
 		}
 
 		ret = dbmdx_va_ve_start_usecase_in_mode(p, cur_usecase,
@@ -7594,8 +7599,77 @@ int dbmdx_set_usecase_mode(struct dbmdx_private *p, int mode)
 		"%s: Successfull transition from usecase mode %d ==> %d\n",
 		__func__, cur_opmode, p->va_ve_flags.usecase_mode);
 out:
+	/* An unsuccessful TDM write can leave detection running. */
+	if (ret && cur_opmode == DBMDX_DETECTION &&
+	    usecase_mode == DBMDX_BUFFERING &&
+	    p->va_ve_flags.cur_usecase == cur_usecase &&
+	    p->va_ve_flags.usecase_mode == DBMDX_DETECTION &&
+	    p->va_flags.mode == DBMDX_DETECTION) {
+		if (backlog != p->va_cur_backlog_length) {
+			u32 cmd = DBMDX_REGN_AUDIO_BUFFER_READOUT_CONF;
+
+			if (dbmdx_switch_to_va_chip_interface(
+				    p, DBMDX_CMD_INTERFACE) ||
+			    dbmdx_send_cmd(p, cmd | backlog, NULL) < 0)
+				dev_err(p->dev, "failed to restore detection backlog\n");
+			else
+				p->va_cur_backlog_length = backlog;
+		}
+		p->va_flags.irq_inuse = irq_inuse;
+	}
 	return ret;
 }
+
+#ifdef DBMDX_I2S_BUFFERING_SUPPORTED
+/* Called with p_lock held. A mixer change can supersede a pending stop. */
+int dbmdx_finish_i2s_capture(struct dbmdx_private *p, unsigned int id)
+{
+	struct usecase_config *uc = p->va_ve_flags.cur_usecase;
+	bool idle;
+	int ret;
+
+	if (!p->device_ready)
+		return -EAGAIN;
+	if (!uc || uc->id != id ||
+	    p->va_ve_flags.usecase_mode != DBMDX_BUFFERING)
+		return DBMDX_CAPTURE_SKIPPED;
+
+	idle = p->pdata->alsa_streaming_options &
+		DBMDX_ALSA_STREAMING_IDLE_AFTER_BUFFERING;
+
+	/*
+	 * Both Pearl AEC profiles share their TDM setup with the mixer.
+	 * Neither supports a detection transition. Keep the profile until
+	 * the mixer explicitly requests idle, even on a screen-off restart.
+	 */
+	if (!idle && !uc->usecase_sets_detection_mode &&
+	    uc->va_start_cmd_type == START_CMD_TYPE_TDM &&
+	    uc->va_start_cmd &&
+	    uc->va_start_cmd == uc->va_start_i2s_buffering_cmd &&
+	    !uc->send_va_ve_start_cmd) {
+		p->va_ve_flags.usecase_mode = DBMDX_IDLE;
+		return 0;
+	}
+
+	ret = dbmdx_set_power_mode(p, DBMDX_PM_ACTIVE);
+	if (ret)
+		return ret;
+	/* Waking the chip can drop p_lock while cancelling PM work. */
+	if (p->va_ve_flags.cur_usecase != uc || uc->id != id ||
+	    p->va_ve_flags.usecase_mode != DBMDX_BUFFERING)
+		return DBMDX_CAPTURE_SKIPPED;
+
+	if (idle)
+		return dbmdx_va_ve_send_idle_usecase_config(p, true);
+	if (uc->usecase_sets_detection_mode)
+		return dbmdx_set_usecase_mode(p, DBMDX_DETECTION);
+
+	ret = dbmdx_set_usecase_mode(p, DBMDX_DEFAULT_USECASE_MODE);
+	if (!ret)
+		p->va_ve_flags.usecase_mode = DBMDX_IDLE;
+	return ret;
+}
+#endif
 
 static int dbmdx_usecase_manager(struct dbmdx_private *p, unsigned int cmd)
 {

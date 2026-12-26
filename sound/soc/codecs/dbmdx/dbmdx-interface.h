@@ -916,6 +916,8 @@ void snd_dbmdx_pcm_exit(void);
 #endif
 int dbmdx_snd_init(struct dbmdx_private *p);
 void dbmdx_snd_deinit(struct dbmdx_private *p);
+#define DBMDX_CAPTURE_SKIPPED 1
+int dbmdx_finish_i2s_capture(struct dbmdx_private *p, unsigned int id);
 int dbmdx_dev_remove(struct snd_soc_codec *codec);
 int dbmdx_dev_probe(struct snd_soc_codec *codec);
 int dbmdx_set_usecase_mode(struct dbmdx_private *p, int mode);

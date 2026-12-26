@@ -22,3 +22,4 @@ enum HW_INFO hwid_get_stage(void);
 enum SKU_INFO hwid_get_sku(void);
 
 ssize_t ac108_get_init_status(char *buf, size_t size);
+ssize_t dbmdx_get_capture_status(char *buf, size_t size);
