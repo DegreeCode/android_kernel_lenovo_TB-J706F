@@ -1371,10 +1371,10 @@ static int icnss_fw_crashed(struct icnss_priv *priv,
 {
 	icnss_pr_dbg("FW crashed, state: 0x%lx\n", priv->state);
 
-	set_bit(ICNSS_PD_RESTART, &priv->state);
+	/* A restart has one FW_READY completion even with multiple reports. */
+	if (!test_and_set_bit(ICNSS_PD_RESTART, &priv->state))
+		icnss_pm_stay_awake(priv);
 	clear_bit(ICNSS_FW_READY, &priv->state);
-
-	icnss_pm_stay_awake(priv);
 
 	if (test_bit(ICNSS_DRIVER_PROBED, &priv->state))
 		icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_CRASHED, NULL);
