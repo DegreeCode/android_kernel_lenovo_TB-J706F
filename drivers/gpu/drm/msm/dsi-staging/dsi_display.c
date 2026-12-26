@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/err.h>
+#include <soc/qcom/pearl.h>
 
 #include "msm_drv.h"
 #include "sde_connector.h"
@@ -660,17 +661,6 @@ static int dsi_display_read_status(struct dsi_display_ctrl *ctrl,
 	struct dsi_cmd_desc *cmds;
 	u32 flags = 0;
 
-	if (!panel || !ctrl || !ctrl->ctrl)
-		return -EINVAL;
-
-	/*
-	 * When DSI controller is not in initialized state, we do not want to
-	 * report a false ESD failure and hence we defer until next read
-	 * happen.
-	 */
-	if (!dsi_ctrl_validate_host_state(ctrl->ctrl))
-		return 1;
-
 	config = &(panel->esd_config);
 	lenp = config->status_valid_params ?: config->status_cmds_rlen;
 	count = config->status_cmd.count;
@@ -705,25 +695,20 @@ static int dsi_display_read_status(struct dsi_display_ctrl *ctrl,
 static int dsi_display_validate_status(struct dsi_display_ctrl *ctrl,
 		struct dsi_panel *panel)
 {
-	int rc = 0;
+	int rc;
+
+	if (!panel || !ctrl || !ctrl->ctrl)
+		return -EINVAL;
+
+	/* Defer this host without validating the other link's response. */
+	if (!dsi_ctrl_validate_host_state(ctrl->ctrl))
+		return 1;
 
 	rc = dsi_display_read_status(ctrl, panel);
-	if (rc <= 0) {
-		goto exit;
-	} else {
-		/*
-		 * panel status read successfully.
-		 * check for validity of the data read back.
-		 */
-		rc = dsi_display_validate_reg_read(panel);
-		if (!rc) {
-			rc = -EINVAL;
-			goto exit;
-		}
-	}
+	if (rc <= 0)
+		return rc;
 
-exit:
-	return rc;
+	return dsi_display_validate_reg_read(panel) ? 1 : -EINVAL;
 }
 
 static int dsi_display_status_reg_read(struct dsi_display *display)
@@ -5410,6 +5395,10 @@ static int dsi_display_bind(struct device *dev,
 			       __func__);
 	} else if (display->name &&
 		   !strcmp(display->name, "dsi_rm69380_edo_amoled_cmd_display")) {
+		/* ROW omits the dual-link ESD check enabled by the ZUI DTBO. */
+		if (display->ctrl_count == 2 && of_machine_is_pearl())
+			display->panel->sync_broadcast_en = true;
+
 		if (register_hardware_info("OLED", "EDO, Raydium-RM69380"))
 			pr_err("[%s] failed to register hardware info\n",
 			       __func__);
