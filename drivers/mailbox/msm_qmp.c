@@ -690,17 +690,50 @@ static struct mbox_chan *qmp_mbox_of_xlate(struct mbox_controller *mbox,
 		const struct of_phandle_args *spec)
 {
 	struct qmp_mbox *dev = container_of(mbox, struct qmp_mbox, ctrl);
-	struct mbox_chan *chan;
+	struct mbox_chan *chan = ERR_PTR(-ENOMEM);
+	unsigned long flags;
+	unsigned int i;
 
-	if (dev->num_assigned >= mbox->num_chans || !dev->ctrl.chans) {
-		pr_err("%s: QMP out of channels\n", __func__);
-		return ERR_PTR(-ENOMEM);
-	}
+	if (!mbox->chans)
+		return chan;
 
 	mutex_lock(&dev->state_lock);
-	chan = &dev->ctrl.chans[dev->num_assigned++];
-	mutex_unlock(&dev->state_lock);
+	if (dev->num_assigned < mbox->num_chans) {
+		chan = &mbox->chans[dev->num_assigned++];
+		goto out;
+	}
 
+	/*
+	 * The DT pool has one slot per client. A cooling device can rebind
+	 * while other AOP users keep the shared link open. Reuse a released
+	 * slot only after the core has cleared its owner and TX has drained.
+	 * The mailbox core serializes channel requests.
+	 */
+	if (!dev->num_shutdown || dev->local_state != CHANNEL_CONNECTED)
+		goto out;
+
+	for (i = 0; i < mbox->num_chans; i++) {
+		struct mbox_chan *slot = &mbox->chans[i];
+		bool free;
+
+		spin_lock_irqsave(&slot->lock, flags);
+		free = !slot->cl;
+		spin_unlock_irqrestore(&slot->lock, flags);
+		if (!free)
+			continue;
+
+		spin_lock_irqsave(&dev->tx_lock, flags);
+		if (dev->idx_in_flight != i ||
+		    (!dev->tx_sent && !work_busy(&dev->dwork.work))) {
+			dev->num_shutdown--;
+			chan = slot;
+		}
+		spin_unlock_irqrestore(&dev->tx_lock, flags);
+		if (!IS_ERR(chan))
+			break;
+	}
+out:
+	mutex_unlock(&dev->state_lock);
 	return chan;
 }
 
@@ -852,12 +885,6 @@ static int qmp_mbox_init(struct device_node *n, struct qmp_device *mdev)
 	mbox->ctrl.txdone_poll = false;
 	mbox->ctrl.of_xlate = qmp_mbox_of_xlate;
 
-	rc = mbox_controller_register(&mbox->ctrl);
-	if (rc) {
-		pr_err("%s: failed to register mbox controller %d\n", __func__,
-				rc);
-		return rc;
-	}
 	spin_lock_init(&mbox->tx_lock);
 	mutex_init(&mbox->state_lock);
 	mbox->local_state = LINK_DISCONNECTED;
@@ -867,6 +894,13 @@ static int qmp_mbox_init(struct device_node *n, struct qmp_device *mdev)
 	mbox->num_assigned = 0;
 	INIT_DELAYED_WORK(&mbox->dwork, qmp_notify_timeout);
 	mbox->suspend_flag = false;
+
+	rc = mbox_controller_register(&mbox->ctrl);
+	if (rc) {
+		pr_err("%s: failed to register mbox controller %d\n", __func__,
+		       rc);
+		return rc;
+	}
 
 	mdev_add_mbox(mdev, mbox);
 	return 0;

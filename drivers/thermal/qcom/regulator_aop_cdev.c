@@ -26,7 +26,9 @@
 struct reg_cooling_device {
 	struct thermal_cooling_device	*cdev;
 	unsigned int			min_state;
+	unsigned int			rail;
 	bool				retry;
+	bool				release_needed;
 	const char			*resource_name;
 	struct mbox_chan		*qmp_chan;
 	struct mbox_client		*client;
@@ -49,6 +51,9 @@ static char *regulator_rail[REG_COOLING_NR] = {
 	"mx",
 	"ebi",
 };
+
+/* A failed release can outlive the mailbox channel and its client. */
+static unsigned long pending_release;
 
 static int aop_send_msg(struct reg_cooling_device *reg_dev, int min_state)
 {
@@ -73,6 +78,11 @@ static int aop_send_msg(struct reg_cooling_device *reg_dev, int min_state)
 	msg.len = REG_MSG_MAX_LEN;
 	msg.msg = msg_buf;
 	ret = mbox_send_message(reg_dev->qmp_chan, &msg);
+	if (ret >= 0)
+		reg_dev->release_needed = min_state != REG_CDEV_MAX_STATE;
+	else if ((ret == -ETIME || ret == -ETIMEDOUT) &&
+		 min_state != REG_CDEV_MAX_STATE)
+		reg_dev->release_needed = true;
 
 	return (ret < 0) ? ret : 0;
 }
@@ -189,6 +199,10 @@ static int reg_dev_probe(struct platform_device *pdev)
 		goto mbox_free;
 	}
 	reg_dev->min_state = REG_CDEV_MAX_STATE;
+	reg_dev->rail = idx;
+	reg_dev->release_needed = test_bit(idx, &pending_release);
+	/* Force the first live vote after an unconfirmed release. */
+	reg_dev->retry = reg_dev->release_needed;
 	reg_dev->cdev = thermal_of_cooling_device_register(
 				pdev->dev.of_node,
 				(char *)reg_dev->resource_name,
@@ -198,6 +212,7 @@ static int reg_dev_probe(struct platform_device *pdev)
 		goto mbox_free;
 	}
 
+	clear_bit(idx, &pending_release);
 	platform_set_drvdata(pdev, reg_dev);
 	return 0;
 
@@ -210,8 +225,16 @@ mbox_free:
 static int reg_dev_remove(struct platform_device *pdev)
 {
 	struct reg_cooling_device *reg_dev = platform_get_drvdata(pdev);
+	int ret;
 
 	thermal_cooling_device_unregister(reg_dev->cdev);
+	if (reg_dev->release_needed) {
+		ret = aop_send_msg(reg_dev, REG_CDEV_MAX_STATE);
+		if (ret) {
+			set_bit(reg_dev->rail, &pending_release);
+			dev_err(&pdev->dev, "floor release failed: %d\n", ret);
+		}
+	}
 	mbox_free_channel(reg_dev->qmp_chan);
 	return 0;
 }

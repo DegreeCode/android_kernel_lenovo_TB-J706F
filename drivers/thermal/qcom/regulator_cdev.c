@@ -27,6 +27,7 @@ struct reg_cooling_device {
 	unsigned int			lvl_ct;
 	char				reg_name[THERMAL_NAME_LENGTH];
 	bool				reg_enable;
+	bool				floor_voted;
 	bool				retry;
 };
 
@@ -70,6 +71,7 @@ static int reg_set_min_state(struct thermal_cooling_device *cdev,
 			state, ret);
 		return ret;
 	}
+	reg_dev->floor_voted = state != reg_dev->lvl_ct;
 	if (reg_dev->reg_enable && state == reg_dev->lvl_ct) {
 		ret = regulator_disable(reg_dev->reg);
 		if (ret) {
@@ -172,8 +174,21 @@ static int reg_cdev_remove(struct platform_device *pdev)
 	int ret;
 
 	thermal_cooling_device_unregister(reg_dev->cool_dev);
+	/* A voltage vote may exist even if regulator_enable() failed. */
+	if (reg_dev->floor_voted) {
+		unsigned int floor = reg_dev->lvl[reg_dev->lvl_ct];
+
+		ret = regulator_set_voltage(reg_dev->reg, floor, INT_MAX);
+		if (ret)
+			ret = regulator_set_voltage(reg_dev->reg, floor,
+						    INT_MAX);
+		if (ret)
+			dev_err(&pdev->dev, "floor release failed: %d\n", ret);
+	}
 	if (reg_dev->reg_enable) {
 		ret = regulator_disable(reg_dev->reg);
+		if (ret)
+			ret = regulator_disable(reg_dev->reg);
 		if (ret)
 			dev_err(&pdev->dev, "floor disable failed: %d\n", ret);
 	}

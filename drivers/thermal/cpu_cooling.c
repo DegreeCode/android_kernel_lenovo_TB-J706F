@@ -37,6 +37,8 @@
 
 #include <trace/events/thermal.h>
 
+#include "thermal_core.h"
+
 /*
  * Cooling state <-> CPUFreq frequency
  *
@@ -83,6 +85,8 @@ struct time_in_idle {
  * @last_load: load measured by the latest call to cpufreq_get_requested_power()
  * @cpufreq_state: integer value representing the current state of cpufreq
  *	cooling	devices.
+ * @pm_nb: blocks removal while replaying this device's votes on resume.
+ * @suspended: allow the suspend core to restore offline CPUs.
  * @clipped_freq: integer value representing the absolute value of the clipped
  *	frequency.
  * @cpufreq_floor_state: integer value representing the frequency floor state
@@ -108,6 +112,7 @@ struct cpufreq_cooling_device {
 	int cpu_id;
 	unsigned int cpufreq_state;
 	bool max_requested;
+	bool suspended;
 	bool retry_ceiling;
 	bool retry_floor;
 	unsigned int clipped_freq;
@@ -118,12 +123,12 @@ struct cpufreq_cooling_device {
 	struct thermal_cooling_device *cdev;
 	struct cpufreq_policy *policy;
 	struct list_head node;
+	struct notifier_block pm_nb;
 	struct time_in_idle *idle_time;
 	get_static_t plat_get_static_power;
 	struct cpu_cooling_ops *plat_ops;
 };
 
-static atomic_t in_suspend;
 static int8_t cpuhp_registered;
 static struct work_struct cpuhp_register_work;
 static struct cpumask cpus_pending_online;
@@ -177,54 +182,62 @@ static unsigned long get_level(struct cpufreq_cooling_device *cpufreq_cdev,
 static int cpufreq_cooling_pm_notify(struct notifier_block *nb,
 				unsigned long mode, void *_unused)
 {
-	struct cpufreq_cooling_device *cpufreq_cdev, *next;
-	unsigned int cpu;
+	struct cpufreq_cooling_device *cpufreq_cdev =
+		container_of(nb, struct cpufreq_cooling_device, pm_nb);
+	struct thermal_cooling_device *cdev = cpufreq_cdev->cdev;
+	int cpu = cpufreq_cdev->cpu_id;
+	unsigned int level;
+	int ret;
 
 	switch (mode) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
 	case PM_SUSPEND_PREPARE:
-		atomic_set(&in_suspend, 1);
+		mutex_lock(&core_isolate_lock);
+		cpufreq_cdev->suspended = true;
+		mutex_unlock(&core_isolate_lock);
 		break;
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 	case PM_POST_SUSPEND:
-		list_for_each_entry_safe(cpufreq_cdev, next, &cpufreq_cdev_list,
-						node) {
-			if (cpufreq_cdev->cpu_id == -1)
-				continue;
-			mutex_lock(&core_isolate_lock);
-			if (cpufreq_cdev->max_requested) {
-				cpu = cpufreq_cdev->cpu_id;
-				/*
-				 * Unlock this lock before calling
-				 * schedule_isolate. as this could lead to
-				 * deadlock with hotplug path.
-				 */
-				mutex_unlock(&core_isolate_lock);
-				if (cpu_online(cpu) &&
-					!cpumask_test_and_set_cpu(cpu,
-					&cpus_isolated_by_thermal)) {
-					if (sched_isolate_cpu(cpu))
-						cpumask_clear_cpu(cpu,
-						&cpus_isolated_by_thermal);
-				}
-				continue;
-			}
-			mutex_unlock(&core_isolate_lock);
-		}
+		mutex_lock(&cdev->lock);
+		mutex_lock(&core_isolate_lock);
+		cpufreq_cdev->suspended = false;
+		mutex_unlock(&core_isolate_lock);
 
-		atomic_set(&in_suspend, 0);
-		break;
-	default:
+		/*
+		 * Recompute the live votes, including requests that failed
+		 * before suspend. Never hold a hotplug lock across the setter.
+		 */
+		if (cpu < 0 || (!cpufreq_cdev->max_requested &&
+				!cpufreq_cdev->retry_ceiling &&
+				!cpufreq_cdev->retry_floor))
+			goto unlock;
+		cdev->updated = false;
+		ret = thermal_cdev_update_locked(cdev, false);
+		if (!ret || !cpu_online(cpu) ||
+		    cpumask_test_cpu(cpu, &cpus_isolated_by_thermal))
+			goto unlock;
+
+		/*
+		 * The CPU came back without its old isolation vote. Report
+		 * the last applied frequency cap while the core retries.
+		 */
+		if (cpufreq_cdev->cpufreq_state == cpufreq_cdev->max_level) {
+			level = get_level(cpufreq_cdev,
+					  cpufreq_cdev->clipped_freq);
+			WRITE_ONCE(cpufreq_cdev->cpufreq_state, level);
+		}
+		if (cpumask_test_and_clear_cpu(cpu, &cpus_in_max_cooling_level))
+			blocking_notifier_call_chain(
+				&cpu_max_cooling_level_notifer, 0,
+				(void *)(long)cpu);
+unlock:
+		mutex_unlock(&cdev->lock);
 		break;
 	}
 	return 0;
 }
-
-static struct notifier_block cpufreq_cooling_pm_nb = {
-	.notifier_call = cpufreq_cooling_pm_notify,
-};
 
 static int cpufreq_hp_offline(unsigned int offline_cpu)
 {
@@ -257,9 +270,6 @@ static int cpufreq_hp_online(unsigned int online_cpu)
 	struct cpufreq_cooling_device *cpufreq_cdev;
 	int ret = 0;
 
-	if (atomic_read(&in_suspend))
-		return 0;
-
 	mutex_lock(&cooling_list_lock);
 	list_for_each_entry(cpufreq_cdev, &cpufreq_cdev_list, node) {
 		if (!cpumask_test_cpu(online_cpu,
@@ -270,7 +280,7 @@ static int cpufreq_hp_online(unsigned int online_cpu)
 			continue;
 
 		mutex_lock(&core_isolate_lock);
-		if (cpufreq_cdev->max_requested) {
+		if (cpufreq_cdev->max_requested && !cpufreq_cdev->suspended) {
 			cpumask_set_cpu(online_cpu, &cpus_pending_online);
 			ret = NOTIFY_BAD;
 		}
@@ -1094,25 +1104,28 @@ __cpufreq_cooling_register(struct device_node *np,
 		goto remove_ida;
 
 	cpufreq_cdev->cdev = cdev;
+	cpufreq_cdev->pm_nb.notifier_call = cpufreq_cooling_pm_notify;
+	ret = register_pm_notifier(&cpufreq_cdev->pm_nb);
+	if (ret) {
+		thermal_cooling_device_unregister(cdev);
+		cdev = ERR_PTR(ret);
+		goto remove_ida;
+	}
 
 	mutex_lock(&cooling_list_lock);
 	/* Register the notifier for first cpufreq cooling device */
 	first = list_empty(&cpufreq_cdev_list);
 	list_add(&cpufreq_cdev->node, &cpufreq_cdev_list);
+	if (!cpuhp_registered) {
+		cpuhp_registered = 1;
+		INIT_WORK(&cpuhp_register_work, register_cdev);
+		queue_work(system_wq, &cpuhp_register_work);
+	}
 	mutex_unlock(&cooling_list_lock);
 
 	if (first && !cpufreq_cdev->plat_ops)
 		cpufreq_register_notifier(&thermal_cpufreq_notifier_block,
 					  CPUFREQ_POLICY_NOTIFIER);
-	if (!cpuhp_registered) {
-		cpuhp_registered = 1;
-		register_pm_notifier(&cpufreq_cooling_pm_nb);
-		cpumask_clear(&cpus_pending_online);
-		cpumask_clear(&cpus_isolated_by_thermal);
-		cpumask_clear(&cpus_in_max_cooling_level);
-		INIT_WORK(&cpuhp_register_work, register_cdev);
-		queue_work(system_wq, &cpuhp_register_work);
-	}
 
 	return cdev;
 
@@ -1285,6 +1298,7 @@ void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 		return;
 
 	cpufreq_cdev = cdev->devdata;
+	unregister_pm_notifier(&cpufreq_cdev->pm_nb);
 
 	mutex_lock(&cooling_list_lock);
 	list_del(&cpufreq_cdev->node);
@@ -1292,13 +1306,9 @@ void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 	last = list_empty(&cpufreq_cdev_list);
 	mutex_unlock(&cooling_list_lock);
 
-	if (last) {
-		unregister_pm_notifier(&cpufreq_cooling_pm_nb);
-		if (!cpufreq_cdev->plat_ops)
-			cpufreq_unregister_notifier(
-					&thermal_cpufreq_notifier_block,
-					CPUFREQ_POLICY_NOTIFIER);
-	}
+	if (last && !cpufreq_cdev->plat_ops)
+		cpufreq_unregister_notifier(&thermal_cpufreq_notifier_block,
+					    CPUFREQ_POLICY_NOTIFIER);
 
 	thermal_cooling_device_unregister(cpufreq_cdev->cdev);
 	ida_simple_remove(&cpufreq_ida, cpufreq_cdev->id);
