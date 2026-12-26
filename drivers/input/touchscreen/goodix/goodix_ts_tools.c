@@ -334,9 +334,6 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 		ts_err("Tools module not register");
 		return -EINVAL;
 	}
-	ts_dev = dev->ts_core->ts_dev;
-	hw_ops = ts_dev->hw_ops;
-
 	if (_IOC_TYPE(cmd) != GOODIX_TS_IOC_MAGIC) {
 		ts_err("Bad magic num:%c", _IOC_TYPE(cmd));
 		return -ENOTTY;
@@ -347,33 +344,37 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 		return -ENOTTY;
 	}
 
+	/* Keep the built-in tools path alive through the last bus operation. */
+	if (IS_BUILTIN(CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS) &&
+	    !goodix_ts_io_get(dev->ts_core, false))
+		return -ENODEV;
+	ts_dev = dev->ts_core->ts_dev;
+	hw_ops = ts_dev->hw_ops;
+
 	switch (cmd & NEGLECT_SIZE_MASK) {
 	case GTP_IRQ_ENABLE:
-		if (arg == 1) {
-			goodix_ts_irq_enable(dev->ts_core, true);
-			mutex_lock(&dev->mutex);
-			dev->ops_mode |= IRQ_FALG;
-			mutex_unlock(&dev->mutex);
-			ts_info("IRQ enabled");
-		} else if (arg == 0) {
-			goodix_ts_irq_enable(dev->ts_core, false);
-			mutex_lock(&dev->mutex);
-			dev->ops_mode &= ~IRQ_FALG;
-			mutex_unlock(&dev->mutex);
-			ts_info("IRQ disabled");
-		} else {
-			ts_info("Irq aready set with, arg = %ld", arg);
+		if (arg > 1) {
+			ret = -EINVAL;
+			break;
 		}
-		ret = 0;
+		ret = goodix_ts_tool_irq(dev->ts_core, arg);
+		if (ret)
+			break;
+		mutex_lock(&dev->mutex);
+		if (arg)
+			dev->ops_mode |= IRQ_FALG;
+		else
+			dev->ops_mode &= ~IRQ_FALG;
+		mutex_unlock(&dev->mutex);
 		break;
 	case GTP_ESD_ENABLE:
 		if (arg == 0)
-			goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
+			goodix_ts_blocking_notify(NOTIFY_ESD_OFF, dev->ts_core);
 		else
-			goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
+			goodix_ts_blocking_notify(NOTIFY_ESD_ON, dev->ts_core);
 		break;
 	case GTP_DEV_RESET:
-		hw_ops->reset(ts_dev);
+		ret = goodix_ts_manual_reset(dev->ts_core);
 		break;
 	case GTP_SEND_COMMAND:
 		ret = copy_from_user(&temp_cmd, (void __user *)arg,
@@ -450,10 +451,9 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 	}
 
 err_out:
-	if (!temp_cfg) {
-		kfree(temp_cfg);
-		temp_cfg = NULL;
-	}
+	kfree(temp_cfg);
+	if (IS_BUILTIN(CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS))
+		goodix_ts_io_put(dev->ts_core);
 	return ret;
 }
 
@@ -469,27 +469,40 @@ static long goodix_tools_compat_ioctl(struct file *file, unsigned int cmd,
 }
 #endif
 
+static DEFINE_MUTEX(goodix_tools_open_lock);
+
 static int goodix_tools_open(struct inode *inode, struct file *filp)
 {
+	struct goodix_tools_dev *dev = goodix_tools_dev;
 	int ret = 0;
 
-	filp->private_data = goodix_tools_dev;
-	ts_info("tools open");
-	/* Only the first time open device need to register module */
-	ret = goodix_register_ext_module(&goodix_tools_dev->module);
-	if (ret) {
-		ts_info("failed register to core module");
+	mutex_lock(&goodix_tools_open_lock);
+	if (!atomic_read(&dev->t_count))
+		ret = goodix_register_ext_module(&dev->module);
+	if (!ret) {
+		atomic_inc(&dev->t_count);
+		filp->private_data = dev;
 	}
-
+	mutex_unlock(&goodix_tools_open_lock);
 	return ret;
 }
 
 static int goodix_tools_release(struct inode *inode, struct file *filp)
 {
-	int ret = 0;
-	/* when the last close this dev node unregister the module */
-	ret = goodix_unregister_ext_module(&goodix_tools_dev->module);
-	return ret;
+	struct goodix_tools_dev *dev = filp->private_data;
+
+	mutex_lock(&goodix_tools_open_lock);
+	if (atomic_dec_and_test(&dev->t_count)) {
+		cancel_work_sync(&dev->module.work);
+		goodix_unregister_ext_module(&dev->module);
+		if (dev->ts_core) {
+			goodix_ts_blocking_notify(NOTIFY_ESD_ON, dev->ts_core);
+			goodix_ts_tool_irq(dev->ts_core, true);
+			dev->ts_core = NULL;
+		}
+	}
+	mutex_unlock(&goodix_tools_open_lock);
+	return 0;
 }
 
 /**

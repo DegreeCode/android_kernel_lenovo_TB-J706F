@@ -1635,17 +1635,10 @@ struct goodix_ts_device *tp_device;
 
 static void goodix_pdev_release(struct device *dev)
 {
-	ts_info("goodix pdev released");
+	kfree(to_platform_device(dev));
 }
 
-static void goodix_core_init_work(void)
-{
-	static struct delayed_work core_init_wk;
-
-	INIT_DELAYED_WORK(&core_init_wk, goodix_ts_core_init);
-	schedule_delayed_work(&core_init_wk, 2 * HZ);
-	ts_info("schedule delayed core init work");
-}
+static DECLARE_DELAYED_WORK(core_init_wk, goodix_ts_core_init);
 
 static int goodix_i2c_probe(struct i2c_client *client,
 	const struct i2c_device_id *dev_id)
@@ -1710,12 +1703,12 @@ static int goodix_i2c_probe(struct i2c_client *client,
 	mutex_lock(&goodix_tp_reset_lock);
 	tp_device = ts_device;
 	mutex_unlock(&goodix_tp_reset_lock);
-	goodix_core_init_work();
+	schedule_delayed_work(&core_init_wk, 2 * HZ);
 	ts_info("i2c probe out");
 	return r;
 
 err_pdev:
-	kfree(goodix_pdev);
+	platform_device_put(goodix_pdev);
 	goodix_pdev = NULL;
 	ts_info("i2c probe out, %d", r);
 	return r;
@@ -1723,12 +1716,12 @@ err_pdev:
 
 static int goodix_i2c_remove(struct i2c_client *client)
 {
+	cancel_delayed_work_sync(&core_init_wk);
 	mutex_lock(&goodix_tp_reset_lock);
 	tp_device = NULL;
 	mutex_unlock(&goodix_tp_reset_lock);
 	if (goodix_pdev) {
 		platform_device_unregister(goodix_pdev);
-		kfree(goodix_pdev);
 		goodix_pdev = NULL;
 	}
 
@@ -1763,11 +1756,6 @@ static struct i2c_driver goodix_i2c_driver = {
 /* release manully when prob failed */
 void goodix_ts_dev_release(void)
 {
-	if (goodix_pdev) {
-		platform_device_unregister(goodix_pdev);
-		kfree(goodix_pdev);
-		goodix_pdev = NULL;
-	}
 	i2c_del_driver(&goodix_i2c_driver);
 }
 

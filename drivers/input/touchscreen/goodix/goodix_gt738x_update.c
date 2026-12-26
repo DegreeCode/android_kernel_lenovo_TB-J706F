@@ -151,6 +151,9 @@ struct fw_update_ctrl {
 	bool allow_resume;
 
 	struct firmware_data fw_data;
+	struct firmware *upload;
+	bool reset_attempted;
+	bool sysfs_ready;
 	struct goodix_ts_device *ts_dev;
 	struct goodix_ts_core *core_data;
 
@@ -629,14 +632,14 @@ static int goodix_update_prepare(struct fw_update_ctrl *fwu_ctrl)
 
 	ts_info("%s run\n",__func__);
 	/* rest ic */
-	fwu_ctrl->allow_reset = true;
+	WRITE_ONCE(fwu_ctrl->allow_reset, true);
 	ts_info("fwupdate chip reset\n");
 	gpio_direction_output(reset_gpio, 0);
 	udelay(10000);
 	gpio_direction_output(reset_gpio, 1);
 
 	udelay(10000);
-	fwu_ctrl->allow_reset = false;
+	WRITE_ONCE(fwu_ctrl->allow_reset, false);
 	
 	/* hold dsp */
 	ret = goodix_hold_dsp(ts_dev);
@@ -888,13 +891,17 @@ exit_flash:
 static int goodix_update_finish(struct goodix_ts_device *ts_dev,
 				struct fw_update_ctrl *fwu_ctrl)
 {
-	int r = 0;
 	int reset_gpio = ts_dev->board_data.reset_gpio;
-	/*reset*/
-	gpio_direction_output(reset_gpio, 0);
-	udelay(10000);
-	gpio_direction_output(reset_gpio, 1);
+	int r, ret;
+
+	/* The controller can no longer be assumed to be in gesture/sleep. */
+	fwu_ctrl->reset_attempted = true;
+	r = gpio_direction_output(reset_gpio, 0);
+	usleep_range(10000, 10100);
+	ret = gpio_direction_output(reset_gpio, 1);
 	msleep(500);
+	if (r || ret)
+		return r ?: ret;
 
 	if (ts_dev->hw_ops->init_esd)
 		r = ts_dev->hw_ops->init_esd(ts_dev);
@@ -981,7 +988,14 @@ start_update:
 
 err_fw_flash:
 err_fw_prepare:
-	goodix_update_finish(fwu_ctrl->ts_dev, fwu_ctrl);
+	{
+		int finish = goodix_update_finish(fwu_ctrl->ts_dev, fwu_ctrl);
+
+		if (!r && finish) {
+			fwu_ctrl->status = UPSTA_FAILED;
+			r = finish;
+		}
+	}
 err_check_update:
 err_parse_fw:
 	if (fwu_ctrl->status == UPSTA_SUCCESS)
@@ -1032,14 +1046,25 @@ static inline void goodix_release_firmware(struct firmware_data *fw_data)
 	}
 }
 
+/* A non-default mode reserves the request, including time spent queued. */
+static void goodix_finish_fw_request(struct fw_update_ctrl *ctrl)
+{
+	struct goodix_ts_core *core = ctrl->core_data;
+
+	mutex_lock(&ctrl->mutex);
+	ctrl->mode = UPDATE_MODE_DEFAULT;
+	mutex_unlock(&ctrl->mutex);
+	goodix_ts_io_put(core);
+}
+
 static int goodix_fw_update_thread(void *data)
 {
 	struct fw_update_ctrl *fwu_ctrl = data;
 	struct firmware *temp_firmware = NULL;
+	void *reset;
 	int r = -EINVAL;
 
-	mutex_lock(&fwu_ctrl->mutex);
-
+	fwu_ctrl->reset_attempted = false;
 	if (fwu_ctrl->mode & UPDATE_MODE_SRC_HEAD) {
 		ts_info("Firmware header update starts");
 		temp_firmware = kzalloc(sizeof(struct firmware), GFP_KERNEL);
@@ -1060,6 +1085,10 @@ static int goodix_fw_update_thread(void *data)
 			goto out;
 		}
 	} else if (fwu_ctrl->mode & UPDATE_MODE_SRC_SYSFS) {
+		mutex_lock(&fwu_ctrl->mutex);
+		fwu_ctrl->fw_data.firmware = fwu_ctrl->upload;
+		fwu_ctrl->upload = NULL;
+		mutex_unlock(&fwu_ctrl->mutex);
 		if (!fwu_ctrl->fw_data.firmware) {
 			ts_err("Invalid firmware from sysfs");
 			fwu_ctrl->status = UPSTA_ABORT;
@@ -1073,12 +1102,14 @@ static int goodix_fw_update_thread(void *data)
 		goto out;
 	}
 
-	goodix_register_ext_module(&goodix_fwu_module);
-	/* DONT allow reset/irq/suspend/resume during update */
-	fwu_ctrl->allow_irq = false;
-	fwu_ctrl->allow_suspend = false;
-	fwu_ctrl->allow_resume = false;
-	fwu_ctrl->allow_reset = false;
+	/*
+	 * The extension stays registered. START drains the IRQ and the ESD
+	 * worker before any firmware I/O, including the very first update.
+	 */
+	WRITE_ONCE(fwu_ctrl->allow_irq, false);
+	WRITE_ONCE(fwu_ctrl->allow_suspend, false);
+	WRITE_ONCE(fwu_ctrl->allow_resume, false);
+	WRITE_ONCE(fwu_ctrl->allow_reset, false);
 	ts_debug("notify update start");
 	goodix_ts_blocking_notify(NOTIFY_FWUPDATE_START, NULL);
 
@@ -1086,10 +1117,10 @@ static int goodix_fw_update_thread(void *data)
 	ts_debug("start update proc");
 	r = goodix_fw_update_proc(fwu_ctrl);
 
-	fwu_ctrl->allow_reset = true;
-	fwu_ctrl->allow_irq = true;
-	fwu_ctrl->allow_suspend = true;
-	fwu_ctrl->allow_resume = true;
+	WRITE_ONCE(fwu_ctrl->allow_reset, true);
+	WRITE_ONCE(fwu_ctrl->allow_irq, true);
+	WRITE_ONCE(fwu_ctrl->allow_suspend, true);
+	WRITE_ONCE(fwu_ctrl->allow_resume, true);
 
 	/* clean */
 	if (fwu_ctrl->mode & UPDATE_MODE_SRC_HEAD) {
@@ -1102,21 +1133,23 @@ static int goodix_fw_update_thread(void *data)
 		vfree(fwu_ctrl->fw_data.firmware);
 		fwu_ctrl->fw_data.firmware = NULL;
 	}
-	goodix_unregister_ext_module(&goodix_fwu_module);
 out:
-	fwu_ctrl->mode = UPDATE_MODE_DEFAULT;
+	/* A skipped update sends the same status but does not reset the IC. */
+	reset = fwu_ctrl->reset_attempted ? fwu_ctrl->core_data : NULL;
 
 	/* Keep completion ordered before the next update's START. */
 	if (r) {
 		ts_err("fw update failed, %d", r);
-		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_FAILED, NULL);
+		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_FAILED, reset);
 	} else {
 		ts_info("fw update success");
-		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_SUCCESS, NULL);
+		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_SUCCESS, reset);
 	}
-	mutex_unlock(&fwu_ctrl->mutex);
+	goodix_finish_fw_request(fwu_ctrl);
 	return r;
 }
+
+static int goodix_start_fw_request(int mode, bool during_init);
 
 /*
  * goodix_sysfs_update_en_store: start fw update manually
@@ -1137,7 +1170,7 @@ static ssize_t goodix_sysfs_update_en_store(
 		ts_err("invalid params");
 		return -EINVAL;
 	}
-	if (!fw_ctrl || !fw_ctrl->initialized) {
+	if (!fw_ctrl || !READ_ONCE(fw_ctrl->initialized)) {
 		ts_err("fw module uninit");
 		return -EINVAL;
 	}
@@ -1156,13 +1189,13 @@ static ssize_t goodix_sysfs_update_en_store(
 		return -EINVAL;
 	}
 
-	ret = goodix_do_fw_update(mode);
+	ret = goodix_start_fw_request(mode, false);
 	if (!ret) {
 		ts_info("success start update work");
 		return count;
 	}
 	ts_err("failed start fw update work");
-	return -EINVAL;
+	return ret;
 }
 
 static ssize_t goodix_sysfs_update_progress_show(
@@ -1216,17 +1249,24 @@ static ssize_t goodix_sysfs_update_fwversion_show(
 	int r = 0;
 	char str[5];
 
-	/* read version from chip */
-	r = fw_ctrl->ts_dev->hw_ops->read_version(fw_ctrl->ts_dev,
-			&fw_ver);
-	if (!r) {
-		memcpy(str, fw_ver.pid, 4);
-		str[4] = '\0';
-		return scnprintf(buf, PAGE_SIZE, "PID:%s VID:%02x %02x %02x %02x SENSOR_ID:%d\n",
-				str, fw_ver.vid[0], fw_ver.vid[1],
-				fw_ver.vid[2], fw_ver.vid[3], fw_ver.sensor_id);
-	}
-	return 0;
+	if (!goodix_ts_io_get(fw_ctrl->core_data, false))
+		return -ENODEV;
+	mutex_lock(&fw_ctrl->mutex);
+	if (fw_ctrl->mode)
+		r = -EBUSY;
+	else
+		r = fw_ctrl->ts_dev->hw_ops->read_version(fw_ctrl->ts_dev,
+							  &fw_ver);
+	mutex_unlock(&fw_ctrl->mutex);
+	goodix_ts_io_put(fw_ctrl->core_data);
+	if (r)
+		return r;
+	memcpy(str, fw_ver.pid, 4);
+	str[4] = '\0';
+	return scnprintf(buf, PAGE_SIZE,
+			 "PID:%s VID:%02x %02x %02x %02x SENSOR_ID:%d\n",
+			 str, fw_ver.vid[0], fw_ver.vid[1], fw_ver.vid[2],
+			 fw_ver.vid[3], fw_ver.sensor_id);
 }
 
 static ssize_t goodix_sysfs_fwsize_show(struct goodix_ext_module *module,
@@ -1235,9 +1275,10 @@ static ssize_t goodix_sysfs_fwsize_show(struct goodix_ext_module *module,
 	struct fw_update_ctrl *fw_ctrl = module->priv_data;
 	int r = -EINVAL;
 
-	if (fw_ctrl && fw_ctrl->fw_data.firmware)
-		r = snprintf(buf, PAGE_SIZE, "%zu\n",
-				fw_ctrl->fw_data.firmware->size);
+	mutex_lock(&fw_ctrl->mutex);
+	if (fw_ctrl->upload)
+		r = scnprintf(buf, PAGE_SIZE, "%zu\n", fw_ctrl->upload->size);
+	mutex_unlock(&fw_ctrl->mutex);
 	return r;
 }
 
@@ -1252,7 +1293,8 @@ static ssize_t goodix_sysfs_fwsize_store(struct goodix_ext_module *module,
 	if (!fw_ctrl)
 		return -EINVAL;
 
-	if (sscanf(buf, "%zu", &size) < 0 || !size) {
+	if (sscanf(buf, "%zu", &size) != 1 || !size ||
+	    size > SIZE_MAX - sizeof(*fw)) {
 		ts_err("Failed to get fwsize");
 		return -EFAULT;
 	}
@@ -1265,12 +1307,17 @@ static ssize_t goodix_sysfs_fwsize_store(struct goodix_ext_module *module,
 		return -ENOMEM;
 	}
 	mutex_lock(&fw_ctrl->mutex);
+	if (fw_ctrl->mode || !fw_ctrl->initialized) {
+		mutex_unlock(&fw_ctrl->mutex);
+		vfree(fw);
+		return -EBUSY;
+	}
 	memset(fw, 0x00, sizeof(*fw) + size);
 	data = (u8 **)&fw->data;
 	*data = (u8 *)fw + sizeof(struct firmware);
 	fw->size = size;
-	fw_ctrl->fw_data.firmware = fw;
-	fw_ctrl->mode = UPDATE_MODE_SRC_SYSFS;
+	vfree(fw_ctrl->upload);
+	fw_ctrl->upload = fw;
 	mutex_unlock(&fw_ctrl->mutex);
 	return count;
 }
@@ -1280,28 +1327,20 @@ static ssize_t goodix_sysfs_fwimage_store(struct file *file,
 		char *buf, loff_t pos, size_t count)
 {
 	struct fw_update_ctrl *fw_ctrl;
-	struct firmware_data *fw_data;
+	struct firmware *fw;
+	ssize_t ret = count;
 
-	fw_ctrl = container_of(attr, struct fw_update_ctrl,
-			attr_fwimage);
-	fw_data = &fw_ctrl->fw_data;
-
-	if (!fw_data->firmware) {
-		ts_err("Need set fw image size first");
-		return -ENOMEM;
-	}
-
-	if (fw_data->firmware->size == 0) {
-		ts_err("Invalid firmware size");
-		return -EINVAL;
-	}
-
-	if (pos + count > fw_data->firmware->size)
-		return -EFAULT;
+	fw_ctrl = container_of(attr, struct fw_update_ctrl, attr_fwimage);
 	mutex_lock(&fw_ctrl->mutex);
-	memcpy((u8 *)&fw_data->firmware->data[pos], buf, count);
+	fw = fw_ctrl->upload;
+	if (fw_ctrl->mode || !fw_ctrl->initialized)
+		ret = -EBUSY;
+	else if (!fw || pos < 0 || pos > fw->size || count > fw->size - pos)
+		ret = -EINVAL;
+	else
+		memcpy((u8 *)fw->data + pos, buf, count);
 	mutex_unlock(&fw_ctrl->mutex);
-	return count;
+	return ret;
 }
 
 /* this interface has ben deprecated */
@@ -1338,6 +1377,7 @@ static int goodix_fw_sysfs_init(struct goodix_ts_core *core_data,
 			"fwupdate");
 	if (ret) {
 		ts_err("Create fwupdate sysfs node error!");
+		kobject_put(&module->kobj);
 		goto exit_sysfs_init;
 	}
 
@@ -1361,6 +1401,12 @@ static int goodix_fw_sysfs_init(struct goodix_ts_core *core_data,
 	fw_ctrl->attr_fwimage.write = goodix_sysfs_fwimage_store;
 	ret = sysfs_create_bin_file(&module->kobj,
 			&fw_ctrl->attr_fwimage);
+	if (ret) {
+		while (--i >= 0)
+			sysfs_remove_file(&module->kobj,
+					  &goodix_fwu_attrs[i].attr);
+		kobject_put(&module->kobj);
+	}
 
 exit_sysfs_init:
 	return ret;
@@ -1380,35 +1426,45 @@ static void goodix_fw_sysfs_remove(struct goodix_ext_module *module)
 	kobject_put(&module->kobj);
 }
 
+static int goodix_start_fw_request(int mode, bool during_init)
+{
+	struct fw_update_ctrl *ctrl = &goodix_fw_update_ctrl;
+	struct task_struct *thread;
+	int ret = 0;
+
+	/* Pair with publication of core_data in goodix_fw_update_init(). */
+	if (!smp_load_acquire(&ctrl->initialized) || !mode)
+		return -EINVAL;
+	if (!goodix_ts_io_get(ctrl->core_data, during_init))
+		return -ENODEV;
+
+	mutex_lock(&ctrl->mutex);
+	if (!ctrl->initialized)
+		ret = -ENODEV;
+	else if (ctrl->mode)
+		ret = -EBUSY;
+	else
+		ctrl->mode = mode;
+	mutex_unlock(&ctrl->mutex);
+	if (ret) {
+		goodix_ts_io_put(ctrl->core_data);
+		return ret;
+	}
+
+	if (mode & UPDATE_MODE_BLOCK)
+		return goodix_fw_update_thread(ctrl);
+
+	thread = kthread_run(goodix_fw_update_thread, ctrl, "goodix-fwu");
+	if (IS_ERR(thread)) {
+		goodix_finish_fw_request(ctrl);
+		return PTR_ERR(thread);
+	}
+	return 0;
+}
+
 int goodix_do_fw_update(int mode)
 {
-	struct task_struct *fwu_thrd;
-	struct fw_update_ctrl *fwu_ctrl = &goodix_fw_update_ctrl;
-	int ret;
-
-	if (!fwu_ctrl->initialized) {
-		ts_err("fw mode uninit");
-		return -EINVAL;
-	}
-
-	fwu_ctrl->mode = mode;
-	ts_debug("fw update mode 0x%x", mode);
-	if (fwu_ctrl->mode & UPDATE_MODE_BLOCK) {
-		ret = goodix_fw_update_thread(fwu_ctrl);
-		ts_info("fw update return %d", ret);
-		return ret;
-	} else {
-		/* create and run update thread */
-		fwu_thrd = kthread_run(goodix_fw_update_thread,
-				fwu_ctrl, "goodix-fwu");
-		if (IS_ERR_OR_NULL(fwu_thrd)) {
-			ts_err("Failed to create update thread:%ld",
-					PTR_ERR(fwu_thrd));
-			return -EFAULT;
-		}
-		ts_info("success create fw update thread");
-		return 0;
-	}
+	return goodix_start_fw_request(mode, true);
 }
 
 static int goodix_fw_update_init(struct goodix_ts_core *core_data,
@@ -1445,16 +1501,15 @@ static int goodix_fw_update_init(struct goodix_ts_core *core_data,
 		strlcpy(goodix_fw_update_ctrl.fw_name, TS_DEFAULT_FIRMWARE,
 			sizeof(goodix_fw_update_ctrl.fw_name));
 
-	ret = goodix_fw_sysfs_init(core_data, module);
-	if (ret) {
-		ts_err("failed create fwupate sysfs node");
-		goto err_out;
-	}
-
-	goodix_fw_update_ctrl.initialized = 1;
-err_out:
 	mutex_unlock(&goodix_fw_update_ctrl.mutex);
-	return ret;
+	memset(&module->kobj, 0, sizeof(module->kobj));
+	ret = goodix_fw_sysfs_init(core_data, module);
+	goodix_fw_update_ctrl.sysfs_ready = !ret;
+	if (ret)
+		ts_err("failed create fwupdate sysfs node");
+	/* Firmware submissions can now safely read core_data. */
+	smp_store_release(&goodix_fw_update_ctrl.initialized, 1);
+	return 0;
 }
 
 static int goodix_fw_update_exit(struct goodix_ts_core *core_data,
@@ -1468,7 +1523,7 @@ static int goodix_fw_before_suspend(struct goodix_ts_core *core_data,
 {
 	struct fw_update_ctrl *fwu_ctrl = module->priv_data;
 
-	return fwu_ctrl->allow_suspend ?
+	return READ_ONCE(fwu_ctrl->allow_suspend) ?
 				EVT_HANDLED : EVT_CANCEL_SUSPEND;
 }
 
@@ -1477,7 +1532,7 @@ static int goodix_fw_before_resume(struct goodix_ts_core *core_data,
 {
 	struct fw_update_ctrl *fwu_ctrl = module->priv_data;
 
-	return fwu_ctrl->allow_resume ?
+	return READ_ONCE(fwu_ctrl->allow_resume) ?
 				EVT_HANDLED : EVT_CANCEL_RESUME;
 }
 
@@ -1492,7 +1547,7 @@ static int goodix_fw_irq_event(struct goodix_ts_core *core_data,
 {
 	struct fw_update_ctrl *fwu_ctrl = module->priv_data;
 
-	return fwu_ctrl->allow_irq ?
+	return READ_ONCE(fwu_ctrl->allow_irq) ?
 				EVT_HANDLED : EVT_CANCEL_IRQEVT;
 }
 
@@ -1501,7 +1556,7 @@ static int goodix_fw_before_reset(struct goodix_ts_core *core_data,
 {
 	struct fw_update_ctrl *fwu_ctrl = module->priv_data;
 
-	return fwu_ctrl->allow_reset ?
+	return READ_ONCE(fwu_ctrl->allow_reset) ?
 				EVT_HANDLED : EVT_CANCEL_RESET;
 }
 
@@ -1523,26 +1578,39 @@ static struct goodix_ext_module goodix_fwu_module = {
 	.priority = EXTMOD_PRIO_FWUPDATE,
 };
 
-static int __init goodix_fwu_module_init(void)
+/* The built-in update hook must be present before config parsing starts. */
+int goodix_fw_startup(struct goodix_ts_core *core,
+		      struct goodix_module *modules)
 {
-	ts_info("goodix_fwupdate_module_ini IN");
+	int ret;
+
 	mutex_init(&goodix_fw_update_ctrl.mutex);
-	return goodix_register_ext_module(&goodix_fwu_module);
+	ret = goodix_fw_update_init(core, &goodix_fwu_module);
+	if (ret)
+		return ret;
+
+	/* Firmware has the highest extension priority. */
+	mutex_lock(&modules->mutex);
+	list_add(&goodix_fwu_module.list, &modules->head);
+	modules->count++;
+	mutex_unlock(&modules->mutex);
+	return 0;
 }
 
-static void __exit goodix_fwu_module_exit(void)
+void goodix_fw_shutdown(struct goodix_ts_core *core)
 {
-	mutex_lock(&goodix_fw_update_ctrl.mutex);
-	goodix_unregister_ext_module(&goodix_fwu_module);
-	if (goodix_fw_update_ctrl.initialized) {
-		goodix_fw_sysfs_remove(&goodix_fwu_module);
-		goodix_fw_update_ctrl.initialized = 0;
-	}
-	mutex_lock(&goodix_fw_update_ctrl.mutex);
-}
+	struct fw_update_ctrl *ctrl = &goodix_fw_update_ctrl;
 
-module_init(goodix_fwu_module_init);
-module_exit(goodix_fwu_module_exit);
+	if (!READ_ONCE(ctrl->initialized) || ctrl->core_data != core)
+		return;
+	mutex_lock(&ctrl->mutex);
+	WRITE_ONCE(ctrl->initialized, 0);
+	vfree(ctrl->upload);
+	ctrl->upload = NULL;
+	mutex_unlock(&ctrl->mutex);
+	if (ctrl->sysfs_ready)
+		goodix_fw_sysfs_remove(&goodix_fwu_module);
+}
 
 MODULE_DESCRIPTION("Goodix FWU Module");
 MODULE_AUTHOR("Goodix, Inc.");

@@ -502,6 +502,7 @@ static int goodix_later_init_thread(void *data)
 	ts_dev = ts_core->ts_dev;
 	if (!ts_dev) {
 		ts_err("ts dev data can't be null");
+		goodix_ts_io_put(ts_core);
 		return -EINVAL;
 	}
 
@@ -543,13 +544,15 @@ static int goodix_later_init_thread(void *data)
 	}
 	ret = goodix_ts_stage2_init(ts_core);
 	if (!ret) {
+		goodix_ts_io_put(ts_core);
 		ts_info("stage2 init success");
 		return ret;
 	}
 	ts_err("stage2 init failed, %d", ret);
 
 release_core:
-	goodix_ts_core_release(ts_core);
+	if (goodix_ts_io_put(ts_core))
+		goodix_ts_core_release(ts_core);
 	return ret;
 }
 

@@ -751,6 +751,11 @@ extern struct mutex goodix_tp_reset_lock;
 extern struct goodix_ts_core *tp_core;
 extern struct goodix_ts_device *tp_device;
 
+/* Private to the core, configuration and built-in firmware workers. */
+bool goodix_ts_io_get(struct goodix_ts_core *core, bool during_init);
+bool goodix_ts_io_put(struct goodix_ts_core *core);
+int goodix_ts_tool_irq(struct goodix_ts_core *core, bool enable);
+int goodix_ts_manual_reset(struct goodix_ts_core *core);
 int goodix_reset(struct goodix_ts_device *dev);
 int goodix_tp_reset(void);
 
@@ -768,6 +773,9 @@ static inline int goodix_do_fw_update(int mode)
 }
 #else
 int goodix_do_fw_update(int mode);
+int goodix_fw_startup(struct goodix_ts_core *core,
+		      struct goodix_module *modules);
+void goodix_fw_shutdown(struct goodix_ts_core *core);
 #endif
 
 #endif
