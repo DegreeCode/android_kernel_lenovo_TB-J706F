@@ -63,6 +63,7 @@ struct goodix_tools_data {
 	u32 length;
 	u8 *data;
 	bool filled;
+	bool cancelled;
 	struct list_head list;
 };
 
@@ -191,6 +192,24 @@ err_out:
 	return ret;
 }
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS
+void goodix_tools_cancel_reads(struct goodix_ts_core *core)
+{
+	struct goodix_tools_dev *dev = goodix_tools_dev;
+	struct goodix_tools_data *data;
+
+	if (!dev || READ_ONCE(dev->ts_core) != core)
+		return;
+	mutex_lock(&dev->mutex);
+	list_for_each_entry(data, &dev->head, list) {
+		if (!data->filled)
+			WRITE_ONCE(data->cancelled, true);
+	}
+	mutex_unlock(&dev->mutex);
+	wake_up_all(&dev->wq);
+}
+#endif
+
 /* read data from i2c synchronous,
  * success return bytes read, else return <= 0
  */
@@ -209,7 +228,8 @@ static int sync_read(struct goodix_tools_dev *dev, void __user *arg)
 				+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
 	tools_data.length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
 				+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
-	tools_data.filled = 0;
+	tools_data.filled = false;
+	tools_data.cancelled = false;
 
 	tools_data.data = kzalloc(tools_data.length, GFP_KERNEL);
 	if (!tools_data.data) {
@@ -218,10 +238,19 @@ static int sync_read(struct goodix_tools_dev *dev, void __user *arg)
 	}
 
 	mutex_lock(&dev->mutex);
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS
+	if (!goodix_ts_sync_readable(dev->ts_core)) {
+		mutex_unlock(&dev->mutex);
+		kfree(tools_data.data);
+		return -EAGAIN;
+	}
+#endif
 	list_add_tail(&tools_data.list, &dev->head);
 	mutex_unlock(&dev->mutex);
-	/* wait queue will timeout after 1 seconds */
-	wait_event_interruptible_timeout(dev->wq, tools_data.filled == 1, HZ * 3);
+	wait_event_interruptible_timeout(dev->wq,
+					 READ_ONCE(tools_data.filled) ||
+					 READ_ONCE(tools_data.cancelled),
+					 HZ * 3);
 
 	mutex_lock(&dev->mutex);
 	list_del(&tools_data.list);
@@ -236,7 +265,8 @@ static int sync_read(struct goodix_tools_dev *dev, void __user *arg)
 		}
 	} else {
 		ret = -EAGAIN;
-		ts_err("Wait queue timeout");
+		if (!tools_data.cancelled)
+			ts_err("Wait queue timeout");
 	}
 
 	kfree(tools_data.data);
@@ -560,9 +590,11 @@ static int goodix_tools_module_irq(struct goodix_ts_core *core_data,
 		}
 
 		list_for_each_entry_safe(tools_data, next, &dev->head, list) {
+			if (tools_data->filled || tools_data->cancelled)
+				continue;
 			if (!hw_ops->read(ts_dev, tools_data->reg_addr,
 					tools_data->data, tools_data->length)) {
-				tools_data->filled = 1;
+				WRITE_ONCE(tools_data->filled, true);
 			}
 		}
 		wake_up(&dev->wq);

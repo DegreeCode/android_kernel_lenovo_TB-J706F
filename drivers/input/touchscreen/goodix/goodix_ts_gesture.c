@@ -132,52 +132,37 @@ static ssize_t gsx_gesture_enable_show(struct goodix_ext_module *module,
 			 atomic_read(&gsx_gesture->registered));
 }
 
+/* Keep concurrent enable writes from reinitializing outstanding work. */
+static DEFINE_MUTEX(gesture_switch_lock);
+
 static ssize_t gsx_gesture_enable_store(struct goodix_ext_module *module,
-		const char *buf, size_t count)
+				       const char *buf, size_t count)
 {
-	unsigned int tmp;
-	int ret;
+	unsigned int enable;
+	int ret = 0;
 
-	if (READ_ONCE(gsx_gesture->unloading))
-		return -ENODEV;
-	if (sscanf(buf, "%u", &tmp) != 1) {
-		ts_info("Parameter illegal");
+	if (kstrtouint(buf, 10, &enable) || enable > 1)
 		return -EINVAL;
-	}
-	ts_debug("Tmp value =%d", tmp);
-
-	if (tmp == 1) {
-		if (atomic_read(&gsx_gesture->registered)) {
-			ts_debug("Gesture module has aready registered");
-			return count;
-		}
-		ret = goodix_register_ext_module(&gsx_gesture->module);
+	/* Do not wait for a registration that may still unwind this file. */
+	if (!READ_ONCE(gsx_gesture->kobj_initialized))
+		return -EAGAIN;
+	mutex_lock(&gesture_switch_lock);
+	flush_work(&module->work);
+	if (READ_ONCE(gsx_gesture->unloading)) {
+		ret = -ENODEV;
+	} else if (enable && !atomic_read(&gsx_gesture->registered)) {
+		ret = goodix_register_ext_module(module);
 		if (!ret) {
-			ts_info("Gesture module registered!");
-			atomic_set(&gsx_gesture->registered, 1);
-		} else {
-			atomic_set(&gsx_gesture->registered, 0);
-			ts_err("Gesture module register failed");
+			flush_work(&module->work);
+			if (!atomic_read(&gsx_gesture->registered))
+				ret = -ENODEV;
 		}
-	} else if (tmp == 0) {
-		if (!atomic_read(&gsx_gesture->registered)) {
-			ts_debug("Gesture module has aready unregistered");
-			return count;
-		}
-		ts_debug("Start unregistered gesture module");
-		ret = goodix_unregister_ext_module(&gsx_gesture->module);
-		if (!ret) {
-			atomic_set(&gsx_gesture->registered, 0);
-			ts_info("Gesture module unregistered success");
-		} else {
-			atomic_set(&gsx_gesture->registered, 1);
-			ts_err("Gesture module unregister failed: %d", ret);
-			return ret;
-		}
-	} else {
-		ts_err("Parameter error!");
-		return -EINVAL;
+	} else if (!enable && atomic_read(&gsx_gesture->registered)) {
+		ret = goodix_unregister_ext_module(module);
 	}
+	mutex_unlock(&gesture_switch_lock);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -298,7 +283,7 @@ static int gsx_gesture_init(struct goodix_ts_core *core_data,
 		goto exit_gesture_init;
 	}
 
-	gsx_gesture->kobj_initialized = 1;
+	WRITE_ONCE(gsx_gesture->kobj_initialized, 1);
 
 exit_gesture_init:
 	atomic_set(&gsx_gesture->registered, !ret);
@@ -494,7 +479,7 @@ static void gsx_unbind(void)
 		/* The enable attribute could have queued a final request. */
 		cancel_work_sync(&module->work);
 		kobject_put(&module->kobj);
-		gsx_gesture->kobj_initialized = 0;
+		WRITE_ONCE(gsx_gesture->kobj_initialized, 0);
 	}
 	gsx_gesture->cmd.initialized = 0;
 	gsx_gesture->exit_cmd.initialized = 0;

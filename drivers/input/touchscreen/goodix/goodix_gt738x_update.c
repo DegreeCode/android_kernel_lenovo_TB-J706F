@@ -269,76 +269,25 @@ err_size:
 	return r;
 }
 
-/**
- * goodix_check_update - compare the version of firmware running in
- *  touch device with the version getting from the firmware file.
- * @fw_info: firmware infomation to be compared
- * return: 0 no need do update,
- *         otherwise need do update
- */
+/* Only a newer, matching image is eligible for a normal update. */
 static int goodix_check_update(struct goodix_ts_device *dev,
-		const struct firmware_info *fw_info)
+			       const struct firmware_info *fw_info)
 {
-	struct goodix_ts_version fw_ver;
-	int ret = -EINVAL;
-  
-	//char tempchar[1];
-	//int i =0;
-	//memset(hardinfo,0,64);
-	//memset(tempchar,0,1);
-	/* read version from chip, if we got invalid
-	 * firmware version, maybe fimware in flash is
-	 * incorrect, so we need to update firmware
-	 */
-	ret = dev->hw_ops->read_version(dev, &fw_ver);
-	if (ret) {
-		ts_info("failed get active pid");
+	struct goodix_ts_version version = { 0 };
+	unsigned int pid_len = dev->reg.pid_len, vid_len = dev->reg.vid_len;
+	int ret;
+
+	if (!pid_len || pid_len > sizeof(fw_info->fw_pid) - 4 ||
+	    !vid_len || vid_len > sizeof(fw_info->fw_vid))
 		return -EINVAL;
-	}
 
-	if (fw_ver.valid) {
-		// should we compare PID before fw update?
-		// if fw patch demage the PID may unmatch but
-		// we should de update to recover it.
-		// TODO skip PID check
-		/*if (memcmp(fw_ver.pid, fw_info->fw_pid, dev->reg.pid_len)) {
-			ts_err("Product ID is not match %s != %s",
-				fw_ver.pid, fw_info->fw_pid);
-			return -EPERM;
-		}*/
-		ts_info("ic pid:%*ph\n",4,fw_ver.pid);
-		ts_info("fw pid:%*ph\n",8,fw_info->fw_pid);
-		ts_info("pid len:%d\n",dev->reg.pid_len);
-		if (memcmp(fw_ver.pid, &(fw_info->fw_pid[4]), dev->reg.pid_len)) {
-			ts_err("Product ID is not match\n");
-			return -EPERM;
-		}
+	ret = dev->hw_ops->read_version(dev, &version);
+	if (ret || !version.valid)
+		return ret < 0 ? ret : -EIO;
+	if (memcmp(version.pid, fw_info->fw_pid + 4, pid_len))
+		return -EPERM;
 
-		ts_info("ic vid:%*ph\n",4,fw_ver.vid);
-		ts_info("fw vid:%*ph\n",4,fw_info->fw_vid);
-/*
-		for(i =0;i<4;i++)
-			{
-		sprintf(tempchar,"%02x",fw_ver.vid[i]);
-	//	ts_info("tempchar %s",&tempchar);
-		strcat(hardinfo,tempchar);
-	//	ts_info("hardwareinfo %s",hardinfo);
-			}
-		strcat(hardinfo,":hehui");
-		ts_info("hardwareinfo %s",hardinfo);
-		register_hardware_info("TP_gt738x", hardinfo);
-	*/
-		ret = memcmp(fw_ver.vid, fw_info->fw_vid, dev->reg.vid_len);
-		if (ret == 0) {
-			ts_info("FW version is equal to the IC's");
-			return 0;
-		} else if (ret > 0) {
-			ts_info("Warning: fw version is lower the IC's");
-		}
-	} /* else invalid firmware, update firmware */
-
-	ts_info("Firmware needs to be updated");
-	return ret;
+	return memcmp(version.vid, fw_info->fw_vid, vid_len) < 0;
 }
 
 /**
@@ -942,18 +891,12 @@ static int goodix_fw_update_proc(struct fw_update_ctrl *fwu_ctrl)
 	if (!(fwu_ctrl->mode & UPDATE_MODE_FORCE)) {
 		r = goodix_check_update(fwu_ctrl->ts_dev,
 					&fwu_ctrl->fw_data.fw_info);
-		if (!r) {
+		if (r <= 0) {
 			fwu_ctrl->status = UPSTA_ABORT;
-			ts_info("fw update skiped");
+			ts_info("firmware update skipped: %d", r);
 			goto err_check_update;
 		}
-		//191219 EVB skip fw upgrade
-//	ts_info("fw update skiped");
-//	goto err_check_update;
-	} else {
-		ts_info("force update mode");
 	}
-	
 
 start_update:
 	fwu_ctrl->progress = 20;
@@ -1258,8 +1201,7 @@ static ssize_t goodix_sysfs_update_fwversion_show(
 	if (fw_ctrl->mode)
 		r = -EBUSY;
 	else
-		r = fw_ctrl->ts_dev->hw_ops->read_version(fw_ctrl->ts_dev,
-							  &fw_ver);
+		r = goodix_ts_read_version(fw_ctrl->core_data, &fw_ver);
 	mutex_unlock(&fw_ctrl->mutex);
 	goodix_ts_io_put(fw_ctrl->core_data);
 	if (r)

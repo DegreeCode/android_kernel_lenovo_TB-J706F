@@ -1448,50 +1448,29 @@ static int goodix_touch_handler(struct goodix_ts_device *dev,
 		}
 	}
 	
-	if (have_pen)
-		goodix_remap_trace_id(&buffer[IRQ_HEAD_LEN], 
-				BYTES_PER_COORD * GOODIX_MAX_TOUCH, touch_num-1);
-	else
-		goodix_remap_trace_id(&buffer[IRQ_HEAD_LEN], 
-				BYTES_PER_COORD * GOODIX_MAX_TOUCH, touch_num);
-	
+	goodix_remap_trace_id(&buffer[IRQ_HEAD_LEN],
+			      BYTES_PER_COORD * GOODIX_MAX_TOUCH,
+			      touch_num - (have_pen && touch_num));
 
-	if (have_pen && (touch_num == 1)) {
+	if (have_pen && touch_num) {
 #ifdef PEN_HIGHER_PRIORITY
+		/* Release fingers and report the pen in this frame. */
 		if (pre_finger_num) {
 			ts_event->event_type |= EVENT_TOUCH;
-			goodix_parse_finger(dev, touch_data,
-				    buffer, 0);
+			goodix_parse_finger(dev, touch_data, buffer, 0);
 			pre_finger_num = 0;
-		} else {
-			ts_event->event_type |= EVENT_PEN;
-			goodix_parse_pen(dev, pen_data, buffer, touch_num);
-			pre_pen_num = touch_num;
-		}
-	} else if (have_pen && (touch_num > 1)) {
-		if (pre_finger_num) {
-			ts_event->event_type |= EVENT_TOUCH;
-			goodix_parse_finger(dev, touch_data,
-				    buffer, 0);
-			pre_finger_num = 0;
-		} else {
-			ts_event->event_type |= EVENT_PEN;
-			goodix_parse_pen(dev, pen_data, buffer, touch_num);
-			pre_pen_num = 1;
 		}
 #else
-		ts_event->event_type |= EVENT_PEN;
-		goodix_parse_pen(dev, pen_data, buffer, touch_num);
-		pre_pen_num = touch_num;
-	} else if (have_pen && (touch_num > 1)) {
-		ts_event->event_type |= EVENT_TOUCH;
-		goodix_parse_finger(dev, touch_data,
-				    buffer, touch_num-1);
-		pre_finger_num = touch_num-1;
+		if (touch_num > 1 || pre_finger_num) {
+			ts_event->event_type |= EVENT_TOUCH;
+			goodix_parse_finger(dev, touch_data, buffer,
+					    touch_num - 1);
+		}
+		pre_finger_num = touch_num - 1;
+#endif
 		ts_event->event_type |= EVENT_PEN;
 		goodix_parse_pen(dev, pen_data, buffer, touch_num);
 		pre_pen_num = 1;
-#endif
 	} else if ((!have_pen) && touch_num > 0) {
 		ts_event->event_type |= EVENT_TOUCH;
 		goodix_parse_finger(dev, touch_data,buffer, touch_num);
@@ -1517,6 +1496,7 @@ static int goodix_touch_handler(struct goodix_ts_device *dev,
 		pre_finger_num = 0;
 	}
 	goodix_parse_key(dev, ts_event, touch_data, buffer);
+	r = 0;
 
 exit_clean_sta:
 	return r;
@@ -1543,8 +1523,7 @@ static int goodix_event_handler(struct goodix_ts_device *dev,
 	event_sta = pre_buf[0];
 	if (likely((event_sta & GOODIX_TOUCH_EVENT) == GOODIX_TOUCH_EVENT)) {
 		/* handle touch event */
-		goodix_touch_handler(dev, ts_event, pre_buf,
-				     		 pre_read_len);
+		r = goodix_touch_handler(dev, ts_event, pre_buf, pre_read_len);
 	} else if ((event_sta & GOODIX_GESTURE_EVENT) ==
 		   GOODIX_GESTURE_EVENT) {
 		/* handle gesture event */
@@ -1767,17 +1746,23 @@ static struct i2c_driver goodix_i2c_driver = {
 void goodix_ts_dev_release(void)
 {
 	i2c_del_driver(&goodix_i2c_driver);
+	goodix_display_detach();
 }
 
 static int __init goodix_i2c_init(void)
 {
-	ts_info("Goodix driver init");
-	return i2c_add_driver(&goodix_i2c_driver);
+	int ret;
+
+	goodix_display_attach();
+	ret = i2c_add_driver(&goodix_i2c_driver);
+	if (ret)
+		goodix_display_detach();
+	return ret;
 }
 
 static void __exit goodix_i2c_exit(void)
 {
-	i2c_del_driver(&goodix_i2c_driver);
+	goodix_ts_dev_release();
 	ts_info("Goodix driver exit");
 }
 

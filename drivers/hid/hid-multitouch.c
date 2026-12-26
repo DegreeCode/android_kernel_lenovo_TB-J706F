@@ -43,6 +43,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/input/mt.h>
+#include "hid-pearl.h"
 #include <linux/string.h>
 #include <linux/timer.h>
 
@@ -1057,7 +1058,8 @@ static void mt_report(struct hid_device *hid, struct hid_report *report)
 	if (hid->bus == BUS_I2C && hid->connection_work.func &&
 	    report->id != 0x06 &&
 	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
-	    field && field->hidinput && field->hidinput->input) {
+	    field && field->hidinput && field->hidinput->input &&
+	    pearl_can_wake(field->hidinput->input)) {
 		struct input_dev *input = field->hidinput->input;
 
 		input_report_key(input, KEY_POWER, 1);

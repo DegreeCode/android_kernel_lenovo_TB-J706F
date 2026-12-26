@@ -95,6 +95,12 @@ static DEFINE_MUTEX(goodix_pm_lock);
 static DEFINE_MUTEX(goodix_init_lock);
 static DEFINE_MUTEX(goodix_esd_io_lock);
 
+/* Covered by goodix_pm_lock, even across an I2C unbind and rebind. */
+static struct goodix_ts_pm *goodix_ready_pm;
+static bool goodix_display_on = true;
+
+static void goodix_replay_sleep(struct goodix_ts_pm *pm, bool enable);
+
 static struct goodix_ts_pm *goodix_pm_state(struct goodix_ts_core *core)
 {
 	return container_of(core, struct goodix_ts_pm, core);
@@ -216,6 +222,14 @@ static void  __do_register_ext_module(struct work_struct *work)
 	goodix_modules.count++;
 	mutex_unlock(&goodix_modules.mutex);
 
+	/* A new gesture listener may arrive after the IC has gone to sleep. */
+	if (module->priority == EXTMOD_PRIO_GESTURE) {
+		mutex_lock(&goodix_pm_lock);
+		if (goodix_ready_pm && !goodix_ready_pm->gesture_active)
+			goodix_replay_sleep(goodix_ready_pm, true);
+		mutex_unlock(&goodix_pm_lock);
+	}
+
 	ts_info("Module [%s] registered,priority:%u",
 		module->name,
 		module->priority);
@@ -251,14 +265,7 @@ int goodix_register_ext_module(struct goodix_ext_module *module)
 }
 EXPORT_SYMBOL_GPL(goodix_register_ext_module);
 
-/**
- * goodix_unregister_ext_module - interface for external module
- * to unregister external modules
- *
- * @module: pointer to external module
- * return: 0 ok, <0 failed
- */
-int goodix_unregister_ext_module(struct goodix_ext_module *module)
+static int goodix_remove_ext_module(struct goodix_ext_module *module)
 {
 	struct goodix_ext_module *ext_module, *next;
 	bool found = false;
@@ -318,6 +325,32 @@ int goodix_unregister_ext_module(struct goodix_ext_module *module)
 	ts_info("Moudle [%s] unregistered",
 		module->name ? module->name : " ");
 	return 0;
+}
+
+int goodix_unregister_ext_module(struct goodix_ext_module *module)
+{
+	struct goodix_ts_pm *pm;
+	bool gesture, enabled;
+	int ret;
+
+	if (!module || module->priority != EXTMOD_PRIO_GESTURE)
+		return goodix_remove_ext_module(module);
+
+	/* Drain the IRQ before removing its gesture acknowledgment hook. */
+	mutex_lock(&goodix_pm_lock);
+	pm = goodix_ready_pm;
+	gesture = pm && pm->gesture_active;
+	enabled = gesture && atomic_read(&pm->core.irq_enabled);
+	if (enabled)
+		goodix_ts_set_irq(&pm->core, false);
+
+	ret = goodix_remove_ext_module(module);
+	if (ret && enabled)
+		goodix_ts_set_irq(&pm->core, true);
+	else if (!ret && gesture)
+		goodix_replay_sleep(pm, false);
+	mutex_unlock(&goodix_pm_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(goodix_unregister_ext_module);
 
@@ -492,30 +525,52 @@ static ssize_t goodix_ts_driver_info_show(struct device *dev,
 			GOODIX_DRIVER_VERSION);
 }
 
-/* show chip infoamtion */
-static ssize_t goodix_ts_chip_info_show(struct device  *dev,
-		struct device_attribute *attr, char *buf)
+/* Both version attributes must respect controller sleep and reset. */
+int goodix_ts_read_version(struct goodix_ts_core *core,
+			   struct goodix_ts_version *version)
 {
-	struct goodix_ts_core *core_data =
-		dev_get_drvdata(dev);
-	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	struct goodix_ts_version chip_ver;
-	int r, cnt = 0;
+	struct goodix_ts_device *dev = core->ts_dev;
+	int ret;
 
-	cnt += snprintf(buf, PAGE_SIZE, "TouchDeviceName:%s\n", ts_dev->name);
-	if (ts_dev->hw_ops->read_version) {
-		r = ts_dev->hw_ops->read_version(ts_dev, &chip_ver);
-		if (!r && chip_ver.valid) {
-			cnt += snprintf(&buf[cnt], PAGE_SIZE,
-				"PID:%s\nVID:%02x%02x%02x%02x\nSensID:%02x\n",
-				chip_ver.pid, chip_ver.vid[0],
-				chip_ver.vid[1], chip_ver.vid[2],
-				chip_ver.vid[3], chip_ver.sensor_id);
-		}
-	}
-
-	return cnt;
+	ret = goodix_ts_command_begin(core);
+	if (ret)
+		return ret;
+	ret = dev->hw_ops->read_version(dev, version);
+	goodix_ts_command_end(core);
+	return ret ?: (version->valid ? 0 : -EIO);
 }
+
+static ssize_t goodix_ts_chip_info_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct goodix_ts_core *core = dev_get_drvdata(dev);
+	struct goodix_ts_version version = { 0 };
+	int ret;
+
+	ret = goodix_ts_read_version(core, &version);
+	if (ret)
+		return ret;
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "TouchDeviceName:%s\nPID:%.*s\nVID:%02x%02x%02x%02x\nSensID:%02x\n",
+			 core->ts_dev->name, GOODIX_PID_MAX_LEN, version.pid,
+			 version.vid[0], version.vid[1], version.vid[2],
+			 version.vid[3], version.sensor_id);
+}
+
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS
+bool goodix_ts_sync_readable(struct goodix_ts_core *core)
+{
+	struct goodix_ts_pm *pm = goodix_pm_state(core);
+
+	return READ_ONCE(pm->ready) && !READ_ONCE(pm->removing) &&
+	       READ_ONCE(pm->screen_on) && !READ_ONCE(pm->fw_updating) &&
+	       !READ_ONCE(pm->resume_pending) &&
+	       !atomic_read(&core->suspended) &&
+	       atomic_read(&core->irq_enabled);
+}
+#endif
 
 /* Exclude firmware, lid resets and display transitions from manual I/O. */
 int goodix_ts_command_begin(struct goodix_ts_core *core)
@@ -975,10 +1030,8 @@ static ssize_t goodix_ts_writemode_store(struct device *dev,
 	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->write)
 		return -ENODEV;
 
-	if (sscanf(buf, "%d", &val) != 1) {
-		pr_err("get status faile\n");
+	if (kstrtoint(buf, 10, &val) || (val != 0 && val != 1))
 		return -EINVAL;
-	}
 
 	ret = goodix_ts_command_begin(core_data);
 	if (ret)
@@ -989,13 +1042,13 @@ static ssize_t goodix_ts_writemode_store(struct device *dev,
 	else
 		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, cmd_off,
 					    sizeof(cmd_off));
+	if (!ret)
+		WRITE_ONCE(write_mode, val);
 	goodix_ts_command_end(core_data);
 	if (ret) {
 		ts_err("write_mode %d command failed: %d", val, ret);
-		return -EINVAL;
+		return ret;
 	}
-
-	WRITE_ONCE(write_mode, val);
 	return count;
 }
 
@@ -1262,11 +1315,13 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
 	int r;
 
 	core_data->irq_trig_cnt++;
-	/* Gesture entry can temporarily unmask the IRQ during a replay. */
-	if (READ_ONCE(goodix_pm_state(core_data)->suspend_pending))
-		return IRQ_HANDLED;
-	/* inform external module */
+	/* Wait for a gesture command in flight before deciding to skip it. */
 	mutex_lock(&goodix_modules.mutex);
+	if (READ_ONCE(goodix_pm_state(core_data)->suspend_pending) &&
+	    !READ_ONCE(goodix_pm_state(core_data)->gesture_active)) {
+		mutex_unlock(&goodix_modules.mutex);
+		return IRQ_HANDLED;
+	}
 	list_for_each_entry_safe(ext_module, next,
 				 &goodix_modules.head, list) {
 		if (!ext_module->funcs->irq_event)
@@ -1831,6 +1886,7 @@ static int goodix_ts_irq_policy(struct goodix_ts_core *core, bool enable,
 		if (core->ts_esd.ts_core)
 			goodix_ts_esd_off(core);
 		goodix_ts_set_irq(core, false);
+		goodix_tools_cancel_reads(core);
 	} else if (!pm->screen_on && !pm->fw_updating &&
 		   !pm->suspend_pending && atomic_read(&core->suspended)) {
 		/* Keep the IRQ only for a confirmed gesture entry. */
@@ -2169,23 +2225,74 @@ out:
 }
 
 /*
+ * Switch between normal sleep and gesture mode without a display wake.
+ * The IRQ thread also needs the module mutex, so never drain it there.
+ */
+static void goodix_replay_sleep(struct goodix_ts_pm *pm, bool enable)
+{
+	struct goodix_ts_core *core = &pm->core;
+	struct goodix_ts_device *dev = core->ts_dev;
+	int ret;
+
+	lockdep_assert_held(&goodix_pm_lock);
+	if (pm->screen_on || !pm->ready || pm->removing)
+		return;
+
+	WRITE_ONCE(pm->suspend_pending, true);
+	pm->restore_irq = enable;
+	if (pm->fw_updating)
+		return;
+
+	goodix_ts_set_irq(core, false);
+	if (atomic_read(&core->suspended)) {
+#ifdef CONFIG_PINCTRL
+		if (core->pinctrl)
+			pinctrl_select_state(core->pinctrl,
+					     core->pin_sta_active);
+#endif
+		ret = dev->hw_ops->resume(dev);
+		if (ret == -EBUS)
+			ret = dev->hw_ops->resume(dev);
+		if (ret) {
+			ts_err("Gesture mode reset failed: %d", ret);
+			pm->restore_irq = false;
+			goto out;
+		}
+		atomic_set(&core->suspended, 0);
+	}
+	goodix_ts_do_suspend(core);
+out:
+	WRITE_ONCE(pm->suspend_pending, false);
+}
+
+/*
  * All transitions run under goodix_pm_lock. A dispatched worker may
  * already be waiting on that lock, so cancel without waiting and check
  * the current display request again in the worker.
  */
-static int goodix_ts_suspend(struct goodix_ts_core *core)
+static int goodix_ts_suspend_locked(struct goodix_ts_core *core)
 {
 	struct goodix_ts_pm *pm = goodix_pm_state(core);
 	int ret = 0;
 
-	mutex_lock(&goodix_pm_lock);
+	lockdep_assert_held(&goodix_pm_lock);
 	pm->screen_on = false;
+	goodix_tools_cancel_reads(core);
 	pm->resume_pending = false;
 	cancel_delayed_work(&pm->resume_work);
 	if (!pm->removing && !pm->fw_updating) {
 		ret = goodix_ts_do_suspend(core);
 		WRITE_ONCE(pm->suspend_pending, false);
 	}
+	return ret;
+}
+
+static int goodix_ts_suspend(struct goodix_ts_core *core)
+{
+	int ret;
+
+	mutex_lock(&goodix_pm_lock);
+	ret = goodix_ts_suspend_locked(core);
 	mutex_unlock(&goodix_pm_lock);
 	return ret;
 }
@@ -2217,8 +2324,7 @@ static void goodix_ts_resume_work(struct work_struct *work)
 	if (pm->removing || pm->fw_updating)
 		goto out;
 	if (!pm->screen_on && pm->suspend_pending) {
-		goodix_ts_do_suspend(&pm->core);
-		WRITE_ONCE(pm->suspend_pending, false);
+		goodix_replay_sleep(pm, pm->restore_irq);
 	} else if (pm->screen_on && pm->resume_pending && pm->resume_retries) {
 		pm->resume_retries--;
 		goodix_ts_try_resume(pm);
@@ -2227,12 +2333,12 @@ out:
 	mutex_unlock(&goodix_pm_lock);
 }
 
-static int goodix_ts_resume(struct goodix_ts_core *core)
+static int goodix_ts_resume_locked(struct goodix_ts_core *core)
 {
 	struct goodix_ts_pm *pm = goodix_pm_state(core);
 	int ret = 0;
 
-	mutex_lock(&goodix_pm_lock);
+	lockdep_assert_held(&goodix_pm_lock);
 	if (!pm->removing && (!pm->screen_on || pm->resume_pending ||
 			      !pm->resume_confirmed)) {
 		pm->screen_on = true;
@@ -2243,6 +2349,15 @@ static int goodix_ts_resume(struct goodix_ts_core *core)
 		if (!pm->fw_updating)
 			ret = goodix_ts_try_resume(pm);
 	}
+	return ret;
+}
+
+static int goodix_ts_resume(struct goodix_ts_core *core)
+{
+	int ret;
+
+	mutex_lock(&goodix_pm_lock);
+	ret = goodix_ts_resume_locked(core);
 	mutex_unlock(&goodix_pm_lock);
 	return ret;
 }
@@ -2256,6 +2371,7 @@ static void goodix_ts_fw_event(struct goodix_ts_core *core,
 		return;
 	if (action == NOTIFY_FWUPDATE_START) {
 		pm->fw_updating = true;
+		goodix_tools_cancel_reads(core);
 		cancel_delayed_work(&pm->resume_work);
 		return;
 	}
@@ -2278,7 +2394,8 @@ static void goodix_ts_fw_event(struct goodix_ts_core *core,
 		else if (action == NOTIFY_FWUPDATE_FAILED)
 			pm->resume_pending = true;
 	}
-	if (!pm->screen_on && !atomic_read(&core->suspended)) {
+	if (!pm->screen_on && (pm->suspend_pending ||
+			       !atomic_read(&core->suspended))) {
 		WRITE_ONCE(pm->suspend_pending, true);
 		schedule_delayed_work(&pm->resume_work, 0);
 	} else if (pm->screen_on && pm->resume_pending) {
@@ -2321,28 +2438,53 @@ int goodix_ts_fb_notifier_callback(struct notifier_block *self,
 	return 0;
 }
 #endif
-#if defined (CONFIG_DRM)
-int goodix_drm_notifier_callback(struct notifier_block *self,
-				 unsigned long event, void *data)
+#ifdef CONFIG_DRM
+static int goodix_drm_notifier_callback(struct notifier_block *self,
+					unsigned long event, void *data)
 {
 	const struct msm_drm_notifier *ev = data;
-	struct goodix_ts_core *core_data;
 	const int *blank;
+	bool on;
 
-	ts_info("goodix_drm_notifier_callback");
 	if (!ev || ev->id != MSM_DRM_PRIMARY_DISPLAY || !ev->data)
 		return 0;
 
-	core_data = container_of(self, struct goodix_ts_core, fb_notifier);
 	blank = ev->data;
 	if (event == MSM_DRM_EARLY_EVENT_BLANK &&
 	    *blank == MSM_DRM_BLANK_POWERDOWN)
-		goodix_ts_suspend(core_data);
+		on = false;
 	else if (event == MSM_DRM_EVENT_BLANK &&
 		 *blank == MSM_DRM_BLANK_UNBLANK)
-		goodix_ts_resume(core_data);
+		on = true;
+	else
+		return 0;
 
+	mutex_lock(&goodix_pm_lock);
+	goodix_display_on = on;
+	if (goodix_ready_pm) {
+		if (on)
+			goodix_ts_resume_locked(&goodix_ready_pm->core);
+		else
+			goodix_ts_suspend_locked(&goodix_ready_pm->core);
+	}
+	mutex_unlock(&goodix_pm_lock);
 	return 0;
+}
+
+/* Remember the last blank even during configuration or a late rebind. */
+static struct notifier_block goodix_display_notifier = {
+	.notifier_call = goodix_drm_notifier_callback,
+};
+
+void goodix_display_attach(void)
+{
+	if (msm_drm_register_client(&goodix_display_notifier))
+		ts_err("Failed to register display notifier");
+}
+
+void goodix_display_detach(void)
+{
+	msm_drm_unregister_client(&goodix_display_notifier);
 }
 #endif
 
@@ -2481,15 +2623,7 @@ static int goodix_ts_configure(struct goodix_ts_core *core_data)
 	/* ESD must receive even the first display powerdown. */
 	goodix_ts_esd_init(core_data);
 
-/*#ifdef CONFIG_FB
-	core_data->fb_notifier.notifier_call = goodix_ts_fb_notifier_callback;
-	if (fb_register_client(&core_data->fb_notifier))
-		ts_err("Failed to register fb notifier client:%d", r);*/
-#ifdef CONFIG_DRM
-	core_data->fb_notifier.notifier_call = goodix_drm_notifier_callback;
-	if(msm_drm_register_client(&core_data->fb_notifier))
-		ts_info(" Unable to register goodix fb_notifier");
-#elif defined(CONFIG_HAS_EARLYSUSPEND)
+#if !defined(CONFIG_DRM) && defined(CONFIG_HAS_EARLYSUSPEND)
 	core_data->early_suspend.level = EARLY_SUSPEND_LEVEL_BLANK_SCREEN + 1;
 	core_data->early_suspend.resume = goodix_ts_lateresume;
 	core_data->early_suspend.suspend = goodix_ts_earlysuspend;
@@ -2521,7 +2655,12 @@ int goodix_ts_stage2_init(struct goodix_ts_core *core_data)
 	if (!goodix_pm_state(core_data)->removing) {
 		ret = goodix_ts_configure(core_data);
 		mutex_lock(&goodix_pm_lock);
-		goodix_pm_state(core_data)->ready = !ret;
+		if (!ret) {
+			goodix_ready_pm = goodix_pm_state(core_data);
+			goodix_ready_pm->ready = true;
+			if (!goodix_display_on)
+				goodix_ts_suspend_locked(core_data);
+		}
 		mutex_unlock(&goodix_pm_lock);
 	}
 	mutex_unlock(&goodix_init_lock);
@@ -2664,6 +2803,9 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	mutex_lock(&goodix_init_lock);
 	mutex_lock(&goodix_pm_lock);
 	pm->removing = true;
+	if (goodix_ready_pm == pm)
+		goodix_ready_pm = NULL;
+	goodix_tools_cancel_reads(core_data);
 	pm->resume_pending = false;
 	WRITE_ONCE(pm->suspend_pending, false);
 	if (!pm->io_users)
@@ -2676,10 +2818,7 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	mutex_unlock(&goodix_init_lock);
 	/* Completion callbacks can take both locks and use the notifier. */
 	wait_for_completion(&pm->io_idle);
-#ifdef CONFIG_DRM
-	if (core_data->fb_notifier.notifier_call)
-		msm_drm_unregister_client(&core_data->fb_notifier);
-#elif defined(CONFIG_HAS_EARLYSUSPEND)
+#if !defined(CONFIG_DRM) && defined(CONFIG_HAS_EARLYSUSPEND)
 	if (core_data->early_suspend.suspend)
 		unregister_early_suspend(&core_data->early_suspend);
 #endif

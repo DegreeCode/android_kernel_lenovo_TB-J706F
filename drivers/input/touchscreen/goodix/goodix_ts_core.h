@@ -759,6 +759,21 @@ int goodix_ts_tool_irq(struct goodix_ts_core *core, bool enable);
 int goodix_ts_manual_reset(struct goodix_ts_core *core);
 int goodix_ts_command_begin(struct goodix_ts_core *core);
 void goodix_ts_command_end(struct goodix_ts_core *core);
+int goodix_ts_read_version(struct goodix_ts_core *core,
+			   struct goodix_ts_version *version);
+#ifdef CONFIG_DRM
+void goodix_display_attach(void);
+void goodix_display_detach(void);
+#else
+static inline void goodix_display_attach(void) {}
+static inline void goodix_display_detach(void) {}
+#endif
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_TOOLS
+bool goodix_ts_sync_readable(struct goodix_ts_core *core);
+void goodix_tools_cancel_reads(struct goodix_ts_core *core);
+#else
+static inline void goodix_tools_cancel_reads(struct goodix_ts_core *core) {}
+#endif
 #ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X_GESTURE
 void goodix_gesture_attach(void);
 void goodix_gesture_detach(void);

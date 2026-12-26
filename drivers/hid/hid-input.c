@@ -33,6 +33,7 @@
 #include <linux/hid-debug.h>
 
 #include "hid-ids.h"
+#include "hid-pearl.h"
 
 #define unk	KEY_UNKNOWN
 //bool hidinputreg;
@@ -1367,7 +1368,8 @@ void hidinput_hid_event(struct hid_device *hid, struct hid_field *field, struct 
 	/* Cover status (ID 6) must not consume the next physical wake. */
 	if (hid->bus == BUS_I2C && hid->connection_work.func &&
 	    READ_ONCE(irq_wake_enabled) && READ_ONCE(power_flag) == 1 &&
-	    field->report->id != 0x06 && usage->code != KEY_COFFEE) {
+	    field->report->id != 0x06 && usage->code != KEY_COFFEE &&
+	    pearl_can_wake(input)) {
 		input_report_key(input, KEY_POWER, 1);
 		input_sync(input);
 		input_report_key(input, KEY_POWER, 0);
@@ -1771,6 +1773,10 @@ int hidinput_connect(struct hid_device *hid, unsigned int force)
 		if (drv->input_configured &&
 		    drv->input_configured(hid, hidinput))
 			goto out_unwind;
+		if (hid->bus == BUS_I2C && hid->connection_work.func &&
+		    test_bit(EV_KEY, hidinput->input->evbit))
+			input_set_capability(hidinput->input, EV_KEY,
+					     KEY_POWER);
 		if (input_register_device(hidinput->input))
 			goto out_unwind;
 		hidinput->registered = true;

@@ -44,6 +44,7 @@
 #include <soc/qcom/pearl.h>
 
 #include "../hid-ids.h"
+#include "../hid-pearl.h"
 #include "i2c-hid.h"
 #ifdef CONFIG_FB
 //#include <linux/notifier.h>
@@ -106,6 +107,7 @@ static int pearl_cradle_target;
 static bool pearl_screen_off;
 static unsigned int pearl_screen_generation;
 static bool pearl_attach_pending;
+static unsigned long pearl_wake_deadline;
 static char *cradle_enter_env[] = { "cradle_mode=on", NULL };
 static char *cradle_exit_env[] = { "cradle_mode=off", NULL };
 
@@ -515,6 +517,24 @@ out_unlock:
 	return ret;
 }
 
+/* Shared deadline for registration retries and delayed evdev opens. */
+static unsigned int pearl_wake_budget(unsigned long now, unsigned int ms)
+{
+	if (!pearl_attach_pending || !READ_ONCE(irq_wake_enabled) ||
+	    time_after_eq(now, pearl_wake_deadline))
+		return 0;
+
+	return min(ms, jiffies_to_msecs(pearl_wake_deadline - now));
+}
+
+static void pearl_hold_wake(struct i2c_hid *ihid, unsigned int ms)
+{
+	unsigned int budget = pearl_wake_budget(jiffies, ms);
+
+	if (budget)
+		pm_wakeup_event(&ihid->client->dev, budget);
+}
+
 /* Count executions under pearl_lock. An older timer can serve a new report. */
 static void i2c_hid_pearl_queue_retry(struct i2c_hid *ihid)
 {
@@ -532,36 +552,39 @@ static void i2c_hid_pearl_queue_retry(struct i2c_hid *ihid)
 	    (!power_status || !READ_ONCE(ihid->hid->inputregister))) {
 		/* An inherited timer can still have its full 400 ms left. */
 		if (queued || !retries)
-			pm_wakeup_event(&ihid->client->dev,
-					(queued ? delay : 400) + 200);
+			pearl_hold_wake(ihid, (queued ? delay : 400) + 200);
 	}
 }
 
 static void i2c_hid_pearl_pwkey(struct i2c_hid *ihid)
 {
+	struct i2c_hid *peer;
+
 	if (power_status)
 		return;
-	if (register_input_pwkey())
+	if (register_input_pwkey()) {
 		i2c_hid_pearl_queue_retry(ihid);
-	else
-		power_status = 1;
+		return;
+	}
+	power_status = 1;
+	/* ELAN can succeed after Lenovo has exhausted its own attempts. */
+	if (!pearl_attach_pending)
+		return;
+	list_for_each_entry(peer, &pearl_devices, pearl_node) {
+		if (peer != ihid && peer->hid->vendor == USB_VENDOR_ID_LENOVO)
+			schedule_work(&peer->hid->connection_work);
+	}
 }
 
-/* An in-kernel key handler can open kb_input before Android opens evdev. */
+/* Serialize virtual input closure with the report. */
 static bool i2c_hid_pearl_emit_wake(void)
 {
-	struct input_handle *handle;
-	bool sent = false;
+	bool sent;
 
 	mutex_lock(&kb_input_dev->mutex);
-	list_for_each_entry(handle, &kb_input_dev->h_list, d_node) {
-		if (handle->open && handle->handler->name &&
-		    !strcmp(handle->handler->name, "evdev")) {
-			report_powerkey();
-			sent = true;
-			break;
-		}
-	}
+	sent = pearl_can_wake(kb_input_dev);
+	if (sent)
+		report_powerkey();
 	mutex_unlock(&kb_input_dev->mutex);
 	return sent;
 }
@@ -571,7 +594,7 @@ static void i2c_hid_pearl_wake(struct i2c_hid *ihid)
 {
 	unsigned int delay;
 
-	if (!READ_ONCE(irq_wake_enabled)) {
+	if (!pearl_wake_budget(jiffies, 1)) {
 		pearl_attach_pending = false;
 	} else if (!power_status) {
 		i2c_hid_pearl_queue_retry(ihid);
@@ -582,7 +605,7 @@ static void i2c_hid_pearl_wake(struct i2c_hid *ihid)
 		delay = 25 << ihid->wake_retries;
 		if (queue_delayed_work(system_freezable_wq, &ihid->wake_retry,
 				       msecs_to_jiffies(delay)))
-			pm_wakeup_event(&ihid->client->dev, delay + 200);
+			pearl_hold_wake(ihid, delay + 200);
 	}
 }
 
@@ -655,7 +678,7 @@ static void i2c_hid_pearl_sync(struct i2c_hid *ihid)
 	if (pearl_attach_pending) {
 		if (!power_flag) {
 			ihid->wake_retries = 0;
-			pm_wakeup_event(&ihid->client->dev, 200);
+			pearl_hold_wake(ihid, 200);
 		}
 		i2c_hid_pearl_wake(ihid);
 	}
@@ -741,9 +764,13 @@ static void i2c_hid_pearl_status(struct i2c_hid *ihid, const u8 *report,
 	u8 status = report[3];
 
 	pearl_generation++;
-	if (kb_connect != (status & BIT(0)))
-		pearl_attach_pending = (status & BIT(0)) &&
-			screen_generation == pearl_screen_generation;
+	if (kb_connect != (status & BIT(0))) {
+		pearl_attach_pending = (status & BIT(0)) && pearl_screen_off &&
+			screen_generation == pearl_screen_generation &&
+			READ_ONCE(irq_wake_enabled);
+		if (pearl_attach_pending)
+			pearl_wake_deadline = jiffies + msecs_to_jiffies(1200);
+	}
 	WRITE_ONCE(kb_connect, status & BIT(0));
 	tpd_status = (status >> 6) & 1;
 	kb_status = (status >> 4) & 3;
@@ -1439,6 +1466,12 @@ static int register_input_pwkey(void)
 		       __func__);
 		input_free_device(kb_input_dev);
 		kb_input_dev = NULL;
+	} else if (IS_BUILTIN(CONFIG_INPUT_EVDEV) &&
+		   !pearl_has_evdev(kb_input_dev, false)) {
+		/* Input registration can succeed without evdev. */
+		input_unregister_device(kb_input_dev);
+		kb_input_dev = NULL;
+		ret = -ENODEV;
 	}
 
 	return ret;
