@@ -244,6 +244,8 @@ static void tsens_therm_fwk_notify(struct work_struct *work)
 
 	TSENS_DBG(tmdev, "Controller %pK\n", &tmdev->phys_addr_tm);
 	for (i = 0; i < TSENS_MAX_SENSORS; i++) {
+		if (IS_ERR_OR_NULL(tmdev->sensor[i].tzd))
+			continue;
 		if (tmdev->ops->sensor_en(tmdev, i)) {
 			rc = tsens_get_temp(&tmdev->sensor[i], &temp);
 			if (rc) {

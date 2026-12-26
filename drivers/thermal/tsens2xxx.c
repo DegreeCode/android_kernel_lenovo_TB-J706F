@@ -69,6 +69,9 @@
 #define TSENS_TM_TRDY_FIRST_ROUND_COMPLETE_SHIFT	3
 #define TSENS_INIT_ID	0x5
 #define TSENS_RECOVERY_LOOP_COUNT 5
+#define TSENS_WRITE_RETRIES 100
+#define TSENS_TM_INT_ENABLE_ALL (TSENS_TM_CRITICAL_INT_EN | \
+				 TSENS_TM_UPPER_INT_EN | TSENS_TM_LOWER_INT_EN)
 
 static void msm_tsens_convert_temp(int last_temp, int *temp)
 {
@@ -133,11 +136,81 @@ static int __tsens2xxx_hw_init(struct tsens_device *tmdev)
 	int_mask_addr = TSENS_TM_UPPER_LOWER_INT_MASK(tmdev->tsens_tm_addr);
 	writel_relaxed(TSENS_TM_UPPER_LOWER_INT_DISABLE, int_mask_addr);
 
-	writel_relaxed(TSENS_TM_CRITICAL_INT_EN |
-		TSENS_TM_UPPER_INT_EN | TSENS_TM_LOWER_INT_EN,
-		TSENS_TM_INT_EN(tmdev->tsens_tm_addr));
+	writel_relaxed(TSENS_TM_INT_ENABLE_ALL,
+		       TSENS_TM_INT_EN(tmdev->tsens_tm_addr));
 
 	return 0;
+}
+
+/* The retry budget must not depend on whether TSENS_DBG evaluates its args. */
+static int tsens2xxx_sync_for_scm(struct tsens_device *tmdev)
+{
+	void __iomem *reg = TSENS_TM_INT_EN(tmdev->tsens_tm_addr);
+	int attempt;
+
+	for (attempt = 0; attempt < TSENS_WRITE_RETRIES; attempt++) {
+		writel_relaxed(TSENS_TM_CRITICAL_INT_EN, reg);
+		if (readl_relaxed(reg) & TSENS_TM_CRITICAL_INT_EN)
+			return 0;
+
+		if (attempt + 1 < TSENS_WRITE_RETRIES)
+			usleep_range(2000, 2200);
+	}
+
+	/* Do not leave only the critical interrupt enabled on timeout. */
+	writel_relaxed(TSENS_TM_INT_ENABLE_ALL, reg);
+	/* Complete the restore before releasing recovery ownership. */
+	mb();
+	pr_err_ratelimited("TSENS write timed out before SCM recovery\n");
+	return -ETIMEDOUT;
+}
+
+static bool tsens2xxx_enabled(struct tsens_device *tmdev)
+{
+	void __iomem *ctrl = TSENS_CTRL_ADDR(tmdev->tsens_srot_addr + 0x4);
+	void __iomem *reg = TSENS_TM_INT_EN(tmdev->tsens_tm_addr);
+
+	if (!(readl_relaxed(ctrl) & TSENS_EN))
+		return false;
+
+	return (readl_relaxed(reg) & TSENS_TM_INT_ENABLE_ALL) ==
+		TSENS_TM_INT_ENABLE_ALL;
+}
+
+static bool tsens2xxx_verify_init(struct tsens_device *tmdev)
+{
+	if (tsens2xxx_enabled(tmdev))
+		return true;
+
+	/* Repeat programming only if a controller lost its settings. */
+	return !__tsens2xxx_hw_init(tmdev) && tsens2xxx_enabled(tmdev);
+}
+
+/* SCM resets the whole group. Check it again before rearming trips. */
+static int tsens2xxx_restore_group(struct tsens_device *tmdev)
+{
+	struct tsens_device *iter;
+	int rc;
+
+	/* The first temperature read can precede list insertion at probe. */
+	rc = __tsens2xxx_hw_init(tmdev);
+	if (rc)
+		return rc;
+
+	list_for_each_entry(iter, &tsens_device_list, list) {
+		if (iter == tmdev)
+			continue;
+		rc = __tsens2xxx_hw_init(iter);
+		if (rc)
+			return rc;
+	}
+
+	rc = tsens2xxx_verify_init(tmdev) ? 0 : -EIO;
+	list_for_each_entry(iter, &tsens_device_list, list) {
+		if (iter != tmdev && !tsens2xxx_verify_init(iter))
+			rc = -EIO;
+	}
+	return rc;
 }
 
 static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
@@ -155,17 +228,14 @@ static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
 	sensor_addr = TSENS_TM_SN_STATUS(tmdev->tsens_tm_addr);
 	trdy = TSENS_TM_TRDY(tmdev->tsens_tm_addr);
 
+	if (atomic_read_acquire(&in_tsens_reinit))
+		return -EAGAIN;
+
 	code = readl_relaxed_no_log(trdy);
 
 	if (!((code & TSENS_TM_TRDY_FIRST_ROUND_COMPLETE) >>
 		    TSENS_TM_TRDY_FIRST_ROUND_COMPLETE_SHIFT)) {
-		if (atomic_read(&in_tsens_reinit)) {
-			pr_err("%s: tsens re-init is in progress\n", __func__);
-			return -EAGAIN;
-		}
-
-		pr_err("%s: tsens device first round not complete0x%x\n",
-			__func__, code);
+		pr_err_ratelimited("TSENS not ready: 0x%x\n", code);
 
 		/* Wait for 2.5 ms for tsens controller to recover */
 		do {
@@ -185,45 +255,26 @@ static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
 
 		if (tmdev->tsens_reinit_wa) {
 			struct scm_desc desc = { 0 };
-			int scm_cnt = 0, reg_write_cnt = 0;
+			int scm_cnt = 0;
 
-			if (atomic_read(&in_tsens_reinit)) {
-				pr_err("%s: tsens re-init is in progress\n",
-					__func__);
+			if (atomic_cmpxchg(&in_tsens_reinit, 0, 1))
 				return -EAGAIN;
-			}
 
-			atomic_set(&in_tsens_reinit, 1);
+			/* Another reader may have completed recovery. */
+			if (readl_relaxed_no_log(trdy) &
+			    TSENS_TM_TRDY_FIRST_ROUND_COMPLETE) {
+				atomic_set_release(&in_tsens_reinit, 0);
+				goto sensor_read;
+			}
 
 			if (tmdev->ops->dbg)
 				tmdev->ops->dbg(tmdev, 0,
 					TSENS_DBG_LOG_BUS_ID_DATA, NULL);
 
 			while (1) {
-				/*
-				 * Invoke scm call only if SW register write is
-				 * reflecting in controller. If not, wait for
-				 * 2 ms and then retry.
-				 */
-				if (reg_write_cnt >= 100) {
-					msleep(100);
-					pr_err(
-					"%s: Tsens write is failed. cnt:%d\n",
-						__func__, reg_write_cnt);
-					BUG();
-				}
-				writel_relaxed(BIT(2),
-					TSENS_TM_INT_EN(tmdev->tsens_tm_addr));
-				code = readl_relaxed(
-					TSENS_TM_INT_EN(tmdev->tsens_tm_addr));
-				if (!(code & BIT(2))) {
-					udelay(2000);
-					TSENS_DBG(tmdev, "%s cnt:%d\n",
-					"Re-try TSENS write prior to scm",
-						reg_write_cnt++);
-					continue;
-				}
-				reg_write_cnt = 0;
+				rc = tsens2xxx_sync_for_scm(tmdev);
+				if (rc)
+					break;
 
 				/* Make an scm call to re-init TSENS */
 				TSENS_DBG(tmdev, "%s",
@@ -247,19 +298,9 @@ static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
 				}
 
 				scm_cnt++;
-				rc = 0;
-				list_for_each_entry(tmdev_itr,
-						&tsens_device_list, list) {
-					rc = __tsens2xxx_hw_init(tmdev_itr);
-					if (rc) {
-						pr_err(
-						"%s: TSENS hw_init error\n",
-							__func__);
-						break;
-					}
-				}
-
-				if (!rc)
+				rc = tsens2xxx_restore_group(tmdev);
+				/* Retry SCM only for disabled hardware. */
+				if (rc != -ENODEV)
 					break;
 
 				if (scm_cnt >= 100) {
@@ -274,15 +315,24 @@ static int tsens2xxx_get_temp(struct tsens_sensor *sensor, int *temp)
 					"Re-try TSENS scm call", scm_cnt);
 			}
 
-			tmdev->tsens_reinit_cnt++;
-			atomic_set(&in_tsens_reinit, 0);
+			if (!rc)
+				tmdev->tsens_reinit_cnt++;
+			else if (rc == -EIO)
+				pr_err_ratelimited("TSENS IRQ readback failed\n");
+			atomic_set_release(&in_tsens_reinit, 0);
+			if (!scm_cnt)
+				return rc;
 
 			/* Notify thermal fwk */
 			list_for_each_entry(tmdev_itr,
 						&tsens_device_list, list) {
+				if (rc && !tsens2xxx_enabled(tmdev_itr))
+					continue;
 				queue_work(tmdev_itr->tsens_reinit_work,
 					&tmdev_itr->therm_fwk_notify);
 			}
+			if (rc)
+				return rc;
 
 		} else {
 			pr_err("%s: tsens controller got reset\n", __func__);
