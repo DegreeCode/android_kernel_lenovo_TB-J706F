@@ -64,24 +64,30 @@ static const struct drm_prop_enum_list e_qsync_mode[] = {
 	{SDE_RM_QSYNC_ONE_SHOT_MODE,	"one_shot"},
 };
 
-static int sde_backlight_device_update_status(struct backlight_device *bd)
+/* The backlight core or the scale update path holds bd->update_lock. */
+static int sde_backlight_apply(struct backlight_device *bd, bool notify)
 {
 	int brightness;
 	struct dsi_display *display;
 	struct sde_connector *c_conn;
 	int bl_lvl;
 	struct drm_event event;
-	int rc = 0;
+	int rc;
 
-	brightness = bd->props.brightness;
+	brightness = min_t(int, bd->props.brightness,
+			READ_ONCE(bd->thermal_brightness_limit));
 
-	if ((bd->props.power != FB_BLANK_UNBLANK) ||
+	if (brightness < 0 || (bd->props.power != FB_BLANK_UNBLANK) ||
 			(bd->props.state & BL_CORE_FBBLANK) ||
 			(bd->props.state & BL_CORE_SUSPENDED))
 		brightness = 0;
 
 	c_conn = bl_get_data(bd);
 	display = (struct dsi_display *) c_conn->display;
+	if (!display || !display->panel || !c_conn->ops.set_backlight ||
+	    !display->panel->bl_config.brightness_max_level)
+		return -EINVAL;
+
 	if (brightness > display->panel->bl_config.bl_max_level)
 		brightness = display->panel->bl_config.bl_max_level;
 
@@ -93,26 +99,37 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		bl_lvl = 1;
 
 	if (!c_conn->allow_bl_update) {
-		c_conn->unset_bl_level = bl_lvl;
+		WRITE_ONCE(c_conn->unset_bl_level, bl_lvl);
 		return 0;
 	}
 
-	if (c_conn->ops.set_backlight) {
+	if (notify) {
 		event.type = DRM_EVENT_SYS_BACKLIGHT;
 		event.length = sizeof(u32);
 		msm_mode_object_event_notify(&c_conn->base.base,
 				c_conn->base.dev, &event, (u8 *)&brightness);
-		rc = c_conn->ops.set_backlight(&c_conn->base,
-				c_conn->display, bl_lvl, bd->props.hbm);
-		c_conn->unset_bl_level = 0;
 	}
+
+	rc = c_conn->ops.set_backlight(&c_conn->base, c_conn->display,
+			bl_lvl, bd->props.hbm);
+	WRITE_ONCE(c_conn->unset_bl_level, rc ? bl_lvl : 0);
+	if (rc)
+		WRITE_ONCE(c_conn->bl_scale_dirty, true);
 
 	return rc;
 }
 
+static int sde_backlight_device_update_status(struct backlight_device *bd)
+{
+	return sde_backlight_apply(bd, true);
+}
+
 static int sde_backlight_device_get_brightness(struct backlight_device *bd)
 {
-	return 0;
+	struct sde_connector *c_conn = bl_get_data(bd);
+
+	/* Cache reflects DCS commands in UI units. */
+	return READ_ONCE(c_conn->applied_brightness);
 }
 
 static const struct backlight_ops sde_backlight_device_ops = {
@@ -460,49 +477,28 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 
 static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 {
-	struct dsi_display *dsi_display;
-	struct dsi_backlight_config *bl_config;
-	int rc = 0;
+	struct backlight_device *bd = c_conn->bl_device;
+	struct dsi_display *display = c_conn->display;
+	struct dsi_backlight_config *bl;
+	int rc;
 
-	if (!c_conn) {
-		SDE_ERROR("Invalid params sde_connector null\n");
-		return -EINVAL;
-	}
-
-	dsi_display = c_conn->display;
-	if (!dsi_display || !dsi_display->panel) {
-		SDE_ERROR("Invalid params(s) dsi_display %pK, panel %pK\n",
-			dsi_display,
-			((dsi_display) ? dsi_display->panel : NULL));
-		return -EINVAL;
-	}
-
-	bl_config = &dsi_display->panel->bl_config;
-
-	if (!c_conn->allow_bl_update) {
-		c_conn->unset_bl_level = bl_config->bl_level;
+	if (!bd || !c_conn->ops.set_backlight)
 		return 0;
-	}
+	if (!display || !display->panel)
+		return -EINVAL;
 
-	if (c_conn->unset_bl_level)
-		bl_config->bl_level = c_conn->unset_bl_level;
+	mutex_lock(&bd->update_lock);
+	bl = &display->panel->bl_config;
+	/* A later request or failed write can rearm the next kickoff. */
+	WRITE_ONCE(c_conn->bl_scale_dirty, false);
+	bl->bl_scale = min_t(u32, READ_ONCE(c_conn->bl_scale),
+			MAX_BL_SCALE_LEVEL);
+	bl->bl_scale_ad = min_t(u32, READ_ONCE(c_conn->bl_scale_ad),
+			MAX_AD_BL_SCALE_LEVEL);
 
-	if (c_conn->bl_scale > MAX_BL_SCALE_LEVEL)
-		bl_config->bl_scale = MAX_BL_SCALE_LEVEL;
-	else
-		bl_config->bl_scale = c_conn->bl_scale;
-
-	if (c_conn->bl_scale_ad > MAX_AD_BL_SCALE_LEVEL)
-		bl_config->bl_scale_ad = MAX_AD_BL_SCALE_LEVEL;
-	else
-		bl_config->bl_scale_ad = c_conn->bl_scale_ad;
-
-	SDE_DEBUG("bl_scale = %u, bl_scale_ad = %u, bl_level = %u\n",
-		bl_config->bl_scale, bl_config->bl_scale_ad,
-		bl_config->bl_level);
-	rc = c_conn->ops.set_backlight(&c_conn->base,
-			dsi_display, bl_config->bl_level, 0);
-	c_conn->unset_bl_level = 0;
+	/* Use the latest request, including zero and thermal caps. */
+	rc = sde_backlight_apply(bd, false);
+	mutex_unlock(&bd->update_lock);
 
 	return rc;
 }
@@ -541,7 +537,8 @@ static int _sde_connector_update_dirty_properties(
 {
 	struct sde_connector *c_conn;
 	struct sde_connector_state *c_state;
-	int idx;
+	bool scale_handled = false;
+	int idx, rc = 0;
 
 	if (!connector) {
 		SDE_ERROR("invalid argument\n");
@@ -563,7 +560,11 @@ static int _sde_connector_update_dirty_properties(
 			break;
 		case CONNECTOR_PROP_BL_SCALE:
 		case CONNECTOR_PROP_AD_BL_SCALE:
-			_sde_connector_update_bl_scale(c_conn);
+			/* Apply the pair once, in order relative to LP. */
+			if (!scale_handled) {
+				rc = _sde_connector_update_bl_scale(c_conn);
+				scale_handled = true;
+			}
 			break;
 		default:
 			/* nothing to do for most properties */
@@ -571,15 +572,13 @@ static int _sde_connector_update_dirty_properties(
 		}
 	}
 
-	/*
-	 * Special handling for postproc properties and
-	 * for updating backlight if any unset backlight level is present
-	 */
-	if (c_conn->bl_scale_dirty || c_conn->unset_bl_level) {
-		_sde_connector_update_bl_scale(c_conn);
-		c_conn->bl_scale_dirty = false;
-	}
+	if (!scale_handled && (READ_ONCE(c_conn->bl_scale_dirty) ||
+			       READ_ONCE(c_conn->unset_bl_level)))
+		rc = _sde_connector_update_bl_scale(c_conn);
 
+	/* A transient backlight error must not abort the display commit. */
+	if (rc)
+		pr_err_ratelimited("backlight scale update failed: %d\n", rc);
 	return 0;
 }
 
@@ -1197,12 +1196,12 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 	 * atomic set property framework.
 	 */
 	case CONNECTOR_PROP_BL_SCALE:
-		c_conn->bl_scale = val;
-		c_conn->bl_scale_dirty = true;
+		WRITE_ONCE(c_conn->bl_scale, val);
+		WRITE_ONCE(c_conn->bl_scale_dirty, true);
 		break;
 	case CONNECTOR_PROP_AD_BL_SCALE:
-		c_conn->bl_scale_ad = val;
-		c_conn->bl_scale_dirty = true;
+		WRITE_ONCE(c_conn->bl_scale_ad, val);
+		WRITE_ONCE(c_conn->bl_scale_dirty, true);
 		break;
 	case CONNECTOR_PROP_QSYNC_MODE:
 		msm_property_set_dirty(&c_conn->property_info,

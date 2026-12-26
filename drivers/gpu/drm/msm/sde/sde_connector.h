@@ -393,6 +393,7 @@ struct sde_connector_evt {
  * @qsync_updated: Qsync settings were updated
  * last_cmd_tx_sts: status of the last command transfer
  * @hdr_capable: external hdr support present
+ * @applied_brightness: Last successful DCS level in backlight UI units
  */
 struct sde_connector {
 	struct drm_connector base;
@@ -445,6 +446,7 @@ struct sde_connector {
 
 	bool last_cmd_tx_sts;
 	bool hdr_capable;
+	u32 applied_brightness;
 };
 
 /**
