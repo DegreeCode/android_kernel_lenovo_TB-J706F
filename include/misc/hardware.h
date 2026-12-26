@@ -23,3 +23,5 @@ enum SKU_INFO hwid_get_sku(void);
 
 ssize_t ac108_get_init_status(char *buf, size_t size);
 ssize_t dbmdx_get_capture_status(char *buf, size_t size);
+ssize_t smb5_get_thermal_status(char *buf, size_t size);
+ssize_t hwinfo_sleep_status(char *buf, size_t size);

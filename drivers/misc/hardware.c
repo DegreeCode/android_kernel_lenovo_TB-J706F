@@ -191,6 +191,13 @@ static ssize_t hardwareinfo_show(struct kobject *kobj,
 	buf_size += dbmdx_get_capture_status(buf + buf_size,
 					     PAGE_SIZE - buf_size);
 #endif
+#ifdef CONFIG_QPNP_SMB5
+	buf_size += smb5_get_thermal_status(buf + buf_size,
+					    PAGE_SIZE - buf_size);
+#endif
+#ifdef CONFIG_SUSPEND
+	buf_size += hwinfo_sleep_status(buf + buf_size, PAGE_SIZE - buf_size);
+#endif
 	return buf_size;
 }
 

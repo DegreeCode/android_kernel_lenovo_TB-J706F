@@ -81,3 +81,35 @@ The bound device also exposes a read-only `init_status` file under
 These checks cover control transfers and selected register fields.
 Microphone routing, captured audio quality and PLL lock require separate
 tests.
+
+## ROW thermal, system sleep and capture diagnostics
+
+Read the cached status lines without forcing a temperature conversion,
+starting a capture stream or requesting suspend.
+
+```sh
+adb shell 'grep -E "^(charger_thermal|system_sleep|ac108|dbmdx):" /sys/hwinfo/hardwareinfo'
+```
+
+* `charger_thermal` reports software monitoring activity and the last
+  sample in tenths of a degree Celsius. `die_rc`, `conn_rc` and `pump_rc`
+  retain the raw return codes. ADC5 reports integer results with +1.
+  `adc_ok` counts updates with +1 on the die and connector and successful
+  processing. An inactive pump can return -ENODATA. `suspend`, `disable`
+  and `awake` refer to this thermal client's votes. Use the battery
+  service to confirm a power source and actual charge status separately.
+* `system_sleep` shows cumulative PM successes and failures and the
+  boottime offset in milliseconds. Check deltas around an unplugged
+  screen-off interval. A blank screen alone cannot establish suspend.
+* `dbmdx` records PCM transitions. Compare the start, stop, skipped and
+  failure counter deltas, check the last use case and confirm that no
+  request is pending. The ordinary microphone route can bypass this DSP.
+
+Run the focused regression on a Linux build host with Python 3 and a C
+compiler from the kernel root. It extracts the ADC5, IIO, SMB1390 and
+SMB5 paths, supplies simulated measurements and tests the resulting
+thermal votes. No device or physical heating is required.
+
+```sh
+python3 -B scripts/tb-j706f/test_adc.py
+```
