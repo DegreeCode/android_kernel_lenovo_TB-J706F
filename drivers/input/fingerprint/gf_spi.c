@@ -586,6 +586,7 @@ static int gf_open(struct inode *inode, struct file *filp)
 {
 	struct gf_dev *gf_dev = &gf;
 	int status = -ENXIO;
+	bool allocated = false;
 
 	mutex_lock(&device_list_lock);
 	if (list_empty(&device_list) || gf_dev->devt != inode->i_rdev)
@@ -601,13 +602,15 @@ static int gf_open(struct inode *inode, struct file *filp)
 			gf_cleanup(gf_dev);
 			goto out;
 		}
+		allocated = true;
 	}
 
 	/* Reopening can recover wake without overriding the HAL's IRQ mask. */
 	gf_enable_irq_wake(gf_dev);
 	status = gf_hw_reset(gf_dev, 3);
 	if (status) {
-		if (!gf_dev->users)
+		/* Keep the live socket and IRQ mask on a failed reopen. */
+		if (allocated)
 			gf_release_hw(gf_dev);
 		goto out;
 	}
