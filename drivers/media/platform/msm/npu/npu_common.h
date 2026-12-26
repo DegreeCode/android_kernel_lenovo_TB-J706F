@@ -96,6 +96,7 @@ struct npu_clk {
 struct npu_regulator {
 	struct regulator *regulator;
 	char regulator_name[NPU_MAX_DT_NAME_LEN];
+	bool enabled;
 };
 
 struct npu_debugfs_ctx {

@@ -1090,42 +1090,47 @@ npu_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
  * Regulator Related
  * -------------------------------------------------------------------------
  */
+/* dev_lock and pwr_vote_num serialize first enable and last disable. */
 static int npu_enable_regulators(struct npu_device *npu_dev)
 {
-	int i = 0;
-	int rc = 0;
-	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
-	struct npu_regulator *regulators = npu_dev->regulators;
+	struct npu_regulator *reg;
+	int i, rc;
 
-	if (!host_ctx->power_vote_num) {
-		for (i = 0; i < npu_dev->regulator_num; i++) {
-			rc = regulator_enable(regulators[i].regulator);
-			if (rc < 0) {
-				pr_err("%s enable failed\n",
-					regulators[i].regulator_name);
-				break;
-			}
-			pr_debug("regulator %s enabled\n",
-				regulators[i].regulator_name);
+	for (i = 0; i < npu_dev->regulator_num; i++) {
+		reg = &npu_dev->regulators[i];
+		/* A failed disable leaves this consumer's vote in place. */
+		if (reg->enabled)
+			continue;
+
+		rc = regulator_enable(reg->regulator);
+		if (rc) {
+			pr_err("%s enable failed: %d\n",
+				reg->regulator_name, rc);
+			npu_disable_regulators(npu_dev);
+			return rc;
 		}
+		reg->enabled = true;
 	}
-	host_ctx->power_vote_num++;
-	return rc;
+	return 0;
 }
 
 static void npu_disable_regulators(struct npu_device *npu_dev)
 {
-	int i = 0;
-	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
-	struct npu_regulator *regulators = npu_dev->regulators;
+	struct npu_regulator *reg;
+	int i, rc;
 
-	if (host_ctx->power_vote_num > 0) {
-		for (i = 0; i < npu_dev->regulator_num; i++) {
-			regulator_disable(regulators[i].regulator);
-			pr_debug("regulator %s disabled\n",
-				regulators[i].regulator_name);
+	for (i = npu_dev->regulator_num; i > 0; i--) {
+		reg = &npu_dev->regulators[i - 1];
+		if (!reg->enabled)
+			continue;
+
+		rc = regulator_disable(reg->regulator);
+		if (rc) {
+			pr_err("%s disable failed: %d\n",
+				reg->regulator_name, rc);
+			continue;
 		}
-		host_ctx->power_vote_num--;
+		reg->enabled = false;
 	}
 }
 

@@ -87,6 +87,10 @@ int fw_init(struct npu_device *npu_dev)
 
 	mutex_lock(&host_ctx->lock);
 	if (host_ctx->fw_state == FW_ENABLED) {
+		if (READ_ONCE(host_ctx->fw_error)) {
+			mutex_unlock(&host_ctx->lock);
+			return -EIO;
+		}
 		host_ctx->fw_ref_cnt++;
 		pr_debug("fw_ref_cnt %d\n", host_ctx->fw_ref_cnt);
 		mutex_unlock(&host_ctx->lock);
@@ -169,6 +173,10 @@ retry:
 
 	npu_host_ipc_post_init(npu_dev);
 
+	/* Clear the old generation before an IRQ can signal a new fault. */
+	host_ctx->wdg_irq_sts = 0;
+	host_ctx->err_irq_sts = 0;
+	WRITE_ONCE(host_ctx->fw_error, false);
 	if (npu_enable_irq(npu_dev)) {
 		ret = -EPERM;
 		goto wait_fw_ready_fail;
@@ -176,9 +184,7 @@ retry:
 
 	npu_notify_dsp(npu_dev, true);
 	host_ctx->fw_state = FW_ENABLED;
-	host_ctx->fw_error = false;
 	host_ctx->fw_ref_cnt++;
-	reinit_completion(&host_ctx->fw_deinit_done);
 
 	mutex_unlock(&host_ctx->lock);
 	pr_debug("firmware init complete\n");
@@ -212,14 +218,15 @@ enable_pw_fail:
 	return ret;
 }
 
-void fw_deinit(struct npu_device *npu_dev, bool ssr, bool fw_alive)
+static void fw_deinit_locked(struct npu_device *npu_dev, bool ssr,
+			     bool fw_alive)
 {
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	struct ipc_cmd_shutdown_pkt cmd_shutdown_pkt;
 	struct npu_network *network = NULL;
 	int ret = 0, i;
 
-	mutex_lock(&host_ctx->lock);
+	lockdep_assert_held(&host_ctx->lock);
 	if (!ssr && (host_ctx->fw_ref_cnt > 0))
 		host_ctx->fw_ref_cnt--;
 
@@ -227,14 +234,11 @@ void fw_deinit(struct npu_device *npu_dev, bool ssr, bool fw_alive)
 
 	if (host_ctx->fw_state != FW_ENABLED) {
 		pr_err("fw is not enabled\n");
-		mutex_unlock(&host_ctx->lock);
 		return;
 	}
 
-	if ((host_ctx->fw_ref_cnt > 0) && !ssr) {
-		mutex_unlock(&host_ctx->lock);
+	if ((host_ctx->fw_ref_cnt > 0) && !ssr)
 		return;
-	}
 
 	npu_disable_irq(npu_dev);
 
@@ -291,10 +295,15 @@ void fw_deinit(struct npu_device *npu_dev, bool ssr, bool fw_alive)
 		}
 	}
 
-	complete(&host_ctx->fw_deinit_done);
-	mutex_unlock(&host_ctx->lock);
 	pr_debug("firmware deinit complete\n");
 	npu_notify_aop(npu_dev, false);
+}
+
+void fw_deinit(struct npu_device *npu_dev, bool ssr, bool fw_alive)
+{
+	mutex_lock(&npu_dev->host_ctx.lock);
+	fw_deinit_locked(npu_dev, ssr, fw_alive);
+	mutex_unlock(&npu_dev->host_ctx.lock);
 }
 
 int npu_host_init(struct npu_device *npu_dev)
@@ -303,7 +312,6 @@ int npu_host_init(struct npu_device *npu_dev)
 
 	memset(host_ctx, 0, sizeof(*host_ctx));
 	init_completion(&host_ctx->loopback_done);
-	init_completion(&host_ctx->fw_deinit_done);
 	init_completion(&host_ctx->property_done);
 	mutex_init(&host_ctx->lock);
 	atomic_set(&host_ctx->ipc_trans_id, 1);
@@ -354,26 +362,28 @@ irqreturn_t npu_intr_hdler(int irq, void *ptr)
  * Function Definitions - Control
  * -------------------------------------------------------------------------
  */
-static int host_error_hdlr(struct npu_device *npu_dev, bool force)
+static int host_error_hdlr_locked(struct npu_device *npu_dev, bool force)
 {
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	struct npu_network *network = NULL;
 	struct npu_kevent kevt;
 	int i;
 
-	if ((host_ctx->wdg_irq_sts == 0) && (host_ctx->err_irq_sts == 0)
-		&& !force)
+	lockdep_assert_held(&host_ctx->lock);
+	if (!force && !READ_ONCE(host_ctx->fw_error))
 		return 0;
+	/* An unmap or another worker may already have handled the fault. */
+	if (host_ctx->fw_state == FW_DISABLED)
+		return 1;
 
-	if (host_ctx->wdg_irq_sts)
+	if (READ_ONCE(host_ctx->wdg_irq_sts))
 		pr_info("watchdog irq triggered\n");
 
-	fw_deinit(npu_dev, true, force);
+	fw_deinit_locked(npu_dev, true, force);
 	host_ctx->wdg_irq_sts = 0;
 	host_ctx->err_irq_sts = 0;
 
 	/* flush all pending npu cmds */
-	mutex_lock(&host_ctx->lock);
 	for (i = 0; i < MAX_LOADED_NETWORK; i++) {
 		network = &host_ctx->networks[i];
 		if (network->is_valid && network->cmd_pending &&
@@ -395,9 +405,18 @@ static int host_error_hdlr(struct npu_device *npu_dev, bool force)
 		}
 	}
 	complete_all(&host_ctx->loopback_done);
-	mutex_unlock(&host_ctx->lock);
 
 	return 1;
+}
+
+static int host_error_hdlr(struct npu_device *npu_dev, bool force)
+{
+	int ret;
+
+	mutex_lock(&npu_dev->host_ctx.lock);
+	ret = host_error_hdlr_locked(npu_dev, force);
+	mutex_unlock(&npu_dev->host_ctx.lock);
+	return ret;
 }
 
 static void host_irq_wq(struct work_struct *work)
@@ -1137,15 +1156,14 @@ int32_t npu_host_unmap_buf(struct npu_client *client,
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 
 	/*
-	 * Once SSR occurs, all buffers only can be unmapped until
-	 * fw is disabled
+	 * Share the IRQ worker's recovery path. The first caller to take
+	 * the lock shuts down the failed firmware and drains its commands.
+	 * All other callers see that shutdown before releasing a mapping.
 	 */
-	if (host_ctx->fw_error && (host_ctx->fw_state == FW_ENABLED) &&
-		!wait_for_completion_timeout(
-		&host_ctx->fw_deinit_done, NW_CMD_TIMEOUT))
-		pr_warn("npu: wait for fw_deinit_done time out\n");
-
 	mutex_lock(&host_ctx->lock);
+	if (host_ctx->fw_state == FW_ENABLED && READ_ONCE(host_ctx->fw_error))
+		host_error_hdlr_locked(npu_dev, false);
+
 	npu_mem_unmap(client, unmap_ioctl->buf_ion_hdl,
 		unmap_ioctl->npu_phys_addr);
 	mutex_unlock(&host_ctx->lock);
@@ -1158,7 +1176,7 @@ static int npu_send_network_cmd(struct npu_device *npu_dev,
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
 	int ret = 0;
 
-	if (network->fw_error || host_ctx->fw_error ||
+	if (network->fw_error || READ_ONCE(host_ctx->fw_error) ||
 		(host_ctx->fw_state == FW_DISABLED)) {
 		pr_err("fw is in error state or disabled, can't send network cmd\n");
 		ret = -EIO;
@@ -1189,7 +1207,8 @@ static int npu_send_misc_cmd(struct npu_device *npu_dev, uint32_t q_idx,
 	int ret = 0;
 
 	mutex_lock(&host_ctx->lock);
-	if (host_ctx->fw_error || (host_ctx->fw_state == FW_DISABLED)) {
+	if (READ_ONCE(host_ctx->fw_error) ||
+	    host_ctx->fw_state == FW_DISABLED) {
 		pr_err("fw is in error state or disabled, can't send misc cmd\n");
 		ret = -EIO;
 	} else {
@@ -1795,6 +1814,26 @@ free_network:
 	return ret;
 }
 
+static void npu_exec_done_locked(struct npu_device *npu_dev,
+				 struct npu_network *network, int ret)
+{
+	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
+
+	lockdep_assert_held(&host_ctx->lock);
+	/*
+	 * Close the failed execution before an unmap can take the lock.
+	 * A previous SSR marks the pinned network, so its late timeout
+	 * must never access registers or shut down a replacement firmware.
+	 */
+	if ((ret == -ETIMEDOUT || ret == -ERESTARTSYS) &&
+	    !network->fw_error && host_ctx->fw_state == FW_ENABLED) {
+		if (ret == -ETIMEDOUT)
+			npu_dump_debug_timeout_stats(npu_dev);
+		host_error_hdlr_locked(npu_dev, !READ_ONCE(host_ctx->fw_error));
+	}
+	network_put(network);
+}
+
 int32_t npu_host_exec_network(struct npu_client *client,
 			struct msm_npu_exec_network_ioctl *exec_ioctl)
 {
@@ -1891,8 +1930,6 @@ int32_t npu_host_exec_network(struct npu_client *client,
 	mutex_lock(&host_ctx->lock);
 	if (!ret) {
 		pr_err_ratelimited("npu: NPU_IPC_CMD_EXECUTE time out\n");
-		/* dump debug stats */
-		npu_dump_debug_timeout_stats(npu_dev);
 		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto exec_done;
@@ -1911,17 +1948,8 @@ int32_t npu_host_exec_network(struct npu_client *client,
 	}
 
 exec_done:
-	network_put(network);
+	npu_exec_done_locked(npu_dev, network, ret);
 	mutex_unlock(&host_ctx->lock);
-
-	/*
-	 * treat network execution timed our or interrupted by signal
-	 * as error in order to force npu fw to stop execution
-	 */
-	if ((ret == -ETIMEDOUT) || (ret == -ERESTARTSYS)) {
-		pr_err("Error handling after execution failure\n");
-		host_error_hdlr(npu_dev, true);
-	}
 
 	if (atomic_dec_return(&host_ctx->network_execute_cnt) == 0)
 		npu_notify_cdsprm_cxlimit_activity(npu_dev, false);
@@ -2034,8 +2062,6 @@ int32_t npu_host_exec_network_v2(struct npu_client *client,
 	mutex_lock(&host_ctx->lock);
 	if (!ret) {
 		pr_err_ratelimited("npu: NPU_IPC_CMD_EXECUTE_V2 time out\n");
-		/* dump debug stats */
-		npu_dump_debug_timeout_stats(npu_dev);
 		network->cmd_pending = false;
 		ret = -ETIMEDOUT;
 		goto free_exec_packet;
@@ -2068,17 +2094,8 @@ int32_t npu_host_exec_network_v2(struct npu_client *client,
 free_exec_packet:
 	kfree(exec_packet);
 exec_v2_done:
-	network_put(network);
+	npu_exec_done_locked(npu_dev, network, ret);
 	mutex_unlock(&host_ctx->lock);
-
-	/*
-	 * treat network execution timed our or interrupted by signal
-	 * as error in order to force npu fw to stop execution
-	 */
-	if ((ret == -ETIMEDOUT) || (ret == -ERESTARTSYS)) {
-		pr_err("Error handling after execution failure\n");
-		host_error_hdlr(npu_dev, true);
-	}
 
 	if (atomic_dec_return(&host_ctx->network_execute_cnt) == 0)
 		npu_notify_cdsprm_cxlimit_activity(npu_dev, false);
