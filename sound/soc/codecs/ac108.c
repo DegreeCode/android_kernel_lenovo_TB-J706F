@@ -19,6 +19,7 @@
 #include <linux/delay.h>
 #include <linux/pm.h>
 #include <linux/i2c.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/debugfs.h>
 #include <linux/slab.h>
@@ -38,7 +39,7 @@
 #define AC108_DEBUG_EN			1
 
 #if AC108_DEBUG_EN
-#define AC108_DEBUG(...)		printk(__VA_ARGS__)
+#define AC108_DEBUG(...)		pr_debug(__VA_ARGS__)
 #else
 #define AC108_DEBUG(...)
 #endif
@@ -71,22 +72,42 @@
 #define AC108_FORMATS			(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S20_3LE | SNDRV_PCM_FMTBIT_S24_LE | SNDRV_PCM_FMTBIT_S32_LE)
 
 
-struct i2c_client *i2c_clt[(AC108_CHANNELS_MAX+3)/4];
-int	regulator_en;
+/* The Pearl machine driver controls one four-channel array. */
+static DEFINE_MUTEX(ac108_lock);
+static struct i2c_client *i2c_clt[(AC108_CHANNELS_MAX+3)/4];
 
-struct voltage_supply {
-	//struct regulator *vcc3v3;
-	struct regulator *dvcc_1v8;
-	struct regulator *avcc_vccio_3v3;
-	struct regulator *usb_vdd_l4a;
-	struct regulator *usb_vdd_l11a;
-	struct regulator *usb_vdd_l17a;
+enum ac108_rail {
+	AC108_L4,
+	AC108_L11,
+	AC108_L17,
+	AC108_DVCC,
+	AC108_AVCC,
+	AC108_NUM_RAILS,
+};
+
+#define AC108_ALL_RAILS GENMASK(AC108_NUM_RAILS - 1, 0)
+
+/* Keep the ROW power-up order. The first three rails are shared with USB. */
+static const struct {
+	const char *name;
+	int min_uv;
+	int max_uv;
+} ac108_rails[] = {
+	[AC108_L4]   = { "pm6150_l4",  880000,  880000 },
+	[AC108_L11]  = { "pm6150_l11", 1800000, 1800000 },
+	[AC108_L17]  = { "pm6150_l17", 3000000, 3200000 },
+	[AC108_DVCC] = { "pm6150_l10", 1800000, 1800000 },
+	[AC108_AVCC] = { "pm6150_l16", 3300000, 3300000 },
 };
 
 struct ac108_priv {
 	struct i2c_client *i2c;
 	struct snd_soc_codec *codec;
-	struct voltage_supply vol_supply;
+	struct regulator *supplies[AC108_NUM_RAILS];
+	unsigned long enabled;
+	bool initialized;
+	bool suspended;
+	bool debug_registered;
 };
 
 static const struct regmap_config ac108_regmap_config = {
@@ -653,61 +674,50 @@ static const struct snd_soc_dapm_route ac108_dapm_routes[] = {
 };
 
 
-static int ac108_read(u8 reg, u8 *rt_value, struct i2c_client *client)
+static int ac108_read(u8 reg, u8 *value, struct i2c_client *client)
 {
 	int ret;
-	u8 read_cmd[3] = {0};
-	u8 cmd_len = 0;
-	
-	read_cmd[0] = reg;
-	cmd_len = 1;
-	
-	if (client->adapter == NULL)
-		pr_err("ac108_read client->adapter==NULL\n");
-	
-	ret = i2c_master_send(client, read_cmd, cmd_len);
-	if (ret != cmd_len) {
-		pr_err("ac108_read error1\n");
-		return -1;
-	}
-	
-	ret = i2c_master_recv(client, rt_value, 1);
-	if (ret != 1) {
-		pr_err("ac108_read error2, ret = %d.\n", ret);
-		return -1;
-	}
-	
+
+	ret = i2c_master_send(client, &reg, 1);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+
+	ret = i2c_master_recv(client, value, 1);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+
 	return 0;
 }
 
-static int ac108_write(u8 reg, unsigned char value, struct i2c_client *client)
+static int ac108_write(u8 reg, u8 value, struct i2c_client *client)
 {
-	int ret = 0;
-	u8 write_cmd[2] = {0};
-	
-	write_cmd[0] = reg;
-	write_cmd[1] = value;
-	
-	ret = i2c_master_send(client, write_cmd, 2);
-	if (ret != 2) {
-		pr_err("ac108_write error->[REG-0x%02x,val-0x%02x]\n",reg,value);
-		return -1;
-	}
-	
-	return 0;
+	u8 cmd[] = { reg, value };
+	int ret;
+
+	ret = i2c_master_send(client, cmd, sizeof(cmd));
+	if (ret == sizeof(cmd))
+		return 0;
+
+	ret = ret < 0 ? ret : -EIO;
+	dev_err(&client->dev, "write to register 0x%02x failed: %d\n",
+		reg, ret);
+	return ret;
 }
 
-static int ac108_update_bits(u8 reg, u8 mask, u8 value, struct i2c_client *client)
+static int ac108_update_bits(u8 reg, u8 mask, u8 value,
+			     struct i2c_client *client)
 {
-	u8 val_old,val_new;
+	u8 old, new;
+	int ret;
 
-	ac108_read(reg, &val_old, client);
-	val_new = (val_old & ~mask) | (value & mask);
-	if(val_new != val_old){
-		ac108_write(reg, val_new, client);
-	}
+	ret = ac108_read(reg, &old, client);
+	if (ret)
+		return ret;
+	new = (old & ~mask) | (value & mask);
+	if (new == old)
+		return 0;
 
-	return 0;
+	return ac108_write(reg, new, client);
 }
 #if 0
 static int ac108_multi_chips_read(u8 reg, unsigned char *rt_value)
@@ -821,58 +831,154 @@ static void ac108_hw_init(struct i2c_client *i2c)
 }
 #endif
 
-static void ac108_hw_init(struct i2c_client *i2c)
+static int ac108_reset(struct ac108_priv *ac108)
 {
- ac108_write(0x00, 0x12, i2c);
- msleep(20);
- ac108_write(0x06, 0x01, i2c);
- ac108_write(0x07, 0x9b, i2c);
- ac108_write(0x09, 0x81, i2c);
- ac108_write(0x10, 0x4f, i2c);
- ac108_write(0x12, 0x00, i2c);
- ac108_write(0x13, 0xa0, i2c);
- ac108_write(0x14, 0x09, i2c);
- ac108_write(0x16, 0x0f, i2c);
- ac108_write(0x17, 0xd0, i2c);
- ac108_write(0x18, 0x01, i2c);
- ac108_write(0x20, 0x99, i2c);
- ac108_write(0x21, 0x93, i2c);
- ac108_write(0x22, 0x93, i2c);
- ac108_write(0x30, 0x15, i2c);
- ac108_write(0x31, 0x00, i2c);
- ac108_write(0x32, 0x00, i2c);
- ac108_write(0x33, 0x0f, i2c);
- ac108_write(0x34, 0x1d, i2c);
- ac108_write(0x35, 0x33, i2c);
- ac108_write(0x36, 0x60, i2c);
- ac108_write(0x38, 0x01, i2c);
- ac108_write(0x39, 0x03, i2c);
- ac108_write(0x3C, 0x08, i2c);
- ac108_write(0x60, 0x08, i2c);
- ac108_write(0x61, 0x1f, i2c);
- ac108_write(0x66, 0x0f, i2c);
- ac108_write(0x90, 0x00, i2c);
- ac108_write(0x91, 0x00, i2c);
- ac108_write(0x92, 0x00, i2c);
- ac108_write(0x93, 0x00, i2c);
- ac108_write(0xA0, 0x07, i2c);
- ac108_write(0xA7, 0x07, i2c);
- ac108_write(0xAE, 0x07, i2c);
- ac108_write(0xB4, 0x07, i2c);
- ac108_write(0xB5, 0x07, i2c);
- ac108_write(0xBB, 0x0F, i2c);
- 
+	ac108->initialized = false;
+	return ac108_write(CHIP_AUDIO_RST, 0x12, ac108->i2c);
 }
+
+static int ac108_program(struct i2c_client *i2c)
+{
+	static const struct {
+		u8 reg;
+		u8 value;
+	} init[] = {
+		{ 0x06, 0x01 }, { 0x07, 0x9b }, { 0x09, 0x81 },
+		{ 0x10, 0x4f }, { 0x12, 0x00 }, { 0x13, 0xa0 },
+		{ 0x14, 0x09 }, { 0x16, 0x0f }, { 0x17, 0xd0 },
+		{ 0x18, 0x01 }, { 0x20, 0x99 }, { 0x21, 0x93 },
+		{ 0x22, 0x93 }, { 0x30, 0x15 }, { 0x31, 0x00 },
+		{ 0x32, 0x00 }, { 0x33, 0x0f }, { 0x34, 0x1d },
+		{ 0x35, 0x33 }, { 0x36, 0x60 }, { 0x38, 0x01 },
+		{ 0x39, 0x03 }, { 0x3c, 0x08 }, { 0x60, 0x08 },
+		{ 0x61, 0x1f }, { 0x66, 0x0f }, { 0x90, 0x00 },
+		{ 0x91, 0x00 }, { 0x92, 0x00 }, { 0x93, 0x00 },
+		{ 0xa0, 0x07 }, { 0xa7, 0x07 }, { 0xae, 0x07 },
+		{ 0xb4, 0x07 }, { 0xb5, 0x07 }, { 0xbb, 0x0f },
+	};
+	struct ac108_priv *ac108 = i2c_get_clientdata(i2c);
+	int i, ret;
+
+	ret = ac108_reset(ac108);
+	if (ret)
+		return ret;
+	msleep(20);
+
+	for (i = 0; i < ARRAY_SIZE(init); i++) {
+		ret = ac108_write(init[i].reg, init[i].value, i2c);
+		if (ret) {
+			ac108_reset(ac108);
+			return ret;
+		}
+	}
+
+	ac108->initialized = true;
+	return 0;
+}
+
+/* A cold ADC can NACK the first reset while the shared rails settle. */
+static int ac108_hw_init(struct i2c_client *i2c)
+{
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			msleep(20);
+		ret = ac108_program(i2c);
+		if (!ret)
+			break;
+	}
+	return ret;
+}
+
+/* Only drop votes this consumer successfully acquired. */
+static int ac108_set_rail(struct ac108_priv *ac108, int rail, bool enable)
+{
+	int ret;
+
+	if (!!(ac108->enabled & BIT(rail)) == enable)
+		return 0;
+
+	if (enable)
+		ret = regulator_enable(ac108->supplies[rail]);
+	else
+		ret = regulator_disable(ac108->supplies[rail]);
+	if (ret) {
+		dev_err(&ac108->i2c->dev, "%s %s failed: %d\n",
+			enable ? "enable" : "disable",
+			ac108_rails[rail].name, ret);
+		return ret;
+	}
+
+	if (enable)
+		ac108->enabled |= BIT(rail);
+	else
+		ac108->enabled &= ~BIT(rail);
+	return 0;
+}
+
+static void ac108_unwind(struct ac108_priv *ac108, unsigned long keep)
+{
+	int i;
+
+	for (i = AC108_NUM_RAILS - 1; i >= 0; i--)
+		if (!(keep & BIT(i)))
+			ac108_set_rail(ac108, i, false);
+}
+
+static int ac108_power_up(struct ac108_priv *ac108, unsigned long rails,
+			  bool initialize)
+{
+	unsigned long before = ac108->enabled;
+	int i, ret;
+
+	for (i = 0; i < AC108_NUM_RAILS; i++) {
+		if (!(rails & BIT(i)))
+			continue;
+		ret = ac108_set_rail(ac108, i, true);
+		if (ret)
+			goto unwind;
+	}
+
+	if (initialize) {
+		if (before != ac108->enabled)
+			msleep(20);
+		ret = ac108_hw_init(ac108->i2c);
+		if (ret)
+			goto unwind;
+	}
+	return 0;
+
+unwind:
+	ac108_unwind(ac108, before);
+	return ret;
+}
+
 void ac108_start(void)
 {
-	ac108_hw_init( i2c_clt[0]);	/*0x01=0x80: VREF Enable*/
-	pr_err("[AC108] %s\n", __func__);
+	struct ac108_priv *ac108;
+
+	mutex_lock(&ac108_lock);
+	if (i2c_clt[0]) {
+		ac108 = i2c_get_clientdata(i2c_clt[0]);
+		/* A route change can require an explicit reset. */
+		if (!ac108->suspended)
+			ac108_power_up(ac108, AC108_ALL_RAILS, true);
+	}
+	mutex_unlock(&ac108_lock);
 }
 
 void ac108_stop(void)
 {
-	ac108_write(CHIP_AUDIO_RST, 0x12, i2c_clt[0]);	/*0x01=0x80: VREF Enable*/
-	pr_err("[AC108] %s\n", __func__);
+	struct ac108_priv *ac108;
+
+	mutex_lock(&ac108_lock);
+	if (i2c_clt[0]) {
+		ac108 = i2c_get_clientdata(i2c_clt[0]);
+		if (!ac108->suspended && ac108->enabled == AC108_ALL_RAILS)
+			ac108_reset(ac108);
+	}
+	mutex_unlock(&ac108_lock);
 }
 EXPORT_SYMBOL_GPL(ac108_start);
 EXPORT_SYMBOL_GPL(ac108_stop);
@@ -1358,73 +1464,6 @@ static int ac108_remove(struct snd_soc_codec *codec)
 }
 
 
-#ifdef CONFIG_PM
-static int ac108_suspend(struct snd_soc_codec *codec)
-{
-        int ret;
-        struct ac108_priv *ac108 = dev_get_drvdata(codec->dev);
-#if AC108_MATCH_DTS_EN
-	struct ac108_priv *ac108 = dev_get_drvdata(codec->dev);
-
-	if (regulator_en && !IS_ERR(ac108->vol_supply.vcc3v3)) {
-		regulator_disable(ac108->vol_supply.vcc3v3);
-		regulator_en = 0;
-	}
-#endif
-        if (regulator_en && !IS_ERR(ac108->vol_supply.dvcc_1v8) && !IS_ERR(ac108->vol_supply.avcc_vccio_3v3)) {
-		ret = regulator_disable(ac108->vol_supply.avcc_vccio_3v3);
-		if(ret != 0)
-		        pr_err("[AC108] %s: some error happen, fail to disable regulator 3v3!\n", __func__);
-		ret = regulator_disable(ac108->vol_supply.dvcc_1v8);
-		if(ret != 0)
-		        pr_err("[AC108] %s: some error happen, fail to disable regulator 1v8!\n", __func__);
-		regulator_en = 0;
-	}
-        
-	return 0;
-}
-
-static int ac108_resume(struct snd_soc_codec *codec)
-{
-	struct ac108_priv *ac108 = dev_get_drvdata(codec->dev);
-	int ret;
-	//u8 i;
-
-#if AC108_MATCH_DTS_EN
-	if (!regulator_en && !IS_ERR(ac108->vol_supply.vcc3v3)) {
-		ret = regulator_enable(ac108->vol_supply.vcc3v3);
-		if(ret != 0)
-			pr_err("[AC108] %s: some error happen, fail to enable regulator!\n", __func__);
-		regulator_en = 1;
-	}
-#endif
-
-        if (!regulator_en && !IS_ERR(ac108->vol_supply.dvcc_1v8) && !IS_ERR(ac108->vol_supply.avcc_vccio_3v3)) {
-		ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
-		if(ret != 0)
-			pr_err("[AC108] %s: some error happen, fail to enable regulator 1v8!\n", __func__);
-		ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
-		if(ret != 0)
-			pr_err("[AC108] %s: some error happen, fail to enable regulator 3v3!\n", __func__);
-		regulator_en = 1;
-	}
-		
-#if !AC108_IDLE_RESET_EN
-	for(i=0; i<(AC108_CHANNELS_MAX+3)/4; i++){
-		ac108_hw_init(i2c_clt[i]);
-	}
-#endif
-
-	return 0;
-}
-
-#else
-
-#define ac108_suspend 	NULL
-#define ac108_resume	NULL
-
-#endif
-
 static unsigned int ac108_codec_read(struct snd_soc_codec *codec, unsigned int reg)
 {
 	//AC108_DEBUG("\n--->%s\n",__FUNCTION__);
@@ -1447,8 +1486,6 @@ static int ac108_codec_write(struct snd_soc_codec *codec, unsigned int reg, unsi
 static const struct snd_soc_codec_driver ac108_soc_codec_driver = {
 	.probe = ac108_probe,
 	.remove = ac108_remove,
-	.suspend = ac108_suspend,
-	.resume = ac108_resume,
 
 #if AC108_CODEC_RW_TEST_EN
 	.read = ac108_codec_read,
@@ -1466,53 +1503,52 @@ static const struct snd_soc_codec_driver ac108_soc_codec_driver = {
 };
 
 
-static ssize_t ac108_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+static ssize_t ac108_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
 {
-	int val=0, flag=0;
-	u8 i=0, reg, num, value_w, value_r;
-	
 	struct ac108_priv *ac108 = dev_get_drvdata(dev);
-	val = simple_strtol(buf, NULL, 16);
-	flag = (val >> 16) & 0xFF;
-	
-	if (flag) {
-		reg = (val >> 8) & 0xFF;
-		value_w = val & 0xFF;
-		printk("\nWrite: start REG:0x%02x,val:0x%02x,count:0x%02x\n", reg, value_w, flag);
-		while(flag--){
-			ac108_write(reg, value_w, ac108->i2c);
-			printk("Write 0x%02x to REG:0x%02x\n", value_w, reg);
-			reg++;
-		}
-	} else {
-		reg = (val >> 8) & 0xFF;
-		num = val & 0xff;
-		printk("\nRead: start REG:0x%02x,count:0x%02x\n", reg, num);
-		
-		do {
-			value_r = 0;
-			ac108_read(reg, &value_r, ac108->i2c);
-			printk("REG[0x%02x]: 0x%02x;  ", reg, value_r);
-			reg++;
-			i++;
-			if ((i==num) || (i%4==0))	printk("\n");
-		} while (i<num);
+	unsigned int val;
+	u8 reg, flag, num, value;
+	int i, ret;
+
+	ret = kstrtouint(buf, 16, &val);
+	if (ret)
+		return ret;
+
+	reg = val >> 8;
+	flag = val >> 16;
+	num = flag ? flag : (val & 0xff);
+
+	mutex_lock(&ac108_lock);
+	if (ac108->suspended ||
+	    ac108->enabled != AC108_ALL_RAILS) {
+		ret = -EHOSTDOWN;
+		goto out;
 	}
-	
+
+	if (flag)
+		ac108->initialized = false;
+	for (i = 0; i < max_t(int, num, 1); i++, reg++) {
+		if (flag)
+			ret = ac108_write(reg, val & 0xff, ac108->i2c);
+		else
+			ret = ac108_read(reg, &value, ac108->i2c);
+		if (ret)
+			break;
+		if (!flag)
+			dev_info(dev, "REG[0x%02x]: 0x%02x\n", reg, value);
+	}
+out:
+	mutex_unlock(&ac108_lock);
+	if (ret)
+		return ret;
 	return count;
 }
 
-static ssize_t ac108_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t ac108_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
 {
-	printk("/*** AC108 driver version: V3.0 ***/\n");
-	printk("echo flag|reg|val > ac108\n");
-	printk("eg->read start addres=0x06,count=0x10: echo 0610 >ac108\n");
-	printk("eg->write start addres=0x90,value=0x3c,count=0x4: echo 4903c >ac108\n");
-	//printk("eg write value:0xfe to address:0x06 :echo 106fe > ac108\n");
-	pr_err("/*** AC108 driver version: V3.0 ***/\n");
-	pr_err("echo flag|reg|val > ac108\n");
-	pr_err("eg->read start addres=0x06,count=0x10: echo 0610 >ac108\n");
-	pr_err("eg->write start addres=0x90,value=0x3c,count=0x4: echo 4903c >ac108\n");
+	dev_info(dev, "AC108 V3.0, read: 0610, write: 4903c\n");
 	return 0;
 }
 
@@ -1529,200 +1565,92 @@ static struct attribute_group ac108_debug_attr_group = {
 };
 
 
-static int ac108_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *i2c_id)
+static int ac108_i2c_probe(struct i2c_client *i2c,
+			   const struct i2c_device_id *i2c_id)
 {
 	struct ac108_priv *ac108;
-	//struct device_node *np = i2c->dev.of_node;
-	//char *regulator_name = NULL;
-	int ret = 0;
-	bool l4_en = false, l11_en = false, l17_en = false, dvcc_en = false;
+	struct device *dev = &i2c->dev;
+	int i, ret;
 
-	ac108 = devm_kzalloc(&i2c->dev, sizeof(struct ac108_priv), GFP_KERNEL);
-	if (ac108 == NULL) {
-		dev_err(&i2c->dev, "Unable to allocate ac108 private data\n");
+	ac108 = devm_kzalloc(dev, sizeof(*ac108), GFP_KERNEL);
+	if (!ac108)
 		return -ENOMEM;
-	}
-	
-	ac108->i2c = i2c;
-	dev_set_drvdata(&i2c->dev, ac108);
 
-#if AC108_MATCH_DTS_EN
-	if (!regulator_en) {
-		ret = of_property_read_string(np, AC108_REGULATOR_NAME, &regulator_name);//(const char**)
+	ac108->i2c = i2c;
+	i2c_set_clientdata(i2c, ac108);
+
+	mutex_lock(&ac108_lock);
+	if (i2c_clt[0]) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	for (i = 0; i < AC108_NUM_RAILS; i++) {
+		struct regulator *supply;
+
+		/* Require a real provider for each of the ROW rail names. */
+		supply = devm_regulator_get_optional(dev, ac108_rails[i].name);
+		if (IS_ERR(supply)) {
+			ret = PTR_ERR(supply);
+			if (ret == -ENODEV)
+				ret = -EPROBE_DEFER;
+			goto out;
+		}
+		ac108->supplies[i] = supply;
+		ret = regulator_set_voltage(supply, ac108_rails[i].min_uv,
+					    ac108_rails[i].max_uv);
 		if (ret) {
-			pr_err("get ac108 regulator name failed \n");
-		} else {
-			ac108->vol_supply.vcc3v3 = regulator_get(NULL, regulator_name);
-			if (IS_ERR(ac108->vol_supply.vcc3v3) || !ac108->vol_supply.vcc3v3) {
-				pr_err("get ac108 audio-3v3 failed, return!\n");
-				return -EFAULT;
-			}
-			regulator_set_voltage(ac108->vol_supply.vcc3v3, 3300000, 3300000);
-			ret = regulator_enable(ac108->vol_supply.vcc3v3);
-			if(ret != 0)
-				pr_err("[AC108] %s: some error happen, fail to enable regulator!\n", __func__);
-			regulator_en = 1;
+			dev_err(dev, "set voltage for %s failed: %d\n",
+				ac108_rails[i].name, ret);
+			goto out;
 		}
 	}
-#endif
-        if (!regulator_en) {
-                ac108->vol_supply.usb_vdd_l4a = regulator_get(NULL, "pm6150_l4");
-                if (IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a)) {
-                        pr_err("[AC108] %s: get usb_vdd_l4a failed!\n", __func__);
-                        ac108->vol_supply.usb_vdd_l4a = NULL;
-                        return -EFAULT;
-                }
-                regulator_set_voltage(ac108->vol_supply.usb_vdd_l4a, 880000, 880000);
 
-                ac108->vol_supply.usb_vdd_l11a = regulator_get(NULL, "pm6150_l11");
-                if (IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a)) {
-                        pr_err("[AC108] %s: get usb_vdd_l11a failed!\n", __func__);
-                        ac108->vol_supply.usb_vdd_l11a = NULL;
-                        goto err_put_l4a;
-                }
-                regulator_set_voltage(ac108->vol_supply.usb_vdd_l11a, 1800000, 1800000);
+	ret = ac108_power_up(ac108, AC108_ALL_RAILS, false);
+	if (ret)
+		goto out;
 
-                ac108->vol_supply.usb_vdd_l17a = regulator_get(NULL, "pm6150_l17");
-                if (IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a)) {
-                        pr_err("[AC108] %s: get usb_vdd_l17a failed!\n", __func__);
-                        ac108->vol_supply.usb_vdd_l17a = NULL;
-                        goto err_put_l11a;
-                }
-                regulator_set_voltage(ac108->vol_supply.usb_vdd_l17a, 3000000, 3200000);
-
-                ret = regulator_enable(ac108->vol_supply.usb_vdd_l4a);
-                pr_err("[AC108] %s: enable usb_vdd_l4a\n", __func__);
-                if (ret != 0)
-                        pr_err("[AC108] %s: fail to enable usb_vdd_l4a!\n", __func__);
-                else
-                        l4_en = true;
-
-                ret = regulator_enable(ac108->vol_supply.usb_vdd_l11a);
-                pr_err("[AC108] %s: enable usb_vdd_l11a\n", __func__);
-                if (ret != 0)
-                        pr_err("[AC108] %s: fail to enable usb_vdd_l11a!\n", __func__);
-                else
-                        l11_en = true;
-
-                ret = regulator_enable(ac108->vol_supply.usb_vdd_l17a);
-                pr_err("[AC108] %s: enable usb_vdd_l17a\n", __func__);
-                if (ret != 0)
-                        pr_err("[AC108] %s: fail to enable usb_vdd_l17a!\n", __func__);
-                else
-                        l17_en = true;
-
-                ac108->vol_supply.dvcc_1v8 = regulator_get(NULL, "pm6150_l10");
-                if (IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8)) {
-                        pr_err("get ac108 dvcc_1v8 failed, return!\n");
-                        ac108->vol_supply.dvcc_1v8 = NULL;
-                        goto err_disable_usb;
-                }
-                regulator_set_voltage(ac108->vol_supply.dvcc_1v8, 1800000, 1800000);
-                ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
-                if (ret != 0)
-                        pr_err("[AC108] %s: some error happen, fail to enable regulator dvcc_1v8!\n", __func__);
-                else
-                        dvcc_en = true;
-
-                pr_debug("%s:enable regulator dvcc_1v8 successful!", __func__);
-                ac108->vol_supply.avcc_vccio_3v3 = regulator_get(NULL, "pm6150_l16");
-                if (IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3)) {
-                        pr_err("get ac108 avcc_vccio_3v3 failed, return!\n");
-                        ac108->vol_supply.avcc_vccio_3v3 = NULL;
-                        goto err_disable_dvcc;
-                }
-                regulator_set_voltage(ac108->vol_supply.avcc_vccio_3v3, 3300000, 3300000);
-                ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
-                if (ret != 0)
-                        pr_err("[AC108] %s: some error happen, fail to enable regulator avcc_vccio_3v3!\n", __func__);
-
-                pr_debug("%s:enable regulator avcc_vccio_3v3 successful!", __func__);
-                regulator_en = 1;
-        }
-#if 0
-	if (i2c_id->driver_data < (AC108_CHANNELS_MAX+3)/4) {
- 		i2c_clt[i2c_id->driver_data] = i2c;
- 		ret = snd_soc_register_codec(&i2c->dev, &ac108_soc_codec_driver, ac108_dai[i2c_id->driver_data], 1);//(struct snd_soc_dai_driver *)
- 		if (ret < 0) {
- 			dev_err(&i2c->dev, "Failed to register ac108 codec: %d\n", ret);
- 		}
- 	  #if AC108_POWERON_RESET_EN
- 	  	ac108_write(CHIP_AUDIO_RST, 0x12, i2c);
-	  #endif
-	  #if !AC108_IDLE_RESET_EN
-		ac108_hw_init(i2c);
-	  #endif
-	} else {
-		pr_err("The wrong i2c_id number :%d\n", (int)(i2c_id->driver_data));
+	/*
+	 * The machine module can start the array after the audio bus and
+	 * clocks become available. Keep its client on a cold-start NACK.
+	 * Only expose the register interface after a successful probe init.
+	 */
+	msleep(20);
+	ret = ac108_hw_init(i2c);
+	if (ret == -ENOTCONN || ret == -ENXIO || ret == -EREMOTEIO) {
+		dev_warn(dev, "ADC not ready (%d), retry on route start\n", ret);
+		i2c_clt[0] = i2c;
+		ret = 0;
+		goto out;
 	}
-#endif
-	ret = sysfs_create_group(&i2c->dev.kobj, &ac108_debug_attr_group);
 	if (ret) {
-		pr_err("failed to create attr group\n");
+		ac108_unwind(ac108, 0);
+		goto out;
 	}
 
-	pr_err("ac108_hw_init\n");
-	i2c_clt[0]=i2c;
-	ac108_hw_init(i2c_clt[0]);
-	
+	ret = sysfs_create_group(&dev->kobj, &ac108_debug_attr_group);
+	if (ret) {
+		ac108_reset(ac108);
+		ac108_unwind(ac108, 0);
+		goto out;
+	}
+	ac108->debug_registered = true;
+	i2c_clt[0] = i2c;
+out:
+	mutex_unlock(&ac108_lock);
 	return ret;
-
-err_disable_dvcc:
-	if (dvcc_en)
-		regulator_disable(ac108->vol_supply.dvcc_1v8);
-	regulator_put(ac108->vol_supply.dvcc_1v8);
-	ac108->vol_supply.dvcc_1v8 = NULL;
-err_disable_usb:
-	if (l17_en)
-		regulator_disable(ac108->vol_supply.usb_vdd_l17a);
-	if (l11_en)
-		regulator_disable(ac108->vol_supply.usb_vdd_l11a);
-	if (l4_en)
-		regulator_disable(ac108->vol_supply.usb_vdd_l4a);
-	regulator_put(ac108->vol_supply.usb_vdd_l17a);
-	ac108->vol_supply.usb_vdd_l17a = NULL;
-err_put_l11a:
-	regulator_put(ac108->vol_supply.usb_vdd_l11a);
-	ac108->vol_supply.usb_vdd_l11a = NULL;
-err_put_l4a:
-	regulator_put(ac108->vol_supply.usb_vdd_l4a);
-	ac108->vol_supply.usb_vdd_l4a = NULL;
-	return -EFAULT;
 }
 
 static int ac108_i2c_remove(struct i2c_client *i2c)
 {
-	struct ac108_priv *ac108 = dev_get_drvdata(&i2c->dev);
+	struct ac108_priv *ac108 = i2c_get_clientdata(i2c);
 
-	sysfs_remove_group(&i2c->dev.kobj, &ac108_debug_attr_group);
-	if (i2c_clt[0] == i2c)
-		i2c_clt[0] = NULL;
-	if (ac108) {
-		if (regulator_en) {
-			if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a))
-				regulator_disable(ac108->vol_supply.usb_vdd_l17a);
-			if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a))
-				regulator_disable(ac108->vol_supply.usb_vdd_l11a);
-			if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a))
-				regulator_disable(ac108->vol_supply.usb_vdd_l4a);
-			if (!IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3))
-				regulator_disable(ac108->vol_supply.avcc_vccio_3v3);
-			if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8))
-				regulator_disable(ac108->vol_supply.dvcc_1v8);
-			regulator_en = 0;
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3))
-			regulator_put(ac108->vol_supply.avcc_vccio_3v3);
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8))
-			regulator_put(ac108->vol_supply.dvcc_1v8);
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a))
-			regulator_put(ac108->vol_supply.usb_vdd_l17a);
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a))
-			regulator_put(ac108->vol_supply.usb_vdd_l11a);
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a))
-			regulator_put(ac108->vol_supply.usb_vdd_l4a);
-	}
-	snd_soc_unregister_codec(&i2c->dev);
+	if (ac108->debug_registered)
+		sysfs_remove_group(&i2c->dev.kobj, &ac108_debug_attr_group);
+	mutex_lock(&ac108_lock);
+	i2c_clt[0] = NULL;
+	ac108_unwind(ac108, 0);
+	mutex_unlock(&ac108_lock);
 	return 0;
 }
 
@@ -1732,7 +1660,8 @@ static int ac108_i2c_detect(struct i2c_client *client, struct i2c_board_info *in
 	u8 ac108_chip_id;
 	struct i2c_adapter *adapter = client->adapter;
 
-	ac108_read(CHIP_AUDIO_RST, &ac108_chip_id, client);
+	if (ac108_read(CHIP_AUDIO_RST, &ac108_chip_id, client))
+		return -ENODEV;
 	AC108_DEBUG("\nAC108_Chip_ID on I2C-%d:0x%02X\n", adapter->nr, ac108_chip_id);
 
 	if (ac108_chip_id == 0x4A) {
@@ -1837,80 +1766,56 @@ static const struct of_device_id ac108_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, ac108_dt_ids);
 
-static int ac108_i2c_suspend(struct device *dev){
-	int ret;
-	struct ac108_priv *ac108;
-	pr_err("[AC108] %s:  Enter\n", __func__);
-	ac108 = dev_get_drvdata(dev);
-	ac108_stop();
-	if (regulator_en) {
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a)) {
-			ret = regulator_disable(ac108->vol_supply.usb_vdd_l17a);
-			pr_err("[AC108] %s: disable usb_vdd_l17a\n", __func__);
-			if (ret != 0)
-				pr_err("[AC108] %s: fail to disable usb_vdd_l17a!\n", __func__);
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a)) {
-			ret = regulator_disable(ac108->vol_supply.usb_vdd_l11a);
-			pr_err("[AC108] %s: disable usb_vdd_l11a\n", __func__);
-			if (ret != 0)
-				pr_err("[AC108] %s: fail to disable usb_vdd_l11a!\n", __func__);
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a)) {
-			ret = regulator_disable(ac108->vol_supply.usb_vdd_l4a);
-			pr_err("[AC108] %s:disable usb_vdd_l4a\n", __func__);
-			if (ret != 0)
-				pr_err("[AC108] %s: fail to disable usb_vdd_l4a!\n", __func__);
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8) && !IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3)) {
-			ret = regulator_disable(ac108->vol_supply.avcc_vccio_3v3);
-			if (ret != 0)
-				pr_err("[AC108] %s: some error happen, fail to disable regulator 3v3!\n", __func__);
-			ret = regulator_disable(ac108->vol_supply.dvcc_1v8);
-			if (ret != 0)
-				pr_err("[AC108] %s: some error happen, fail to disable regulator 1v8!\n", __func__);
-		}
-		regulator_en = 0;
+static int ac108_i2c_suspend(struct device *dev)
+{
+	static const enum ac108_rail order[] = {
+		AC108_L17, AC108_L11, AC108_L4, AC108_AVCC, AC108_DVCC,
+	};
+	struct ac108_priv *ac108 = dev_get_drvdata(dev);
+	unsigned long before;
+	bool initialized;
+	int i, ret = 0;
+
+	mutex_lock(&ac108_lock);
+	if (ac108->suspended)
+		goto out;
+
+	before = ac108->enabled;
+	initialized = ac108->initialized;
+	if (before == AC108_ALL_RAILS && initialized) {
+		ret = ac108_reset(ac108);
+		if (ret)
+			goto restore;
 	}
-	return 0;
+	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		ret = ac108_set_rail(ac108, order[i], false);
+		if (ret)
+			goto restore;
+	}
+	ac108->suspended = true;
+	goto out;
+
+restore:
+	/* PM aborts on failure and won't resume this device for us. */
+	if (ac108_power_up(ac108, before, initialized))
+		dev_err(dev, "failed to restore power after suspend error\n");
+out:
+	mutex_unlock(&ac108_lock);
+	return ret;
 }
 
-static int ac108_i2c_resume(struct device *dev){
-	int ret;
-	struct ac108_priv *ac108;
-	pr_err("[AC108] %s:  Enter\n", __func__);
-	ac108 = dev_get_drvdata(dev);
-	if (!regulator_en) {
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l4a)) {
-			ret = regulator_enable(ac108->vol_supply.usb_vdd_l4a);
-			pr_err("[AC108] %s: enable usb_vdd_l4a\n", __func__);
-			if (ret != 0)
-				pr_err("[AC108] %s: fail to enable usb_vdd_l4a!\n", __func__);
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l11a)) {
-			ret = regulator_enable(ac108->vol_supply.usb_vdd_l11a);
-			pr_err("[AC108] %s: enable usb_vdd_l11a\n", __func__);
-			if (ret != 0)
-				pr_err("[AC108] %s: fail to enable usb_vdd_l11a!\n", __func__);
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.usb_vdd_l17a)) {
-			ret = regulator_enable(ac108->vol_supply.usb_vdd_l17a);
-			pr_err("[AC108] %s: enable usb_vdd_l17a\n", __func__);
-			if (ret != 0)
-				pr_err("[AC108] %s: fail to enable usb_vdd_l17a!\n", __func__);
-		}
-		if (!IS_ERR_OR_NULL(ac108->vol_supply.dvcc_1v8) && !IS_ERR_OR_NULL(ac108->vol_supply.avcc_vccio_3v3)) {
-			ret = regulator_enable(ac108->vol_supply.dvcc_1v8);
-			if (ret != 0)
-				pr_err("[AC108] %s: some error happen, fail to enable regulator 1v8!\n", __func__);
-			ret = regulator_enable(ac108->vol_supply.avcc_vccio_3v3);
-			if (ret != 0)
-				pr_err("[AC108] %s: some error happen, fail to enable regulator 3v3!\n", __func__);
-		}
-		regulator_en = 1;
+static int ac108_i2c_resume(struct device *dev)
+{
+	struct ac108_priv *ac108 = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&ac108_lock);
+	if (ac108->suspended || !ac108->initialized) {
+		ac108->suspended = false;
+		ret = ac108_power_up(ac108, AC108_ALL_RAILS, true);
 	}
-	ac108_start();
-	return 0;
+	mutex_unlock(&ac108_lock);
+	return ret;
 }
 
 const struct dev_pm_ops ac108_pm_ops = {
