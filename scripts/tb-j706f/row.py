@@ -237,25 +237,35 @@ def trees(out, rebuild, reference, revanta=None):
             raise ValueError(f"Stale {name}")
 
 
-def audio_init_address(symbols, function, level):
+# Clang LTO embeds the per-unit counter and source line in init.h, then
+# gives local symbols optional CFI or ThinLTO suffixes. Match complete names.
+LTO_SUFFIX = rb"(?:\$[0-9a-f]{32})?(?:\.cfi|\.llvm\.[0-9]+)*$"
+
+
+def linked_function(symbols, name):
+    return re.search(rb"^[0-9a-fA-F]+ [tT] " + re.escape(name) + LTO_SUFFIX, symbols, re.M)
+
+
+def initcall_address(symbols, function, level, label):
     name = function.encode()
-    calls = re.findall(rb"^([0-9a-fA-F]+) \w __initcall_" + name + rb"(\w+)$", symbols, re.M)
+    calls = re.findall(rb"^([0-9a-fA-F]+) \w __initcall_(?:[0-9]+_[0-9]+_)?" +
+                       re.escape(name) + rb"(\w+)" + LTO_SUFFIX, symbols, re.M)
     if (len(calls) != 1 or calls[0][1] != str(level).encode() or
-            not re.search(rb"^\w+ [tT] " + name + rb"$", symbols, re.M)):
-        raise ValueError(f"Expected one built-in audio initcall at level {level} for {function}")
+            not linked_function(symbols, name)):
+        raise ValueError(f"Expected one built-in {label} initcall symbol at level {level} for {function}")
     return int(calls[0][0], 16)
 
 
 def check_audio_init(symbols, amps="n"):
     # Compare linked initcall addresses, not object list or function addresses.
-    addresses = {name: audio_init_address(symbols, name, level) for name, level in AUDIO_INIT}
+    addresses = {name: initcall_address(symbols, name, level, "audio") for name, level in AUDIO_INIT}
     if list(addresses.values()) != sorted(set(addresses.values())):
         raise ValueError("Unexpected built-in audio initcall order")
     if amps == "y":
-        amp = audio_init_address(symbols, "cs35l41_i2c_driver_init", 6)
+        amp = initcall_address(symbols, "cs35l41_i2c_driver_init", 6, "audio")
         if amp >= addresses["sm6150_asoc_machine_driver_init"] or amp in addresses.values():
             raise ValueError("Expected CS35L41 initcall before the SM6150 machine")
-        if not re.search(rb"^[0-9a-fA-F]+ [tT] wm_adsp_protection_check$", symbols, re.M):
+        if not linked_function(symbols, b"wm_adsp_protection_check"):
             raise ValueError("Missing built-in wm_adsp_protection_check")
 
 
@@ -282,10 +292,7 @@ def check_revanta_modules(out, modules, image, wlan, audio="n", amps="n"):
         if any((out / module).exists() for module in AMP_MODULES):
             raise ValueError("Stale Cirrus module in built-in audio build")
     if wlan == "y":
-        # This profile uses non-LTO initcall names from include/linux/init.h.
-        calls = re.findall(rb"^\w+ \w __initcall_hdd_module_init(\w+)$", symbols, re.M)
-        if calls != [b"7"] or not re.search(rb"^\w+ [tT] hdd_module_init$", symbols, re.M):
-            raise ValueError("Expected one built-in WLAN late initcall symbol in System.map")
+        initcall_address(symbols, "hdd_module_init", 7, "WLAN")
     if wlan != "m" and (out / WLAN_MODULE).exists():
         raise ValueError("Stale wlan.ko in non-module build")
 
@@ -344,7 +351,7 @@ def main():
                         help="expected Revanta SM6150 audio build mode (default n)")
     parser.add_argument("--amps", choices=("y", "m", "n"),
                         help="expected Revanta CS35L41 build mode (default n)")
-    parser.add_argument("--stage", choices=("row", "net", "core"), default="row")
+    parser.add_argument("--stage", choices=("row", "net", "core", "fcm7"), default="row")
     args = parser.parse_args()
     if (any((args.wlan, args.audio, args.amps)) or args.stage != "row") and args.revanta is None:
         parser.error("--wlan, --audio and --amps require --revanta")

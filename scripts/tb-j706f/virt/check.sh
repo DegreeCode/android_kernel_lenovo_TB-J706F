@@ -29,6 +29,14 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
             "$suite/platform/ringtest.c" "$suite/objects/runtime/objecttest.c"
             "$suite/objects/runtime/traffic.c")
 fi
+if [[ ${J706F_FCM7:-n} == y ]]; then
+    memory="$here/../fcm7/guest"
+    mkdir -p include/linux
+    cp "$tools/include/uapi/linux/userfaultfd.h" include/linux/
+    flags+=(-DJ706F_FCM7 -Iinclude)
+    units+=("$memory"/{movetest,sampling,mmtest,uffdtest}.c)
+    secilc -c 30 -U deny -o guest.policy -f /dev/null "$memory/guest.cil"
+fi
 "$cc" "${flags[@]}" -o init "${units[@]}"
 # In the guest CMA comes from the command line instead of the Pearl DT.
 sed 's@/dev/dma_heap/linux,cma@/dev/dma_heap/reserved@g' "$here/../compat-probe.c" >probe.c
@@ -53,13 +61,16 @@ file /probe probe 0755 0 0
 file /expected expected 0644 0 0
 file /erofs.img erofs.img 0644 0 0
 LIST
+if [[ ${J706F_FCM7:-n} == y ]]; then
+    echo 'file /guest.policy guest.policy 0400 0 0' >>init.list
+fi
 gcc -O2 "$tools/usr/gen_init_cpio.c" -o gen_init_cpio
 ./gen_init_cpio init.list | gzip -cn >initrd.gz
 sha256sum "$image"
 timeout 240 qemu-system-aarch64 -machine virt,gic-version=2,virtualization=on -cpu cortex-a57 \
     -smp 2 -m 1536 -monitor none -serial stdio -display none -no-reboot -nic none \
     -kernel "$image" -initrd initrd.gz \
-    -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M' | tee guest.log
+    -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M enforcing=1' | tee guest.log
 grep -q '^VIRT DONE failures=0 skips=0' guest.log
 if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     for test in ringtest btftest objecttest socktest; do
@@ -69,7 +80,12 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     grep -q '^VIRT CONNECTIVITY JIT=27' guest.log
     grep -q '^VIRT CONNECTIVITY attached=14 detached=14' guest.log
 fi
-if grep -Eq 'BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|VIRT FAIL|VIRT SKIP' guest.log; then
+if [[ ${J706F_FCM7:-n} == y ]]; then
+    for test in memory_pressure move_tables kfence uffd; do
+        grep -q "^VIRT PASS $test " guest.log
+    done
+fi
+if grep -Eq 'BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|VIRT FAIL|VIRT SKIP|CFI failure' guest.log; then
     echo "Guest kernel or functional failure" >&2
     exit 1
 fi

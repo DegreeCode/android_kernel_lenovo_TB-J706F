@@ -791,6 +791,18 @@ config HAVE_IRQ_TIME_ACCOUNTING
 	  Archs need to ensure they use a high enough resolution clock to
 	  support irq time accounting and then call enable_sched_clock_irqtime().
 
+config HAVE_MOVE_PMD
+	bool
+	help
+	  The architecture can relocate a full PTE table in mremap()
+	  by moving the PMD that points to it.
+
+config HAVE_MOVE_PUD
+	bool
+	help
+	  The architecture can relocate a full PMD table in mremap()
+	  by moving its PUD. On three-level systems this moves the PGD.
+
 config HAVE_ARCH_TRANSPARENT_HUGEPAGE
 	bool
 

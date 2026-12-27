@@ -50,3 +50,28 @@ class ProfileTest(unittest.TestCase):
             (out / 'System.map').write_text('ff00 U __tracepoint_gpu_mem_total\n')
             with self.assertRaisesRegex(ValueError, 'tracepoint'):
                 a17.verify(out, data, 'core', True)
+
+    def test_fcm7_features(self):
+        active = {f'CONFIG_{key}=y' for key in a17.NETWORK + a17.CORE + a17.FCM7}
+        active.update(('CONFIG_KFENCE_SAMPLE_INTERVAL=100', 'CONFIG_KFENCE_NUM_OBJECTS=255'))
+        data = '\n'.join(active).encode()
+        a17.verify(None, data, 'fcm7', False)
+        for item in sorted(active):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                a17.verify(None, '\n'.join(active - {item}).encode(), 'fcm7', False)
+        for key in ('CFI_PERMISSIVE', 'ANDROID_LOW_MEMORY_KILLER'):
+            for mode in ('y', 'm'):
+                with self.subTest(key=key, mode=mode), self.assertRaises(ValueError):
+                    a17.verify(None, data + f'\nCONFIG_{key}={mode}'.encode(), 'fcm7', False)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            table = out / 'System.map'
+            lines = [f'ff00 t {s}.cfi.llvm.1234\n'
+                     for s in a17.NET_SYMBOLS + a17.CORE_SYMBOLS + a17.FCM7_SYMBOLS]
+            lines.append('ff00 D __tracepoint_gpu_mem_total\n')
+            table.write_text(''.join(lines))
+            a17.verify(out, data, 'fcm7', True)
+            for sym in a17.FCM7_SYMBOLS:
+                table.write_text(''.join(lines).replace(f' {sym}.', f' {sym}_decoy.'))
+                with self.subTest(sym=sym), self.assertRaises(ValueError):
+                    a17.verify(out, data, 'fcm7', True)

@@ -34,27 +34,46 @@ erofs_module_init policydb_read kgsl_trace_gpu_mem_global memory_reclaim_write
 """.split()
 
 
+FCM7 = """
+CC_IS_CLANG AS_IS_LLVM LD_IS_LLD CFI_CLANG CFI CFI_CLANG_SHADOW LTO_CLANG
+THINLTO SHADOW_CALL_STACK HAVE_MOVE_PMD HAVE_MOVE_PUD KFENCE USERFAULTFD
+MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG CC_OPTIMIZE_FOR_SIZE VMAP_STACK
+""".split()
+FCM7_SYMBOLS = """
+__cfi_check __cfi_slowpath __kfence_alloc kfence_init kfence_handle_page_fault
+""".split()
+
+
 def verify(out, config, stage, linked):
     if stage == "row":
         return
-    if stage not in ("net", "core"):
+    if stage not in ("net", "core", "fcm7"):
         raise ValueError("Unknown Android compatibility stage")
     required = set(NETWORK)
     symbols = set(NET_SYMBOLS)
     values = set(config.splitlines())
-    if stage == "core":
+    if stage in ("core", "fcm7"):
         required.update(CORE)
         symbols.update(CORE_SYMBOLS)
         if b"CONFIG_PSI_DEFAULT_DISABLED=y" in values:
             raise ValueError("PSI must be available at boot")
+    if stage == "fcm7":
+        required.update(FCM7)
+        symbols.update(FCM7_SYMBOLS)
+        for key in ("ANDROID_LOW_MEMORY_KILLER", "CFI_PERMISSIVE"):
+            if any(v.startswith(f"CONFIG_{key}=".encode()) for v in values):
+                raise ValueError(f"fcm7 requires CONFIG_{key} disabled")
+        for param in (b"KFENCE_SAMPLE_INTERVAL=100", b"KFENCE_NUM_OBJECTS=255"):
+            if b"CONFIG_" + param not in values:
+                raise ValueError("Unexpected KFENCE sampling parameters")
     for key in sorted(required):
         if f"CONFIG_{key}=y".encode() not in values:
             raise ValueError(f"{stage} requires CONFIG_{key}=y")
     if linked:
         table = (out / "System.map").read_text().splitlines()
         found = {m.group(1) for line in table if
-                 (m := re.fullmatch(r"[0-9a-f]+ [Tt] (\w+)", line))}
-        if stage == "core" and not any(re.fullmatch(
+                 (m := re.fullmatch(r"[0-9a-f]+ [Tt] (\w+)(?:\$[0-9a-f]{32})?(?:\.cfi|\.llvm\.[0-9]+)*", line))}
+        if stage in ("core", "fcm7") and not any(re.fullmatch(
                 r"[0-9a-f]+ [Dd] __tracepoint_gpu_mem_total", line) for line in table):
             raise ValueError("Missing linked GPU memory tracepoint")
         if symbols - found:

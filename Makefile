@@ -275,10 +275,6 @@ __build_one_by_one:
 
 else
 
-# We need some generic definitions (do not try to remake the file).
-scripts/Kbuild.include: ;
-include scripts/Kbuild.include
-
 # Read KERNELRELEASE from include/config/kernel.release (if it exists)
 KERNELRELEASE = $(shell cat include/config/kernel.release 2> /dev/null)
 KERNELVERSION = $(VERSION)$(if $(PATCHLEVEL),.$(PATCHLEVEL)$(if $(SUBLEVEL),.$(SUBLEVEL)))$(EXTRAVERSION)
@@ -404,6 +400,10 @@ CHECK		= sparse
 # warnings and causes the build to stop upon encountering them
 CC		= $(PYTHON) $(srctree)/scripts/gcc-wrapper.py $(REAL_CC)
 
+# Kbuild.include probes LD at parse time, after the target tools are set.
+scripts/Kbuild.include: ;
+include scripts/Kbuild.include
+
 CHECKFLAGS     := -D__linux__ -Dlinux -D__STDC__ -Dunix -D__unix__ \
 		  -Wbitwise -Wno-return-void $(CF)
 NOSTDINC_FLAGS  =
@@ -504,21 +504,32 @@ ifneq ($(KBUILD_SRC),)
 	    $(srctree) $(objtree) $(VERSION) $(PATCHLEVEL)
 endif
 
-ifeq ($(cc-name),clang)
+# The 4.14 Kconfig parser tracks environment dependencies in auto.conf.cmd.
+# Export identities, never executable paths or version strings.
+override KBUILD_CC_NAME := $(cc-name)
+override KBUILD_LD_NAME := $(ld-name)
+override KBUILD_AS_NAME := external
+ifeq ($(KBUILD_CC_NAME),clang)
 ifneq ($(CROSS_COMPILE),)
 CLANG_TRIPLE	?= $(CROSS_COMPILE)
 CLANG_FLAGS	+= --target=$(notdir $(CLANG_TRIPLE:%-=%))
 ifeq ($(shell $(srctree)/scripts/clang-android.sh $(CC) $(CLANG_FLAGS)), y)
 $(error "Clang with Android --target detected. Did you specify CLANG_TRIPLE?")
 endif
+ifneq ($(LLVM_IAS),1)
 GCC_TOOLCHAIN_DIR := $(dir $(shell which $(CROSS_COMPILE)elfedit))
 CLANG_FLAGS	+= --prefix=$(GCC_TOOLCHAIN_DIR)$(notdir $(CROSS_COMPILE))
 GCC_TOOLCHAIN	:= $(realpath $(GCC_TOOLCHAIN_DIR)/..)
 endif
+endif
 ifneq ($(GCC_TOOLCHAIN),)
 CLANG_FLAGS	+= --gcc-toolchain=$(GCC_TOOLCHAIN)
 endif
+ifeq ($(LLVM_IAS),1)
+CLANG_FLAGS	+= -fintegrated-as
+else
 CLANG_FLAGS	+= -no-integrated-as
+endif
 CLANG_FLAGS	+= -Werror=unknown-warning-option
 CLANG_FLAGS	+= $(call cc-option, -Wno-misleading-indentation)
 CLANG_FLAGS	+= $(call cc-option, -Wno-bool-operation)
@@ -530,7 +541,19 @@ ifeq ($(ld-name),lld)
 KBUILD_CFLAGS += -fuse-ld=lld
 endif
 KBUILD_CPPFLAGS += -Qunused-arguments
+# Ask the driver which assembler it would run for a target assembly unit.
+# An explicit LLVM_IAS request alone is not evidence that cc1as is used.
+ifneq ($(shell $(CC) $(KBUILD_AFLAGS) $(KAFLAGS) -$(pound)$(pound)$(pound) \
+	-c -x assembler /dev/null 2>&1 | grep -q -- '"-cc1as"' && echo y),)
+override KBUILD_AS_NAME := llvm
 endif
+endif
+ifeq ($(LLVM_IAS),1)
+ifneq ($(KBUILD_AS_NAME),llvm)
+$(error LLVM_IAS=1 requires Clang's integrated assembler for the target)
+endif
+endif
+export KBUILD_CC_NAME KBUILD_AS_NAME KBUILD_LD_NAME
 
 RETPOLINE_CFLAGS_GCC := -mindirect-branch=thunk-extern -mindirect-branch-register
 RETPOLINE_VDSO_CFLAGS_GCC := -mindirect-branch=thunk-inline -mindirect-branch-register
@@ -826,7 +849,9 @@ KBUILD_CFLAGS   += $(call cc-option, -gsplit-dwarf, -g)
 else
 KBUILD_CFLAGS	+= -g
 endif
+ifneq ($(KBUILD_AS_NAME),llvm)
 KBUILD_AFLAGS	+= -Wa,-gdwarf-2
+endif
 endif
 ifdef CONFIG_DEBUG_INFO_DWARF4
 KBUILD_CFLAGS	+= $(call cc-option, -gdwarf-4,)
@@ -884,8 +909,14 @@ lto-clang-flags += -fvisibility=default $(call cc-option, -fsplit-lto-unit)
 # Limit inlining across translation units to reduce binary size
 LD_FLAGS_LTO_CLANG := -mllvm -import-instr-limit=5
 
+# Both vmlinux.o and module links consume LDFLAGS on this 4.14 tree.
+# LLD accepts the import limit once per invocation.
+ifeq ($(ld-name),lld)
+LDFLAGS += $(LD_FLAGS_LTO_CLANG)
+else
 KBUILD_LDFLAGS += $(LD_FLAGS_LTO_CLANG)
 KBUILD_LDFLAGS_MODULE += $(LD_FLAGS_LTO_CLANG)
+endif
 
 KBUILD_LDFLAGS_MODULE += -T scripts/module-lto.lds
 

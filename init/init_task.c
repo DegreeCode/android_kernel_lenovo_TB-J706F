@@ -22,7 +22,8 @@ struct task_struct init_task = INIT_TASK(init_task);
 EXPORT_SYMBOL(init_task);
 
 #ifdef CONFIG_SHADOW_CALL_STACK
-unsigned long init_shadow_call_stack[SCS_SIZE / sizeof(long)] __init_task_data
+/* Keep .data..init_task reserved for the aligned boot thread stack. */
+unsigned long init_shadow_call_stack[SCS_SIZE / sizeof(long)]
 		__aligned(SCS_SIZE) = {
 	[(SCS_SIZE / sizeof(long)) - 1] = SCS_END_MAGIC
 };

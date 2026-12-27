@@ -7,7 +7,7 @@ usage() {
     echo "Usage: $0 BUILD_DIR [dtbs|full|verify] [STOCK_ROW_ZIP]" >&2
     echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
     echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
-    echo "       A17_STAGE=row (default), net or core, BOOT_AUDIT=y for private RAM tests" >&2
+    echo "       A17_STAGE=row (default), net, core or fcm7, BOOT_AUDIT=y for private RAM tests" >&2
     echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     echo "       AMP_MODE follows AUDIO_MODE, or set it to n for no CS35L41" >&2
     exit 2
@@ -38,7 +38,7 @@ esac
 if "$a17"; then
     stage=${A17_STAGE:-row}
     case "$stage" in
-        row|net|core) ;;
+        row|net|core|fcm7) ;;
         *) echo "Unknown A17_STAGE" >&2; exit 2 ;;
     esac
     audit=${BOOT_AUDIT:-n}
@@ -113,11 +113,20 @@ for tool in make gcc clang.real aarch64-linux-android-ld aarch64-linux-android-a
             aarch64-linux-android-elfedit flex bison bc m4 dtc cpio xz gzip perl; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
+if [ "${stage:-row}" = fcm7 ]; then
+    for tool in ld.lld llvm-ar llvm-nm; do
+        command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
+    done
+fi
 rel=$(realpath --relative-to="$out" "$src")
 export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost
 export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 export KBUILD_BUILD_TIMESTAMP='Mon Aug 28 13:45:16 CST 2023'
 kmake() {
+    if [ "${stage:-row}" = fcm7 ]; then
+        # All Kconfig, link and install steps must see the same actual tools.
+        set -- LLVM_IAS=1 AR=llvm-ar NM=llvm-nm LD=ld.lld "$@"
+    fi
     if "$a17"; then
         # Drop the upstream -openela suffix as well as the stock '+'.
         set -- EXTRAVERSION= LOCALVERSION="$suffix" "$@"
@@ -149,7 +158,9 @@ if "$a17"; then
         "$net_action" NET_CLS_MATCHALL "$net_action" NET_ACT_POLICE \
         "$net_action" NET_SCH_TBF "$net_action" XFRM_MIGRATE
     core_action=--disable
-    if [ "$stage" = core ]; then core_action=--enable; fi
+    case "$stage" in
+        core|fcm7) core_action=--enable ;;
+    esac
     # Selection is explicit, including rollback when an output tree is reused.
     for cfg in DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA \
         EROFS_FS EROFS_FS_ZIP EROFS_FS_XATTR EROFS_FS_SECURITY \
@@ -158,10 +169,28 @@ if "$a17"; then
         HIDRAW HID_PLAYSTATION PLAYSTATION_FF SONY_FF TB_J706F_GPU_MEM; do
         "$src/scripts/config" --file "$out/.config" "$core_action" "$cfg"
     done
+    # The ROM profile needs userspace lmkd. Keep the stock LMK on ROW.
+    # Let Kconfig detect the compiler, assembler, linker and MM capabilities.
+    if [ "$stage" = fcm7 ]; then
+        "$src/scripts/config" --file "$out/.config" \
+            --disable CC_OPTIMIZE_FOR_PERFORMANCE --enable CC_OPTIMIZE_FOR_SIZE \
+            --disable ANDROID_LOW_MEMORY_KILLER --enable USERFAULTFD \
+            --disable LTO_NONE --enable LTO_CLANG --enable THINLTO \
+            --enable CFI_CLANG --enable CFI_CLANG_SHADOW --disable CFI_PERMISSIVE \
+            --disable ROP_PROTECTION_NONE --enable SHADOW_CALL_STACK \
+            --enable KFENCE --set-val KFENCE_SAMPLE_INTERVAL 100 \
+            --set-val KFENCE_NUM_OBJECTS 255
+    else
+        "$src/scripts/config" --file "$out/.config" \
+            --enable CC_OPTIMIZE_FOR_PERFORMANCE --disable CC_OPTIMIZE_FOR_SIZE \
+            --enable ANDROID_LOW_MEMORY_KILLER --disable USERFAULTFD \
+            --enable LTO_NONE --disable LTO_CLANG --disable CFI_CLANG \
+            --enable ROP_PROTECTION_NONE --disable SHADOW_CALL_STACK --disable KFENCE
+    fi
     # The diagnostic image can also boot a disposable ARM64 virt guest.
     # The QCOM console and the ROW command line remain unchanged.
     serial_action=--disable
-    if [ "$stage:$audit" = core:y ]; then serial_action=--enable; fi
+    if [ "$core_action:$audit" = --enable:y ]; then serial_action=--enable; fi
     "$src/scripts/config" --file "$out/.config" "$serial_action" SERIAL_AMBA_PL011 \
         "$serial_action" SERIAL_AMBA_PL011_CONSOLE
     if [ "$audit" = y ]; then

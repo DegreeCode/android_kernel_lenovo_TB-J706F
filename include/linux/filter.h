@@ -550,8 +550,13 @@ struct sock_fprog_kern {
 /* Some arches need doubleword alignment for their instructions and/or data */
 #define BPF_IMAGE_ALIGNMENT 8
 
+#define BPF_BINARY_HEADER_MAGIC	0x05de0e82
+
 struct bpf_binary_header {
 	u32 pages;
+#ifdef CONFIG_CFI_CLANG
+	u32 magic;
+#endif
 	u8 image[] __aligned(BPF_IMAGE_ALIGNMENT);
 };
 
@@ -593,20 +598,46 @@ struct sk_filter {
 
 DECLARE_STATIC_KEY_FALSE(bpf_stats_enabled_key);
 
+#if defined(CONFIG_CFI_CLANG) && defined(CONFIG_BPF_JIT)
+bool arch_bpf_jit_check_func(const struct bpf_prog *prog);
+static inline struct bpf_binary_header *
+bpf_jit_binary_hdr(const struct bpf_prog *fp);
+#endif
+
+/*
+ * The dispatcher calls dynamically generated code. Validate the JIT image
+ * before entering it. Non-JIT targets, including the empty array stub,
+ * remain ordinary CFI-checked calls even with BPF_JIT_ALWAYS_ON.
+ */
+static __always_inline u32 bpf_dispatch(const struct bpf_prog *prog,
+					const void *ctx,
+					typeof(bpf_dispatcher_nop_func) *dfunc)
+{
+#ifdef CONFIG_CFI_CLANG
+	if (!prog->jited)
+		return prog->bpf_func(ctx, prog->insnsi);
+#ifdef CONFIG_BPF_JIT
+	BUG_ON(!arch_bpf_jit_check_func(prog));
+	BUG_ON(bpf_jit_binary_hdr(prog)->magic != BPF_BINARY_HEADER_MAGIC);
+#endif
+#endif
+	return dfunc(ctx, prog->insnsi, prog->bpf_func);
+}
+
 #define __BPF_PROG_RUN(prog, ctx, dfunc)	({			\
 	u32 ret;							\
 	cant_sleep();							\
 	if (static_branch_unlikely(&bpf_stats_enabled_key)) {		\
 		struct bpf_prog_stats *stats;				\
 		u64 start = sched_clock();				\
-		ret = dfunc(ctx, (prog)->insnsi, (prog)->bpf_func);	\
+		ret = bpf_dispatch(prog, ctx, dfunc);			\
 		stats = this_cpu_ptr(prog->aux->stats);			\
 		u64_stats_update_begin(&stats->syncp);			\
 		stats->cnt++;						\
 		stats->nsecs += sched_clock() - start;			\
 		u64_stats_update_end(&stats->syncp);			\
 	} else {							\
-		ret = dfunc(ctx, (prog)->insnsi, (prog)->bpf_func);	\
+		ret = bpf_dispatch(prog, ctx, dfunc);			\
 	}								\
 	ret; })
 

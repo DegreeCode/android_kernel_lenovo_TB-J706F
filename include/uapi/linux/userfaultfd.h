@@ -12,6 +12,9 @@
 
 #include <linux/types.h>
 
+/* Report faults originating in userspace only. */
+#define UFFD_USER_MODE_ONLY	1
+
 /*
  * If the UFFDIO_API is upgraded someday, the UFFDIO_UNREGISTER and
  * UFFDIO_WAKE ioctls should be defined as _IOW and not as _IOR.  In

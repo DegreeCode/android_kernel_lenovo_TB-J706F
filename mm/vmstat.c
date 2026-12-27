@@ -1222,7 +1222,11 @@ const char * const vmstat_text[] = {
 	"swap_ra_hit",
 #endif
 #ifdef CONFIG_SPECULATIVE_PAGE_FAULT
-	"speculative_pgfault"
+	"speculative_pgfault",
+#endif
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+	"mremap_pmd",
+	"mremap_pud",
 #endif
 #endif /* CONFIG_VM_EVENT_COUNTERS */
 };

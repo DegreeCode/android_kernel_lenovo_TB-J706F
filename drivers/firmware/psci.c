@@ -49,6 +49,16 @@ extern void cpu_resume_arm(void);
 extern void cpu_resume(void);
 #endif
 
+static phys_addr_t psci_cpu_resume_addr(void)
+{
+#ifdef CONFIG_ARM64
+	/* Use the physical entry point even with CFI jump tables enabled. */
+	return __pa_function(cpu_resume_secondary);
+#else
+	return __pa_symbol(cpu_resume_secondary);
+#endif
+}
+
 #ifdef CONFIG_64BIT
 #define PSCI_FN_NATIVE(version, name)	PSCI_##version##_FN64_##name
 #else
@@ -428,9 +438,9 @@ int psci_cpu_init_idle(unsigned int cpu)
 
 static int psci_suspend_finisher(unsigned long state_id)
 {
-	return psci_ops.cpu_suspend(state_id,
-				    __pa_symbol(cpu_resume_secondary));
+	return psci_ops.cpu_suspend(state_id, psci_cpu_resume_addr());
 }
+
 int psci_cpu_suspend_enter(unsigned long state_id)
 {
 	int ret;
@@ -464,7 +474,7 @@ CPUIDLE_METHOD_OF_DECLARE(psci, "psci", &psci_cpuidle_ops);
 static int psci_system_suspend(unsigned long unused)
 {
 	return invoke_psci_fn(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND),
-			      __pa_symbol(cpu_resume_secondary), 0, 0);
+			      psci_cpu_resume_addr(), 0, 0);
 }
 
 static int psci_system_suspend_enter(suspend_state_t state)

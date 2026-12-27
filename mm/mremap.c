@@ -24,18 +24,18 @@
 #include <linux/uaccess.h>
 #include <linux/mm-arch-hooks.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/vmstat.h>
 
 #include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
 
 #include "internal.h"
 
-static pmd_t *get_old_pmd(struct mm_struct *mm, unsigned long addr)
+static pud_t *get_old_pud(struct mm_struct *mm, unsigned long addr)
 {
 	pgd_t *pgd;
 	p4d_t *p4d;
 	pud_t *pud;
-	pmd_t *pmd;
 
 	pgd = pgd_offset(mm, addr);
 	if (pgd_none_or_clear_bad(pgd))
@@ -49,36 +49,19 @@ static pmd_t *get_old_pmd(struct mm_struct *mm, unsigned long addr)
 	if (pud_none_or_clear_bad(pud))
 		return NULL;
 
-	pmd = pmd_offset(pud, addr);
-	if (pmd_none(*pmd))
-		return NULL;
-
-	return pmd;
+	return pud;
 }
 
-static pmd_t *alloc_new_pmd(struct mm_struct *mm, struct vm_area_struct *vma,
-			    unsigned long addr)
+static pud_t *alloc_new_pud(struct mm_struct *mm, unsigned long addr)
 {
 	pgd_t *pgd;
 	p4d_t *p4d;
-	pud_t *pud;
-	pmd_t *pmd;
 
 	pgd = pgd_offset(mm, addr);
 	p4d = p4d_alloc(mm, pgd, addr);
 	if (!p4d)
 		return NULL;
-	pud = pud_alloc(mm, p4d, addr);
-	if (!pud)
-		return NULL;
-
-	pmd = pmd_alloc(mm, pud, addr);
-	if (!pmd)
-		return NULL;
-
-	VM_BUG_ON(pmd_trans_huge(*pmd));
-
-	return pmd;
+	return pud_alloc(mm, p4d, addr);
 }
 
 static void take_rmap_locks(struct vm_area_struct *vma)
@@ -191,6 +174,107 @@ static void move_ptes(struct vm_area_struct *vma, pmd_t *old_pmd,
 		drop_rmap_locks(vma);
 }
 
+/*
+ * A speculative fault may have sampled a parent descriptor without
+ * mmap_sem and may still be walking the table. Keep leaf locking for
+ * shared address spaces on this branch. Also preserve per-PTE tracking.
+ */
+static bool can_move_tables(struct vm_area_struct *vma)
+{
+	if (IS_ENABLED(CONFIG_SPECULATIVE_PAGE_FAULT) &&
+	    atomic_read(&vma->vm_mm->mm_users) != 1)
+		return false;
+
+	return !IS_ENABLED(CONFIG_MEM_SOFT_DIRTY) &&
+		!(vma->vm_flags & VM_UFFD_WP);
+}
+
+/*
+ * A full table can be moved without changing its PTEs. Always exclude
+ * reverse mapping walks here, since we do not take the leaf locks.
+ * Exclusive mmap_sem serializes the source and destination lock order.
+ * Flush the old translations, including any cached walk, before dropping
+ * the locks. The installed descriptor points to the same table page, so
+ * its allocation count and ownership do not change.
+ */
+static inline bool move_normal_pmd(struct vm_area_struct *vma,
+				   unsigned long addr, pmd_t *src, pmd_t *dst)
+{
+#ifdef CONFIG_HAVE_MOVE_PMD
+	struct mm_struct *mm = vma->vm_mm;
+	spinlock_t *old_ptl, *new_ptl;
+	pmd_t pmd;
+
+	if (!pmd_none(*dst))
+		return false;
+
+	take_rmap_locks(vma);
+	old_ptl = pmd_lock(mm, src);
+	new_ptl = pmd_lockptr(mm, dst);
+	if (new_ptl != old_ptl)
+		spin_lock_nested(new_ptl, SINGLE_DEPTH_NESTING);
+	flush_tlb_batched_pending(mm);
+	pmd = *src;
+	pmd_clear(src);
+	set_pmd(dst, pmd);
+	flush_tlb_range(vma, addr, addr + PMD_SIZE);
+	if (new_ptl != old_ptl)
+		spin_unlock(new_ptl);
+	spin_unlock(old_ptl);
+	drop_rmap_locks(vma);
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+	count_vm_event(MREMAP_PMD);
+#endif
+	return true;
+#else
+	return false;
+#endif
+}
+
+static inline bool move_normal_pud(struct vm_area_struct *vma,
+				   unsigned long addr, pud_t *src, pud_t *dst)
+{
+#ifdef CONFIG_HAVE_MOVE_PUD
+	struct mm_struct *mm = vma->vm_mm;
+	spinlock_t *old_ptl, *new_ptl;
+	pud_t pud;
+
+	if (!pud_none(*dst))
+		return false;
+
+	take_rmap_locks(vma);
+	old_ptl = pud_lock(mm, src);
+	new_ptl = pud_lockptr(mm, dst);
+	if (new_ptl != old_ptl)
+		spin_lock_nested(new_ptl, SINGLE_DEPTH_NESTING);
+	flush_tlb_batched_pending(mm);
+	pud = *src;
+	pud_clear(src);
+	set_pud(dst, pud);
+	flush_tlb_range(vma, addr, addr + PUD_SIZE);
+	if (new_ptl != old_ptl)
+		spin_unlock(new_ptl);
+	spin_unlock(old_ptl);
+	drop_rmap_locks(vma);
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+	count_vm_event(MREMAP_PUD);
+#endif
+	return true;
+#else
+	return false;
+#endif
+}
+
+/* Limit the extent to both the source and destination table boundaries. */
+static unsigned long move_extent(unsigned long old_addr, unsigned long old_end,
+				 unsigned long new_addr, unsigned long size)
+{
+	unsigned long mask = size - 1;
+
+	return min(old_end - old_addr, size - max(old_addr & mask,
+						 new_addr & mask));
+}
+
 #define LATENCY_LIMIT	(64 * PAGE_SIZE)
 
 unsigned long move_page_tables(struct vm_area_struct *vma,
@@ -198,7 +282,10 @@ unsigned long move_page_tables(struct vm_area_struct *vma,
 		unsigned long new_addr, unsigned long len,
 		bool need_rmap_locks)
 {
-	unsigned long extent, next, old_end;
+	struct mm_struct *mm = vma->vm_mm;
+	bool move_tables = can_move_tables(vma);
+	unsigned long extent, old_end;
+	pud_t *old_pud, *new_pud;
 	pmd_t *old_pmd, *new_pmd;
 	unsigned long mmun_start;	/* For mmu_notifiers */
 	unsigned long mmun_end;		/* For mmu_notifiers */
@@ -215,18 +302,35 @@ unsigned long move_page_tables(struct vm_area_struct *vma,
 
 	for (; old_addr < old_end; old_addr += extent, new_addr += extent) {
 		cond_resched();
-		next = (old_addr + PMD_SIZE) & PMD_MASK;
-		/* even if next overflowed, extent below will be ok */
-		extent = next - old_addr;
-		if (extent > old_end - old_addr)
-			extent = old_end - old_addr;
-		old_pmd = get_old_pmd(vma->vm_mm, old_addr);
-		if (!old_pmd)
+		extent = move_extent(old_addr, old_end, new_addr, PUD_SIZE);
+		old_pud = get_old_pud(mm, old_addr);
+		if (!old_pud)
 			continue;
-		new_pmd = alloc_new_pmd(vma->vm_mm, vma, new_addr);
+
+		new_pud = NULL;
+		if (move_tables && IS_ENABLED(CONFIG_HAVE_MOVE_PUD) &&
+		    extent == PUD_SIZE) {
+			new_pud = alloc_new_pud(mm, new_addr);
+			if (!new_pud)
+				break;
+			if (move_normal_pud(vma, old_addr, old_pud, new_pud))
+				continue;
+		}
+
+		extent = move_extent(old_addr, old_end, new_addr, PMD_SIZE);
+		old_pmd = pmd_offset(old_pud, old_addr);
+		if (pmd_none(*old_pmd))
+			continue;
+		if (!new_pud)
+			new_pud = alloc_new_pud(mm, new_addr);
+		if (!new_pud)
+			break;
+		new_pmd = pmd_alloc(mm, new_pud, new_addr);
 		if (!new_pmd)
 			break;
-		if (is_swap_pmd(*old_pmd) || pmd_trans_huge(*old_pmd) || pmd_devmap(*old_pmd)) {
+		VM_BUG_ON(pmd_trans_huge(*new_pmd));
+		if (is_swap_pmd(*old_pmd) || pmd_trans_huge(*old_pmd) ||
+		    pmd_devmap(*old_pmd)) {
 			if (extent == HPAGE_PMD_SIZE) {
 				bool moved;
 				/* See comment in move_ptes() */
@@ -242,12 +346,12 @@ unsigned long move_page_tables(struct vm_area_struct *vma,
 			split_huge_pmd(vma, old_pmd, old_addr);
 			if (pmd_trans_unstable(old_pmd))
 				continue;
+		} else if (move_tables && extent == PMD_SIZE &&
+			   move_normal_pmd(vma, old_addr, old_pmd, new_pmd)) {
+			continue;
 		}
 		if (pte_alloc(new_vma->vm_mm, new_pmd, new_addr))
 			break;
-		next = (new_addr + PMD_SIZE) & PMD_MASK;
-		if (extent > next - new_addr)
-			extent = next - new_addr;
 		if (extent > LATENCY_LIMIT)
 			extent = LATENCY_LIMIT;
 		move_ptes(vma, old_pmd, old_addr, old_addr + extent, new_vma,

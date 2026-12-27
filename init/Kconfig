@@ -6,6 +6,29 @@ config KERNELVERSION
 	string
 	option env="KERNELVERSION"
 
+# These hidden strings track the tools selected by Kbuild. Kconfig omits
+# environment symbols from .config and recalculates the booleans on change.
+config KBUILD_CC_NAME
+	string
+	option env="KBUILD_CC_NAME"
+
+config KBUILD_AS_NAME
+	string
+	option env="KBUILD_AS_NAME"
+
+config KBUILD_LD_NAME
+	string
+	option env="KBUILD_LD_NAME"
+
+config CC_IS_CLANG
+	def_bool KBUILD_CC_NAME = "clang"
+
+config AS_IS_LLVM
+	def_bool KBUILD_AS_NAME = "llvm"
+
+config LD_IS_LLD
+	def_bool KBUILD_LD_NAME = "lld"
+
 config DEFCONFIG_LIST
 	string
 	depends on !UML

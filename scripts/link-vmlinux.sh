@@ -229,7 +229,12 @@ kallsyms()
 
 	local afile="`basename ${2} .o`.S"
 
-	${NM} -n ${1} | scripts/kallsyms ${kallsymopt} > ${afile}
+	if [ -n "${CONFIG_CFI_CLANG}" ]; then
+		${NM} -n ${1} | ${AWK} -f "${srctree}/scripts/kallsyms-cfi.awk" |
+			scripts/kallsyms ${kallsymopt} > ${afile}
+	else
+		${NM} -n ${1} | scripts/kallsyms ${kallsymopt} > ${afile}
+	fi
 	${CC} ${aflags} -c -o ${2} ${afile}
 }
 

@@ -21,6 +21,7 @@ it. Build the module profile separately. Use only matching modules.
 | row | Existing WLAN, audio and amplifier checks only |
 | net | Traffic control and XFRM migration with BPF query and address hooks |
 | core | net plus cgroup, PSI, DMA heaps, ION, BinderFS, SELinux, EROFS, FBE and verity |
+| [fcm7](fcm7/README.md) | core plus LLVM, CFI, shadow call stacks, page-table moves, KFENCE, userfaultfd and userspace LMK |
 
 The stage controls Kconfig selection and minimum verification. Shared
 kernel sources, including cgroup and policy parsing, change across
@@ -89,7 +90,8 @@ on a tablet.
   as in [Linux v6.12](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/security/selinux/ss/policydb.c).
   Secure anonymous inode handling follows [the LSM interface](https://github.com/torvalds/linux/commit/215b674b84dd052098fe6389e32a5afaff8b4d56)
   and [UFFD](https://github.com/torvalds/linux/commit/b537900f1598b67bcb8acac20da73c6e26ebbf99).
-  Keep USERFAULTFD disabled on ROW until a matching policy exists.
+  USERFAULTFD is selected only in the fcm7 profile. A matching policy
+  remains necessary to grant access.
 * Read-only EROFS combines [SM6150](https://github.com/LineageOS/android_kernel_xiaomi_sm6150/tree/e03e5ba22586be70673afb5d3c3f70510524e658/fs/erofs),
   [Android common](https://android.googlesource.com/kernel/common/+/1a83dacb829f807df81b2883709da2005a4d72e5/fs/erofs/)
   and [Linux LZ4](https://github.com/torvalds/linux/blob/830b3c68c1fb1e9176028d02ef86f3cf76aa2476/lib/lz4/lz4_decompress.c).

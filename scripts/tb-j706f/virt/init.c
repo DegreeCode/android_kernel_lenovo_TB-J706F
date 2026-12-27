@@ -366,6 +366,12 @@ extern int btftest(void);
 extern int ringtest(void);
 #endif
 extern int maptest(void);
+#ifdef J706F_FCM7
+extern int movetest(void);
+extern int kfence_test(void);
+extern int mmtest(void);
+extern int uffdtest(void);
+#endif
 
 static void reclaim_test(void)
 {
@@ -418,6 +424,11 @@ int main(void)
             run_probe(0);
         } else {
             reclaim_test();
+#ifdef J706F_FCM7
+            report("memory_pressure", mmtest() == 0 ? "PASS" : "FAIL", 0);
+            report("move_tables", movetest() == 0 ? "PASS" : "FAIL", 0);
+            report("kfence", kfence_test() == 0 ? "PASS" : "FAIL", 0);
+#endif
             run_probe(1);
 #ifdef J706F_ANDROID17_OBJECTS
             /* Program and map charges persist until deferred RCU cleanup.
@@ -443,6 +454,10 @@ int main(void)
             report("cgroup2_unmount", "FAIL", errno);
     }
     erofs_test();
+#ifdef J706F_FCM7
+    /* The private policy is deliberately last and only exists in this VM. */
+    report("uffd", uffdtest() == 0 ? "PASS" : "FAIL", 0);
+#endif
 done:
     printf("VIRT DONE failures=%u skips=%u\n", failures, skips);
     sync();

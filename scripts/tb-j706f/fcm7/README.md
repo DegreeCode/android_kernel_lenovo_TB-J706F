@@ -1,0 +1,89 @@
+# FCM 7 kernel profile for TB-J706F
+
+This opt-in profile targets the LineageOS 24.0
+[kernel_config_t_4.14](https://github.com/LineageOS/android_kernel_configs/tree/200b3987b78fc25015bf826b281f0c3851daf146/t/android-4.14)
+rules. The pinned minimum LTS release is 4.14.336. The comparison covers
+the common configuration and groups selected by the actual ARM64 build.
+Keep the ROW vendor manifest and shipping API unchanged. System and vendor
+compatibility, checkvintf, VTS and application behavior require a separate
+ROM qualification.
+
+## Build and compare
+
+Use the existing [development toolchain](../README.md) on the build VM.
+Point `base` at the pinned `t/android-4.14` directory containing the two
+unmodified input files. The comparator checks both SHA-256 digests before
+evaluating any condition. Set the Revanta version variables as described
+in [PHASE2.md](../PHASE2.md).
+
+```sh
+kit=scripts/tb-j706f
+out="$build/out-wlan-builtin"
+export A17_STAGE=fcm7 BOOT_AUDIT=y WLAN_MODE=y
+"$kit/build.sh" --a17 "$build" full
+"$kit/build.sh" --a17 "$build" verify
+python3 -B "$kit/fcm7/matrix.py" "$base" "$out/.config"
+python3 -B "$kit/fcm7/cfi/verify.py" "$out"
+```
+
+For a detached configuration add `--release` with the built kernel release.
+The matrix checker exits 1 on a difference and 2 on invalid input. Use
+`check-tool-profiles.sh` to exercise the tool selection in a disposable
+output directory. Set `TOOLCHAIN_ROOT` and pass the kernel source root.
+
+Clang, its integrated assembler and LLD are probed by Kbuild. Use a matching
+llvm-ar and llvm-nm. The ARM64 path enables ThinLTO and enforced cross-DSO
+CFI. x18 is reserved for the shadow call stack. The ELF checker inspects
+emitted code, CFI entry points, stack bounds and compiler commands. This
+4.14 architecture restricts module placement to the randomized range near
+the kernel with LTO and disables function graph tracing with SCS. Keep
+kernel base randomization and strict kernel/module W^X enabled.
+For the ROW boot layout, use `-Os` and the existing ThinLTO import limit
+at the vmlinux.o link. Only duplicate CFI type labels that share an
+address with a jump-table entry are omitted from embedded kallsyms.
+The full ELF and System.map retain those labels. Other
+profiles retain the legacy assembler, linker and kernel LMK defaults.
+
+## Instrumentation and guest checks
+
+Use the [extended BPF setup](../lineage24/README.md) first. Install secilc
+in addition to the ARM64 guest prerequisites. Run with the verified kernel
+extracted from the RAM image. The guest uses a synthetic ramdisk and a
+minimal, enforcing test policy. Never deploy either to the tablet.
+
+```sh
+export J706F_FCM7=y J706F_BPF_OBJECTS="$BPF_BUILD/objects"
+bash "$kit/virt/check.sh" "$out/arch/arm64/boot/Image"
+```
+
+For the signed module test use an external job directory containing
+`Image` (byte-identical to the output above), `passed` (the kernel release)
+and `stage/lib/modules` from modules_install. Verify every module signature
+and vermagic first. With the same NDK run
+`bash "$kit/fcm7/cfi/check.sh" "$PWD" "$out" "$job"`.
+The disposable guest checks SCS memory accounting and loads, calls and
+unloads the matching signed header module twice.
+
+## Implementation boundaries
+
+* [KFENCE](https://github.com/LineageOS/android_kernel_google_msm-4.14/tree/aa1404d9ef7e276c27da819136126082379643c1/mm/kfence)
+  guards sampled allocations using 4 KiB page mappings. The pool uses
+  2 MiB plus metadata and page tables. The default interval is 100 ms
+  for 255 object slots. The diagnostic profile exposes allocation, free
+  and bug counts only. The test samples ordinary file operations.
+* [mremap](https://github.com/LineageOS/android_kernel_google_msm-4.14/blob/aa1404d9ef7e276c27da819136126082379643c1/mm/mremap.c)
+  reuses PMD and PUD tables for aligned 2 MiB and 1 GiB moves. The guest
+  observes event deltas, copied data, shared backing and COW. Keep the
+  leaf path for tracked PTEs and shared address spaces with speculative
+  page faults. ARM64 with 39-bit VA folds the PUD into the PGD.
+* [userfaultfd](https://docs.kernel.org/admin-guide/mm/userfaultfd.html#creating-a-userfaultfd)
+  retains SELinux checks and defaults to restricting full-fault handling.
+  Unprivileged callers with an appropriate policy can request
+  UFFD_USER_MODE_ONLY. The guest tests anonymous missing pages, copy and
+  zero page operations. It grants no permission on ROW. Android ART and
+  additional UFFD features need separate qualification.
+* The fcm7 profile uses userspace
+  [lmkd](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-11.0.0_r1/lmkd.cpp)
+  with PSI and memory cgroups available. The pressure test runs only in a
+  bounded guest child. Check the selected monitor and service continuity
+  on the actual ROM. Do not induce low-memory kills on the tablet.
