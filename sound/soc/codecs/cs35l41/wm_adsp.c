@@ -1767,6 +1767,30 @@ int wm_adsp_speaker_power(struct wm_adsp *dsp, u32 *power)
 }
 EXPORT_SYMBOL_GPL(wm_adsp_speaker_power);
 
+/* ROW steers the DSP after the paired ASP slots have been assigned.
+ * Report only the two known CH_BAL endpoints read back from live XM.
+ */
+int wm_adsp_channel_balance(struct wm_adsp *dsp)
+{
+	u32 val;
+	int ret;
+
+	mutex_lock(&dsp->pwr_lock);
+	ret = wm_cspl_read(dsp, CSPL_CH_BAL, &val);
+	if (!ret) {
+		if (!dsp->cspl->ctrl[CSPL_CH_BAL].set ||
+		    val != be32_to_cpu(dsp->cspl->cache[CSPL_CH_BAL]))
+			ret = -EAGAIN;
+		else if (val == BIT(22))
+			ret = 1;
+		else if (val)
+			ret = -ERANGE;
+	}
+	mutex_unlock(&dsp->pwr_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wm_adsp_channel_balance);
+
 static int wm_cspl_check(struct wm_adsp *dsp)
 {
 	u32 val;

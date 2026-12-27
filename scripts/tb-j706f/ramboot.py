@@ -24,7 +24,21 @@ def image_id(kernel, ramdisk, dtb):
     return digest.digest().ljust(32, b"\0")
 
 
-def pack(stock, image_path, dtb):
+def isolate(header, image, speaker):
+    """Append only the built-in amplifier's boot-time mute selector."""
+    option = b"cirrus_cs35l41.solo"
+    if speaker not in (1, 2, 3, 4) or option + b"\0" not in image:
+        raise ValueError("Expected an isolation-capable kernel and speaker 1..4")
+    cmd = header[64:576].split(b"\0", 1)[0]
+    if any(header[64 + len(cmd):576]) or any(header[608:1632]) or option in cmd:
+        raise ValueError("Unexpected ROW command line")
+    cmd += b" " + option + b"=" + str(speaker).encode("ascii")
+    if len(cmd) >= 512:
+        raise ValueError("Insufficient command line space")
+    header[64:576] = cmd.ljust(512, b"\0")
+
+
+def pack(stock, image_path, dtb, solo=None):
     row.expect(stock, row.BOOT_HASH, "S630601 boot.img")
     page = struct.unpack_from("<I", stock, 36)[0]
     header = bytearray(stock[:page])
@@ -43,9 +57,12 @@ def pack(stock, image_path, dtb):
         kernel = subprocess.check_output(["libdeflate-gzip", "-12", "-c", image_path])
     if align(len(kernel)) > ramdisk_addr - kernel_addr:
         raise ValueError("Compressed kernel exceeds ROW kernel-to-ramdisk spacing")
-    if gzip.decompress(kernel) != image_path.read_bytes():
+    image = image_path.read_bytes()
+    if gzip.decompress(kernel) != image:
         raise ValueError("Recompressed kernel differs from Image")
 
+    if solo is not None:
+        isolate(header, image, solo)
     struct.pack_into("<I", header, 8, len(kernel))
     struct.pack_into("<I", header, 1648, len(dtb))
     header[576:608] = image_id(kernel, ramdisk, dtb)
@@ -63,8 +80,12 @@ def main():
                         help="expect built-in audio (y) or a Phase 1A build (n)")
     parser.add_argument("--amps", choices=("y", "n"),
                         help="expect built-in CS35L41 (defaults to --audio, n for Phase 1B)")
+    parser.add_argument("--solo", type=int, choices=(1, 2, 3, 4),
+                        help="temporary test, power down all but this protected SPK")
     args = parser.parse_args()
     amps = args.amps or args.audio
+    if args.solo is not None and amps != "y":
+        parser.error("--solo requires built-in amplifiers")
     if amps == "y" and args.audio != "y":
         parser.error("--amps y requires --audio y")
     if row.ROOT in args.output.resolve().parents:
@@ -78,7 +99,7 @@ def main():
     row.trees(out, False, None, release)
     row.kernel_image(out, config, release, "y", args.audio, amps)
     data = pack(args.stock.read_bytes(), out / "arch/arm64/boot/Image",
-                (out / "row-trees/base-trees.bin").read_bytes())
+                (out / "row-trees/base-trees.bin").read_bytes(), args.solo)
     os.umask(0o077)
     with args.output.open("xb") as f:
         f.write(data)

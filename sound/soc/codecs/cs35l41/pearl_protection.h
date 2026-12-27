@@ -12,6 +12,18 @@
 	CS35L41_TEMP_WARN | CS35L41_TEMP_ERR | CS35L41_BST_OVP_ERR | \
 	CS35L41_BST_DCM_UVP_ERR)
 
+/* Optional RAM-boot isolation. No sysfs parameter or runtime override.
+ * A nonzero selector can only remove outputs from the normal route.
+ */
+static unsigned int cs35l41_solo;
+module_param_named(solo, cs35l41_solo, uint, 0);
+MODULE_PARM_DESC(solo, "ROW isolation: 0 normal, 1..4 allow only this SPK");
+
+static bool cs35l41_excluded(struct cs35l41_private *amp)
+{
+	return cs35l41_solo && amp->speaker != cs35l41_solo;
+}
+
 enum pearl_amp_stat {
 	PEARL_BOUND, PEARL_FIRMWARE, PEARL_CAL, PEARL_VPBR, PEARL_READY,
 	PEARL_RUNNING, PEARL_FAULT, PEARL_LEFT, PEARL_RIGHT,
@@ -21,6 +33,7 @@ enum pearl_amp_stat {
 	PEARL_CAL_WRITE, PEARL_CAL_SELECT, PEARL_PROTOCOL, PEARL_FEEDBACK,
 	PEARL_DELTA, PEARL_MUTE, PEARL_SHUTDOWN, PEARL_IO,
 	PEARL_CAL_APPLY, PEARL_HALO,
+	PEARL_EXCLUDED, PEARL_SOLO, PEARL_BAL_A, PEARL_BAL_B,
 };
 
 static int cs35l41_mute(struct cs35l41_private *amp, bool mute)
@@ -301,6 +314,10 @@ static struct attribute *cs35l41_stats[] = {
 	[PEARL_IO] = PEARL_STAT(stop_io),
 	[PEARL_CAL_APPLY] = PEARL_STAT(stop_cal_apply),
 	[PEARL_HALO] = PEARL_STAT(stop_halo),
+	[PEARL_EXCLUDED] = PEARL_STAT(isolated_off),
+	[PEARL_SOLO] = PEARL_STAT(solo),
+	[PEARL_BAL_A] = PEARL_STAT(balance_a),
+	[PEARL_BAL_B] = PEARL_STAT(balance_b),
 	NULL,
 };
 #undef PEARL_STAT
@@ -358,8 +375,8 @@ static void cs35l41_monitor(struct work_struct *work)
 		container_of(to_delayed_work(work), struct cs35l41_private, monitor);
 	unsigned long flags = BIT(PEARL_BOUND);
 	unsigned int delay = 0;
-	u32 power, mute;
-	int slot;
+	u32 power, mute, global;
+	int slot, balance;
 
 	mutex_lock(&amp->amp_lock);
 	if (amp->stopping || !amp->codec)
@@ -375,6 +392,23 @@ static void cs35l41_monitor(struct work_struct *work)
 
 	if (amp->fault)
 		goto publish;
+	if (cs35l41_excluded(amp)) {
+		amp->stage = PEARL_MUTE;
+		if (amp->enabled ||
+		    regmap_read(amp->regmap, CS35L41_AMP_OUT_MUTE, &mute) ||
+		    !(mute & CS35L41_AMP_MUTE_MASK) ||
+		    regmap_read(amp->regmap, CS35L41_PWR_CTRL1, &global) ||
+		    (global & CS35L41_GLOBAL_EN_MASK)) {
+			cs35l41_fail_closed(amp);
+			goto publish;
+		}
+		flags |= BIT(PEARL_EXCLUDED);
+		if (amp->stream_ready)
+			delay = 100;
+	} else if (cs35l41_solo) {
+		flags |= BIT(PEARL_SOLO);
+	}
+
 	if (amp->enabled) {
 		amp->stage = PEARL_SLOT;
 		slot = cs35l41_slot(amp);
@@ -385,6 +419,9 @@ static void cs35l41_monitor(struct work_struct *work)
 			goto publish;
 		}
 		flags |= BIT(PEARL_RUNNING);
+		balance = wm_adsp_channel_balance(&amp->dsp);
+		if (balance >= 0)
+			flags |= BIT(balance ? PEARL_BAL_B : PEARL_BAL_A);
 		if (slot != amp->last_slot) {
 			amp->last_slot = slot;
 			amp->signals = 0;

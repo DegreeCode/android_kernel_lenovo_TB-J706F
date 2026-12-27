@@ -191,6 +191,7 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock);
 bool wm_adsp_protection_ready(struct wm_adsp *dsp);
 int wm_adsp_protection_check(struct wm_adsp *dsp);
 int wm_adsp_cspl_state(struct wm_adsp *dsp, u32 *state);
+int wm_adsp_channel_balance(struct wm_adsp *dsp);
 int wm_adsp_speaker_power(struct wm_adsp *dsp, u32 *power);
 int wm_adsp_cspl_update(struct wm_adsp *dsp, const __be32 *params, size_t words);
 int wm_adsp_verify_digest(const struct firmware *fw, const char *sha256);

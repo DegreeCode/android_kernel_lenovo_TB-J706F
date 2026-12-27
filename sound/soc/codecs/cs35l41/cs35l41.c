@@ -798,7 +798,10 @@ static int cs35l41_transition(struct cs35l41_private *amp)
 
 	if (amp->fault || amp->stopping)
 		return -EIO;
-	if (amp->route_ready && amp->stream_ready) {
+	if (cs35l41_excluded(amp)) {
+		amp->stage = PEARL_MUTE;
+		ret = cs35l41_quiesce(amp);
+	} else if (amp->route_ready && amp->stream_ready) {
 		if (amp->enabled)
 			return 0;
 		ret = cs35l41_power_up(amp);
@@ -1407,6 +1410,9 @@ static int cs35l41_codec_probe(struct snd_soc_codec *codec)
 	ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL3,
 				 CS35L41_VPBR_EN, CS35L41_VPBR_EN);
 	if (ret || cs35l41_vpbr_check(cs35l41))
+		return -EIO;
+
+	if (cs35l41_excluded(cs35l41) && cs35l41_quiesce(cs35l41))
 		return -EIO;
 
 	ret = wm_adsp2_codec_probe(&cs35l41->dsp, codec);

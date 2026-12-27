@@ -178,7 +178,7 @@ For the built-in Phase 1C profile, `ramboot.py` expects audio and
 amplifiers by default. Pass `--amps n` for Phase 1B or `--audio n`
 for Wi-Fi only. These command-line options select the expected profile
 independently of the build script's environment variables. The tool
-checks the stock digest and revalidates the built-in build. It
+checks the stock digest and revalidates the built-in build. By default it
 preserves the stock header settings, command line and ramdisk, replaces
 the kernel and base DTBs, and updates the v2 image ID. If the standard
 `Image.gz` exceeds the spacing between the ROW load addresses, it
@@ -187,6 +187,17 @@ This size check is a conservative packaging rule. Bootloader behavior
 still needs hardware testing. The output contains the stock ramdisk and
 has no AVB footer. Keep it private and use it only for temporary RAM
 testing. Never flash or publish this file.
+
+For an authorized single-speaker RAM test use `--solo N` (1 through 4).
+This appends only `cirrus_cs35l41.solo=N` to the ROW command line.
+The selector is fixed at boot. It can only exclude other amplifiers.
+Their `isolated_off` markers require both hardware mute and global
+power disabled. Verify all three markers and the intended `solo`
+address before opening a silent stream. Require `running` only on the
+selected output before any audible signal. An ignored boot option,
+any fault or a status mismatch must stop the test. Never select the
+factory ASP bypass. A normal boot without the selector restores all
+four routes and retains the same DSP, calibration and supply checks.
 
 ## Stock S630601 (Android 11)
 

@@ -40,6 +40,38 @@ def config(mode, audio="n", amps="n"):
     return "\n".join(lines).encode() + b"\n"
 
 
+class IsolationTest(unittest.TestCase):
+    marker = b"cirrus_cs35l41.solo\0"
+
+    def test_isolation_is_limited_to_one_extra_argument(self):
+        original = bytearray(4096)
+        original[64:70] = b"ro foo"
+        for speaker in range(1, 5):
+            header = original.copy()
+            ramboot.isolate(header, self.marker, speaker)
+            expected = b"ro foo cirrus_cs35l41.solo=%d" % speaker
+            self.assertEqual(header[64:576], expected.ljust(512, b"\0"))
+            self.assertEqual(header[:64] + header[576:], original[:64] + original[576:])
+            with self.assertRaises(ValueError):
+                ramboot.isolate(header, self.marker, speaker)
+
+    def test_isolation_rejects_invalid_profiles_and_truncation(self):
+        for speaker in (0, 5, -1):
+            with self.assertRaises(ValueError):
+                ramboot.isolate(bytearray(4096), self.marker, speaker)
+        with self.assertRaises(ValueError):
+            ramboot.isolate(bytearray(4096), b"no marker", 1)
+        for index in (608, 1631):
+            header = bytearray(4096)
+            header[index] = 1
+            with self.assertRaises(ValueError):
+                ramboot.isolate(header, self.marker, 1)
+        header = bytearray(4096)
+        header[64:574] = b"x" * 510
+        with self.assertRaises(ValueError):
+            ramboot.isolate(header, self.marker, 1)
+
+
 class RevantaTest(unittest.TestCase):
     def test_kbuild_selects_snoc_sources(self):
         # Parse the real Kbuild from a separate object directory. No compiler
