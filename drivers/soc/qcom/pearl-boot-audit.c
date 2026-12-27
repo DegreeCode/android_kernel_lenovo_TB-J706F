@@ -3,13 +3,78 @@
 #include <linux/crc32.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kdebug.h>
 #include <linux/kmsg_dump.h>
+#include <linux/notifier.h>
+#include <linux/pearl_boot_audit.h>
+#include <generated/utsrelease.h>
 #include <linux/kobject.h>
 #include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
+
+/*
+ * Normal printk replay reaches the reserved console when ramoops binds.
+ * The slot is a one-based index in this build's initcall table. It names
+ * the current synchronous initcall, which is not necessarily the culprit.
+ * Stage names are string literals with lifetime beyond free_initmem().
+ */
+static const char *current_stage = "start";
+static unsigned int current_slot;
+
+void pearl_boot_stage(const char *stage)
+{
+	WRITE_ONCE(current_slot, 0);
+	WRITE_ONCE(current_stage, stage);
+	pr_notice("pearl-audit release=%s stage=%s\n", UTS_RELEASE, stage);
+}
+
+void __init pearl_boot_slot(unsigned int slot)
+{
+	WRITE_ONCE(current_slot, slot);
+}
+
+void pearl_boot_fault(const char *kind)
+{
+	pr_emerg("pearl-audit release=%s fault=%s phase=%s slot=%u\n",
+		 UTS_RELEASE, kind, READ_ONCE(current_stage),
+		 READ_ONCE(current_slot));
+}
+
+static int audit_panic(struct notifier_block *nb, unsigned long event, void *arg)
+{
+	pearl_boot_fault("panic");
+	return NOTIFY_DONE;
+}
+
+static int audit_die(struct notifier_block *nb, unsigned long event, void *arg)
+{
+	if (event == DIE_OOPS)
+		pearl_boot_fault("oops");
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block panic_nb = {
+	.notifier_call = audit_panic,
+	.priority = INT_MAX,
+};
+
+static struct notifier_block die_nb = {
+	.notifier_call = audit_die,
+	.priority = INT_MAX,
+};
+
+static int __init pearl_fault_init(void)
+{
+	int ret = register_die_notifier(&die_nb);
+
+	if (ret)
+		return ret;
+	return atomic_notifier_chain_register(&panic_notifier_list, &panic_nb);
+}
+early_initcall(pearl_fault_init);
 
 static struct kobject *audit_dir;
 static struct kmsg_dumper cursor = { .active = true };
@@ -26,7 +91,7 @@ static ssize_t present_show(struct kobject *kobj, struct kobj_attribute *attr,
 #define OBSERVATION(name) __ATTR(name, 0444, present_show, NULL)
 enum observation {
 	BOOT, BUG_SEEN, OOPS, WARN_SEEN, REFCOUNT, PANIC, GAP,
-	SEC_60, SEC_180, SEC_300, FINISHED
+	SEC_60, SEC_180, SEC_300, FINISHED, PSTORE_READY, CFI, SCS, KFENCE, BARK
 };
 
 static struct kobj_attribute markers[] = {
@@ -41,6 +106,11 @@ static struct kobj_attribute markers[] = {
 	[SEC_180] = OBSERVATION(sample_180),
 	[SEC_300] = OBSERVATION(sample_300),
 	[FINISHED] = OBSERVATION(finished),
+	[PSTORE_READY] = OBSERVATION(ramoops),
+	[CFI] = OBSERVATION(cfi),
+	[SCS] = OBSERVATION(scs),
+	[KFENCE] = OBSERVATION(kfence),
+	[BARK] = OBSERVATION(watchdog),
 };
 
 static void publish(enum observation id)
@@ -121,6 +191,16 @@ static void inspect_record(size_t len)
 	line[len] = 0;
 	if (strnstr(line, "Linux version ", len))
 		publish(BOOT);
+	if (strnstr(line, "pearl-audit release=" UTS_RELEASE " store=ready", len))
+		publish(PSTORE_READY);
+	if (strnstr(line, "CFI failure", len))
+		publish(CFI);
+	if (strnstr(line, "corrupted shadow stack", len))
+		publish(SCS);
+	if (strnstr(line, "BUG: KFENCE", len))
+		publish(KFENCE);
+	if (strnstr(line, "Watchdog bark!", len))
+		publish(BARK);
 	if (strnstr(line, "BUG:", len))
 		publish(BUG_SEEN);
 	if (strnstr(line, "Oops:", len) ||

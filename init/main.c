@@ -55,6 +55,7 @@
 #include <linux/key.h>
 #include <linux/buffer_head.h>
 #include <linux/page_ext.h>
+#include <linux/pearl_boot_audit.h>
 #include <linux/debug_locks.h>
 #include <linux/debugobjects.h>
 #include <linux/lockdep.h>
@@ -556,6 +557,7 @@ asmlinkage __visible void __init start_kernel(void)
 	boot_cpu_init();
 	page_address_init();
 	pr_notice("%s", linux_banner);
+	pearl_boot_stage("arch-setup");
 	setup_arch(&command_line);
 	mm_init_cpumask(&init_mm);
 	setup_command_line(command_line);
@@ -588,6 +590,7 @@ asmlinkage __visible void __init start_kernel(void)
 	vfs_caches_init_early();
 	sort_main_extable();
 	trap_init();
+	pearl_boot_stage("memory");
 	mm_init();
 
 	ftrace_init();
@@ -626,6 +629,7 @@ asmlinkage __visible void __init start_kernel(void)
 	context_tracking_init();
 	/* init some links before init_ISA_irqs() */
 	early_irq_init();
+	pearl_boot_stage("irq");
 	init_IRQ();
 	tick_init();
 	rcu_init_nohz();
@@ -633,6 +637,7 @@ asmlinkage __visible void __init start_kernel(void)
 	hrtimers_init();
 	softirq_init();
 	timekeeping_init();
+	pearl_boot_stage("timer");
 	time_init();
 
 	/*
@@ -643,6 +648,7 @@ asmlinkage __visible void __init start_kernel(void)
 	 * - random_init() to initialize the RNG from from early entropy sources
 	 */
 	random_init(command_line);
+	pearl_boot_stage("guard");
 	kfence_init();
 	boot_init_stack_canary();
 
@@ -913,8 +919,12 @@ static void __init do_initcall_level(int level)
 		   level, level,
 		   NULL, &repair_env_string);
 
-	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++)
+	pearl_boot_stage(initcall_level_names[level]);
+	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++) {
+		pearl_boot_slot(fn - __initcall_start + 1);
 		do_one_initcall(*fn);
+	}
+	pearl_boot_slot(0);
 }
 
 static void __init do_initcalls(void)
@@ -947,8 +957,11 @@ static void __init do_pre_smp_initcalls(void)
 {
 	initcall_t *fn;
 
-	for (fn = __initcall_start; fn < __initcall0_start; fn++)
+	for (fn = __initcall_start; fn < __initcall0_start; fn++) {
+		pearl_boot_slot(fn - __initcall_start + 1);
 		do_one_initcall(*fn);
+	}
+	pearl_boot_slot(0);
 }
 
 /*
@@ -1028,6 +1041,7 @@ static int __ref kernel_init(void *unused)
 #endif
 	kernel_init_freeable();
 	/* need to finish all async __init code before freeing the memory */
+	pearl_boot_stage("async");
 	async_synchronize_full();
 	ftrace_free_init_mem();
 	free_initmem();
@@ -1035,6 +1049,7 @@ static int __ref kernel_init(void *unused)
 	system_state = SYSTEM_RUNNING;
 	numa_default_policy();
 
+	pearl_boot_stage("userspace");
 	rcu_end_inkernel_boot();
 	place_marker("M - DRIVER Kernel Boot Done");
 
@@ -1101,9 +1116,11 @@ static noinline void __init kernel_init_freeable(void)
 
 	init_mm_internals();
 
+	pearl_boot_stage("pre-smp");
 	do_pre_smp_initcalls();
 	lockup_detector_init();
 
+	pearl_boot_stage("smp");
 	smp_init();
 	sched_init_smp();
 
@@ -1111,6 +1128,7 @@ static noinline void __init kernel_init_freeable(void)
 	/* Initialize page ext after all struct pages are initialized. */
 	page_ext_init();
 
+	pearl_boot_stage("drivers");
 	do_basic_setup();
 
 	/* Open the /dev/console on the rootfs, this should never fail */

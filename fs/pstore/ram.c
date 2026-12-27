@@ -35,6 +35,10 @@
 #include <linux/pstore_ram.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/sizes.h>
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+#include <generated/utsrelease.h>
+#endif
 
 #define RAMOOPS_KERNMSG_HDR "===="
 #define MIN_MEM_SIZE 4096UL
@@ -857,6 +861,11 @@ static int ramoops_probe(struct platform_device *pdev)
 		goto fail_buf;
 	}
 
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+	if (cxt->cprz && IS_ENABLED(CONFIG_PSTORE_CONSOLE))
+		pr_notice("pearl-audit release=%s store=ready\n", UTS_RELEASE);
+#endif
+
 	/*
 	 * Update the module parameter variables as well so they are visible
 	 * through /sys/module/ramoops/parameters/
@@ -956,8 +965,66 @@ static void ramoops_register_dummy(void)
 	}
 }
 
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+/*
+ * S630601 supplies these defaults in its kernel. The stock overlay leaves
+ * a no-map pool, not a ramoops node. Use only that reservation on Pearl,
+ * and leave explicit platform data and command-line geometry alone.
+ */
+static void __init pearl_ramoops_defaults(void)
+{
+	struct device_node *np;
+	struct resource res;
+	unsigned long pfn;
+	bool valid;
+
+	if (mem_size || mem_address || ramoops_ecc || mem_type ||
+	    record_size != MIN_MEM_SIZE || ramoops_console_size != MIN_MEM_SIZE ||
+	    ramoops_ftrace_size != MIN_MEM_SIZE || ramoops_pmsg_size != MIN_MEM_SIZE ||
+	    !of_machine_is_compatible("qcom,sdmmagpiep"))
+		return;
+
+	np = of_find_compatible_node(NULL, NULL, "ramoops");
+	if (np) {
+		of_node_put(np);
+		return;
+	}
+	np = of_find_compatible_node(NULL, NULL, "lenovo,hardware_info");
+	valid = np && of_device_is_available(np);
+	of_node_put(np);
+	if (!valid)
+		return;
+
+	np = of_find_node_by_path("/reserved-memory/pstore_reserve_mem_region@fff00000");
+	valid = np && of_device_is_available(np) &&
+		of_device_is_compatible(np, "removed-dma-pool") &&
+		of_property_read_bool(np, "no-map") &&
+		!of_property_read_bool(np, "reusable") &&
+		!of_address_to_resource(np, 0, &res) &&
+		res.start == 0xfff00000 && resource_size(&res) == SZ_1M;
+	of_node_put(np);
+	if (!valid)
+		return;
+
+	/* Never claim pages that are part of the kernel's linear map. */
+	for (pfn = PHYS_PFN(res.start); pfn <= PHYS_PFN(res.end); pfn++)
+		if (pfn_valid(pfn))
+			return;
+
+	mem_address = res.start;
+	mem_size = resource_size(&res);
+	record_size = SZ_256K;
+	ramoops_console_size = SZ_256K;
+	ramoops_ftrace_size = SZ_256K;
+	ramoops_pmsg_size = SZ_256K;
+}
+#endif
+
 static int __init ramoops_init(void)
 {
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+	pearl_ramoops_defaults();
+#endif
 	ramoops_register_dummy();
 	return platform_driver_register(&ramoops_driver);
 }
