@@ -3552,14 +3552,40 @@ static int pearl_bclk_vote(struct msm_asoc_mach_data *pdata, bool enable)
 		clk.clk_id = mi2s_ebit_clk[PRIM_MI2S];
 	clk.clk_freq_in_hz = Q6AFE_LPASS_IBIT_CLK_1_P536_MHZ;
 	clk.enable = enable;
-	if (enable && pins) {
-		ret = msm_cdc_pinctrl_select_active_state(pins);
+	/* ROW sequences the clock before pin activation, and sleeps first. */
+	if (!enable && pins) {
+		ret = msm_cdc_pinctrl_select_sleep_state(pins);
 		if (ret < 0)
 			return ret;
 	}
 	ret = afe_set_lpass_clock_v2(AFE_PORT_ID_PRIMARY_MI2S_TX, &clk);
-	if (pins && ((ret < 0 && enable) || (!ret && !enable)))
-		msm_cdc_pinctrl_select_sleep_state(pins);
+	if (ret < 0) {
+		if (!enable && pins)
+			msm_cdc_pinctrl_select_active_state(pins);
+		return ret;
+	}
+	if (enable && pins) {
+		ret = msm_cdc_pinctrl_select_active_state(pins);
+		if (ret < 0) {
+			clk.enable = 0;
+			if (afe_set_lpass_clock_v2(AFE_PORT_ID_PRIMARY_MI2S_TX,
+						    &clk) < 0)
+				pr_err("%s: primary clock rollback failed\n", __func__);
+		}
+	}
+	return ret;
+}
+
+/*
+ * ROW's DMIC EN mixer uses physical levels despite the legacy active-low
+ * DT flags on GPIOs 100 and 99. Allow each line to settle in sequence.
+ */
+static int pearl_set_mic_pin(struct gpio_desc *pin, bool high)
+{
+	int ret = gpiod_direction_output_raw(pin, high);
+
+	if (!ret)
+		usleep_range(5000, 5010);
 	return ret;
 }
 
@@ -3571,20 +3597,31 @@ static int pearl_control_put(struct snd_kcontrol *kcontrol,
 		snd_soc_card_get_drvdata(codec->component.card);
 	const struct soc_enum *e = (void *)kcontrol->private_value;
 	unsigned int val = ucontrol->value.enumerated.item[0];
+	unsigned int old;
 	int ret = 0;
 
 	if (val >= e->items)
 		return -EINVAL;
 	mutex_lock(&mi2s_intf_conf[PRIM_MI2S].lock);
-	if (pdata->pearl_ctl[e->reg] == val)
+	old = pdata->pearl_ctl[e->reg];
+	/* Route replays can reassert GPIOs and reinitialize the AC108. */
+	if (old == val && e->reg == PEARL_PRI_BCLK)
 		goto out;
 	switch (e->reg) {
 	case PEARL_DMIC_EN:
-		gpiod_set_value_cansleep(pdata->pearl_mic[0], val == 1 || val == 2);
-		gpiod_set_value_cansleep(pdata->pearl_mic[1], val == 1 || val == 3);
+		ret = pearl_set_mic_pin(pdata->pearl_mic[0], val == 1 || val == 2);
+		if (ret < 0)
+			goto out;
+		ret = pearl_set_mic_pin(pdata->pearl_mic[1], val == 1 || val == 3);
+		if (ret < 0) {
+			pearl_set_mic_pin(pdata->pearl_mic[0], old == 1 || old == 2);
+			goto out;
+		}
 		break;
 	case PEARL_DMIC_SEL:
-		gpiod_set_value_cansleep(pdata->pearl_mic[2], val);
+		ret = pearl_set_mic_pin(pdata->pearl_mic[2], val);
+		if (ret < 0)
+			goto out;
 		break;
 	case PEARL_AC108_EN:
 #if IS_REACHABLE(CONFIG_SND_SOC_AC108)
@@ -3607,9 +3644,11 @@ static int pearl_control_put(struct snd_kcontrol *kcontrol,
 		goto out;
 	}
 	pdata->pearl_ctl[e->reg] = val;
-	ret = 1;
+	ret = old != val;
 out:
 	mutex_unlock(&mi2s_intf_conf[PRIM_MI2S].lock);
+	if (ret >= 0 && (e->reg == PEARL_DMIC_EN || e->reg == PEARL_DMIC_SEL))
+		snd_soc_dapm_sync(snd_soc_codec_get_dapm(codec));
 	return ret;
 }
 
@@ -3626,18 +3665,16 @@ static int pearl_prepare_mics(struct device *dev, struct msm_asoc_mach_data *pda
 		"qcom.msm-dmic1en-gpio", "qcom.msm-dmic2en-gpio",
 		"qcom,msm-dmic-sel-gpio",
 	};
-	enum of_gpio_flags flags;
-	unsigned long init;
 	int gpio, ret;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(names); ++i) {
-		gpio = of_get_named_gpio_flags(dev->of_node, names[i], 0, &flags);
+		gpio = of_get_named_gpio(dev->of_node, names[i], 0);
 		if (gpio < 0)
 			return gpio;
-		init = flags & OF_GPIO_ACTIVE_LOW ?
-			GPIOF_ACTIVE_LOW | GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW;
-		ret = devm_gpio_request_one(dev, gpio, init, names[i]);
+		/* The zeroed mixer state is physically low on all three pins. */
+		ret = devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_LOW,
+					    names[i]);
 		if (ret)
 			return ret;
 		pdata->pearl_mic[i] = gpio_to_desc(gpio);

@@ -24,6 +24,10 @@ struct cs35l41_private {
 	bool bus_spi;
 	bool runtime_switch;
 	bool enabled;
+	bool stream_ready;
+	bool route_ready;
+	unsigned int stage;
+	unsigned int fault_stage;
 	bool fault;
 	bool stopping;
 	bool fast_enabled;

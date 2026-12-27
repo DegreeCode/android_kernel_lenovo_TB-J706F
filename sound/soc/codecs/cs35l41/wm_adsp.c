@@ -1748,16 +1748,16 @@ static int wm_cspl_check(struct wm_adsp *dsp)
 		return -EAGAIN;
 	ret = wm_cspl_read(dsp, CSPL_ENABLE, &val);
 	if (ret || !val)
-		return ret ?: -EIO;
+		return ret ?: -ENODATA;
 	ret = wm_cspl_read(dsp, CSPL_ERRORNO, &val);
 	if (ret || val)
-		return ret ?: -EIO;
+		return ret ?: -EREMOTEIO;
 	ret = wm_cspl_read(dsp, CSPL_CAL_R, &val);
 	if (ret || val != be32_to_cpu(dsp->cspl->cache[CSPL_CAL_R]))
-		return ret ?: -EIO;
+		return ret ?: -EBADMSG;
 	ret = wm_cspl_read(dsp, CSPL_CAL_SELECTED, &val);
 	if (ret || val != be32_to_cpu(dsp->cspl->cache[CSPL_CAL_R]))
-		return ret ?: -EIO;
+		return ret ?: -ERANGE;
 	return 0;
 }
 

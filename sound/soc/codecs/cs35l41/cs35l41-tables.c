@@ -625,6 +625,7 @@ bool cs35l41_volatile_reg(struct device *dev, unsigned int reg)
 	case CS35L41_DAC_PCM1_SRC:
 	case CS35L41_SP_FRAME_RX_SLOT:
 	case CS35L41_DSP1_RX1_SRC ... CS35L41_DSP1_RX8_SRC:
+	case CS35L41_SP_RATE_CTRL:
 	case CS35L41_SP_RX_WL:
 	case CS35L41_AMP_GAIN_CTRL:
 	case CS35L41_FABID:

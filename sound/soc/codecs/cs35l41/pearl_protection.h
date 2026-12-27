@@ -12,6 +12,16 @@
 	CS35L41_TEMP_WARN | CS35L41_TEMP_ERR | CS35L41_BST_OVP_ERR | \
 	CS35L41_BST_DCM_UVP_ERR)
 
+enum pearl_amp_stat {
+	PEARL_BOUND, PEARL_FIRMWARE, PEARL_CAL, PEARL_VPBR, PEARL_READY,
+	PEARL_RUNNING, PEARL_FAULT, PEARL_LEFT, PEARL_RIGHT,
+	PEARL_POWER_LEFT, PEARL_POWER_RIGHT, PEARL_WIDTH_24,
+	PEARL_IRQ, PEARL_DSP, PEARL_SUPPLY, PEARL_SLOT, PEARL_CLOCK,
+	PEARL_GLOBAL, PEARL_MBOX, PEARL_ACK, PEARL_ALGO, PEARL_CSPL_ERROR,
+	PEARL_CAL_WRITE, PEARL_CAL_SELECT, PEARL_PROTOCOL, PEARL_FEEDBACK,
+	PEARL_DELTA, PEARL_MUTE, PEARL_SHUTDOWN, PEARL_IO,
+};
+
 static int cs35l41_mute(struct cs35l41_private *amp, bool mute)
 {
 	unsigned int value = mute ? CS35L41_AMP_MUTE_MASK : 0;
@@ -52,6 +62,8 @@ static int cs35l41_quiesce(struct cs35l41_private *amp)
 
 static void cs35l41_fail_closed(struct cs35l41_private *amp)
 {
+	if (!amp->fault)
+		amp->fault_stage = amp->stage ?: PEARL_IO;
 	amp->fault = true;
 	cs35l41_quiesce(amp);
 	if (!amp->stopping && amp->codec)
@@ -115,6 +127,7 @@ static int cs35l41_slot_put(struct snd_kcontrol *ctl,
 		ret = -EIO;
 		goto out;
 	}
+	amp->stage = PEARL_SLOT;
 	ret = cs35l41_slot(amp);
 	if (ret == slot) {
 		ret = 0;
@@ -186,18 +199,45 @@ static int cs35l41_check_running(struct cs35l41_private *amp)
 {
 	unsigned int val;
 	u32 state;
+	int ret;
 
-	if (cs35l41_base_ready(amp) ||
-	    wm_adsp_protection_check(&amp->dsp) ||
-	    wm_adsp_cspl_state(&amp->dsp, &state) || state != 0 ||
+	amp->stage = PEARL_SUPPLY;
+	if (cs35l41_base_ready(amp))
+		return -EIO;
+	ret = wm_adsp_protection_check(&amp->dsp);
+	if (ret) {
+		switch (ret) {
+		case -ENODATA:
+			amp->stage = PEARL_ALGO;
+			break;
+		case -EREMOTEIO:
+			amp->stage = PEARL_CSPL_ERROR;
+			break;
+		case -EBADMSG:
+			amp->stage = PEARL_CAL_WRITE;
+			break;
+		case -ERANGE:
+			amp->stage = PEARL_CAL_SELECT;
+			break;
+		default:
+			amp->stage = PEARL_IO;
+			break;
+		}
+		return ret;
+	}
+	amp->stage = PEARL_PROTOCOL;
+	if (wm_adsp_cspl_state(&amp->dsp, &state) || state != 0 ||
 	    regmap_read(amp->regmap, CS35L41_CSPL_MBOX_STS, &val) ||
 	    val != CSPL_MBOX_STS_RUNNING ||
 	    regmap_read(amp->regmap, CS35L41_DAC_PCM1_SRC, &val) ||
 	    (val & CS35L41_ASP_SOURCE_MASK) != CS35L41_INPUT_DSP_TX1 ||
 	    regmap_read(amp->regmap, CS35L41_PWR_CTRL1, &val) ||
-	    !(val & CS35L41_GLOBAL_EN_MASK) ||
-	    cs35l41_feedback_check(amp))
+	    !(val & CS35L41_GLOBAL_EN_MASK))
 		return -EIO;
+	amp->stage = PEARL_FEEDBACK;
+	if (cs35l41_feedback_check(amp))
+		return -EIO;
+	amp->stage = PEARL_MUTE;
 	return 0;
 }
 
@@ -206,12 +246,6 @@ static int cs35l41_check_running(struct cs35l41_private *amp)
  * channel counter exists only for the channel seen during this playback.
  * Never export firmware data, samples, calibration words or an I2C API.
  */
-enum pearl_amp_stat {
-	PEARL_BOUND, PEARL_FIRMWARE, PEARL_CAL, PEARL_VPBR, PEARL_READY,
-	PEARL_RUNNING, PEARL_FAULT, PEARL_LEFT, PEARL_RIGHT,
-	PEARL_POWER_LEFT, PEARL_POWER_RIGHT, PEARL_WIDTH_24,
-};
-
 static ssize_t cs35l41_count_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
@@ -240,6 +274,24 @@ static struct attribute *cs35l41_stats[] = {
 	[PEARL_POWER_LEFT] = PEARL_STAT(power_left),
 	[PEARL_POWER_RIGHT] = PEARL_STAT(power_right),
 	[PEARL_WIDTH_24] = PEARL_STAT(word_24),
+	[PEARL_IRQ] = PEARL_STAT(stop_irq),
+	[PEARL_DSP] = PEARL_STAT(stop_dsp),
+	[PEARL_SUPPLY] = PEARL_STAT(stop_supply),
+	[PEARL_SLOT] = PEARL_STAT(stop_slot),
+	[PEARL_CLOCK] = PEARL_STAT(stop_clock),
+	[PEARL_GLOBAL] = PEARL_STAT(stop_global),
+	[PEARL_MBOX] = PEARL_STAT(stop_mbox),
+	[PEARL_ACK] = PEARL_STAT(stop_ack),
+	[PEARL_ALGO] = PEARL_STAT(stop_algo),
+	[PEARL_CSPL_ERROR] = PEARL_STAT(stop_cspl_error),
+	[PEARL_CAL_WRITE] = PEARL_STAT(stop_cal_write),
+	[PEARL_CAL_SELECT] = PEARL_STAT(stop_cal_select),
+	[PEARL_PROTOCOL] = PEARL_STAT(stop_protocol),
+	[PEARL_FEEDBACK] = PEARL_STAT(stop_feedback),
+	[PEARL_DELTA] = PEARL_STAT(stop_delta),
+	[PEARL_MUTE] = PEARL_STAT(stop_mute),
+	[PEARL_SHUTDOWN] = PEARL_STAT(stop_shutdown),
+	[PEARL_IO] = PEARL_STAT(stop_io),
 	NULL,
 };
 #undef PEARL_STAT
@@ -315,6 +367,7 @@ static void cs35l41_monitor(struct work_struct *work)
 	if (amp->fault)
 		goto publish;
 	if (amp->enabled) {
+		amp->stage = PEARL_SLOT;
 		slot = cs35l41_slot(amp);
 		if (slot < 0 || cs35l41_check_running(amp) ||
 		    regmap_read(amp->regmap, CS35L41_AMP_OUT_MUTE, &mute) ||
@@ -345,7 +398,8 @@ static void cs35l41_monitor(struct work_struct *work)
 	}
 publish:
 	if (amp->fault) {
-		flags = BIT(PEARL_BOUND) | BIT(PEARL_FAULT);
+		flags = BIT(PEARL_BOUND) | BIT(PEARL_FAULT) |
+			BIT(amp->fault_stage);
 		delay = 0;
 	}
 	cs35l41_publish(amp, flags);

@@ -170,6 +170,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 
 	mutex_lock(&amp->amp_lock);
 	if (!amp->halo_booted) {
+		amp->stage = PEARL_DSP;
 		ret = wm_adsp_event(w, kcontrol, event);
 		amp->halo_booted = !ret && amp->dsp.running;
 		if (!amp->halo_booted) {
@@ -618,6 +619,7 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 				CS35L41_IRQ1_MASK1 + i * CS35L41_REGSTRIDE,
 				&masks[i])) {
 			mutex_lock(&cs35l41->amp_lock);
+			cs35l41->stage = PEARL_IO;
 			cs35l41_fail_closed(cs35l41);
 			mutex_unlock(&cs35l41->amp_lock);
 			return IRQ_HANDLED;
@@ -630,6 +632,7 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 
 	if (status[0] & PEARL_FAULTS) {
 		mutex_lock(&cs35l41->amp_lock);
+		cs35l41->stage = PEARL_IRQ;
 		cs35l41_fail_closed(cs35l41);
 		regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS1,
 			     status[0] & PEARL_FAULTS);
@@ -669,23 +672,30 @@ static int cs35l41_power_up(struct cs35l41_private *amp)
 	/* The HAL can select AMP Enable before PCM Source. Never feed raw ASP
 	 * into the output. Allow the firmware handshake only while muted.
 	 */
+	amp->stage = PEARL_SUPPLY;
 	ret = cs35l41_base_ready(amp);
 	if (ret || !amp->halo_booted || !amp->dsp.running)
 		return ret ?: -EAGAIN;
+	amp->stage = PEARL_SLOT;
 	slot = cs35l41_slot(amp);
 	if (slot < 0)
 		return slot;
+	amp->stage = PEARL_MUTE;
 	ret = cs35l41_mute(amp, true);
 	if (ret)
 		return ret;
+	amp->stage = PEARL_CLOCK;
 	if (regmap_read(amp->regmap, CS35L41_SP_RX_WL, &width) ||
 	    regmap_read(amp->regmap, CS35L41_DAC_PCM1_SRC, &val) ||
 	    (val & CS35L41_ASP_SOURCE_MASK) != CS35L41_INPUT_DSP_TX1)
 		return -EIO;
 	width &= CS35L41_ASP_RX_WL_MASK;
 	if ((width != 16 && width != 24) ||
-	    amp->sclk != (width == 24 ? 3072000 : 1536000))
+	    amp->sclk != (width == 24 ? 3072000 : 1536000) ||
+	    regmap_read(amp->regmap, CS35L41_SP_RATE_CTRL, &val) ||
+	    (val & GENMASK(5, 0)) != amp->extclk_cfg)
 		return -EINVAL;
+	amp->stage = PEARL_GLOBAL;
 	ret = regmap_multi_reg_write_bypassed(amp->regmap, cs35l41_pup_patch,
 					      ARRAY_SIZE(cs35l41_pup_patch));
 	if (ret)
@@ -696,9 +706,11 @@ static int cs35l41_power_up(struct cs35l41_private *amp)
 		return ret;
 
 	usleep_range(1000, 1100);
+	amp->stage = PEARL_MBOX;
 	ret = regmap_read(amp->regmap, CS35L41_CSPL_MBOX_STS, &val);
 	if (ret)
 		return ret;
+	amp->stage = PEARL_ACK;
 	switch (val) {
 	case CSPL_MBOX_STS_RDY_FOR_REINIT:
 		ret = cs35l41_set_csplmboxcmd(amp, CSPL_MBOX_CMD_REINIT);
@@ -712,7 +724,7 @@ static int cs35l41_power_up(struct cs35l41_private *amp)
 	}
 	if (ret)
 		return ret;
-	for (i = 0; i < 10; ++i) {
+	for (i = 0; i < 20; ++i) {
 		ret = cs35l41_check_running(amp);
 		if (!ret)
 			break;
@@ -720,6 +732,7 @@ static int cs35l41_power_up(struct cs35l41_private *amp)
 	}
 	if (ret)
 		return ret;
+	amp->stage = PEARL_DELTA;
 	ret = cs35l41_apply_delta(amp);
 	if (ret)
 		return ret;
@@ -727,6 +740,7 @@ static int cs35l41_power_up(struct cs35l41_private *amp)
 	if (ret)
 		return ret;
 
+	amp->stage = PEARL_MUTE;
 	ret = cs35l41_mute(amp, false);
 	if (ret)
 		return ret;
@@ -774,6 +788,34 @@ static int cs35l41_power_down(struct cs35l41_private *amp)
 	return ret ?: err;
 }
 
+/* This ASoC core can power DAPM before Q6 has started the MI2S port.
+ * Wait for both the route and the post-prepare unmute callback. Closing
+ * either gate powers down before the CPU releases the serial clock.
+ */
+static int cs35l41_transition(struct cs35l41_private *amp)
+{
+	int ret;
+
+	if (amp->fault || amp->stopping)
+		return -EIO;
+	if (amp->route_ready && amp->stream_ready) {
+		if (amp->enabled)
+			return 0;
+		ret = cs35l41_power_up(amp);
+	} else {
+		amp->stage = PEARL_SHUTDOWN;
+		ret = amp->enabled ? cs35l41_power_down(amp) :
+				   cs35l41_mute(amp, true);
+	}
+	if (ret) {
+		dev_err(amp->dev, "Protected amp stage %u failed: %d\n",
+			amp->stage, ret);
+		cs35l41_fail_closed(amp);
+	}
+	mod_delayed_work(system_wq, &amp->monitor, 0);
+	return ret;
+}
+
 static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 				  struct snd_kcontrol *kcontrol, int event)
 {
@@ -782,26 +824,20 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 	int ret;
 
 	mutex_lock(&amp->amp_lock);
-	switch (event) {
-	case SND_SOC_DAPM_POST_PMU:
-		ret = cs35l41_power_up(amp);
-		break;
-	case SND_SOC_DAPM_PRE_PMD:
-		ret = cs35l41_mute(amp, true);
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		ret = cs35l41_power_down(amp);
-		break;
-	default:
-		ret = -EINVAL;
-	}
-	if (ret) {
-		dev_err(amp->dev, "Protected amp transition %d failed: %d\n",
-			event, ret);
-		cs35l41_fail_closed(amp);
-	}
-	if (!amp->stopping)
-		mod_delayed_work(system_wq, &amp->monitor, 0);
+	amp->route_ready = event == SND_SOC_DAPM_POST_PMU;
+	ret = cs35l41_transition(amp);
+	mutex_unlock(&amp->amp_lock);
+	return ret;
+}
+
+static int cs35l41_digital_mute(struct snd_soc_dai *dai, int mute)
+{
+	struct cs35l41_private *amp = snd_soc_codec_get_drvdata(dai->codec);
+	int ret;
+
+	mutex_lock(&amp->amp_lock);
+	amp->stream_ready = !mute;
+	ret = cs35l41_transition(amp);
 	mutex_unlock(&amp->amp_lock);
 	return ret;
 }
@@ -833,8 +869,7 @@ static const struct snd_soc_dapm_widget cs35l41_dapm_widgets[] = {
 
 	SND_SOC_DAPM_OUT_DRV_E("Main AMP", CS35L41_PWR_CTRL2, 0, 0, NULL, 0,
 				cs35l41_main_amp_event,
-				SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD |
-				SND_SOC_DAPM_POST_PMU),
+				SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
 
 	SND_SOC_DAPM_INPUT("VP"),
 	SND_SOC_DAPM_INPUT("VBST"),
@@ -1060,6 +1095,10 @@ static int cs35l41_codec_set_sysclk(struct snd_soc_codec *codec,
 		return -EINVAL;
 	}
 
+	/* Program the serial port as well as its reference PLL. */
+	if (regmap_update_bits(cs35l41->regmap, CS35L41_SP_RATE_CTRL,
+			       GENMASK(5, 0), cs35l41->extclk_cfg))
+		return -EIO;
 	if (regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 			CS35L41_PLL_OPENLOOP_MASK,
 			1 << CS35L41_PLL_OPENLOOP_SHIFT))
@@ -1423,6 +1462,7 @@ static int cs35l41_codec_remove(struct snd_soc_codec *codec)
 
 static const struct snd_soc_dai_ops cs35l41_ops = {
 	.startup = cs35l41_pcm_startup,
+	.digital_mute = cs35l41_digital_mute,
 	.set_fmt = cs35l41_set_dai_fmt,
 	.hw_params = cs35l41_pcm_hw_params,
 	.set_sysclk = cs35l41_dai_set_sysclk,

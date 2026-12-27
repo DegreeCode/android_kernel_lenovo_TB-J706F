@@ -88,6 +88,7 @@ static int cs35l41_send_delta(struct cs35l41_private *amp,
 
 	if (amp->fault || amp->stopping)
 		return -EIO;
+	amp->stage = PEARL_DELTA;
 	ret = wm_adsp_cspl_update(&amp->dsp, delta->params, delta->words);
 	if (ret)
 		cs35l41_fail_closed(amp);
