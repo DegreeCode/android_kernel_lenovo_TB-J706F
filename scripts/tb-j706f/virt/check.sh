@@ -15,8 +15,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 export LC_ALL=C
-flags=(-std=c11 -Wall -Wextra -Werror -O2 -static)
-units=("$here/init.c" "$here/netcheck.c" "$here/maptest.c")
+mkdir -p include/linux
+cp "$tools"/include/uapi/linux/{close_range,dma-buf,dma-heap,memfd}.h include/linux/
+flags=(-std=c11 -Wall -Wextra -Werror -O2 -static -Iinclude)
+units=("$here/init.c" "$here/netcheck.c" "$here/maptest.c" "$here/phase3test.c")
 if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     suite="$here/../lineage24"
     python3 -B "$suite/platform/check_elf.py" "$objects/bpfRingbufProg.bpf" ringtest-object.h
@@ -34,7 +36,7 @@ if [[ ${J706F_FCM7:-n} == y ]]; then
     mkdir -p include/linux
     cp "$tools/include/uapi/linux/userfaultfd.h" include/linux/
     flags+=(-DJ706F_FCM7 -Iinclude)
-    units+=("$memory"/{movetest,sampling,mmtest,uffdtest}.c)
+    units+=("$memory"/{movetest,sampling,mmtest,uffdtest,unix_dgram}.c)
     secilc -c 30 -U deny -o guest.policy -f /dev/null "$memory/guest.cil"
 fi
 "$cc" "${flags[@]}" -o init "${units[@]}"
@@ -72,6 +74,7 @@ timeout 240 qemu-system-aarch64 -machine virt,gic-version=2,virtualization=on -c
     -kernel "$image" -initrd initrd.gz \
     -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M enforcing=1' | tee guest.log
 grep -q '^VIRT DONE failures=0 skips=0' guest.log
+grep -q '^VIRT PASS phase3 ' guest.log
 if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     for test in ringtest btftest objecttest socktest; do
         grep -q "^VIRT PASS $test " guest.log
@@ -81,7 +84,7 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     grep -q '^VIRT CONNECTIVITY attached=14 detached=14' guest.log
 fi
 if [[ ${J706F_FCM7:-n} == y ]]; then
-    for test in memory_pressure move_tables kfence uffd; do
+    for test in memory_pressure move_tables kfence uffd unix_dgram; do
         grep -q "^VIRT PASS $test " guest.log
     done
 fi

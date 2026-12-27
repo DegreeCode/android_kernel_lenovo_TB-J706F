@@ -28,7 +28,7 @@
 
 static const struct file_operations sync_file_fops;
 
-/* Bit 0 is POLL_ENABLED. Only arrays created here wait for every child. */
+/* Bit 0 is POLL_ENABLED. These arrays wait for every child. */
 #define SYNC_FILE_MERGED_ARRAY 1
 
 static struct sync_file *sync_file_alloc(void)
@@ -75,6 +75,7 @@ static void fence_check_cb_func(struct dma_fence *f, struct dma_fence_cb *cb)
  */
 struct sync_file *sync_file_create(struct dma_fence *fence)
 {
+	struct dma_fence_array *array = to_dma_fence_array(fence);
 	struct sync_file *sync_file;
 
 	sync_file = sync_file_alloc();
@@ -82,6 +83,8 @@ struct sync_file *sync_file_create(struct dma_fence *fence)
 		return NULL;
 
 	sync_file->fence = dma_fence_get(fence);
+	if (array && !array->signal_on_any)
+		set_bit(SYNC_FILE_MERGED_ARRAY, &sync_file->flags);
 
 	return sync_file;
 }
@@ -420,7 +423,7 @@ static int sync_file_summary(struct sync_file *sync_file,
 	/*
 	 * Before the first poll or wait, an array may have no callbacks
 	 * installed to count completions. Inspect the children directly
-	 * for merges. Other producers can supply signal-on-any arrays.
+	 * for all-of arrays, including those exported from a dma-buf.
 	 */
 	if (!test_bit(SYNC_FILE_MERGED_ARRAY, &sync_file->flags))
 		return dma_fence_get_status(sync_file->fence);
@@ -481,6 +484,10 @@ static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 		else if (info.status > 0)
 			info.status = status;
 	}
+	/* Signal-on-any arrays can complete with children still pending. */
+	if (dma_fence_is_array(sync_file->fence) &&
+	    !test_bit(SYNC_FILE_MERGED_ARRAY, &sync_file->flags))
+		info.status = dma_fence_get_status(sync_file->fence);
 
 	if (copy_to_user(u64_to_user_ptr(info.sync_fence_info), fence_info,
 			 size)) {

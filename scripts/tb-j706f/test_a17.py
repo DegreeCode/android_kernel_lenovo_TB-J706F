@@ -69,6 +69,7 @@ class ProfileTest(unittest.TestCase):
             lines = [f'ff00 t {s}.cfi.llvm.1234\n'
                      for s in a17.NET_SYMBOLS + a17.CORE_SYMBOLS + a17.FCM7_SYMBOLS]
             lines.append('ff00 D __tracepoint_gpu_mem_total\n')
+            lines.append('ff20 d sysctl_memfd_noexec.llvm.3456\n')
             table.write_text(''.join(lines))
             a17.verify(out, data, 'fcm7', True)
             for sym in a17.FCM7_SYMBOLS:

@@ -97,16 +97,22 @@ def check_versions(out, modules):
 
 def main(out):
     config = set((out/'.config').read_text().splitlines())
-    for key in ('ARM64', 'ARM64_4K_PAGES', 'VMAP_STACK', 'MODVERSIONS', 'SHADOW_CALL_STACK', 'CFI', 'CFI_CLANG',
+    for key in ('ARM64', 'ARM64_4K_PAGES', 'VMAP_STACK', 'MODVERSIONS', 'CC_STACKPROTECTOR_STRONG',
+                'SHADOW_CALL_STACK', 'CFI', 'CFI_CLANG',
                 'CFI_CLANG_SHADOW', 'LTO', 'LTO_CLANG', 'CC_IS_CLANG', 'LD_IS_LLD', 'AS_IS_LLVM'):
         require('CONFIG_' + key + '=y' in config, 'requires ' + key)
     require('CONFIG_CFI_PERMISSIVE=y' not in config, 'CFI must be enforced')
-    verify_flags = ('-fintegrated-as', '-Os', '-flto=thin', '-ffixed-x18', '-fsanitize=shadow-call-stack', '-fsanitize=cfi',
+    optimization = '-O2' if 'CONFIG_QCA_CLD_WLAN=m' in config else '-Os'
+    verify_flags = ('-fintegrated-as', optimization, '-flto=thin', '-ffixed-x18',
+                    '-fsanitize=shadow-call-stack', '-fsanitize=cfi',
                     '-fsanitize-cfi-cross-dso', '-fno-sanitize-cfi-canonical-jump-tables')
-    for unit in ('kernel/.fork.o.cmd', 'kernel/.kheaders.o.cmd'):
+    for unit in ('kernel/.fork.o.cmd', 'kernel/.kheaders.o.cmd', 'security/selinux/.hooks.o.cmd'):
         line = (out/unit).read_text().splitlines()[0].split()
         require(all(f in line for f in verify_flags), f'{unit} instrumentation flags')
         require('-fno-sanitize=cfi' not in line, f'{unit} CFI disabled')
+        stack_flags = [f for f in line if f.startswith(('-fstack-protector', '-fno-stack-protector'))]
+        require(stack_flags and stack_flags[-1] == '-fstack-protector-strong',
+                f'{unit} requires strong stack protection')
     for unit in ('arch/arm64/kernel/.head.o.cmd', 'arch/arm64/kernel/.entry.o.cmd'):
         line = (out/unit).read_text().splitlines()[0].split()
         require('-fintegrated-as' in line and '-no-integrated-as' not in line,

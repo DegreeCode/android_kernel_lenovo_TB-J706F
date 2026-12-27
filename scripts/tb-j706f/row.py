@@ -297,6 +297,71 @@ def check_revanta_modules(out, modules, image, wlan, audio="n", amps="n"):
         raise ValueError("Stale wlan.ko in non-module build")
 
 
+def check_arm64_prologue_safety(image: bytes):
+    """Reject Clang 10 prologues that touch the frame before reserving it."""
+    mov_fp_sp = struct.pack("<I", 0x910003FD)
+    count = 0
+    first = []
+    # Find candidates in C rather than decoding every word of a large Image.
+    start = image.find(mov_fp_sp)
+    while start != -1:
+        if start % 4:
+            start = image.find(mov_fp_sp, start + 1)
+            continue
+        accessed = False
+        # The access must be within 17 instructions. If it is the 17th,
+        # still check for a subsequent allocation in the same basic block.
+        for pos in range(start + 4, len(image) - 3, 4):
+            if not accessed and pos > start + 17 * 4:
+                break
+            word, = struct.unpack_from("<I", image, pos)
+            if word == 0x910003FD:
+                break
+            # B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, register branches and RET.
+            if (word & 0x7C000000 == 0x14000000 or word & 0xFF000000 == 0x54000000 or
+                    word & 0x7C000000 == 0x34000000 or word & 0xFE000000 == 0xD6000000):
+                break
+            # SUB SP, SP with an immediate or extended register, or a negative
+            # pre-indexed STR[B/H]/STP with writeback to SP.
+            if ((word & 0xFF8003FF == 0xD10003FF and word & 0x003FFC00) or
+                    word & 0xFFE003FF == 0xCB2003FF or
+                    word & 0x3FF00FE0 == 0x38100FE0 or
+                    word & 0x3BE003E0 == 0x29A003E0):
+                if accessed:
+                    count += 1
+                    if len(first) < 5:
+                        first.append(hex(start))
+                break
+            # STUR/LDUR (imm9 sign bit 20) or signed-offset STP/LDP
+            # (imm7 sign bit 21). Both must use x29 without writeback.
+            # Include LDURSB/LDURSH to W or X and LDURSW, excluding PRFUM.
+            if (word & 0x3FB00FE0 == 0x381003A0 or
+                    word & 0xBFB00FE0 == 0x389003A0 or
+                    word & 0xFFF00FE0 == 0xB89003A0 or
+                    word & 0x3BA003E0 == 0x292003A0):
+                accessed = True
+        start = image.find(mov_fp_sp, start + 4)
+    if count:
+        raise ValueError(f"{count} unsafe ARM64 below-SP prologues at Image offsets "
+                         + ", ".join(first))
+
+
+MODULE_SIGNATURE = b"~Module signature appended~\n"
+
+
+def check_installed_modules(out, release, modules):
+    root = out / "modinst/lib/modules" / release / "kernel"
+    installed = {path.relative_to(root).as_posix() for path in root.rglob("*.ko")}
+    if installed != set(modules):
+        raise ValueError(f"Missing installed modules {sorted(set(modules) - installed)}, "
+                         f"unexpected installed modules {sorted(installed - set(modules))}")
+    vermagic = b"vermagic=" + release.encode() + b" "
+    for name in modules:
+        data = (root / name).read_bytes()
+        if vermagic not in data or not data.endswith(MODULE_SIGNATURE):
+            raise ValueError(f"Invalid installed vermagic or missing module signature: {name}")
+
+
 def kernel_image(out, config, revanta=None, wlan="n", audio="n", amps="n"):
     release = revanta if revanta is not None else RELEASE
     boot = out / "arch/arm64/boot"
@@ -307,6 +372,7 @@ def kernel_image(out, config, revanta=None, wlan="n", audio="n", amps="n"):
     if banner not in image:
         raise ValueError(f"Expected Linux version {release}")
     if revanta is not None:
+        check_arm64_prologue_safety(image)
         # The banner can occur more than once in the image.
         for match in re.finditer(re.escape(banner) + rb"[^\0\n]*", image):
             check_privacy(match.group(), "kernel banner")
@@ -335,6 +401,8 @@ def kernel_image(out, config, revanta=None, wlan="n", audio="n", amps="n"):
         if item in AUDIO_MODULES or item in AMP_MODULES or item == KHEADERS_MODULE:
             if b"\0name=" + path.stem.encode() + b"\0" not in data:
                 raise ValueError(f"Unexpected module name in {item}")
+    if b"CONFIG_MODULE_SIG_ALL=y" in config.splitlines():
+        check_installed_modules(out, release, modules)
     print(f"Verified ARM64 {release}, embedded config and {len(modules)} in-tree modules")
 
 

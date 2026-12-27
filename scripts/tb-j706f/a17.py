@@ -41,6 +41,7 @@ MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG CC_OPTIMIZE_FOR_SIZE VMAP
 """.split()
 FCM7_SYMBOLS = """
 __cfi_check __cfi_slowpath __kfence_alloc kfence_init kfence_handle_page_fault
+SyS_close_range SyS_pidfd_getfd
 """.split()
 
 
@@ -76,6 +77,17 @@ def verify(out, config, stage, linked):
         if stage in ("core", "fcm7") and not any(re.fullmatch(
                 r"[0-9a-f]+ [Dd] __tracepoint_gpu_mem_total", line) for line in table):
             raise ValueError("Missing linked GPU memory tracepoint")
+        if stage == "fcm7":
+            # SYSCALL_DEFINE3 emits sys_* aliases for the SyS_* bodies.
+            # ThinLTO can retain just the alias used by the syscall table.
+            for name in ("close_range", "pidfd_getfd"):
+                if "sys_" + name in found:
+                    found.add("SyS_" + name)
+            # __read_mostly data survives even if the static handlers inline.
+            if not any(re.fullmatch(
+                    r"[0-9a-f]+ [DdBb] sysctl_memfd_noexec(?:\$[0-9a-f]{32})?(?:\.llvm\.[0-9]+)?", line)
+                    for line in table):
+                raise ValueError("Missing linked sysctl_memfd_noexec data")
         if symbols - found:
             raise ValueError(f"Missing {stage} symbols: {sorted(symbols - found)}")
         print(f"Verified {stage} profile with {len(required)} options and "

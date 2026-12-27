@@ -366,11 +366,13 @@ extern int btftest(void);
 extern int ringtest(void);
 #endif
 extern int maptest(void);
+extern int phase3test(void);
 #ifdef J706F_FCM7
 extern int movetest(void);
 extern int kfence_test(void);
 extern int mmtest(void);
 extern int uffdtest(void);
+extern int unix_dgram_test(void);
 #endif
 
 static void reclaim_test(void)
@@ -407,6 +409,7 @@ int main(void)
     }
     directory("/dev");
     devices();
+    report("phase3", phase3test() == 0 ? "PASS" : "FAIL", 0);
     if (!directory("/tmp") || mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, NULL))
         report("tmpfs", "FAIL", errno);
     if (mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL))
@@ -456,7 +459,12 @@ int main(void)
     erofs_test();
 #ifdef J706F_FCM7
     /* The private policy is deliberately last and only exists in this VM. */
-    report("uffd", uffdtest() == 0 ? "PASS" : "FAIL", 0);
+    int policy_ready = uffdtest() == 0;
+    report("uffd", policy_ready ? "PASS" : "FAIL", 0);
+    if (policy_ready) {
+        int error = unix_dgram_test();
+        report("unix_dgram", error ? "FAIL" : "PASS", error);
+    }
 #endif
 done:
     printf("VIRT DONE failures=%u skips=%u\n", failures, skips);

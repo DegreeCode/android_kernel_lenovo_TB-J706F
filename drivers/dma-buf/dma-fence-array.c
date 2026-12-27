@@ -148,6 +148,7 @@ struct dma_fence_array *dma_fence_array_create(int num_fences,
 	init_irq_work(&array->work, irq_dma_fence_array_work);
 
 	array->num_fences = num_fences;
+	array->signal_on_any = signal_on_any;
 	atomic_set(&array->num_pending, signal_on_any ? 1 : num_fences);
 	array->fences = fences;
 

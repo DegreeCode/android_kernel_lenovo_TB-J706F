@@ -39,6 +39,10 @@
 #include <linux/proc_ns.h>
 #include <linux/proc_fs.h>
 #include <linux/anon_inodes.h>
+#include <linux/fdtable.h>
+#include <linux/file.h>
+#include <linux/ptrace.h>
+#include <linux/security.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 
@@ -637,6 +641,77 @@ SYSCALL_DEFINE2(pidfd_open, pid_t, pid, unsigned int, flags)
 	fd = ret ?: pidfd_create(p);
 	put_pid(p);
 	return fd;
+}
+
+static struct file *pidfd_get_file(struct task_struct *task, int fd)
+{
+	struct files_struct *files;
+	struct file *file = NULL;
+	int ret;
+
+	/* Serialize the access check and fd lookup against exec. */
+	ret = mutex_lock_killable(&task->signal->cred_guard_mutex);
+	if (ret)
+		return ERR_PTR(ret);
+
+	if (!ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)) {
+		file = ERR_PTR(-EPERM);
+		goto out;
+	}
+
+	files = get_files_struct(task);
+	if (files) {
+		spin_lock(&files->file_lock);
+		file = fcheck_files(files, fd);
+		if (file)
+			get_file(file);
+		spin_unlock(&files->file_lock);
+		put_files_struct(files);
+	}
+	if (!file)
+		file = ERR_PTR(task->flags & PF_EXITING ? -ESRCH : -EBADF);
+out:
+	mutex_unlock(&task->signal->cred_guard_mutex);
+	return file;
+}
+
+SYSCALL_DEFINE3(pidfd_getfd, int, pidfd, int, fd, unsigned int, flags)
+{
+	struct task_struct *task;
+	struct file *file;
+	struct fd f;
+	int ret;
+
+	if (flags)
+		return -EINVAL;
+	f = fdget(pidfd);
+	if (!f.file)
+		return -EBADF;
+	if (f.file->f_op != &pidfd_fops) {
+		fdput(f);
+		return -EBADF;
+	}
+	task = get_pid_task(f.file->private_data, PIDTYPE_PID);
+	fdput(f);
+	if (!task)
+		return -ESRCH;
+
+	file = pidfd_get_file(task, fd);
+	put_task_struct(task);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+
+	ret = security_file_receive(file);
+	if (ret)
+		goto out;
+	ret = get_unused_fd_flags(O_CLOEXEC);
+	if (ret < 0)
+		goto out;
+	fd_install(ret, file);
+	return ret;
+out:
+	fput(file);
+	return ret;
 }
 
 /*

@@ -1021,6 +1021,10 @@ static int shmem_setattr(struct dentry *dentry, struct iattr *attr)
 	if (error)
 		return error;
 
+	if ((attr->ia_valid & ATTR_MODE) && (info->seals & F_SEAL_EXEC) &&
+	    ((inode->i_mode ^ attr->ia_mode) & 0111))
+		return -EPERM;
+
 	if (S_ISREG(inode->i_mode) && (attr->ia_valid & ATTR_SIZE)) {
 		loff_t oldsize = inode->i_size;
 		loff_t newsize = attr->ia_size;
@@ -2164,10 +2168,16 @@ out_nomem:
 
 static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	struct shmem_inode_info *info = SHMEM_I(file_inode(file));
+	struct inode *inode = file_inode(file);
+	unsigned int seals = READ_ONCE(SHMEM_I(inode)->seals);
 
+	if ((seals & F_SEAL_EXEC) && !(READ_ONCE(inode->i_mode) & 0111)) {
+		if (vma->vm_flags & VM_EXEC)
+			return -EPERM;
+		vma->vm_flags &= ~VM_MAYEXEC;
+	}
 
-	if (info->seals & F_SEAL_FUTURE_WRITE) {
+	if (seals & F_SEAL_FUTURE_WRITE) {
 		/*
 		 * New PROT_WRITE and MAP_SHARED mmaps are not allowed when
 		 * "future write" seal active.
@@ -2809,7 +2819,8 @@ continue_resched:
 		     F_SEAL_SHRINK | \
 		     F_SEAL_GROW | \
 		     F_SEAL_WRITE | \
-		     F_SEAL_FUTURE_WRITE)
+		     F_SEAL_FUTURE_WRITE | \
+		     F_SEAL_EXEC)
 
 int shmem_add_seals(struct file *file, unsigned int seals)
 {
@@ -2833,6 +2844,7 @@ int shmem_add_seals(struct file *file, unsigned int seals)
 	 *   SEAL_SHRINK: Prevent the file from shrinking
 	 *   SEAL_GROW: Prevent the file from growing
 	 *   SEAL_WRITE: Prevent write access to the file
+	 *   SEAL_EXEC: Freeze the current execute bits
 	 *
 	 * As we don't require any trust relationship between two parties, we
 	 * must prevent seals from being removed. Therefore, sealing a file
@@ -2861,6 +2873,11 @@ int shmem_add_seals(struct file *file, unsigned int seals)
 		goto unlock;
 	}
 
+	/* Sealing an executable file also freezes its contents. */
+	if ((seals & F_SEAL_EXEC) && (inode->i_mode & 0111))
+		seals |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE |
+			 F_SEAL_FUTURE_WRITE;
+
 	if ((seals & F_SEAL_WRITE) && !(info->seals & F_SEAL_WRITE)) {
 		error = mapping_deny_writable(file->f_mapping);
 		if (error)
@@ -2873,7 +2890,7 @@ int shmem_add_seals(struct file *file, unsigned int seals)
 		}
 	}
 
-	info->seals |= seals;
+	WRITE_ONCE(info->seals, info->seals | seals);
 	error = 0;
 
 unlock:
@@ -3746,7 +3763,11 @@ static int shmem_show_options(struct seq_file *seq, struct dentry *root)
 #define MFD_NAME_PREFIX_LEN (sizeof(MFD_NAME_PREFIX) - 1)
 #define MFD_NAME_MAX_LEN (NAME_MAX - MFD_NAME_PREFIX_LEN)
 
-#define MFD_ALL_FLAGS (MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB)
+#define MFD_ALL_FLAGS (MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | \
+		       MFD_NOEXEC_SEAL | MFD_EXEC)
+
+/* 0: executable by default, 1: opt in to exec, 2: enforce noexec. */
+int sysctl_memfd_noexec __read_mostly;
 
 SYSCALL_DEFINE2(memfd_create,
 		const char __user *, uname,
@@ -3754,22 +3775,31 @@ SYSCALL_DEFINE2(memfd_create,
 {
 	struct shmem_inode_info *info;
 	struct file *file;
+	int noexec = READ_ONCE(sysctl_memfd_noexec);
 	int fd, error;
 	char *name;
 	long len;
+
+	if ((flags & MFD_NOEXEC_SEAL) && (flags & MFD_EXEC))
+		return -EINVAL;
+	if (noexec && !(flags & MFD_EXEC))
+		flags |= MFD_NOEXEC_SEAL;
 
 	if (!(flags & MFD_HUGETLB)) {
 		if (flags & ~(unsigned int)MFD_ALL_FLAGS)
 			return -EINVAL;
 	} else {
 		/* Sealing not supported in hugetlbfs (MFD_HUGETLB) */
-		if (flags & MFD_ALLOW_SEALING)
+		if (flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL))
 			return -EINVAL;
 		/* Allow huge page size encoding in flags. */
 		if (flags & ~(unsigned int)(MFD_ALL_FLAGS |
 				(MFD_HUGE_MASK << MFD_HUGE_SHIFT)))
 			return -EINVAL;
 	}
+
+	if (noexec == 2 && (flags & MFD_EXEC))
+		return -EACCES;
 
 	/* length includes terminating zero */
 	len = strnlen_user(uname, MFD_NAME_MAX_LEN + 1);
@@ -3816,13 +3846,17 @@ SYSCALL_DEFINE2(memfd_create,
 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
 	file->f_flags |= O_RDWR | O_LARGEFILE;
 
-	if (flags & MFD_ALLOW_SEALING) {
+	if (flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL)) {
 		/*
 		 * flags check at beginning of function ensures
 		 * this is not a hugetlbfs (MFD_HUGETLB) file.
 		 */
 		info = SHMEM_I(file_inode(file));
 		info->seals &= ~F_SEAL_SEAL;
+		if (flags & MFD_NOEXEC_SEAL) {
+			file_inode(file)->i_mode &= ~0111;
+			info->seals |= F_SEAL_EXEC;
+		}
 	}
 
 	fd_install(fd, file);

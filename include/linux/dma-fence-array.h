@@ -39,6 +39,7 @@ struct dma_fence_array_cb {
  * @lock: spinlock for fence handling
  * @num_fences: number of fences in the array
  * @num_pending: fences in the array still pending
+ * @signal_on_any: signal on the first completion instead of the last
  * @fences: array of the fences
  */
 struct dma_fence_array {
@@ -47,6 +48,7 @@ struct dma_fence_array {
 	spinlock_t lock;
 	unsigned num_fences;
 	atomic_t num_pending;
+	bool signal_on_any;
 	struct dma_fence **fences;
 
 	struct irq_work work;

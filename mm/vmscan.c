@@ -1432,7 +1432,31 @@ unsigned long reclaim_clean_pages_from_list(struct zone *zone,
 	return ret;
 }
 
-#ifdef CONFIG_PROCESS_RECLAIM
+#ifdef CONFIG_ADVISE_SYSCALLS
+/* Unlike deactivate_file_page(), MADV_COLD operates on mapped pages. */
+void deactivate_page(struct page *page)
+{
+	struct pglist_data *pgdat = page_pgdat(page);
+
+	spin_lock_irq(&pgdat->lru_lock);
+	if (PageLRU(page) && !PageUnevictable(page)) {
+		ClearPageReferenced(page);
+		if (PageActive(page)) {
+			struct lruvec *lruvec;
+			enum lru_list lru = page_lru_base_type(page);
+
+			lruvec = mem_cgroup_page_lruvec(page, pgdat);
+			del_page_from_lru_list(page, lruvec, lru + LRU_ACTIVE);
+			ClearPageActive(page);
+			add_page_to_lru_list(page, lruvec, lru);
+			__count_vm_events(PGDEACTIVATE, hpage_nr_pages(page));
+		}
+	}
+	spin_unlock_irq(&pgdat->lru_lock);
+}
+#endif
+
+#if defined(CONFIG_PROCESS_RECLAIM) || defined(CONFIG_ADVISE_SYSCALLS)
 unsigned long reclaim_pages_from_list(struct list_head *page_list,
 					struct vm_area_struct *vma)
 {

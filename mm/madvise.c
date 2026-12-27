@@ -15,6 +15,7 @@
 #include <linux/hugetlb.h>
 #include <linux/falloc.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/ksm.h>
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -24,6 +25,9 @@
 #include <linux/swapops.h>
 #include <linux/shmem_fs.h>
 #include <linux/mmu_notifier.h>
+#include <linux/mm_inline.h>
+#include <linux/rmap.h>
+#include <linux/vmstat.h>
 
 #include <asm/tlb.h>
 
@@ -41,6 +45,8 @@ static int madvise_need_mmap_write(int behavior)
 	case MADV_WILLNEED:
 	case MADV_DONTNEED:
 	case MADV_FREE:
+	case MADV_COLD:
+	case MADV_PAGEOUT:
 		return 0;
 	default:
 		/* be safe, default to 1. list exceptions explicitly */
@@ -307,6 +313,172 @@ static long madvise_willneed(struct vm_area_struct *vma,
 
 	force_page_cache_readahead(file->f_mapping, file, start, end - start);
 	return 0;
+}
+
+struct madvise_cold_data {
+	bool pageout;
+	bool anon_only;
+};
+
+/* Only the mapping and, for cached pages, the cache may hold references. */
+static bool madvise_page_eligible(struct page *page, bool anon_only)
+{
+	int refs = 1;
+
+	if (!PageLRU(page) || PageUnevictable(page) || PageLocked(page) ||
+	    PageWriteback(page) || PageMlocked(page) ||
+	    total_mapcount(page) != 1)
+		return false;
+	if (anon_only && !PageAnon(page))
+		return false;
+	if (!PageAnon(page) || PageSwapCache(page))
+		refs += hpage_nr_pages(page);
+	return page_count(page) == refs;
+}
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+static void madvise_cold_huge_pmd(pmd_t *pmd, unsigned long addr,
+				  unsigned long end, struct mm_walk *walk)
+{
+	struct madvise_cold_data *data = walk->private;
+	struct vm_area_struct *vma = walk->vma;
+	spinlock_t *ptl = pmd_trans_huge_lock(pmd, vma);
+	struct page *page;
+	bool split;
+
+	if (!ptl)
+		return;
+	if (!pmd_present(*pmd) || pmd_devmap(*pmd) || is_huge_zero_pmd(*pmd))
+		goto out;
+	page = vm_normal_page_pmd(vma, addr, *pmd);
+	if (!page || !PageTransHuge(page) ||
+	    !madvise_page_eligible(page, data->anon_only))
+		goto out;
+
+	/* The 4.14 reclaim list accounts in individual base pages. */
+	split = data->pageout || end - addr != HPAGE_PMD_SIZE;
+	if (!split)
+		pmdp_clear_flush_young_notify(vma, addr, pmd);
+	get_page(page);
+	spin_unlock(ptl);
+	if (!split) {
+		deactivate_page(page);
+	} else if (trylock_page(page)) {
+		split_huge_page(page);
+		unlock_page(page);
+	}
+	put_page(page);
+	return;
+out:
+	spin_unlock(ptl);
+}
+#endif
+
+static void madvise_cold(struct page **pages, unsigned int nr)
+{
+	while (nr--) {
+		deactivate_page(pages[nr]);
+		put_page(pages[nr]);
+	}
+}
+
+static void madvise_pageout(struct vm_area_struct *vma, struct page **pages,
+			    unsigned int nr)
+{
+	LIST_HEAD(page_list);
+
+	while (nr--) {
+		struct page *page = pages[nr];
+
+		if (!isolate_lru_page(page)) {
+			/* Lazyfree pages can change LRU type during unmap. */
+			if (PageUnevictable(page) || !page_evictable(page) ||
+			    (PageAnon(page) && !PageSwapBacked(page))) {
+				putback_lru_page(page);
+			} else {
+				ClearPageReferenced(page);
+				inc_node_page_state(page, NR_ISOLATED_ANON +
+						    page_is_file_cache(page));
+				list_add(&page->lru, &page_list);
+			}
+		}
+		put_page(page);
+	}
+	if (!list_empty(&page_list))
+		reclaim_pages_from_list(&page_list, vma);
+}
+
+static int madvise_cold_pte_range(pmd_t *pmd, unsigned long addr,
+				  unsigned long end, struct mm_walk *walk)
+{
+	struct madvise_cold_data *data = walk->private;
+	struct vm_area_struct *vma = walk->vma;
+	struct page *pages[SWAP_CLUSTER_MAX];
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	madvise_cold_huge_pmd(pmd, addr, end, walk);
+#endif
+	while (addr < end && !pmd_trans_unstable(pmd)) {
+		unsigned int nr = 0;
+		spinlock_t *ptl; /* Dropped before LRU isolation and reclaim. */
+		pte_t *pte, *start;
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		start = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
+		for (pte = start; addr < end && nr < ARRAY_SIZE(pages);
+		     addr += PAGE_SIZE, pte++) {
+			pte_t entry = *pte;
+			struct page *page;
+
+			if (!pte_present(entry))
+				continue;
+			page = vm_normal_page(vma, addr, entry);
+			if (!page || PageCompound(page) ||
+			    !madvise_page_eligible(page, data->anon_only))
+				continue;
+			if (!data->pageout && pte_young(entry))
+				ptep_clear_flush_young_notify(vma, addr, pte);
+			get_page(page);
+			pages[nr++] = page;
+		}
+		pte_unmap_unlock(start, ptl);
+
+		if (data->pageout)
+			madvise_pageout(vma, pages, nr);
+		else
+			madvise_cold(pages, nr);
+		cond_resched();
+	}
+	return 0;
+}
+
+static long madvise_cold_or_pageout(struct vm_area_struct *vma,
+				    struct vm_area_struct **prev,
+				    unsigned long start, unsigned long end,
+				    int behavior)
+{
+	struct madvise_cold_data data = { .pageout = behavior == MADV_PAGEOUT };
+	struct mm_walk walk = {
+		.pmd_entry = madvise_cold_pte_range,
+		.mm = vma->vm_mm,
+		.private = &data,
+	};
+
+	*prev = vma;
+	if (!can_madv_dontneed_vma(vma))
+		return -EINVAL;
+
+	/* Without write access only private COW pages may be targeted. */
+	if (!vma_is_anonymous(vma) &&
+	    (!vma->vm_file || inode_permission(file_inode(vma->vm_file),
+					       MAY_WRITE))) {
+		if (vma->vm_flags & VM_MAYSHARE)
+			return 0;
+		data.anon_only = true;
+	}
+	lru_add_drain();
+	return walk_page_range(start, end, &walk);
 }
 
 static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
@@ -687,6 +859,9 @@ madvise_vma(struct vm_area_struct *vma, struct vm_area_struct **prev,
 		return madvise_remove(vma, prev, start, end);
 	case MADV_WILLNEED:
 		return madvise_willneed(vma, prev, start, end);
+	case MADV_COLD:
+	case MADV_PAGEOUT:
+		return madvise_cold_or_pageout(vma, prev, start, end, behavior);
 	case MADV_FREE:
 	case MADV_DONTNEED:
 		return madvise_dontneed_free(vma, prev, start, end, behavior);
@@ -708,6 +883,8 @@ madvise_behavior_valid(int behavior)
 	case MADV_WILLNEED:
 	case MADV_DONTNEED:
 	case MADV_FREE:
+	case MADV_COLD:
+	case MADV_PAGEOUT:
 #ifdef CONFIG_KSM
 	case MADV_MERGEABLE:
 	case MADV_UNMERGEABLE:

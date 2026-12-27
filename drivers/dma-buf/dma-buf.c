@@ -42,6 +42,10 @@
 #include <linux/hashtable.h>
 #include <linux/mount.h>
 #include <linux/dcache.h>
+#include <linux/dma-fence-array.h>
+#include <linux/overflow.h>
+#include <linux/sort.h>
+#include <linux/sync_file.h>
 
 #include <uapi/linux/dma-buf.h>
 #include <uapi/linux/magic.h>
@@ -282,29 +286,26 @@ retry:
 		goto retry;
 	}
 
-	if (fence_excl && (!(events & POLLOUT) || shared_count == 0)) {
+	/* Both reads and writes must wait for the previous writer. */
+	if (fence_excl) {
 		struct dma_buf_poll_cb_t *dcb = &dmabuf->cb_excl;
-		unsigned long pevents = POLLIN;
-
-		if (shared_count == 0)
-			pevents |= POLLOUT;
 
 		spin_lock_irq(&dmabuf->poll.lock);
 		if (dcb->active) {
-			dcb->active |= pevents;
-			events &= ~pevents;
+			dcb->active |= events;
+			events = 0;
 		} else
-			dcb->active = pevents;
+			dcb->active = events;
 		spin_unlock_irq(&dmabuf->poll.lock);
 
-		if (events & pevents) {
+		if (events) {
 			if (!dma_fence_get_rcu(fence_excl)) {
 				/* force a recheck */
-				events &= ~pevents;
+				events = 0;
 				dma_buf_poll_cb(NULL, &dcb->cb);
 			} else if (!dma_fence_add_callback(fence_excl, &dcb->cb,
 							   dma_buf_poll_cb)) {
-				events &= ~pevents;
+				events = 0;
 				dma_fence_put(fence_excl);
 			} else {
 				/*
@@ -410,6 +411,268 @@ out_unlock:
 	return ret;
 }
 
+#ifdef CONFIG_SYNC_FILE
+/* An idle buffer still exports a valid, already-signaled sync_file. */
+static DEFINE_SPINLOCK(dma_buf_stub_lock);
+static struct dma_fence dma_buf_stub;
+
+static const char *dma_buf_stub_name(struct dma_fence *fence)
+{
+	return "stub";
+}
+
+static bool dma_buf_stub_enable_signaling(struct dma_fence *fence)
+{
+	return false;
+}
+
+static const struct dma_fence_ops dma_buf_stub_ops = {
+	.get_driver_name = dma_buf_stub_name,
+	.get_timeline_name = dma_buf_stub_name,
+	.enable_signaling = dma_buf_stub_enable_signaling,
+	.wait = dma_fence_default_wait,
+};
+
+static int dma_buf_fence_cmp(const void *a, const void *b)
+{
+	const struct dma_fence *fa = *(struct dma_fence * const *)a;
+	const struct dma_fence *fb = *(struct dma_fence * const *)b;
+
+	if (fa->context == fb->context)
+		return 0;
+	return fa->context < fb->context ? -1 : 1;
+}
+
+static struct dma_fence *dma_buf_shared_fence(struct reservation_object *resv,
+					      unsigned int i)
+{
+	struct reservation_object_list *list;
+
+	list = reservation_object_get_list(resv);
+	return rcu_dereference_protected(list->shared[i],
+					 reservation_object_held(resv));
+}
+
+/*
+ * 4.14 has one exclusive slot. Replacing it also drops all shared fences.
+ * Merge outstanding dependencies with the incoming writer, or just take
+ * a snapshot for export. Keep arrays flat across repeated imports.
+ */
+static struct dma_fence *dma_buf_write_fence(struct reservation_object *resv,
+					     struct dma_fence *incoming)
+{
+	struct reservation_object_list *list;
+	struct dma_fence *writers[] = {
+		reservation_object_get_excl(resv), incoming,
+	};
+	struct dma_fence_array *array;
+	struct dma_fence **fences = NULL;
+	unsigned int count, pass, i, j, nr, n;
+
+	/* Count, then copy borrowed pointers while holding the reservation. */
+	list = reservation_object_get_list(resv);
+	count = list ? list->shared_count : 0;
+	for (pass = 0; pass < 2; pass++) {
+		nr = 0;
+		for (i = 0; i < count + ARRAY_SIZE(writers); i++) {
+			struct dma_fence *f;
+
+			f = i < count ? dma_buf_shared_fence(resv, i) :
+					writers[i - count];
+			if (!f)
+				continue;
+			array = to_dma_fence_array(f);
+			n = array ? array->num_fences : 1;
+			if (!pass && n > INT_MAX - nr)
+				return ERR_PTR(-ENOMEM);
+			if (pass)
+				memcpy(fences + nr, array ? array->fences : &f,
+				       n * sizeof(*fences));
+			nr += n;
+		}
+		if (!pass) {
+			if (!nr)
+				return dma_fence_get(&dma_buf_stub);
+			fences = kcalloc(nr, sizeof(*fences), GFP_KERNEL);
+			if (!fences)
+				return ERR_PTR(-ENOMEM);
+		}
+	}
+
+	/* Keep the latest per timeline in sync_file_merge's context order. */
+	sort(fences, nr, sizeof(*fences), dma_buf_fence_cmp, NULL);
+	for (i = 0, j = 0; i < nr; i++) {
+		struct dma_fence *f = fences[i];
+
+		if (dma_fence_is_signaled(f))
+			continue;
+		if (j && fences[j - 1]->context == f->context) {
+			if (dma_fence_is_later(f, fences[j - 1]))
+				fences[j - 1] = f;
+		} else {
+			fences[j++] = f;
+		}
+	}
+	if (j <= 1) {
+		struct dma_fence *f = j ? fences[0] : &dma_buf_stub;
+
+		kfree(fences);
+		return dma_fence_get(f);
+	}
+	for (i = 0; i < j; i++)
+		dma_fence_get(fences[i]);
+	array = dma_fence_array_create(j, fences, dma_fence_context_alloc(1),
+				       1, false);
+	if (array)
+		return &array->base;
+	while (j)
+		dma_fence_put(fences[--j]);
+	kfree(fences);
+	return ERR_PTR(-ENOMEM);
+}
+
+static long dma_buf_export_sync_file(struct dma_buf *dmabuf, void __user *arg)
+{
+	struct dma_buf_export_sync_file data;
+	struct dma_fence_array *array;
+	struct sync_file *sync_file;
+	struct dma_fence *fence;
+	int ret;
+
+	if (copy_from_user(&data, arg, sizeof(data)))
+		return -EFAULT;
+	if (!data.flags || (data.flags & ~DMA_BUF_SYNC_RW))
+		return -EINVAL;
+
+	if (data.flags & DMA_BUF_SYNC_WRITE) {
+		ret = reservation_object_lock(dmabuf->resv, NULL);
+		if (ret)
+			return ret;
+		fence = dma_buf_write_fence(dmabuf->resv, NULL);
+		reservation_object_unlock(dmabuf->resv);
+		if (IS_ERR(fence))
+			return PTR_ERR(fence);
+	} else {
+		fence = reservation_object_get_excl_rcu(dmabuf->resv);
+		if (!fence)
+			fence = dma_fence_get(&dma_buf_stub);
+	}
+
+	sync_file = sync_file_create(fence);
+	dma_fence_put(fence);
+	if (!sync_file)
+		return -ENOMEM;
+	data.fd = get_unused_fd_flags(O_CLOEXEC);
+	if (data.fd < 0) {
+		fput(sync_file->file);
+		return data.fd;
+	}
+	if (copy_to_user(arg, &data, sizeof(data))) {
+		put_unused_fd(data.fd);
+		fput(sync_file->file);
+		return -EFAULT;
+	}
+	/*
+	 * FILE_INFO inspects all-of arrays directly. For signal-on-any
+	 * arrays it queries the parent, which needs callbacks before poll.
+	 */
+	array = to_dma_fence_array(sync_file->fence);
+	if (array && array->signal_on_any)
+		dma_fence_enable_sw_signaling(&array->base);
+	fd_install(data.fd, sync_file->file);
+	return 0;
+}
+
+static int dma_buf_reserve_readers(struct reservation_object *resv,
+				   unsigned int nr)
+{
+	struct reservation_object_list *list, *staged;
+	unsigned int count, needed;
+
+	if (!nr)
+		return 0;
+	list = reservation_object_get_list(resv);
+	count = list ? list->shared_count : 0;
+	if (check_add_overflow(count, nr, &needed))
+		return -ENOMEM;
+	if (nr == 1 || (list && needed <= list->shared_max))
+		return reservation_object_reserve_shared(resv);
+
+	/*
+	 * The first add consumes resv->staged and subsequent adds run in
+	 * place. Reserve the entire batch before changing any live fence.
+	 */
+	staged = krealloc(resv->staged, struct_size(staged, shared, needed),
+			  GFP_KERNEL);
+	if (!staged)
+		return -ENOMEM;
+	staged->shared_max = needed;
+	resv->staged = staged;
+	return 0;
+}
+
+static void dma_buf_import_reader(struct reservation_object *resv,
+				  struct dma_fence *fence)
+{
+	struct reservation_object_list *list;
+	unsigned int i;
+
+	/* 4.14 replaces a matching timeline even if the new fence is older. */
+	list = reservation_object_get_list(resv);
+	for (i = 0; list && i < list->shared_count; i++) {
+		struct dma_fence *old = dma_buf_shared_fence(resv, i);
+
+		if (old->context == fence->context &&
+		    !dma_fence_is_later(fence, old))
+			return;
+	}
+	reservation_object_add_shared_fence(resv, fence);
+}
+
+static long dma_buf_import_sync_file(struct dma_buf *dmabuf, void __user *arg)
+{
+	struct reservation_object *resv = dmabuf->resv;
+	struct dma_buf_import_sync_file data;
+	struct dma_fence *fence;
+	int ret;
+
+	if (copy_from_user(&data, arg, sizeof(data)))
+		return -EFAULT;
+	if (!data.flags || (data.flags & ~DMA_BUF_SYNC_RW))
+		return -EINVAL;
+	fence = sync_file_get_fence(data.fd);
+	if (!fence)
+		return -EINVAL;
+
+	ret = reservation_object_lock(resv, NULL);
+	if (ret)
+		goto out;
+	if (data.flags & DMA_BUF_SYNC_WRITE) {
+		struct dma_fence *writer = dma_buf_write_fence(resv, fence);
+
+		if (IS_ERR(writer)) {
+			ret = PTR_ERR(writer);
+		} else {
+			reservation_object_add_excl_fence(resv, writer);
+			dma_fence_put(writer);
+		}
+	} else {
+		struct dma_fence_array *array = to_dma_fence_array(fence);
+		struct dma_fence **readers = array ? array->fences : &fence;
+		unsigned int i, nr = array ? array->num_fences : 1;
+
+		ret = dma_buf_reserve_readers(resv, nr);
+		if (!ret)
+			for (i = 0; i < nr; i++)
+				dma_buf_import_reader(resv, readers[i]);
+	}
+	reservation_object_unlock(resv);
+out:
+	dma_fence_put(fence);
+	return ret;
+}
+#endif
+
 static long dma_buf_ioctl(struct file *file,
 			  unsigned int cmd, unsigned long arg)
 {
@@ -461,6 +724,12 @@ static long dma_buf_ioctl(struct file *file,
 	case DMA_BUF_SET_NAME_B:
 		return dma_buf_set_name(dmabuf, (const char __user *)arg);
 
+#ifdef CONFIG_SYNC_FILE
+	case DMA_BUF_IOCTL_EXPORT_SYNC_FILE:
+		return dma_buf_export_sync_file(dmabuf, (void __user *)arg);
+	case DMA_BUF_IOCTL_IMPORT_SYNC_FILE:
+		return dma_buf_import_sync_file(dmabuf, (void __user *)arg);
+#endif
 	default:
 		return -ENOTTY;
 	}
@@ -1661,6 +1930,11 @@ static int __init dma_buf_init(void)
 
 	mutex_init(&db_list.lock);
 	INIT_LIST_HEAD(&db_list.head);
+#ifdef CONFIG_SYNC_FILE
+	dma_fence_init(&dma_buf_stub, &dma_buf_stub_ops, &dma_buf_stub_lock,
+		       dma_fence_context_alloc(1), 1);
+	dma_fence_signal(&dma_buf_stub);
+#endif
 	dma_buf_init_debugfs();
 	return 0;
 }

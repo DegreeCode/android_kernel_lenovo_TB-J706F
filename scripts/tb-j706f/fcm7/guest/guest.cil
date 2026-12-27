@@ -12,7 +12,8 @@
 (class file (read open))
 (class chr_file (write))
 (class anon_inode (ioctl read write create getattr setattr lock relabelfrom relabelto append map unlink link rename execute quotaon mounton audit_access open execmod))
-(classorder (security process capability dir file chr_file anon_inode))
+(class unix_dgram_socket (create read write sendto recvfrom))
+(classorder (security process capability dir file chr_file anon_inode unix_dgram_socket))
 
 ; Preserve the numeric initial SID order of this kernel.
 (sid kernel)
@@ -56,6 +57,7 @@
 (allow guest_t sysfs_t (dir (search)))
 (allow guest_t selinuxfs_t (dir (search)))
 (allow guest_t selinuxfs_t (file (open read)))
+(allow guest_t self (unix_dgram_socket (create read write sendto recvfrom)))
 
 ; Only this named transition grants access to an anonymous file.
 (typetransition guest_t guest_t anon_inode "[userfaultfd]" guest_uffd_t)

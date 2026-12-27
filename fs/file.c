@@ -23,6 +23,7 @@
 #include <linux/spinlock.h>
 #include <linux/rcupdate.h>
 #include <linux/workqueue.h>
+#include <uapi/linux/close_range.h>
 
 unsigned int sysctl_nr_open __read_mostly = 1024*1024;
 unsigned int sysctl_nr_open_min = BITS_PER_LONG;
@@ -617,31 +618,82 @@ void fd_install(unsigned int fd, struct file *file)
 
 EXPORT_SYMBOL(fd_install);
 
-/*
- * The same warnings as for __alloc_fd()/__fd_install() apply here...
- */
-int __close_fd(struct files_struct *files, unsigned fd)
+static struct file *pick_file(struct files_struct *files, unsigned int fd)
 {
 	struct file *file;
-	struct fdtable *fdt;
+	struct fdtable *fdt = files_fdtable(files);
 
-	spin_lock(&files->file_lock);
-	fdt = files_fdtable(files);
 	if (fd >= fdt->max_fds)
-		goto out_unlock;
+		return NULL;
 	fd = array_index_nospec(fd, fdt->max_fds);
 	file = fdt->fd[fd];
 	if (!file)
-		goto out_unlock;
+		return NULL;
 	rcu_assign_pointer(fdt->fd[fd], NULL);
 	__clear_close_on_exec(fd, fdt);
 	__put_unused_fd(files, fd);
-	spin_unlock(&files->file_lock);
-	return filp_close(file, files);
+	return file;
+}
 
-out_unlock:
+/*
+ * The same warnings as for __alloc_fd()/__fd_install() apply here...
+ */
+int __close_fd(struct files_struct *files, unsigned int fd)
+{
+	struct file *file;
+
+	spin_lock(&files->file_lock);
+	file = pick_file(files, fd);
 	spin_unlock(&files->file_lock);
-	return -EBADF;
+	return file ? filp_close(file, files) : -EBADF;
+}
+
+SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
+		unsigned int, flags)
+{
+	struct files_struct *files = current->files;
+	struct fdtable *fdt;
+	int ret;
+
+	if (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
+		return -EINVAL;
+	if (fd > max_fd)
+		return -EINVAL;
+
+	if ((flags & CLOSE_RANGE_UNSHARE) && atomic_read(&files->count) > 1) {
+		files = dup_fd(files, &ret);
+		if (!files)
+			return ret;
+	}
+
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	max_fd = min(max_fd, fdt->max_fds - 1);
+	if (flags & CLOSE_RANGE_CLOEXEC) {
+		if (fd <= max_fd)
+			bitmap_set(fdt->close_on_exec, fd, max_fd - fd + 1);
+	} else {
+		while (fd <= max_fd) {
+			struct file *file;
+
+			fd = find_next_bit(fdt->open_fds, max_fd + 1, fd);
+			if (fd > max_fd)
+				break;
+			file = pick_file(files, fd++);
+			spin_unlock(&files->file_lock);
+			if (file)
+				filp_close(file, files);
+			cond_resched();
+			spin_lock(&files->file_lock);
+			fdt = files_fdtable(files);
+		}
+	}
+	spin_unlock(&files->file_lock);
+
+	/* Publish the private table only after the entire range is handled. */
+	if (files != current->files)
+		reset_files_struct(files);
+	return 0;
 }
 
 void do_close_on_exec(struct files_struct *files)

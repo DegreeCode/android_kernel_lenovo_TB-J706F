@@ -10,7 +10,12 @@ from tempfile import TemporaryDirectory
 
 AOSP = "https://android.googlesource.com/platform/prebuilts"
 TAG = "refs/tags/android-11.0.0_r1"
+CLANG = {"a17": "clang-r416183b", "row": "clang-r377782d"}
 TOOLS = {
+    "clang-r416183b": (
+        f"{AOSP}/clang/host/linux-x86/+archive/refs/tags/android-12.0.0_r1/clang-r416183b.tar.gz",
+        "0371af7084838ed58c742cbe37dcbbf83a7167b2",
+    ),
     "clang-r377782d": (
         f"{AOSP}/clang/host/linux-x86/+archive/{TAG}/clang-r377782d.tar.gz",
         "8c393dc3b47eee3dd54281e7ad741c099df86006",
@@ -68,7 +73,7 @@ def extract(cache, name, url, dest, expected):
     print("Verified", name, expected, flush=True)
 
 
-def prepare(work):
+def prepare(work, profile="a17"):
     root = Path(__file__).resolve().parents[2]
     if work == root or root in work.parents:
         raise ValueError("Select a build directory outside the kernel tree")
@@ -79,6 +84,8 @@ def prepare(work):
     with TemporaryDirectory(dir=work) as tmp:
         stage = Path(tmp)
         for name, (url, expected) in TOOLS.items():
+            if profile != "all" and name in CLANG.values() and name != CLANG[profile]:
+                continue
             if (tools / name).exists():
                 check_tree(tools / name, expected)
             else:
@@ -88,5 +95,7 @@ def prepare(work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path, help="build directory outside the repository")
+    parser.add_argument("--profile", choices=(*CLANG, "all"), default="a17",
+                        help="Clang 12 (a17, default), Clang 10 (row), or both, plus binutils")
     args = parser.parse_args()
-    prepare(args.work.resolve())
+    prepare(args.work.resolve(), args.profile)

@@ -1442,7 +1442,46 @@ static struct ctl_table kern_table[] = {
 	{ }
 };
 
+#ifdef CONFIG_TMPFS
+extern int sysctl_memfd_noexec;
+
+static int memfd_noexec_handler(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table tmp = *table;
+	int value = READ_ONCE(sysctl_memfd_noexec);
+	int old, ret;
+
+	if (write && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	tmp.data = &value;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+
+	/* A concurrent writer may have tightened the policy while we slept. */
+	do {
+		old = READ_ONCE(sysctl_memfd_noexec);
+		if (value < old)
+			return -EPERM;
+	} while (cmpxchg(&sysctl_memfd_noexec, old, value) != old);
+	return 0;
+}
+#endif
+
 static struct ctl_table vm_table[] = {
+#ifdef CONFIG_TMPFS
+	{
+		.procname	= "memfd_noexec",
+		.data		= &sysctl_memfd_noexec,
+		.maxlen		= sizeof(sysctl_memfd_noexec),
+		.mode		= 0644,
+		.proc_handler	= memfd_noexec_handler,
+		.extra1		= &zero,
+		.extra2		= &two,
+	},
+#endif
 #ifdef CONFIG_USERFAULTFD
 	{
 		.procname	= "unprivileged_userfaultfd",

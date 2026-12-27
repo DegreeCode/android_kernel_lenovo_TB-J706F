@@ -108,7 +108,18 @@ fi
 export TMPDIR="$work/tmp"
 mkdir -p "$TMPDIR" "$out"
 tc=${TOOLCHAIN_ROOT:-$work/tools}
-export PATH="$tc/clang-r377782d/bin:$tc/aarch64-linux-android-4.9/bin:$tc/arm-linux-androideabi-4.9/bin:$PATH"
+default_clang=clang-r377782d
+if "$a17"; then default_clang=clang-r416183b; fi
+clang_dir=${CLANG_DIR:-${CLANG_TOOLCHAIN:-$default_clang}}
+case "$clang_dir" in
+    */*) ;;
+    *) clang_dir="$tc/$clang_dir" ;;
+esac
+clang_bin=$(realpath -m "${clang_dir%/}")
+case "$clang_bin" in */bin) ;; *) clang_bin="$clang_bin/bin" ;; esac
+# Never silently fall back to a different clang.real on the host PATH.
+[ -x "$clang_bin/clang.real" ] || { echo "Missing $clang_bin/clang.real" >&2; exit 1; }
+export PATH="$clang_bin:$tc/aarch64-linux-android-4.9/bin:$tc/arm-linux-androideabi-4.9/bin:$PATH"
 for tool in make gcc clang.real aarch64-linux-android-ld aarch64-linux-android-as \
             aarch64-linux-android-elfedit flex bison bc m4 dtc cpio xz gzip perl; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
@@ -134,7 +145,7 @@ kmake() {
         set -- LOCALVERSION=+ "$@"
     fi
     make -j"${JOBS:-4}" -C "$out" -I"$rel" -f "$rel/Makefile" KBUILD_SRC="$rel" \
-        ARCH=arm64 CC=clang.real CLANG_TRIPLE=aarch64-linux-gnu- \
+        ARCH=arm64 CC="$clang_bin/clang.real" CLANG_TRIPLE=aarch64-linux-gnu- \
         CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
         "DTC_FLAGS=-@ -H epapr" "HOSTCFLAGS=-O2 -fcommon" \
         "KCFLAGS=-fdebug-prefix-map=$(dirname "$src")=." "$@"
@@ -213,5 +224,6 @@ kmake qcom/sdmmagpie.dtb qcom/sdmmagpiep.dtb
 python3 "$here/row.py" trees "$@"
 if [ "$mode" = full ]; then
     kmake Image.gz modules
+    kmake INSTALL_MOD_PATH="$out/modinst" INSTALL_MOD_STRIP=1 modules_install
     python3 "$here/row.py" verify "$@"
 fi
