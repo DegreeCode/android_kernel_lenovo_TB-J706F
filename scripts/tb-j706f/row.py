@@ -344,7 +344,7 @@ def main():
                         help="expected Revanta SM6150 audio build mode (default n)")
     parser.add_argument("--amps", choices=("y", "m", "n"),
                         help="expected Revanta CS35L41 build mode (default n)")
-    parser.add_argument("--stage", choices=("row", "net"), default="row")
+    parser.add_argument("--stage", choices=("row", "net", "core"), default="row")
     args = parser.parse_args()
     if (any((args.wlan, args.audio, args.amps)) or args.stage != "row") and args.revanta is None:
         parser.error("--wlan, --audio and --amps require --revanta")

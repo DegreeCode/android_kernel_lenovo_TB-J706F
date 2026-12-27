@@ -42,6 +42,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/percpu-rwsem.h>
@@ -670,6 +671,19 @@ struct css_set init_css_set = {
 };
 
 static int css_set_count	= 1;	/* 1 for init_css_set */
+
+/*
+ * A task can have different css_sets on the same default hierarchy.
+ * Keep the freezer's task count in sync without walking every css_set
+ * on each transition, including the initial lazy population on 4.14.
+ */
+static void css_set_add_nr_tasks(struct css_set *cset, int delta)
+{
+	lockdep_assert_held(&css_set_lock);
+
+	cset->nr_tasks += delta;
+	cset->dfl_cgrp->freezer.nr_tasks += delta;
+}
 
 static bool css_set_threaded(struct css_set *cset)
 {
@@ -1849,7 +1863,7 @@ static void cgroup_enable_task_cg_lists(void)
 				css_set_update_populated(cset, true);
 			list_add_tail(&p->cg_list, &cset->tasks);
 			get_css_set(cset);
-			cset->nr_tasks++;
+			css_set_add_nr_tasks(cset, 1);
 		}
 		spin_unlock(&p->sighand->siglock);
 	} while_each_thread(g, p);
@@ -2332,10 +2346,13 @@ static int cgroup_migrate_execute(struct cgroup_mgctx *mgctx)
 			struct css_set *to_cset = cset->mg_dst_cset;
 
 			get_css_set(to_cset);
-			to_cset->nr_tasks++;
+			css_set_add_nr_tasks(to_cset, 1);
 			css_set_move_task(task, from_cset, to_cset, true);
+			css_set_add_nr_tasks(from_cset, -1);
+			/* Update freezing before dropping the source. */
+			cgroup_freezer_migrate_task(task, from_cset->dfl_cgrp,
+						    to_cset->dfl_cgrp);
 			put_css_set_locked(from_cset);
-			from_cset->nr_tasks--;
 		}
 	}
 	spin_unlock_irq(&css_set_lock);
@@ -3387,8 +3404,11 @@ static ssize_t cgroup_max_depth_write(struct kernfs_open_file *of,
 
 static int cgroup_events_show(struct seq_file *seq, void *v)
 {
-	seq_printf(seq, "populated %d\n",
-		   cgroup_is_populated(seq_css(seq)->cgroup));
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+	seq_printf(seq, "populated %d\n", cgroup_is_populated(cgrp));
+	seq_printf(seq, "frozen %d\n", !!test_bit(CGRP_FROZEN, &cgrp->flags));
+
 	return 0;
 }
 
@@ -3498,6 +3518,40 @@ bool cgroup_psi_enabled(void)
 }
 
 #endif /* CONFIG_PSI */
+
+static int cgroup_freeze_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+	seq_printf(seq, "%d\n", READ_ONCE(cgrp->freezer.freeze));
+
+	return 0;
+}
+
+static ssize_t cgroup_freeze_write(struct kernfs_open_file *of,
+				   char *buf, size_t nbytes, loff_t off)
+{
+	struct cgroup *cgrp;
+	ssize_t ret;
+	int freeze;
+
+	ret = kstrtoint(strstrip(buf), 0, &freeze);
+	if (ret)
+		return ret;
+
+	if (freeze < 0 || freeze > 1)
+		return -ERANGE;
+
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return -ENOENT;
+
+	cgroup_freeze(cgrp, freeze);
+
+	cgroup_kn_unlock(of->kn);
+
+	return nbytes;
+}
 
 static int cgroup_file_open(struct kernfs_open_file *of)
 {
@@ -4708,6 +4762,12 @@ static struct cftype cgroup_base_files[] = {
 		.name = "cgroup.stat",
 		.seq_show = cgroup_stat_show,
 	},
+	{
+		.name = "cgroup.freeze",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_freeze_show,
+		.write = cgroup_freeze_write,
+	},
 #ifdef CONFIG_PSI
 	{
 		.name = "io.pressure",
@@ -5044,12 +5104,28 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	if (ret)
 		goto out_idr_free;
 
+	/* An empty child inherits both the request and the frozen state. */
+	cgrp->freezer.e_freeze = parent->freezer.e_freeze;
+	if (cgrp->freezer.e_freeze) {
+		set_bit(CGRP_FREEZE, &cgrp->flags);
+		set_bit(CGRP_FROZEN, &cgrp->flags);
+	}
+
 	spin_lock_irq(&css_set_lock);
 	for (tcgrp = cgrp; tcgrp; tcgrp = cgroup_parent(tcgrp)) {
 		cgrp->ancestor_ids[tcgrp->level] = tcgrp->id;
 
-		if (tcgrp != cgrp)
+		if (tcgrp != cgrp) {
 			tcgrp->nr_descendants++;
+
+			/*
+			 * If the new cgroup is frozen, all ancestor cgroups
+			 * get a new frozen descendant, but their state can't
+			 * change because of this.
+			 */
+			if (cgrp->freezer.e_freeze)
+				tcgrp->freezer.nr_frozen_descendants++;
+		}
 	}
 	spin_unlock_irq(&css_set_lock);
 
@@ -5343,6 +5419,12 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	for (tcgrp = cgroup_parent(cgrp); tcgrp; tcgrp = cgroup_parent(tcgrp)) {
 		tcgrp->nr_descendants--;
 		tcgrp->nr_dying_descendants++;
+		/*
+		 * If the dying cgroup is frozen, decrease frozen descendants
+		 * counters of ancestor cgroups.
+		 */
+		if (test_bit(CGRP_FROZEN, &cgrp->flags))
+			tcgrp->freezer.nr_frozen_descendants--;
 	}
 	spin_unlock_irq(&css_set_lock);
 
@@ -5692,6 +5774,9 @@ void cgroup_fork(struct task_struct *child)
 {
 	RCU_INIT_POINTER(child->cgroups, &init_css_set);
 	INIT_LIST_HEAD(&child->cg_list);
+	/* The cgroup membership is established by cgroup_post_fork(). */
+	child->jobctl &= ~JOBCTL_TRAP_FREEZE;
+	child->frozen = false;
 }
 
 /**
@@ -5786,9 +5871,24 @@ void cgroup_post_fork(struct task_struct *child)
 		cset = task_css_set(current);
 		if (list_empty(&child->cg_list)) {
 			get_css_set(cset);
-			cset->nr_tasks++;
+			css_set_add_nr_tasks(cset, 1);
 			css_set_move_task(child, NULL, cset, false);
 		}
+
+		/*
+		 * A freezing parent can race with fork. Unlike newer kernels,
+		 * 4.14 does not recalculate pending signals in schedule_tail().
+		 * Arm the trap and TIF together before wake_up_new_task().
+		 */
+		cset = task_css_set(child);
+		if (unlikely(test_bit(CGRP_FREEZE, &cset->dfl_cgrp->flags)) &&
+		    !(child->flags & PF_KTHREAD)) {
+			spin_lock(&child->sighand->siglock);
+			child->jobctl |= JOBCTL_TRAP_FREEZE;
+			set_tsk_thread_flag(child, TIF_SIGPENDING);
+			spin_unlock(&child->sighand->siglock);
+		}
+
 		spin_unlock_irq(&css_set_lock);
 	}
 
@@ -5837,7 +5937,12 @@ void cgroup_exit(struct task_struct *tsk)
 		spin_lock_irq(&css_set_lock);
 		css_set_move_task(tsk, cset, NULL, false);
 		list_add_tail(&tsk->cg_list, &cset->dying_tasks);
-		cset->nr_tasks--;
+		css_set_add_nr_tasks(cset, -1);
+
+		WARN_ON_ONCE(cgroup_task_frozen(tsk));
+		if (unlikely(test_bit(CGRP_FREEZE, &cset->dfl_cgrp->flags)))
+			cgroup_update_frozen(cset->dfl_cgrp);
+
 		spin_unlock_irq(&css_set_lock);
 	} else {
 		get_css_set(cset);

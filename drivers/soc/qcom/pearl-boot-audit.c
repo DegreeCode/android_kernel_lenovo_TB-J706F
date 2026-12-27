@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Bounded RAM boot diagnostics. No access to old or raw logs from userspace. */
+#include <linux/crc32.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/kmsg_dump.h>
@@ -53,6 +54,64 @@ static void publish(enum observation id)
 	published |= BIT(id);
 }
 
+/*
+ * Keep only a bounded identifier for the warning site. Match it against
+ * the exact build's symbols offline. Never export a log line, caller
+ * address, PID, path, register value or stack contents.
+ */
+static struct warning_site {
+	struct kobj_attribute attr;
+	char name[40];
+} sites[8];
+
+static void record_site(const char *warning, size_t len)
+{
+	const char *at = strnstr(warning, " at ", len);
+	const char *end, *name, *colon;
+	unsigned int lineno = 0;
+	unsigned int i;
+	u32 id;
+	char key[40];
+
+	if (!at)
+		return;
+	at += 4;
+	end = strnchr(at, len - (at - warning), '+');
+	if (!end)
+		return;
+	name = end;
+	while (name > at && name[-1] != ' ')
+		name--;
+	if (name == end || end - name >= 128)
+		return;
+	if (name > at) {
+		colon = strnchr(at, len - (at - warning), ':');
+		if (colon && colon < name) {
+			while (++colon < name && *colon >= '0' && *colon <= '9')
+				lineno = lineno * 10 + *colon - '0';
+		}
+	}
+	id = crc32_le(~0U, name, end - name) ^ ~0U;
+	scnprintf(key, sizeof(key), "site_%08x_%u", id, lineno);
+	for (i = 0; i < ARRAY_SIZE(sites); i++) {
+		struct warning_site *site = &sites[i];
+
+		if (!strcmp(site->name, key))
+			return;
+		if (site->name[0])
+			continue;
+		strlcpy(site->name, key, sizeof(site->name));
+		sysfs_attr_init(&site->attr.attr);
+		site->attr.attr.name = site->name;
+		site->attr.attr.mode = 0444;
+		site->attr.show = present_show;
+		if (sysfs_create_file(audit_dir, &site->attr.attr))
+			unavailable = true;
+		return;
+	}
+	publish(GAP);
+}
+
 static void inspect_record(size_t len)
 {
 	if (!len || len >= sizeof(line) - 1) {
@@ -67,8 +126,10 @@ static void inspect_record(size_t len)
 	if (strnstr(line, "Oops:", len) ||
 	    strnstr(line, "Internal error:", len))
 		publish(OOPS);
-	if (strnstr(line, "WARNING: CPU:", len))
+	if (strnstr(line, "WARNING: CPU:", len)) {
 		publish(WARN_SEEN);
+		record_site(line, len);
+	}
 	if (strnstr(line, "refcount_t:", len))
 		publish(REFCOUNT);
 	if (strnstr(line, "Kernel panic", len))

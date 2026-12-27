@@ -12,14 +12,36 @@ __cgroup_bpf_query __cgroup_bpf_run_filter_sock_addr
 """.split()
 
 
+CORE = """
+CGROUPS CGROUP_FREEZER MEMCG BLK_CGROUP CGROUP_SCHED PSI
+DMA_SHARED_BUFFER CMA DMA_CMA ION DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA
+SECURITY_SELINUX ANDROID_BINDER_IPC ANDROID_BINDERFS
+F2FS_FS F2FS_FS_ENCRYPTION FS_ENCRYPTION_INLINE_CRYPT BLK_INLINE_ENCRYPTION
+FS_VERITY FS_VERITY_BUILTIN_SIGNATURES INCREMENTAL_FS
+EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP
+EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI LIBCRC32C LZ4_DECOMPRESS
+CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4
+""".split()
+CORE_SYMBOLS = """
+cgroup_freeze cgroup_enter_frozen cgroup_leave_frozen cgroup_update_frozen
+dma_heap_add dma_heap_init system_heap_create cma_heap_create
+erofs_module_init policydb_read
+""".split()
+
+
 def verify(out, config, stage, linked):
     if stage == "row":
         return
-    if stage != "net":
+    if stage not in ("net", "core"):
         raise ValueError("Unknown Android compatibility stage")
     required = set(NETWORK)
     symbols = set(NET_SYMBOLS)
     values = set(config.splitlines())
+    if stage == "core":
+        required.update(CORE)
+        symbols.update(CORE_SYMBOLS)
+        if b"CONFIG_PSI_DEFAULT_DISABLED=y" in values:
+            raise ValueError("PSI must be available at boot")
     for key in sorted(required):
         if f"CONFIG_{key}=y".encode() not in values:
             raise ValueError(f"{stage} requires CONFIG_{key}=y")

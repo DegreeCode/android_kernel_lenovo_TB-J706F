@@ -480,6 +480,33 @@ int mls_convert_context(struct policydb *oldp,
 	return 0;
 }
 
+/*
+ * Version 32's GLBLUB default intersects the sensitivity intervals and
+ * categories. Explicit range_transition rules still take precedence.
+ */
+static int mls_context_glblub(struct context *dst, struct context *s,
+			      struct context *t)
+{
+	struct mls_range *r = &dst->range;
+	struct mls_range *sr = &s->range, *tr = &t->range;
+	int rc;
+
+	r->level[0].sens = max(sr->level[0].sens, tr->level[0].sens);
+	r->level[1].sens = min(sr->level[1].sens, tr->level[1].sens);
+	if (r->level[0].sens > r->level[1].sens)
+		return -EINVAL;
+
+	rc = ebitmap_and(&r->level[0].cat, &sr->level[0].cat,
+			 &tr->level[0].cat);
+	if (rc)
+		return rc;
+	rc = ebitmap_and(&r->level[1].cat, &sr->level[1].cat,
+			 &tr->level[1].cat);
+	if (rc)
+		ebitmap_destroy(&r->level[0].cat);
+	return rc;
+}
+
 int mls_compute_sid(struct policydb *p,
 		    struct context *scontext,
 		    struct context *tcontext,
@@ -525,6 +552,9 @@ int mls_compute_sid(struct policydb *p,
 			return mls_context_cpy_high(newcontext, tcontext);
 		case DEFAULT_TARGET_LOW_HIGH:
 			return mls_context_cpy(newcontext, tcontext);
+		case DEFAULT_GLBLUB:
+			return mls_context_glblub(newcontext, scontext,
+						  tcontext);
 		}
 
 		/* Fallthrough */

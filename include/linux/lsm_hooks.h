@@ -196,6 +196,11 @@
  *	Returns 0 if @name and @value have been successfully set,
  *	-EOPNOTSUPP if no security attribute is needed, or
  *	-ENOMEM on memory allocation failure.
+ * @inode_init_security_anon:
+ *	Initialize a newly allocated anonymous @inode and check creation
+ *	permission. @name identifies the object type. @context_inode is a
+ *	borrowed parent inode for a related object, or NULL.
+ *	Return zero on success and a negative error on denial or failure.
  * @inode_create:
  *	Check permission to create a regular file.
  *	@dir contains inode structure of the parent of the new file.
@@ -1479,6 +1484,11 @@ union security_list_options {
 					const struct qstr *qstr,
 					const char **name, void **value,
 					size_t *len);
+#ifdef CONFIG_USERFAULTFD
+	int (*inode_init_security_anon)(struct inode *inode,
+					const struct qstr *name,
+					const struct inode *context_inode);
+#endif
 	int (*inode_create)(struct inode *dir, struct dentry *dentry,
 				umode_t mode);
 	int (*inode_link)(struct dentry *old_dentry, struct inode *dir,
@@ -1795,6 +1805,9 @@ struct security_hook_heads {
 	struct list_head inode_alloc_security;
 	struct list_head inode_free_security;
 	struct list_head inode_init_security;
+#ifdef CONFIG_USERFAULTFD
+	struct list_head inode_init_security_anon;
+#endif
 	struct list_head inode_create;
 	struct list_head inode_link;
 	struct list_head inode_unlink;

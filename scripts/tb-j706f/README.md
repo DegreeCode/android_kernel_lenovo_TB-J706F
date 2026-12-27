@@ -33,6 +33,8 @@ Use a separate build directory for stock builds.
 
 ### Phase 1C amplifiers, audio and Wi-Fi on the ROW kernel
 
+See [Phase 2 profiles and tests](PHASE2.md) for the opt-in network and core settings.
+
 `--a17` applies the driver selections to the output config and leaves the
 ROW defconfig unchanged. `WLAN_MODE` defaults to `y`. `AUDIO_MODE` follows
 `WLAN_MODE`, and `AMP_MODE` follows `AUDIO_MODE`. Each dependent mode

@@ -33,3 +33,11 @@ class ProfileTest(unittest.TestCase):
 
     def test_net(self):
         self.exercise('net', a17.NETWORK, a17.NET_SYMBOLS)
+
+    def test_core(self):
+        self.exercise('core', a17.NETWORK + a17.CORE, a17.NET_SYMBOLS + a17.CORE_SYMBOLS)
+
+    def test_psi_default(self):
+        data = ''.join(f'CONFIG_{k}=y\n' for k in a17.NETWORK + a17.CORE)
+        with self.assertRaisesRegex(ValueError, 'PSI'):
+            a17.verify(None, (data + 'CONFIG_PSI_DEFAULT_DISABLED=y\n').encode(), 'core', False)

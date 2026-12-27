@@ -19,6 +19,7 @@
 #include <linux/kernel.h>
 #include <linux/magic.h>
 #include <linux/anon_inodes.h>
+#include <linux/security.h>
 
 #include <linux/uaccess.h>
 
@@ -51,6 +52,39 @@ static struct file_system_type anon_inode_fs_type = {
 	.kill_sb	= kill_anon_super,
 };
 
+/* Consumes the caller's inode and file operations references. */
+static struct file *anon_inode_attach(struct inode *inode,
+				      const struct qstr *name,
+				      const struct file_operations *fops,
+				      void *priv, int flags)
+{
+	struct path path;
+	struct file *file;
+
+	path.dentry = d_alloc_pseudo(anon_inode_mnt->mnt_sb, name);
+	if (!path.dentry) {
+		iput(inode);
+		file = ERR_PTR(-ENOMEM);
+		goto err_module;
+	}
+	path.mnt = mntget(anon_inode_mnt);
+	d_instantiate(path.dentry, inode);
+
+	file = alloc_file(&path, OPEN_FMODE(flags), fops);
+	if (IS_ERR(file)) {
+		path_put(&path);
+		goto err_module;
+	}
+	file->f_mapping = inode->i_mapping;
+	file->f_flags = flags & (O_ACCMODE | O_NONBLOCK);
+	file->private_data = priv;
+	return file;
+
+err_module:
+	module_put(fops->owner);
+	return file;
+}
+
 /**
  * anon_inode_getfile - creates a new file instance by hooking it up to an
  *                      anonymous inode, and a dentry that describe the "class"
@@ -71,54 +105,51 @@ struct file *anon_inode_getfile(const char *name,
 				const struct file_operations *fops,
 				void *priv, int flags)
 {
-	struct qstr this;
-	struct path path;
-	struct file *file;
+	const struct qstr qname = QSTR_INIT(name, strlen(name));
 
 	if (IS_ERR(anon_inode_inode))
 		return ERR_PTR(-ENODEV);
+	if (fops->owner && !try_module_get(fops->owner))
+		return ERR_PTR(-ENOENT);
+
+	/* The filesystem owns a permanent reference to the singleton. */
+	ihold(anon_inode_inode);
+	return anon_inode_attach(anon_inode_inode, &qname, fops, priv, flags);
+}
+EXPORT_SYMBOL_GPL(anon_inode_getfile);
+
+#ifdef CONFIG_USERFAULTFD
+/* Only userfaultfd requests a separately labeled inode in this tree. */
+struct file *anon_inode_getfile_secure(const char *name,
+				       const struct file_operations *fops,
+				       void *priv, int flags,
+				       const struct inode *context_inode)
+{
+	const struct qstr qname = QSTR_INIT(name, strlen(name));
+	struct inode *inode;
+	int ret;
 
 	if (fops->owner && !try_module_get(fops->owner))
 		return ERR_PTR(-ENOENT);
 
-	/*
-	 * Link the inode to a directory entry by creating a unique name
-	 * using the inode sequence number.
-	 */
-	file = ERR_PTR(-ENOMEM);
-	this.name = name;
-	this.len = strlen(name);
-	this.hash = 0;
-	path.dentry = d_alloc_pseudo(anon_inode_mnt->mnt_sb, &this);
-	if (!path.dentry)
+	inode = alloc_anon_inode(anon_inode_mnt->mnt_sb);
+	if (IS_ERR(inode)) {
+		ret = PTR_ERR(inode);
 		goto err_module;
+	}
+	inode->i_flags &= ~S_PRIVATE;
+	ret = security_inode_init_security_anon(inode, &qname, context_inode);
+	if (ret) {
+		iput(inode);
+		goto err_module;
+	}
+	return anon_inode_attach(inode, &qname, fops, priv, flags);
 
-	path.mnt = mntget(anon_inode_mnt);
-	/*
-	 * We know the anon_inode inode count is always greater than zero,
-	 * so ihold() is safe.
-	 */
-	ihold(anon_inode_inode);
-
-	d_instantiate(path.dentry, anon_inode_inode);
-
-	file = alloc_file(&path, OPEN_FMODE(flags), fops);
-	if (IS_ERR(file))
-		goto err_dput;
-	file->f_mapping = anon_inode_inode->i_mapping;
-
-	file->f_flags = flags & (O_ACCMODE | O_NONBLOCK);
-	file->private_data = priv;
-
-	return file;
-
-err_dput:
-	path_put(&path);
 err_module:
 	module_put(fops->owner);
-	return file;
+	return ERR_PTR(ret);
 }
-EXPORT_SYMBOL_GPL(anon_inode_getfile);
+#endif
 
 /**
  * anon_inode_getfd - creates a new file instance by hooking it up to an

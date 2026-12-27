@@ -77,6 +77,25 @@ int ebitmap_cpy(struct ebitmap *dst, struct ebitmap *src)
 	return 0;
 }
 
+int ebitmap_and(struct ebitmap *dst, struct ebitmap *e1, struct ebitmap *e2)
+{
+	struct ebitmap_node *node;
+	u32 bit;
+	int rc;
+
+	ebitmap_init(dst);
+	ebitmap_for_each_positive_bit(e1, node, bit) {
+		if (!ebitmap_get_bit(e2, bit))
+			continue;
+		rc = ebitmap_set_bit(dst, bit, 1);
+		if (rc) {
+			ebitmap_destroy(dst);
+			return rc;
+		}
+	}
+	return 0;
+}
+
 #ifdef CONFIG_NETLABEL
 /**
  * ebitmap_netlbl_export - Export an ebitmap into a NetLabel category bitmap
@@ -346,10 +365,10 @@ void ebitmap_destroy(struct ebitmap *e)
 int ebitmap_read(struct ebitmap *e, void *fp)
 {
 	struct ebitmap_node *n = NULL;
-	u32 mapunit, count, startbit, index;
+	u32 mapunit, count, startbit, index, i, previous = 0;
 	u64 map;
 	__le32 buf[3];
-	int rc, i;
+	int rc;
 
 	ebitmap_init(e);
 
@@ -367,6 +386,11 @@ int ebitmap_read(struct ebitmap *e, void *fp)
 		       mapunit, BITS_PER_U64, e->highbit);
 		goto bad;
 	}
+
+	/* Rounding must preserve the bitmap's bounds. */
+	if (e->highbit > U32_MAX - (EBITMAP_SIZE - 1) ||
+	    (!e->highbit && count))
+		goto bad;
 
 	/* round up e->highbit */
 	e->highbit += EBITMAP_SIZE - 1;
@@ -401,6 +425,10 @@ int ebitmap_read(struct ebitmap *e, void *fp)
 			goto bad;
 		}
 
+		if (i && startbit <= previous)
+			goto bad;
+		previous = startbit;
+
 		if (!n || startbit >= n->startbit + EBITMAP_SIZE) {
 			struct ebitmap_node *tmp;
 			tmp = kmem_cache_zalloc(ebitmap_node_cachep, GFP_KERNEL);
@@ -417,11 +445,6 @@ int ebitmap_read(struct ebitmap *e, void *fp)
 			else
 				e->node = tmp;
 			n = tmp;
-		} else if (startbit <= n->startbit) {
-			printk(KERN_ERR "SELinux: ebitmap: start bit %d"
-			       " comes after start bit %d\n",
-			       startbit, n->startbit);
-			goto bad;
 		}
 
 		rc = next_entry(&map, fp, sizeof(u64));

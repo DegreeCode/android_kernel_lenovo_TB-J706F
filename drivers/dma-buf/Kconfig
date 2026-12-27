@@ -40,4 +40,14 @@ config DEBUG_DMA_BUF_REF
 	  matching the get/put call stacks.  This feature consumes extra memory
 	  in order to save the stack traces using STACKDEPOT.
 
+config DMABUF_HEAPS
+	bool "DMA-BUF userspace heaps"
+	depends on DMA_SHARED_BUFFER && MMU
+	help
+	  Register /dev/dma_heap devices that allocate shareable DMA buffers.
+	  Each heap has its own device node and access policy. This can be
+	  enabled alongside the existing Android ION driver.
+
+source "drivers/dma-buf/heaps/Kconfig"
+
 endmenu

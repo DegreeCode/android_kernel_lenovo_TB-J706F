@@ -1,0 +1,92 @@
+# Pearl compatibility profiles
+
+These are kernel development profiles for TB-J706F ROW. They do not build
+an Android system, change the reported kernel version for BPF, or replace
+a VINTF or SELinux policy. Keep the stock ROW defconfig as the starting
+point. Build on the existing Colab VM with the toolchain in [README](README.md).
+
+```sh
+export A17_STAGE=core BOOT_AUDIT=y WLAN_MODE=y
+scripts/tb-j706f/build.sh --a17 "$build" full
+scripts/tb-j706f/build.sh --a17 "$build" verify
+python3 scripts/tb-j706f/ramboot.py "$build" "$stock_boot" "$new_private_image" --stage "$A17_STAGE"
+```
+
+Set REVANTA_YEAR, REVANTA_MONTH and REVANTA_BUILD before invoking the
+script. The new RAM image includes the stock ramdisk. Never flash or publish
+it. Build the module profile separately. Use only matching modules.
+
+| A17_STAGE | Added options verified by a17.py |
+|---|---|
+| row | Existing WLAN, audio and amplifier checks only |
+| net | Traffic control and XFRM migration with BPF query and address hooks |
+| core | net plus cgroup, PSI, DMA heaps, ION, BinderFS, SELinux, EROFS, FBE and verity |
+
+The stage controls Kconfig selection and minimum verification. Shared
+kernel sources, including cgroup and policy parsing, change across
+commits. Reproduce an old baseline with its original Git tree. The VM and
+the tablet can boot the same core Image when BOOT_AUDIT is enabled.
+The board continues to use its original UART and device trees.
+
+## Regression evidence
+
+BOOT_AUDIT is opt-in. It sets a 2 MiB printk ring for development. A
+deferrable reader reports only marker presence at /sys/kernel/pearl_boot.
+It checks record sequence continuity and samples until 900 seconds of
+uptime. Sampling can be delayed while suspended. The banner and
+sample_60, sample_180 and sample_300 entries indicate coverage. A missing
+banner, an incomplete entry or a missing sample prevents a clean verdict.
+Treat warning, oops, refcount, panic and bug as failures. A site entry
+contains a checksum of the reporting function and an optional source
+line to match against the build symbols. It does not expose the full log.
+An unobserved reset still requires independent recovery evidence.
+
+Build compat-probe.c with Android NDK r25c for API 30. On an authorized
+test device, use the normal shell domain and remove the temporary binary
+afterwards. Check each JSON status. Permission denials and inapplicable
+root-cgroup checks are not passes. Do not remount a filesystem, lower
+Enforcing or grant capabilities to the shell for diagnostics.
+
+The optional [virt test](virt/check.sh) uses only disposable RAM and a
+synthetic EROFS payload. It requires an Android NDK, GCC, erofs-utils,
+Python 3 and QEMU system ARM on the build VM. Pass the path to the
+verified uncompressed Image in the built-in output directory.
+
+```sh
+export NDK=/content/ndkfull/android-ndk-r25c
+scripts/tb-j706f/virt/check.sh "$build/out-wlan-builtin/arch/arm64/boot/Image"
+```
+
+The guest runs without a network interface beyond loopback. It exercises
+the BPF query and address hook ABI, freezer transitions, heap allocation
+and a read-only compressed mount. Android HAL, APEX and user-space
+policy validation require the actual ROM. Do not boot the guest ramdisk
+on a tablet.
+
+## Sources and scope
+
+* BPF draws on [Linux cgroup queries](https://github.com/torvalds/linux/commit/468e2f64d220fe2dc11caa2bcb9b3a1e50fc7321)
+  and the LineageOS 4.14 [address hooks](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/1f796f96ae7a90b1966f7a0878af4f258ada5cf0)
+  and [program map permissions](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/9532589a64385e8af540ad31fdedad58684e0dd0).
+  The added program type covers IPv4 and IPv6 bind and TCP/UDP connect.
+  The implementation does not advertise intervening ABI numbers. Socket
+  storage, additional socket hooks, BTF, mmapable maps and ring buffers
+  require further work before targeting Android 17 userdebug.
+* The cgroup v2 freezer follows [Linux](https://github.com/torvalds/linux/commit/76f969e8948d82e78e1bc4beb6b9465908e74873),
+  the [SM6125 backport](https://github.com/LineageOS/android_kernel_xiaomi_sm6125/commit/3a42bdce1db0a51181df85471f2e3e450a82b520)
+  and [stable fixes](https://github.com/gregkh/linux/blob/013075f5de70b3c9e3d12bd3fd15e18faad91552/kernel/cgroup/freezer.c).
+  The legacy freezer and LMK remain available for ROW.
+* DMA heaps adapt [the Linux core](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/drivers/dma-buf/dma-heap.c),
+  [page helpers](https://github.com/torvalds/linux/blob/2c85ebc57b3e1817b6ce1a6b703928e113a90442/drivers/dma-buf/heaps/heap-helpers.c)
+  and [Android CMA](https://android.googlesource.com/kernel/common/+/250657e3e4fa0189d0ebf710093551ba4a1ea9c1/drivers/dma-buf/heaps/cma_heap.c).
+  Only system pages and the default CMA area are exposed. Retain ION.
+* Policy format 32 adds GLBLUB and 33 adds compressed filename transitions
+  as in [Linux v6.12](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/security/selinux/ss/policydb.c).
+  Secure anonymous inode handling follows [the LSM interface](https://github.com/torvalds/linux/commit/215b674b84dd052098fe6389e32a5afaff8b4d56)
+  and [UFFD](https://github.com/torvalds/linux/commit/b537900f1598b67bcb8acac20da73c6e26ebbf99).
+  Keep USERFAULTFD disabled on ROW until a matching policy exists.
+* Read-only EROFS combines [SM6150](https://github.com/LineageOS/android_kernel_xiaomi_sm6150/tree/e03e5ba22586be70673afb5d3c3f70510524e658/fs/erofs),
+  [Android common](https://android.googlesource.com/kernel/common/+/1a83dacb829f807df81b2883709da2005a4d72e5/fs/erofs/)
+  and [Linux LZ4](https://github.com/torvalds/linux/blob/830b3c68c1fb1e9176028d02ef86f3cf76aa2476/lib/lz4/lz4_decompress.c).
+  Use 4 KiB blocks and LZ4. The Zstd crypto option does not enable EROFS
+  Zstd, fragments or chunk-based images. Keep ROW F2FS and ext4 intact.

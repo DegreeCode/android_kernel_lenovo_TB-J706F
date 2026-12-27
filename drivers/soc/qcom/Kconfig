@@ -1106,7 +1106,7 @@ source "drivers/soc/qcom/wcnss/Kconfig"
 
 config TB_J706F_RAM_AUDIT
 	bool "TB-J706F temporary boot fault summary"
-	depends on PRINTK && SYSFS && ARCH_QCOM
+	depends on PRINTK && SYSFS && ARCH_QCOM && CRC32
 	help
 	  During board bring-up, publish only the presence of kernel fault
 	  markers and any loss of log coverage. No log text, addresses or

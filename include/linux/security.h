@@ -266,6 +266,12 @@ void security_inode_free(struct inode *inode);
 int security_inode_init_security(struct inode *inode, struct inode *dir,
 				 const struct qstr *qstr,
 				 initxattrs initxattrs, void *fs_data);
+#ifdef CONFIG_USERFAULTFD
+int security_inode_init_security_anon(struct inode *inode,
+				      const struct qstr *name,
+				      const struct inode *context_inode);
+#endif
+
 int security_old_inode_init_security(struct inode *inode, struct inode *dir,
 				     const struct qstr *qstr, const char **name,
 				     void **value, size_t *len);
@@ -649,6 +655,15 @@ static inline int security_inode_init_security(struct inode *inode,
 {
 	return 0;
 }
+
+#ifdef CONFIG_USERFAULTFD
+static inline int security_inode_init_security_anon(
+	struct inode *inode, const struct qstr *name,
+	const struct inode *context_inode)
+{
+	return 0;
+}
+#endif
 
 static inline int security_old_inode_init_security(struct inode *inode,
 						   struct inode *dir,

@@ -339,7 +339,9 @@ static int zap_threads(struct task_struct *tsk, struct mm_struct *mm,
 	int nr = -EAGAIN;
 
 	spin_lock_irq(&tsk->sighand->siglock);
-	if (!signal_group_exit(tsk->signal)) {
+	/* Do not lose a pending freeze request when clearing TIF_SIGPENDING. */
+	if (!signal_group_exit(tsk->signal) && !freezing(tsk) &&
+	    !(tsk->jobctl & JOBCTL_TRAP_FREEZE)) {
 		mm->core_state = core_state;
 		tsk->signal->group_exit_task = tsk;
 		nr = zap_process(tsk, exit_code, 0);

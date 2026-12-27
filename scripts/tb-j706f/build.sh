@@ -7,7 +7,7 @@ usage() {
     echo "Usage: $0 BUILD_DIR [dtbs|full|verify] [STOCK_ROW_ZIP]" >&2
     echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
     echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
-    echo "       A17_STAGE=row (default) or net, BOOT_AUDIT=y for private RAM tests" >&2
+    echo "       A17_STAGE=row (default), net or core, BOOT_AUDIT=y for private RAM tests" >&2
     echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     echo "       AMP_MODE follows AUDIO_MODE, or set it to n for no CS35L41" >&2
     exit 2
@@ -38,7 +38,7 @@ esac
 if "$a17"; then
     stage=${A17_STAGE:-row}
     case "$stage" in
-        row|net) ;;
+        row|net|core) ;;
         *) echo "Unknown A17_STAGE" >&2; exit 2 ;;
     esac
     audit=${BOOT_AUDIT:-n}
@@ -148,6 +148,21 @@ if "$a17"; then
     "$src/scripts/config" --file "$out/.config" "$net_action" NET_ACT_BPF \
         "$net_action" NET_CLS_MATCHALL "$net_action" NET_ACT_POLICE \
         "$net_action" NET_SCH_TBF "$net_action" XFRM_MIGRATE
+    core_action=--disable
+    if [ "$stage" = core ]; then core_action=--enable; fi
+    # Selection is explicit, including rollback when an output tree is reused.
+    for cfg in DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA \
+        EROFS_FS EROFS_FS_ZIP EROFS_FS_XATTR EROFS_FS_SECURITY \
+        EROFS_FS_POSIX_ACL EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI \
+        CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4; do
+        "$src/scripts/config" --file "$out/.config" "$core_action" "$cfg"
+    done
+    # The diagnostic image can also boot a disposable ARM64 virt guest.
+    # The QCOM console and the ROW command line remain unchanged.
+    serial_action=--disable
+    if [ "$stage:$audit" = core:y ]; then serial_action=--enable; fi
+    "$src/scripts/config" --file "$out/.config" "$serial_action" SERIAL_AMBA_PL011 \
+        "$serial_action" SERIAL_AMBA_PL011_CONSOLE
     if [ "$audit" = y ]; then
         "$src/scripts/config" --file "$out/.config" --enable TB_J706F_RAM_AUDIT \
             --set-val LOG_BUF_SHIFT 21

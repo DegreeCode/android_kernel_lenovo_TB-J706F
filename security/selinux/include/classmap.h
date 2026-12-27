@@ -244,6 +244,10 @@ struct security_class_mapping secclass_map[] = {
 	  {"map_create", "map_read", "map_write", "prog_load", "prog_run"} },
 	{ "perf_event",
 	  {"open", "cpu", "kernel", "tracepoint", "read", "write"} },
+#ifdef CONFIG_USERFAULTFD
+	{ "anon_inode",
+	  { COMMON_FILE_PERMS, NULL } },
+#endif
 	{ NULL }
   };
 

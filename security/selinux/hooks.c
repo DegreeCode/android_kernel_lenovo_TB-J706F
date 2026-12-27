@@ -3087,6 +3087,44 @@ static int selinux_inode_init_security(struct inode *inode, struct inode *dir,
 	return 0;
 }
 
+#ifdef CONFIG_USERFAULTFD
+static int selinux_inode_init_security_anon(struct inode *inode,
+					    const struct qstr *name,
+					    const struct inode *context_inode)
+{
+	struct common_audit_data ad = { .type = LSM_AUDIT_DATA_INODE };
+	struct inode_security_struct *isec = inode->i_security;
+	u32 sid = current_sid();
+	int rc;
+
+	/* A new descriptor must never inherit an unlabeled initial state. */
+	if (unlikely(!selinux_state.initialized))
+		return -EACCES;
+
+	if (context_inode) {
+		const struct inode_security_struct *parent;
+
+		parent = context_inode->i_security;
+		if (parent->initialized != LABEL_INITIALIZED ||
+		    parent->sclass != SECCLASS_ANON_INODE)
+			return -EACCES;
+		isec->sid = parent->sid;
+	} else {
+		rc = security_transition_sid(&selinux_state, sid, sid,
+					     SECCLASS_ANON_INODE, name,
+					     &isec->sid);
+		if (rc)
+			return rc;
+	}
+
+	isec->sclass = SECCLASS_ANON_INODE;
+	isec->initialized = LABEL_INITIALIZED;
+	ad.u.inode = inode;
+	return avc_has_perm(&selinux_state, sid, isec->sid, isec->sclass,
+			    ANON_INODE__CREATE, &ad);
+}
+#endif
+
 static int selinux_inode_create(struct inode *dir, struct dentry *dentry, umode_t mode)
 {
 	return may_create(dir, dentry, SECCLASS_FILE);
@@ -6775,6 +6813,10 @@ static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {
 	LSM_HOOK_INIT(inode_alloc_security, selinux_inode_alloc_security),
 	LSM_HOOK_INIT(inode_free_security, selinux_inode_free_security),
 	LSM_HOOK_INIT(inode_init_security, selinux_inode_init_security),
+#ifdef CONFIG_USERFAULTFD
+	LSM_HOOK_INIT(inode_init_security_anon,
+		      selinux_inode_init_security_anon),
+#endif
 	LSM_HOOK_INIT(inode_create, selinux_inode_create),
 	LSM_HOOK_INIT(inode_link, selinux_inode_link),
 	LSM_HOOK_INIT(inode_unlink, selinux_inode_unlink),

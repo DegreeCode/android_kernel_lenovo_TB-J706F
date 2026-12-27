@@ -135,6 +135,12 @@ static int selinux_set_mapping(struct policydb *pol,
 		}
 
 		p_out->value = string_to_security_class(pol, p_in->name);
+#ifdef CONFIG_USERFAULTFD
+		/* UFFD requires explicit grants for the new class. */
+		if (j == SECCLASS_ANON_INODE && pol->allow_unknown &&
+		    !p_out->value)
+			goto err;
+#endif
 		if (!p_out->value) {
 			pr_info("SELinux:  Class %s not defined in policy.\n",
 			       p_in->name);
@@ -154,6 +160,11 @@ static int selinux_set_mapping(struct policydb *pol,
 			}
 			p_out->perms[k] = string_to_av_perm(pol, p_out->value,
 							    p_in->perms[k]);
+#ifdef CONFIG_USERFAULTFD
+			if (j == SECCLASS_ANON_INODE && pol->allow_unknown &&
+			    !p_out->perms[k])
+				goto err;
+#endif
 			if (!p_out->perms[k]) {
 				pr_info("SELinux:  Permission %s in class %s not defined in policy.\n",
 				       p_in->perms[k], p_in->name);
@@ -1648,7 +1659,7 @@ static void filename_compute_type(struct policydb *policydb,
 				  const char *objname)
 {
 	struct filename_trans ft;
-	struct filename_trans_datum *otype;
+	struct filename_trans_datum *d;
 
 	/*
 	 * Most filename trans rules are going to live in specific directories
@@ -1658,14 +1669,17 @@ static void filename_compute_type(struct policydb *policydb,
 	if (!ebitmap_get_bit(&policydb->filename_trans_ttypes, ttype))
 		return;
 
-	ft.stype = stype;
 	ft.ttype = ttype;
 	ft.tclass = tclass;
 	ft.name = objname;
 
-	otype = hashtab_search(policydb->filename_trans, &ft);
-	if (otype)
-		newcontext->type = otype->otype;
+	d = hashtab_search(policydb->filename_trans, &ft);
+	for (; d; d = d->next) {
+		if (ebitmap_get_bit(&d->stypes, stype - 1)) {
+			newcontext->type = d->otype;
+			return;
+		}
+	}
 }
 
 static int security_compute_sid(struct selinux_state *state,

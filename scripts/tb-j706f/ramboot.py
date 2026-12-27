@@ -82,7 +82,7 @@ def main():
                         help="expect built-in CS35L41 (defaults to --audio, n for Phase 1B)")
     parser.add_argument("--solo", type=int, choices=(1, 2, 3, 4),
                         help="temporary test, power down all but this protected SPK")
-    parser.add_argument("--stage", choices=("row", "net"), default="row")
+    parser.add_argument("--stage", choices=("row", "net", "core"), default="row")
     args = parser.parse_args()
     amps = args.amps or args.audio
     if args.solo is not None and amps != "y":

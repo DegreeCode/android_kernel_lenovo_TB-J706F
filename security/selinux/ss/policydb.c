@@ -164,6 +164,16 @@ static struct policydb_compat_info policydb_compat[] = {
 		.sym_num	= SYM_NUM,
 		.ocon_num	= OCON_NUM,
 	},
+	{
+		.version	= POLICYDB_VERSION_GLBLUB,
+		.sym_num	= SYM_NUM,
+		.ocon_num	= OCON_NUM,
+	},
+	{
+		.version	= POLICYDB_VERSION_COMP_FTRANS,
+		.sym_num	= SYM_NUM,
+		.ocon_num	= OCON_NUM,
+	},
 };
 
 static struct policydb_compat_info *policydb_lookup_compat(int version)
@@ -221,7 +231,7 @@ static u32 filenametr_hash(struct hashtab *h, const void *k)
 	unsigned int byte_num;
 	unsigned char focus;
 
-	hash = ft->stype ^ ft->ttype ^ ft->tclass;
+	hash = ft->ttype ^ ft->tclass;
 
 	byte_num = 0;
 	while ((focus = ft->name[byte_num++]))
@@ -234,10 +244,6 @@ static int filenametr_cmp(struct hashtab *h, const void *k1, const void *k2)
 	const struct filename_trans *ft1 = k1;
 	const struct filename_trans *ft2 = k2;
 	int v;
-
-	v = ft1->stype - ft2->stype;
-	if (v)
-		return v;
 
 	v = ft1->ttype - ft2->ttype;
 	if (v)
@@ -765,9 +771,16 @@ static int (*destroy_f[SYM_NUM]) (void *key, void *datum, void *datap) =
 static int filenametr_destroy(void *key, void *datum, void *p)
 {
 	struct filename_trans *ft = key;
+	struct filename_trans_datum *d = datum, *next;
+
 	kfree(ft->name);
-	kfree(key);
-	kfree(datum);
+	kfree(ft);
+	while (d) {
+		next = d->next;
+		ebitmap_destroy(&d->stypes);
+		kfree(d);
+		d = next;
+	}
 	cond_resched();
 	return 0;
 }
@@ -1398,12 +1411,19 @@ static int class_read(struct policydb *p, struct hashtab *h, void *fp)
 	}
 
 	if (p->policyvers >= POLICYDB_VERSION_NEW_OBJECT_DEFAULTS) {
+		u32 max_range = p->policyvers >= POLICYDB_VERSION_GLBLUB ?
+				DEFAULT_GLBLUB : DEFAULT_TARGET_LOW_HIGH;
+
 		rc = next_entry(buf, fp, sizeof(u32) * 3);
 		if (rc)
 			goto bad;
 
 		cladatum->default_user = le32_to_cpu(buf[0]);
 		cladatum->default_role = le32_to_cpu(buf[1]);
+		if (le32_to_cpu(buf[2]) > max_range) {
+			rc = -EINVAL;
+			goto bad;
+		}
 		cladatum->default_range = le32_to_cpu(buf[2]);
 	}
 
@@ -1926,86 +1946,197 @@ out:
 	return rc;
 }
 
+/*
+ * Old policy versions store a single source and output per entry. Group
+ * sources by output in memory so both formats use the same lookup path.
+ */
+static int filename_trans_read_compat(struct policydb *p,
+				      struct filename_trans *ft,
+				      u32 stype, u32 otype,
+				      struct filename_trans_datum **first)
+{
+	struct filename_trans_datum *d, *match = NULL, *last = NULL;
+	int rc;
+
+	if (!policydb_type_isvalid(p, stype) ||
+	    !policydb_type_isvalid(p, otype))
+		return -EINVAL;
+
+	d = hashtab_search(p->filename_trans, ft);
+	for (; d; d = d->next) {
+		/* Legacy policies can contain duplicates. First rule wins. */
+		if (ebitmap_get_bit(&d->stypes, stype - 1))
+			return 0;
+		if (d->otype == otype)
+			match = d;
+		last = d;
+	}
+
+	if (!match) {
+		match = kzalloc(sizeof(*match), GFP_KERNEL);
+		if (!match)
+			return -ENOMEM;
+		match->otype = otype;
+		if (last)
+			last->next = match;
+		else
+			*first = match;
+	}
+	rc = ebitmap_set_bit(&match->stypes, stype - 1, 1);
+	if (!rc)
+		p->compat_filename_trans_count++;
+	return rc;
+}
+
+/* Version 33 stores one key followed by (source bitmap, output) pairs. */
+static int filename_trans_read_group(struct policydb *p, struct policy_file *fp,
+				     u32 ndatum,
+				     struct filename_trans_datum **dst)
+{
+	struct filename_trans_datum *d;
+	struct ebitmap_node *node;
+	struct ebitmap seen;
+	__le32 value;
+	u32 bit, i;
+	int rc;
+
+	if (!ndatum || ndatum > p->p_types.nprim)
+		return -EINVAL;
+
+	ebitmap_init(&seen);
+	for (i = 0; i < ndatum; i++) {
+		cond_resched();
+		d = kzalloc(sizeof(*d), GFP_KERNEL);
+		if (!d) {
+			rc = -ENOMEM;
+			goto out;
+		}
+		*dst = d;
+		dst = &d->next;
+		rc = ebitmap_read(&d->stypes, fp);
+		if (rc)
+			goto out;
+
+		/* Each source must resolve to exactly one output per key. */
+		rc = -EINVAL;
+		if (ebitmap_start_positive(&d->stypes, &node) >=
+		    ebitmap_length(&d->stypes))
+			goto out;
+		ebitmap_for_each_positive_bit(&d->stypes, node, bit) {
+			if (bit >= p->p_types.nprim ||
+			    ebitmap_get_bit(&seen, bit)) {
+				rc = -EINVAL;
+				goto out;
+			}
+			if (ndatum > 1) {
+				rc = ebitmap_set_bit(&seen, bit, 1);
+				if (rc)
+					goto out;
+			}
+		}
+
+		rc = next_entry(&value, fp, sizeof(value));
+		if (rc)
+			goto out;
+		d->otype = le32_to_cpu(value);
+		if (!policydb_type_isvalid(p, d->otype)) {
+			rc = -EINVAL;
+			goto out;
+		}
+	}
+	rc = 0;
+out:
+	ebitmap_destroy(&seen);
+	return rc;
+}
+
+static int filename_trans_read_one(struct policydb *p, struct policy_file *fp)
+{
+	struct filename_trans_datum *first = NULL;
+	struct filename_trans *ft;
+	char *name = NULL;
+	__le32 buf[3];
+	u32 len, tclass, stype = 0;
+	bool compat = p->policyvers < POLICYDB_VERSION_COMP_FTRANS;
+	int rc;
+
+	rc = next_entry(buf, fp, sizeof(buf[0]));
+	if (rc)
+		return rc;
+	len = le32_to_cpu(buf[0]);
+	if (len > fp->len)
+		return -EINVAL;
+
+	ft = kzalloc(sizeof(*ft), GFP_KERNEL);
+	if (!ft)
+		return -ENOMEM;
+	rc = str_read(&name, GFP_KERNEL, fp, len);
+	ft->name = name;
+	if (rc)
+		goto out;
+	if (memchr(name, '\0', len)) {
+		rc = -EINVAL;
+		goto out;
+	}
+
+	/* The old format prepends stype to the three trailing words. */
+	if (compat) {
+		rc = next_entry(buf, fp, sizeof(buf[0]));
+		if (rc)
+			goto out;
+		stype = le32_to_cpu(buf[0]);
+	}
+	rc = next_entry(buf, fp, sizeof(buf));
+	if (rc)
+		goto out;
+	ft->ttype = le32_to_cpu(buf[0]);
+	tclass = le32_to_cpu(buf[1]);
+	if (!policydb_type_isvalid(p, ft->ttype) || tclass > U16_MAX ||
+	    !policydb_class_isvalid(p, tclass)) {
+		rc = -EINVAL;
+		goto out;
+	}
+	ft->tclass = tclass;
+
+	if (compat)
+		rc = filename_trans_read_compat(p, ft, stype,
+					       le32_to_cpu(buf[2]), &first);
+	else
+		rc = filename_trans_read_group(p, fp, le32_to_cpu(buf[2]),
+					      &first);
+	/* An existing legacy key owns its list, including new source bits. */
+	if (rc || !first)
+		goto out;
+
+	rc = hashtab_insert(p->filename_trans, ft, first);
+	if (rc)
+		goto out;
+	return ebitmap_set_bit(&p->filename_trans_ttypes, ft->ttype, 1);
+out:
+	filenametr_destroy(ft, first, NULL);
+	return rc;
+}
+
 static int filename_trans_read(struct policydb *p, void *fp)
 {
-	struct filename_trans *ft;
-	struct filename_trans_datum *otype;
-	char *name;
-	u32 nel, len;
-	__le32 buf[4];
-	int rc, i;
+	u32 nel, i;
+	__le32 count;
+	int rc;
 
 	if (p->policyvers < POLICYDB_VERSION_FILENAME_TRANS)
 		return 0;
 
-	rc = next_entry(buf, fp, sizeof(u32));
+	rc = next_entry(&count, fp, sizeof(count));
 	if (rc)
 		return rc;
-	nel = le32_to_cpu(buf[0]);
-
+	nel = le32_to_cpu(count);
 	for (i = 0; i < nel; i++) {
-		otype = NULL;
-		name = NULL;
-
-		rc = -ENOMEM;
-		ft = kzalloc(sizeof(*ft), GFP_KERNEL);
-		if (!ft)
-			goto out;
-
-		rc = -ENOMEM;
-		otype = kmalloc(sizeof(*otype), GFP_KERNEL);
-		if (!otype)
-			goto out;
-
-		/* length of the path component string */
-		rc = next_entry(buf, fp, sizeof(u32));
+		rc = filename_trans_read_one(p, fp);
 		if (rc)
-			goto out;
-		len = le32_to_cpu(buf[0]);
-
-		/* path component string */
-		rc = str_read(&name, GFP_KERNEL, fp, len);
-		if (rc)
-			goto out;
-
-		ft->name = name;
-
-		rc = next_entry(buf, fp, sizeof(u32) * 4);
-		if (rc)
-			goto out;
-
-		ft->stype = le32_to_cpu(buf[0]);
-		ft->ttype = le32_to_cpu(buf[1]);
-		ft->tclass = le32_to_cpu(buf[2]);
-
-		otype->otype = le32_to_cpu(buf[3]);
-
-		rc = ebitmap_set_bit(&p->filename_trans_ttypes, ft->ttype, 1);
-		if (rc)
-			goto out;
-
-		rc = hashtab_insert(p->filename_trans, ft, otype);
-		if (rc) {
-			/*
-			 * Do not return -EEXIST to the caller, or the system
-			 * will not boot.
-			 */
-			if (rc != -EEXIST)
-				goto out;
-			/* But free memory to avoid memory leak. */
-			kfree(ft);
-			kfree(name);
-			kfree(otype);
-		}
+			return rc;
 	}
 	hash_eval(p->filename_trans, "filenametr");
 	return 0;
-out:
-	kfree(ft);
-	kfree(name);
-	kfree(otype);
-
-	return rc;
 }
 
 static int genfs_read(struct policydb *p, void *fp)
@@ -3387,61 +3518,95 @@ static int range_write(struct policydb *p, void *fp)
 	return 0;
 }
 
-static int filename_write_helper(void *key, void *data, void *ptr)
+static int filename_write_name(struct filename_trans *ft, void *fp)
 {
-	__le32 buf[4];
-	struct filename_trans *ft = key;
-	struct filename_trans_datum *otype = data;
-	void *fp = ptr;
+	u32 len = strlen(ft->name);
+	__le32 size = cpu_to_le32(len);
 	int rc;
-	u32 len;
 
-	len = strlen(ft->name);
-	buf[0] = cpu_to_le32(len);
-	rc = put_entry(buf, sizeof(u32), 1, fp);
+	rc = put_entry(&size, sizeof(size), 1, fp);
 	if (rc)
 		return rc;
+	return put_entry(ft->name, sizeof(char), len, fp);
+}
 
-	rc = put_entry(ft->name, sizeof(char), len, fp);
-	if (rc)
-		return rc;
+static int filename_write_helper_compat(void *key, void *data, void *fp)
+{
+	struct filename_trans *ft = key;
+	struct filename_trans_datum *d;
+	struct ebitmap_node *node;
+	__le32 buf[4];
+	u32 bit;
+	int rc;
 
-	buf[0] = cpu_to_le32(ft->stype);
 	buf[1] = cpu_to_le32(ft->ttype);
 	buf[2] = cpu_to_le32(ft->tclass);
-	buf[3] = cpu_to_le32(otype->otype);
+	for (d = data; d; d = d->next) {
+		buf[3] = cpu_to_le32(d->otype);
+		ebitmap_for_each_positive_bit(&d->stypes, node, bit) {
+			rc = filename_write_name(ft, fp);
+			if (rc)
+				return rc;
+			buf[0] = cpu_to_le32(bit + 1);
+			rc = put_entry(buf, sizeof(*buf), ARRAY_SIZE(buf), fp);
+			if (rc)
+				return rc;
+		}
+	}
+	return 0;
+}
 
-	rc = put_entry(buf, sizeof(u32), 4, fp);
+static int filename_write_helper(void *key, void *data, void *fp)
+{
+	struct filename_trans *ft = key;
+	struct filename_trans_datum *d;
+	__le32 buf[3];
+	u32 ndatum = 0;
+	int rc;
+
+	rc = filename_write_name(ft, fp);
 	if (rc)
 		return rc;
 
+	for (d = data; d; d = d->next)
+		ndatum++;
+	buf[0] = cpu_to_le32(ft->ttype);
+	buf[1] = cpu_to_le32(ft->tclass);
+	buf[2] = cpu_to_le32(ndatum);
+	rc = put_entry(buf, sizeof(*buf), ARRAY_SIZE(buf), fp);
+	if (rc)
+		return rc;
+
+	for (d = data; d; d = d->next) {
+		rc = ebitmap_write(&d->stypes, fp);
+		if (rc)
+			return rc;
+		buf[0] = cpu_to_le32(d->otype);
+		rc = put_entry(buf, sizeof(*buf), 1, fp);
+		if (rc)
+			return rc;
+	}
 	return 0;
 }
 
 static int filename_trans_write(struct policydb *p, void *fp)
 {
-	u32 nel;
-	__le32 buf[1];
+	bool compat = p->policyvers < POLICYDB_VERSION_COMP_FTRANS;
+	__le32 nel;
 	int rc;
 
 	if (p->policyvers < POLICYDB_VERSION_FILENAME_TRANS)
 		return 0;
 
-	nel = 0;
-	rc = hashtab_map(p->filename_trans, hashtab_cnt, &nel);
+	nel = cpu_to_le32(compat ? p->compat_filename_trans_count :
+				 p->filename_trans->nel);
+	rc = put_entry(&nel, sizeof(nel), 1, fp);
 	if (rc)
 		return rc;
-
-	buf[0] = cpu_to_le32(nel);
-	rc = put_entry(buf, sizeof(u32), 1, fp);
-	if (rc)
-		return rc;
-
-	rc = hashtab_map(p->filename_trans, filename_write_helper, fp);
-	if (rc)
-		return rc;
-
-	return 0;
+	if (compat)
+		return hashtab_map(p->filename_trans,
+				   filename_write_helper_compat, fp);
+	return hashtab_map(p->filename_trans, filename_write_helper, fp);
 }
 
 /*
