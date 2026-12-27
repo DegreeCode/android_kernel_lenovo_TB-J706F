@@ -40,10 +40,6 @@
 #define NPU_MBOX_LOW_PRI	    0
 #define NPU_MBOX_HIGH_PRI	    1
 
-#define DEFAULT_REG_DUMP_NUM	64
-#define ROW_BYTES 16
-#define GROUP_BYTES 4
-
 #define NUM_MAX_CLK_NUM			24
 #define NPU_MAX_REGULATOR_NUM	2
 #define NPU_MAX_DT_NAME_LEN	    21
@@ -104,20 +100,12 @@ struct npu_regulator {
 
 struct npu_debugfs_ctx {
 	struct dentry *root;
-	uint32_t reg_off;
-	uint32_t reg_cnt;
 	uint8_t *log_buf;
 	struct mutex log_lock;
 	uint32_t log_num_bytes_buffered;
 	uint32_t log_read_index;
 	uint32_t log_write_index;
 	uint32_t log_buf_size;
-};
-
-struct npu_debugfs_reg_ctx {
-	char *buf;
-	size_t buf_len;
-	struct npu_device *npu_dev;
 };
 
 struct npu_mbox {

@@ -29,6 +29,7 @@
 #include <drm/drmP.h>
 #include "virtgpu_drv.h"
 #include "virtgpu_trace.h"
+#include <linux/mm.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ring.h>
@@ -154,7 +155,7 @@ static void free_vbuf(struct virtio_gpu_device *vgdev,
 {
 	if (vbuf->resp_size > MAX_INLINE_RESP_SIZE)
 		kfree(vbuf->resp_buf);
-	kfree(vbuf->data_buf);
+	kvfree(vbuf->data_buf);
 	kmem_cache_free(vgdev->vbufs, vbuf);
 }
 
@@ -252,7 +253,8 @@ void virtio_gpu_dequeue_cursor_func(struct work_struct *work)
 }
 
 static int virtio_gpu_queue_ctrl_buffer_locked(struct virtio_gpu_device *vgdev,
-					       struct virtio_gpu_vbuffer *vbuf)
+					       struct virtio_gpu_vbuffer *vbuf,
+					       struct scatterlist *data_sg)
 		__releases(&vgdev->ctrlq.qlock)
 		__acquires(&vgdev->ctrlq.qlock)
 {
@@ -269,8 +271,11 @@ static int virtio_gpu_queue_ctrl_buffer_locked(struct virtio_gpu_device *vgdev,
 	outcnt++;
 
 	if (vbuf->data_size) {
-		sg_init_one(&vout, vbuf->data_buf, vbuf->data_size);
-		sgs[outcnt + incnt] = &vout;
+		if (!data_sg) {
+			sg_init_one(&vout, vbuf->data_buf, vbuf->data_size);
+			data_sg = &vout;
+		}
+		sgs[outcnt + incnt] = data_sg;
 		outcnt++;
 	}
 
@@ -283,8 +288,14 @@ static int virtio_gpu_queue_ctrl_buffer_locked(struct virtio_gpu_device *vgdev,
 retry:
 	ret = virtqueue_add_sgs(vq, sgs, outcnt, incnt, vbuf, GFP_ATOMIC);
 	if (ret == -ENOSPC) {
+		unsigned int needed = 1 + incnt;
+
+		if (data_sg)
+			needed += sg_nents(data_sg);
+		if (needed > virtqueue_get_vring_size(vq))
+			return ret;
 		spin_unlock(&vgdev->ctrlq.qlock);
-		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= outcnt + incnt);
+		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= needed);
 		spin_lock(&vgdev->ctrlq.qlock);
 		goto retry;
 	} else {
@@ -305,7 +316,7 @@ static int virtio_gpu_queue_ctrl_buffer(struct virtio_gpu_device *vgdev,
 	int rc;
 
 	spin_lock(&vgdev->ctrlq.qlock);
-	rc = virtio_gpu_queue_ctrl_buffer_locked(vgdev, vbuf);
+	rc = virtio_gpu_queue_ctrl_buffer_locked(vgdev, vbuf, NULL);
 	spin_unlock(&vgdev->ctrlq.qlock);
 	return rc;
 }
@@ -316,29 +327,59 @@ static int virtio_gpu_queue_fenced_ctrl_buffer(struct virtio_gpu_device *vgdev,
 					       struct virtio_gpu_fence *fence)
 {
 	struct virtqueue *vq = vgdev->ctrlq.vq;
+	struct sg_table table = {};
+	unsigned int needed = 3;
 	int rc;
+
+	/* kvmalloc_array() can return non-contiguous backing entries.
+	 * Build the scatterlist before taking the queue lock.
+	 */
+	if (vbuf->data_size && is_vmalloc_addr(vbuf->data_buf)) {
+		unsigned int left = vbuf->data_size;
+		unsigned int pages = DIV_ROUND_UP(left, PAGE_SIZE);
+		struct scatterlist *sg;
+		unsigned int i;
+
+		if (!virtio_has_feature(vgdev->vdev, VIRTIO_RING_F_INDIRECT_DESC)) {
+			needed = pages + 2;
+			if (needed > virtqueue_get_vring_size(vq))
+				return -ENOSPC;
+		}
+
+		rc = sg_alloc_table(&table, pages, GFP_KERNEL);
+		if (rc)
+			return rc;
+		for_each_sg(table.sgl, sg, pages, i) {
+			void *addr = vbuf->data_buf + i * PAGE_SIZE;
+			unsigned int len = min_t(unsigned int, left, PAGE_SIZE);
+
+			sg_set_page(sg, vmalloc_to_page(addr), len, 0);
+			left -= len;
+		}
+	}
 
 again:
 	spin_lock(&vgdev->ctrlq.qlock);
 
 	/*
-	 * Make sure we have enouth space in the virtqueue.  If not
+	 * Make sure we have enough space in the virtqueue.  If not
 	 * wait here until we have.
 	 *
 	 * Without that virtio_gpu_queue_ctrl_buffer_nolock might have
 	 * to wait for free space, which can result in fence ids being
 	 * submitted out-of-order.
 	 */
-	if (vq->num_free < 3) {
+	if (vq->num_free < needed) {
 		spin_unlock(&vgdev->ctrlq.qlock);
-		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= 3);
+		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= needed);
 		goto again;
 	}
 
 	if (fence)
 		virtio_gpu_fence_emit(vgdev, hdr, fence);
-	rc = virtio_gpu_queue_ctrl_buffer_locked(vgdev, vbuf);
+	rc = virtio_gpu_queue_ctrl_buffer_locked(vgdev, vbuf, table.sgl);
 	spin_unlock(&vgdev->ctrlq.qlock);
+	sg_free_table(&table);
 	return rc;
 }
 
@@ -509,7 +550,7 @@ void virtio_gpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
 	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, &cmd_p->hdr, fence);
 }
 
-static void
+static int
 virtio_gpu_cmd_resource_attach_backing(struct virtio_gpu_device *vgdev,
 				       uint32_t resource_id,
 				       struct virtio_gpu_mem_entry *ents,
@@ -518,8 +559,13 @@ virtio_gpu_cmd_resource_attach_backing(struct virtio_gpu_device *vgdev,
 {
 	struct virtio_gpu_resource_attach_backing *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
+	int ret;
 
 	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd_p));
+	if (IS_ERR(cmd_p)) {
+		kvfree(ents);
+		return PTR_ERR(cmd_p);
+	}
 	memset(cmd_p, 0, sizeof(*cmd_p));
 
 	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
@@ -529,7 +575,12 @@ virtio_gpu_cmd_resource_attach_backing(struct virtio_gpu_device *vgdev,
 	vbuf->data_buf = ents;
 	vbuf->data_size = sizeof(*ents) * nents;
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, &cmd_p->hdr, fence);
+	ret = virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, &cmd_p->hdr, fence);
+	if (ret < 0) {
+		free_vbuf(vgdev, vbuf);
+		return ret;
+	}
+	return 0;
 }
 
 static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
@@ -571,9 +622,13 @@ static void virtio_gpu_cmd_get_capset_info_cb(struct virtio_gpu_device *vgdev,
 	int i = le32_to_cpu(cmd->capset_index);
 
 	spin_lock(&vgdev->display_info_lock);
-	vgdev->capsets[i].id = le32_to_cpu(resp->capset_id);
-	vgdev->capsets[i].max_version = le32_to_cpu(resp->capset_max_version);
-	vgdev->capsets[i].max_size = le32_to_cpu(resp->capset_max_size);
+	if (vgdev->capsets) {
+		vgdev->capsets[i].id = le32_to_cpu(resp->capset_id);
+		vgdev->capsets[i].max_version = le32_to_cpu(resp->capset_max_version);
+		vgdev->capsets[i].max_size = le32_to_cpu(resp->capset_max_size);
+	} else {
+		DRM_ERROR("invalid capset memory.");
+	}
 	spin_unlock(&vgdev->display_info_lock);
 	wake_up(&vgdev->resp_wq);
 }
@@ -1016,7 +1071,7 @@ int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 	bool use_dma_api = !virtio_has_iommu_quirk(vgdev->vdev);
 	struct virtio_gpu_mem_entry *ents;
 	struct scatterlist *sg;
-	int si, nents;
+	int si, nents, ret;
 
 	if (obj->blob)
 		return 0;
@@ -1025,8 +1080,6 @@ int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 		return -EINVAL;
 
 	if (!obj->pages) {
-		int ret;
-
 		ret = virtio_gpu_object_get_sg_table(vgdev, obj);
 		if (ret)
 			return ret;
@@ -1036,31 +1089,41 @@ int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 		obj->mapped = dma_map_sg(vgdev->vdev->dev.parent,
 					 obj->pages->sgl, obj->pages->nents,
 					 DMA_TO_DEVICE);
+		if (!obj->mapped)
+			return -EIO;
 		nents = obj->mapped;
 	} else {
 		nents = obj->pages->nents;
 	}
 
 	/* gets freed when the ring has consumed it */
-	ents = kmalloc_array(nents, sizeof(struct virtio_gpu_mem_entry),
-			     GFP_KERNEL);
+	ents = kvmalloc_array(nents, sizeof(*ents), GFP_KERNEL);
 	if (!ents) {
 		DRM_ERROR("failed to allocate ent list\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unmap;
 	}
 
 	for_each_sg(obj->pages->sgl, sg, nents, si) {
 		ents[si].addr = cpu_to_le64(use_dma_api
 					    ? sg_dma_address(sg)
 					    : sg_phys(sg));
-		ents[si].length = cpu_to_le32(sg->length);
+		ents[si].length = cpu_to_le32(use_dma_api ?
+					      sg_dma_len(sg) : sg->length);
 		ents[si].padding = 0;
 	}
 
-	virtio_gpu_cmd_resource_attach_backing(vgdev, obj->hw_res_handle,
-					       ents, nents,
-					       fence);
-	return 0;
+	ret = virtio_gpu_cmd_resource_attach_backing(vgdev, obj->hw_res_handle,
+						     ents, nents, fence);
+	if (!ret)
+		return 0;
+unmap:
+	if (use_dma_api) {
+		dma_unmap_sg(vgdev->vdev->dev.parent, obj->pages->sgl,
+			     obj->pages->nents, DMA_TO_DEVICE);
+		obj->mapped = 0;
+	}
+	return ret;
 }
 
 void virtio_gpu_object_detach(struct virtio_gpu_device *vgdev,
@@ -1077,7 +1140,7 @@ void virtio_gpu_object_detach(struct virtio_gpu_device *vgdev,
 
 		/* ... then tear down iommu mappings */
 		dma_unmap_sg(vgdev->vdev->dev.parent,
-			     obj->pages->sgl, obj->mapped,
+			     obj->pages->sgl, obj->pages->nents,
 			     DMA_TO_DEVICE);
 		obj->mapped = 0;
 	} else {

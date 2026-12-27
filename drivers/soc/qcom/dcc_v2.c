@@ -16,12 +16,14 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/fs.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <soc/qcom/memory_dump.h>
 #include <soc/qcom/scm.h>
+#include <soc/qcom/minidump.h>
 #include <dt-bindings/soc/qcom,dcc_v2.h>
 
 #define TIMEOUT_US		(100)
@@ -1549,6 +1551,8 @@ static int dcc_create_files(struct device *dev,
 		if (ret) {
 			dev_err(dev, "DCC: Couldn't create sysfs attribute: %s\n",
 				attrs[i]->attr.name);
+			while (i)
+				device_remove_file(dev, attrs[--i]);
 			break;
 		}
 	}
@@ -1784,6 +1788,39 @@ static void dcc_configure_list(struct dcc_drvdata *drvdata,
 		dcc_enable(drvdata);
 }
 
+static void dcc_register_minidump(struct device *dev, struct resource *res)
+{
+	static DEFINE_MUTEX(lock);
+	static void __iomem *ram;
+	struct md_region entry = {
+		.name = "KDCCDATA",
+		.phys_addr = res->start,
+		.size = resource_size(res),
+	};
+
+	if (!IS_ENABLED(CONFIG_QCOM_MINIDUMP))
+		return;
+
+	/* The minidump table and its virtual address outlive driver unbind. */
+	mutex_lock(&lock);
+	if (ram)
+		goto out;
+
+	ram = ioremap(entry.phys_addr, entry.size);
+	if (!ram) {
+		dev_err(dev, "Failed to map DCC data for minidump\n");
+		goto out;
+	}
+	entry.virt_addr = (uintptr_t)ram;
+	if (msm_minidump_add_region(&entry)) {
+		iounmap(ram);
+		ram = NULL;
+		dev_err(dev, "Failed to add DCC data to minidump\n");
+	}
+out:
+	mutex_unlock(&lock);
+}
+
 static int dcc_probe(struct platform_device *pdev)
 {
 	int ret, i;
@@ -1837,23 +1874,27 @@ static int dcc_probe(struct platform_device *pdev)
 
 	ret = dcc_sram_dev_init(drvdata);
 	if (ret)
-		goto err;
+		return ret;
 
 	ret = dcc_create_files(dev, dcc_attrs);
-	if (ret)
-		goto err;
+	if (ret) {
+		dcc_sram_dev_exit(drvdata);
+		return ret;
+	}
 
 	dcc_configure_list(drvdata, pdev->dev.of_node);
+	dcc_register_minidump(dev, res);
 
 	return 0;
-err:
-	return ret;
 }
 
 static int dcc_remove(struct platform_device *pdev)
 {
 	struct dcc_drvdata *drvdata = platform_get_drvdata(pdev);
+	int i;
 
+	for (i = 0; dcc_attrs[i]; i++)
+		device_remove_file(&pdev->dev, dcc_attrs[i]);
 	dcc_sram_dev_exit(drvdata);
 
 	dcc_config_reset(drvdata);

@@ -110,7 +110,7 @@ void npu_mem_write(struct npu_device *npu_dev, void *dst, void *src,
 {
 	size_t dst_off = (size_t)dst;
 	uint32_t *src_ptr32 = (uint32_t *)src;
-	uint8_t *src_ptr8 = 0;
+	uint8_t *src_ptr8 = NULL;
 	uint32_t i = 0;
 	uint32_t num = 0;
 
@@ -145,7 +145,7 @@ int32_t npu_mem_read(struct npu_device *npu_dev, void *src, void *dst,
 {
 	size_t src_off = (size_t)src;
 	uint32_t *out32 = (uint32_t *)dst;
-	uint8_t *out8 = 0;
+	uint8_t *out8 = NULL;
 	uint32_t i = 0;
 	uint32_t num = 0;
 
@@ -374,7 +374,7 @@ void npu_mem_invalidate(struct npu_client *client, int buf_hdl)
 
 bool npu_mem_verify_addr(struct npu_client *client, uint64_t addr)
 {
-	struct npu_ion_buf *ion_buf = 0;
+	struct npu_ion_buf *ion_buf = NULL;
 	struct list_head *pos = NULL;
 	bool valid = false;
 

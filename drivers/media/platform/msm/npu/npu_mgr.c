@@ -907,8 +907,8 @@ static void npu_property_reply(struct npu_host_ctx *host_ctx,
 			}
 			count = reply->num_params;
 			if (count > PROP_PARAM_MAX_SIZE ||
-			    count * sizeof(uint32_t) >
-			    reply->header.size - sizeof(*reply)) {
+			    count > (reply->header.size - sizeof(*reply)) /
+				    sizeof(reply->prop_param[0])) {
 				req->status = -EPROTO;
 				goto done;
 			}
@@ -1287,7 +1287,7 @@ static void host_session_log_hdlr(struct npu_device *npu_dev)
 
 	for (;;) {
 		ret = npu_host_ipc_read_msg(npu_dev, IPC_QUEUE_LOG, msg,
-					    sizeof(*msg) * NPU_IPC_BUF_LENGTH);
+					    NPU_IPC_BUF_LENGTH);
 		if (ret)
 			break;
 		pr_debug("received from log queue\n");

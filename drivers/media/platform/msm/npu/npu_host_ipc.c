@@ -77,7 +77,7 @@ static int npu_host_ipc_init_hfi(struct npu_device *npu_dev)
 	struct hfi_queue_tbl_header *q_tbl_hdr = NULL;
 	struct hfi_queue_header *q_hdr_arr = NULL;
 	struct hfi_queue_header *q_hdr = NULL;
-	void *q_tbl_addr = 0;
+	void *q_tbl_addr = NULL;
 	uint32_t reg_val = 0;
 	uint32_t q_idx = 0;
 	uint32_t q_tbl_size = sizeof(struct hfi_queue_tbl_header) +
@@ -202,6 +202,22 @@ static int npu_host_ipc_read_msg_hfi(struct npu_device *npu_dev,
 	return status;
 }
 
+/* Derive the layout from the host table even when attaching to running FW. */
+static bool ipc_queue_valid(u32 index, const struct hfi_queue_header *queue)
+{
+	u32 start = HFI_QUEUE_TABLE_SIZE;
+	unsigned int i;
+
+	for (i = 0; i < index; i++)
+		start += npu_q_setup[i].size;
+
+	return queue->qhdr_type == npu_q_setup[index].hdr &&
+	       queue->qhdr_start_offset == start &&
+	       queue->qhdr_q_size == npu_q_setup[index].size &&
+	       queue->qhdr_read_idx < queue->qhdr_q_size &&
+	       queue->qhdr_write_idx < queue->qhdr_q_size;
+}
+
 static int ipc_queue_read(struct npu_device *npu_dev,
 			  uint32_t target_que, uint8_t *packet,
 			  uint8_t *is_tx_req_set, size_t capacity)
@@ -209,8 +225,6 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 	int status = 0;
 	struct hfi_queue_header queue;
 	uint32_t packet_size, new_read_idx, available;
-	uint32_t start = HFI_QUEUE_TABLE_SIZE;
-	unsigned int i;
 	size_t read_ptr;
 	size_t offset = 0;
 
@@ -224,12 +238,7 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 	/* Read the queue */
 	if (MEMR(npu_dev, (void *)offset, &queue, HFI_QUEUE_HEADER_SIZE))
 		return -EPROTO;
-	for (i = 0; i < target_que; i++)
-		start += npu_q_setup[i].size;
-	if (queue.qhdr_start_offset != start ||
-	    queue.qhdr_q_size != npu_q_setup[target_que].size ||
-	    queue.qhdr_read_idx >= queue.qhdr_q_size ||
-	    queue.qhdr_write_idx >= queue.qhdr_q_size)
+	if (!ipc_queue_valid(target_que, &queue))
 		return -EPROTO;
 
 	/* check if queue is empty */
@@ -282,7 +291,8 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 		if (MEMR(npu_dev, (void *)read_ptr, packet, tail))
 			goto malformed;
 		if (new_read_idx &&
-		    MEMR(npu_dev, (void *)((size_t)IPC_ADDR + start),
+		    MEMR(npu_dev, (void *)((size_t)IPC_ADDR +
+			 queue.qhdr_start_offset),
 			 packet + tail, new_read_idx))
 			goto malformed;
 	}
@@ -290,7 +300,8 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 	/* Reject a changed header before trusting any embedded lengths. */
 	if (*(uint32_t *)packet != packet_size)
 		goto malformed;
-	if (packet_size > sizeof(uint32_t) * NPU_IPC_BUF_LENGTH &&
+	/* Only V2 statistics can occupy the larger response buffer. */
+	if (packet_size > NPU_IPC_BUF_LENGTH &&
 	    (target_que != IPC_QUEUE_APPS_RSP ||
 	     ((struct ipc_msg_header_pkt *)packet)->msg_type !=
 	     NPU_IPC_MSG_EXECUTE_V2_DONE))
@@ -350,11 +361,14 @@ static int ipc_queue_write(struct npu_device *npu_dev,
 		sizeof(struct hfi_queue_tbl_header) +
 		target_que * sizeof(struct hfi_queue_header);
 
-	if ((packet == NULL) || (is_rx_req_set == NULL))
+	if (!packet || !is_rx_req_set || target_que >= ARRAY_SIZE(npu_q_setup))
 		return -EINVAL;
 
 	if (MEMR(npu_dev, (void *)offset, &queue, HFI_QUEUE_HEADER_SIZE))
 		return -EPROTO;
+	if (!ipc_queue_valid(target_que, &queue))
+		return -EPROTO;
+
 	packet_size = (*(uint32_t *)packet);
 	if (packet_size == 0) {
 		/* assign failed status and return */

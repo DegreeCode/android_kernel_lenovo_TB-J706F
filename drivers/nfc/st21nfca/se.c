@@ -247,6 +247,12 @@ int st21nfca_hci_se_io(struct nfc_hci_dev *hdev, u32 se_idx,
 					ST21NFCA_EVT_TRANSMIT_DATA,
 					apdu, apdu_length);
 	default:
+		/* Need to free cb_context here as at the moment we can't
+		 * clearly indicate to the caller if the callback function
+		 * would be called (and free it) or not. In both cases a
+		 * negative value may be returned to the caller.
+		 */
+		kfree(cb_context);
 		return -ENODEV;
 	}
 }
@@ -305,6 +311,7 @@ int st21nfca_connectivity_event_received(struct nfc_hci_dev *hdev, u8 host,
 	int r = 0;
 	struct device *dev = &hdev->ndev->dev;
 	struct nfc_evt_transaction *transaction;
+	u8 aid_len, params_len;
 
 	pr_debug("connectivity gate event: %x\n", event);
 
@@ -328,29 +335,27 @@ int st21nfca_connectivity_event_received(struct nfc_hci_dev *hdev, u8 host,
 		 * Buffer should have enough space for at least
 		 * two tag fields + two length fields + aid_len (skb->data[1])
 		 */
-		if (skb->len < skb->data[1] + 4)
+		aid_len = skb->data[1];
+		if (skb->len < aid_len + 4)
+			return -EPROTO;
+		if (aid_len > sizeof(transaction->aid))
+			return -EINVAL;
+
+		params_len = skb->data[aid_len + 3];
+		if (skb->data[aid_len + 2] != NFC_EVT_TRANSACTION_PARAMS_TAG ||
+		    skb->len < aid_len + params_len + 4)
 			return -EPROTO;
 
-		transaction = (struct nfc_evt_transaction *)devm_kzalloc(dev,
-						   skb->len - 2, GFP_KERNEL);
+		/* The fixed-size AID array may be larger than the wire AID. */
+		transaction = devm_kzalloc(dev, sizeof(*transaction) + params_len,
+					   GFP_KERNEL);
 		if (!transaction)
 			return -ENOMEM;
 
-		transaction->aid_len = skb->data[1];
-		memcpy(transaction->aid, &skb->data[2],
-		       transaction->aid_len);
-		transaction->params_len = skb->data[transaction->aid_len + 3];
-
-		/* Check next byte is PARAMETERS tag (82) and the length field */
-		if (skb->data[transaction->aid_len + 2] !=
-		    NFC_EVT_TRANSACTION_PARAMS_TAG ||
-		    skb->len < transaction->aid_len + transaction->params_len + 4) {
-			devm_kfree(dev, transaction);
-			return -EPROTO;
-		}
-
-		memcpy(transaction->params, skb->data +
-		       transaction->aid_len + 4, transaction->params_len);
+		transaction->aid_len = aid_len;
+		memcpy(transaction->aid, &skb->data[2], aid_len);
+		transaction->params_len = params_len;
+		memcpy(transaction->params, &skb->data[aid_len + 4], params_len);
 
 		r = nfc_se_transaction(hdev->ndev, host, transaction);
 	break;

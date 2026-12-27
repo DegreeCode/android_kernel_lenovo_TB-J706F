@@ -164,21 +164,25 @@ static bool mangle_ip(struct nf_conn *ct,
 	return true;
 }
 
-static int handle_nickname(struct nf_conn *ct,
-			   int dir, char *nick_start)
+static int nickname_len(const char *start, const char *limit)
 {
-	char *nick_end;
+	const char *end = memchr(start, '\n', limit - start);
+
+	if (!end)
+		return 0;
+	if (end > start && end[-1] == '\r')
+		end--;
+	return end - start;
+}
+
+static int handle_nickname(struct nf_conn *ct,
+			   int dir, char *nick_start, int len)
+{
 	struct nf_conntrack_tuple *tuple;
 	struct irc_client_info *temp;
-	int i, j;
+	int j;
 	bool add_entry = true;
 
-	nick_end = nick_start;
-	i = 0;
-	while (*nick_end != '\n') {
-		nick_end++;
-		i++;
-	}
 	tuple = &ct->tuplehash[dir].tuple;
 	/*Check if the entry is already
 	 * present for that client
@@ -194,9 +198,9 @@ static int handle_nickname(struct nf_conn *ct,
 		if (!temp->conn_to_server) {
 			kfree(temp->nickname);
 			temp->nickname =
-				kmalloc(i, GFP_ATOMIC);
+				kmalloc(len, GFP_ATOMIC);
 			if (temp->nickname) {
-				temp->nickname_len = i;
+				temp->nickname_len = len;
 				memcpy(temp->nickname,
 				       nick_start, temp->nickname_len);
 			} else {
@@ -213,7 +217,7 @@ static int handle_nickname(struct nf_conn *ct,
 		if (temp) {
 			no_of_clients++;
 			tuple = &ct->tuplehash[dir].tuple;
-			temp->nickname_len = i;
+			temp->nickname_len = len;
 			temp->nickname =
 				kmalloc(temp->nickname_len, GFP_ATOMIC);
 			if (!temp->nickname) {
@@ -243,7 +247,7 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 	const struct tcphdr *th;
 	struct tcphdr _tcph;
 	const char *data_limit;
-	char *data, *ib_ptr, *for_print, *nick_end;
+	char *data, *ib_ptr, *nick_start;
 	int dir = CTINFO2DIR(ctinfo);
 	struct nf_conntrack_expect *exp;
 	struct nf_conntrack_tuple *tuple;
@@ -254,7 +258,7 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 	char *addr_beg_p, *addr_end_p;
 	typeof(nf_nat_irc_hook) nf_nat_irc;
 	struct irc_client_info *temp;
-	bool mangle = true;
+	bool mangle;
 
 	/* Until there's been traffic both ways, don't look in packets. */
 	if (ctinfo != IP_CT_ESTABLISHED && ctinfo != IP_CT_ESTABLISHED_REPLY)
@@ -317,13 +321,9 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 				continue;
 			}
 			data += 6;
-			nick_end = data;
-			i = 0;
-			while ((*nick_end != 0x0d) &&
-			       (*(nick_end + 1) != '\n')) {
-				nick_end++;
-				i++;
-			}
+			i = nickname_len(data, data_limit);
+			if (i < MINLENNICK)
+				goto out;
 			tuple = &ct->tuplehash[!dir].tuple;
 			temp = search_client_by_ip(tuple);
 			if (temp && temp->nickname) {
@@ -345,9 +345,7 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 			ret = NF_ACCEPT;
 			goto out;
 		}
-	}
-
-	else{
+	} else {
 		/*Parsing NICK command from client to create an entry
 		 * strlen("NICK xxxxxx")
 		 * 5+strlen("xxxxxx")=1 (minimum length of nickname)
@@ -360,7 +358,9 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 				continue;
 			}
 			data += 5;
-			ret = handle_nickname(ct, dir, data);
+			i = nickname_len(data, data_limit);
+			if (i >= MINLENNICK)
+				ret = handle_nickname(ct, dir, data, i);
 			goto out;
 		}
 
@@ -383,19 +383,33 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 			ret = NF_ACCEPT;
 			goto out;
 		}
-		/* strlen("\1DCC SENT t AAAAAAAA P\1\n")=24
-		 * 5+MINMATCHLEN+strlen("t AAAAAAAA P\1\n")=14
-		 */
+
+		/* Only a PRIVMSG from the client can initiate DCC. */
 		data = ib_ptr;
-		while (data < data_limit - (19 + MINMATCHLEN)) {
-			if (memcmp(data, "\1DCC ", 5)) {
+		while (data < data_limit &&
+		       (*data == ' ' || *data == '\r' || *data == '\n'))
+			data++;
+		if (data_limit - data <= 10 || strncasecmp("PRIVMSG ", data, 8))
+			goto out;
+		data += 8;
+		nick_start = data;
+
+		/* parse_dcc() expects an inclusive end pointer. */
+		data_limit = memchr(data, '\n', data_limit - data);
+		if (!data_limit)
+			goto out;
+
+		/* Check for DCC only at the start of the message text. */
+		while (data_limit - data >= 21 + MINMATCHLEN) {
+			if (memcmp(data, " :", 2)) {
 				data++;
 				continue;
 			}
+			data += 2;
+			if (memcmp(data, "\1DCC ", 5))
+				goto out;
 			data += 5;
-			/* we have at least (19+MINMATCHLEN)-5
-			 *bytes valid data left
-			 */
+
 			iph = ip_hdr(skb);
 			pr_debug("DCC found in master %pI4:%u %pI4:%u\n",
 				 &iph->saddr, ntohs(th->source),
@@ -410,15 +424,11 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 				data += strlen(dccprotos[i]);
 				pr_debug("DCC %s detected\n", dccprotos[i]);
 
-				/* we have at least
-				 * (19+MINMATCHLEN)-5-dccprotos[i].matchlen
-				 *bytes valid data left (== 14/13 bytes)
-				 */
 				if (parse_dcc(data, data_limit, &dcc_ip,
 					      &dcc_port, &addr_beg_p,
 					      &addr_end_p)) {
 					pr_debug("unable to parse dcc command\n");
-					continue;
+					goto out;
 				}
 
 				pr_debug("DCC bound ip/port: %pI4:%u\n",
@@ -428,12 +438,13 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 				 *external (NAT'ed) IP
 				 */
 				tuple = &ct->tuplehash[dir].tuple;
-				if (tuple->src.u3.ip != dcc_ip &&
-				    tuple->dst.u3.ip != dcc_ip) {
+				if ((tuple->src.u3.ip != dcc_ip &&
+				     ct->tuplehash[!dir].tuple.dst.u3.ip != dcc_ip) ||
+				    dcc_port == 0) {
 					net_warn_ratelimited("Forged DCC command from %pI4: %pI4:%u\n",
 							     &tuple->src.u3.ip,
 							     &dcc_ip, dcc_port);
-					continue;
+					goto out;
 				}
 
 				exp = nf_ct_expect_alloc(ct);
@@ -453,26 +464,7 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 
 				nf_nat_irc = rcu_dereference(nf_nat_irc_hook);
 
-				tuple = &ct->tuplehash[dir].tuple;
-				for_print = ib_ptr;
-				/* strlen("PRIVMSG xxxx :\1DCC
-				 *SENT t AAAAAAAA P\1\n")=26
-				 * 8+strlen(xxxx) = 1(min length)+7+
-				 *MINMATCHLEN+strlen("t AAAAAAAA P\1\n")=14
-				 *Parsing DCC command to get client name and
-				 *check whether it is an internal client
-				 */
-				while (for_print <
-				       data_limit - (25 + MINMATCHLEN)) {
-					if (memcmp(for_print, "PRIVMSG ", 8)) {
-						for_print++;
-						continue;
-					}
-					for_print += 8;
-					mangle = mangle_ip(ct,
-							   dir, for_print);
-					break;
-				}
+				mangle = mangle_ip(ct, dir, nick_start);
 				if (mangle &&
 				    nf_nat_irc &&
 				    ct->status & IPS_NAT_MASK)
@@ -493,6 +485,7 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 				nf_ct_expect_put(exp);
 				goto out;
 			}
+			break;
 		}
 	}
  out:

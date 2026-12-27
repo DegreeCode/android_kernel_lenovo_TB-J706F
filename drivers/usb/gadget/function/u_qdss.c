@@ -17,7 +17,7 @@
 #include <linux/dma-mapping.h>
 
 #include "f_qdss.h"
-static int alloc_sps_req(struct usb_ep *data_ep)
+int alloc_sps_req(struct usb_ep *data_ep)
 {
 	struct usb_request *req = NULL;
 	struct f_qdss *qdss = data_ep->driver_data;
@@ -34,13 +34,12 @@ static int alloc_sps_req(struct usb_ep *data_ep)
 
 	if (!gadget->is_chipidea) {
 		req->length = 32*1024;
-		sps_params = MSM_SPS_MODE | MSM_DISABLE_WB |
-				qdss->bam_info.usb_bam_pipe_idx;
+		sps_params = MSM_SPS_MODE | MSM_DISABLE_WB;
 	} else {
 		/* non DWC3 BAM requires req->length to be 0 */
 		req->length = 0;
-		sps_params = (MSM_SPS_MODE | qdss->bam_info.usb_bam_pipe_idx |
-				MSM_VENDOR_ID) & ~MSM_IS_FINITE_TRANSFER;
+		sps_params = (MSM_SPS_MODE | MSM_VENDOR_ID) &
+				~MSM_IS_FINITE_TRANSFER;
 	}
 
 	req->udc_priv = sps_params;
@@ -66,6 +65,9 @@ int set_qdss_data_connection(struct f_qdss *qdss, int enable)
 		pr_err("%s: qdss ptr is NULL\n", __func__);
 		return -EINVAL;
 	}
+
+	if (enable && !qdss->endless_req)
+		return -ENODEV;
 
 	gadget = qdss->gadget;
 	usb_bam_type = usb_bam_get_bam_type(gadget->name);
@@ -115,7 +117,9 @@ int set_qdss_data_connection(struct f_qdss *qdss, int enable)
 				&bam_info.usb_bam_pipe_idx,
 				NULL, bam_info.data_fifo, NULL);
 
-		alloc_sps_req(qdss->port.data);
+		qdss->endless_req->udc_priv &= ~MSM_PIPE_ID_MASK;
+		qdss->endless_req->udc_priv |=
+			bam_info.usb_bam_pipe_idx & MSM_PIPE_ID_MASK;
 		if (!gadget->is_chipidea)
 			msm_data_fifo_config(qdss->port.data,
 				bam_info.data_fifo->iova,

@@ -779,7 +779,8 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	if (len & 3)
 		return -EINVAL;
 
-	skb = alloc_skb_with_frags(sizeof(*v1), len, 0, &errcode, GFP_ATOMIC);
+	skb = alloc_skb_with_frags(sizeof(*v1), len, 0, &errcode,
+				   GFP_ATOMIC | __GFP_NOWARN);
 	if (!skb) {
 		skb = qrtr_get_backup(len);
 		if (!skb) {
@@ -946,7 +947,7 @@ static void qrtr_fwd_ctrl_pkt(struct sk_buff *skb)
 		if (!qrtr_must_forward(src, node, cb->type))
 			continue;
 
-		skbn = skb_clone(skb, GFP_KERNEL);
+		skbn = pskb_copy(skb, GFP_KERNEL);
 		if (!skbn)
 			break;
 
@@ -1544,7 +1545,7 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	list_for_each_entry(node, &qrtr_all_epts, item) {
 		if (node->nid == QRTR_EP_NID_AUTO && type != QRTR_TYPE_HELLO)
 			continue;
-		skbn = skb_clone(skb, GFP_KERNEL);
+		skbn = pskb_copy(skb, GFP_KERNEL);
 		if (!skbn)
 			break;
 		skb_set_owner_w(skbn, skb->sk);

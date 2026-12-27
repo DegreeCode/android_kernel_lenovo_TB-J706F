@@ -1129,6 +1129,13 @@ void run_posix_cpu_timers(struct task_struct *tsk)
 	WARN_ON_ONCE(!irqs_disabled());
 
 	/*
+	 * Once the task can be reaped, posix_cpu_timer_del() may fail to
+	 * lock its sighand and miss a timer on the firing list.
+	 */
+	if (tsk->exit_state)
+		return;
+
+	/*
 	 * The fast path checks that there are no expired thread or thread
 	 * group timers.  If that's so, just return.
 	 */
@@ -1348,8 +1355,8 @@ static int posix_cpu_nsleep(const clockid_t which_clock, int flags,
 		if (flags & TIMER_ABSTIME)
 			return -ERESTARTNOHAND;
 
-		restart_block->fn = posix_cpu_nsleep_restart;
 		restart_block->nanosleep.clockid = which_clock;
+		set_restart_fn(restart_block, posix_cpu_nsleep_restart);
 	}
 	return error;
 }
