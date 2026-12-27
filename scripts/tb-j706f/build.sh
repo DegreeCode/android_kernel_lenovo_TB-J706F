@@ -1,11 +1,21 @@
-#!/bin/bash
+#!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-set -euo pipefail
+set -eu
+export LC_ALL=C
 
-if (( $# < 1 || $# > 3 )); then
+usage() {
     echo "Usage: $0 BUILD_DIR [dtbs|full|verify] [STOCK_ROW_ZIP]" >&2
+    echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
     exit 2
+}
+
+a17=false
+if [ "${1-}" = --a17 ]; then
+    a17=true
+    shift
+    [ "$#" -le 2 ] || usage
 fi
+[ "$#" -ge 1 ] && [ "$#" -le 3 ] || usage
 here=$(cd "$(dirname "$0")" && pwd -P)
 src=$(realpath "$here/../..")
 work=$(realpath -m "$1")
@@ -15,39 +25,88 @@ case "$mode" in
     dtbs|full|verify) ;;
     *) echo "Unknown build mode: $mode" >&2; exit 2 ;;
 esac
-if [[ "$work" == "$src" || "$work" == "$src/"* || "$work" == *[[:space:]:]* ]]; then
-    echo 'Use a build directory outside the checkout without whitespace or colons.' >&2
-    exit 1
+case "$work" in
+    "$src"|"$src/"*|*[[:space:]:]*)
+        echo 'Use a build directory outside the checkout without whitespace or colons.' >&2
+        exit 1 ;;
+esac
+
+if "$a17"; then
+    case ${REVANTA_YEAR-} in
+        [0-9][0-9][0-9][0-9]) ;;
+        *) echo "REVANTA_YEAR must be four digits" >&2; exit 2 ;;
+    esac
+    case ${REVANTA_MONTH-} in
+        [1-9]|0[1-9]|1[0-2]) ;;
+        *) echo "REVANTA_MONTH must be 1-12" >&2; exit 2 ;;
+    esac
+    case ${REVANTA_BUILD-} in
+        ''|*[!0-9]*) echo "REVANTA_BUILD must be a positive integer" >&2; exit 2 ;;
+        *[1-9]*) ;;
+        *) echo "REVANTA_BUILD must be a positive integer" >&2; exit 2 ;;
+    esac
+    version=$(awk -F '[[:space:]=]+' '
+        /^(VERSION|PATCHLEVEL|SUBLEVEL)[[:space:]]*=/ { v[$1] = $2 }
+        END {
+            if (v["VERSION"] !~ /^[0-9]+$/ || v["PATCHLEVEL"] !~ /^[0-9]+$/ ||
+                v["SUBLEVEL"] !~ /^[0-9]+$/) exit 1
+            print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"]
+        }
+    ' "$src/Makefile") || { echo "Invalid kernel version in Makefile" >&2; exit 1; }
+    suffix=".revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
+    EXPECTED_RELEASE="$version$suffix"
+    set -- --revanta "$EXPECTED_RELEASE" "$out"
+elif [ "$#" -eq 3 ]; then
+    set -- "$out" --stock "$3"
+else
+    set -- "$out"
 fi
-args=("$out")
-if [[ $# -eq 3 ]]; then args+=(--stock "$3"); fi
-if [[ $mode == verify ]]; then
-    exec python3 "$here/row.py" verify "${args[@]}"
+if [ "$mode" = verify ]; then
+    exec python3 "$here/row.py" verify "$@"
 fi
 
-export LC_ALL=C TMPDIR="$work/tmp"
+export TMPDIR="$work/tmp"
 mkdir -p "$TMPDIR" "$out"
 tc=${TOOLCHAIN_ROOT:-$work/tools}
 export PATH="$tc/clang-r377782d/bin:$tc/aarch64-linux-android-4.9/bin:$tc/arm-linux-androideabi-4.9/bin:$PATH"
-for tool in make gcc clang.real aarch64-linux-android-ld flex bison bc m4 dtc cpio xz gzip perl; do
+for tool in make gcc clang.real aarch64-linux-android-ld aarch64-linux-android-as \
+            aarch64-linux-android-elfedit flex bison bc m4 dtc cpio xz gzip perl; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
 rel=$(realpath --relative-to="$out" "$src")
 export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost
 export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 export KBUILD_BUILD_TIMESTAMP='Mon Aug 28 13:45:16 CST 2023'
-kmake=(make -j"${JOBS:-4}" -C "$out" -I"$rel" -f "$rel/Makefile" KBUILD_SRC="$rel"
-       ARCH=arm64 CC=clang.real CLANG_TRIPLE=aarch64-linux-gnu-
-       CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi-
-       "DTC_FLAGS=-@ -H epapr" "HOSTCFLAGS=-O2 -fcommon"
-       "KCFLAGS=-fdebug-prefix-map=$(dirname "$src")=." LOCALVERSION=+)
-if [[ ! -f "$out/.config" ]]; then
-    "${kmake[@]}" vendor/pearl_row_wifi-perf_defconfig
+kmake() {
+    if "$a17"; then
+        # Drop the upstream -openela suffix as well as the stock '+'.
+        set -- EXTRAVERSION= LOCALVERSION="$suffix" "$@"
+    else
+        set -- LOCALVERSION=+ "$@"
+    fi
+    make -j"${JOBS:-4}" -C "$out" -I"$rel" -f "$rel/Makefile" KBUILD_SRC="$rel" \
+        ARCH=arm64 CC=clang.real CLANG_TRIPLE=aarch64-linux-gnu- \
+        CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+        "DTC_FLAGS=-@ -H epapr" "HOSTCFLAGS=-O2 -fcommon" \
+        "KCFLAGS=-fdebug-prefix-map=$(dirname "$src")=." "$@"
+}
+
+defconfig=vendor/pearl_row_wifi-perf_defconfig
+if [ ! -f "$out/.config" ] ||
+   { "$a17" && [ "$src/arch/arm64/configs/$defconfig" -nt "$out/.config" ]; }; then
+    kmake "$defconfig"
 fi
-"${kmake[@]}" olddefconfig
-"${kmake[@]}" qcom/sdmmagpie.dtb qcom/sdmmagpiep.dtb
-python3 "$here/row.py" trees "${args[@]}"
-if [[ $mode == full ]]; then
-    "${kmake[@]}" Image.gz modules
-    python3 "$here/row.py" verify "${args[@]}"
+if "$a17"; then
+    "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" --disable LOCALVERSION_AUTO
+fi
+kmake olddefconfig
+if "$a17"; then
+    # Generate auto.conf up front so make need not restart with a relative -f path.
+    kmake silentoldconfig
+fi
+kmake qcom/sdmmagpie.dtb qcom/sdmmagpiep.dtb
+python3 "$here/row.py" trees "$@"
+if [ "$mode" = full ]; then
+    kmake Image.gz modules
+    python3 "$here/row.py" verify "$@"
 fi

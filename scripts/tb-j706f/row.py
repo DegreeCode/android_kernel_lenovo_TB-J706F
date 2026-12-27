@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build and check the Wi-Fi TB-J706F S630601 ROW kernel and device trees."""
+"""Build and check the Wi-Fi TB-J706F S630601 ROW and Revanta kernels and trees."""
 import argparse
 import gzip
 from hashlib import sha256
 from pathlib import Path
+import re
 import struct
 import subprocess
 import zipfile
@@ -19,6 +20,12 @@ DTBO_HASH = "18ae19a59852665e6d26c39cb32a5a55860fc6370ac63c244a818d2373975942"
 CONFIG_HASH = "16c97c2fca2d5fc229bb948979487e2488cf06d817494a69fb7d95d4127e384e"
 BASE_HASH = "71cf8c641c46fd5f93c5e096f7ccaf65b0470290b178e747c47dcca90968f231"
 TABLE_HASH = "9721870dca335e42c93365371e98c54d38dea2dcc0fe9865a09694b79a55c43a"
+PEARL_BASE_HASHES = {
+    "sdmmagpie": "63bcc5b58c1ce4f4cc30dfa49a8159468a43ce09690715a730ccda27df0cdc90",
+    "sdmmagpiep": "c1744f674939b5bd50de0204750e07fa315eb1948ddbd3808b2ab27112ca9f98",
+    "sm6150": "0c0b0e704fd34655e701ed448811f4f41a737585afd265ce4fc2be7a05b8a1c4",
+    "sm6150p": "a25ef4623947a8da8dffba9de1a1a5a43174899ae018a6e7431d4f7cb6a613d6",
+}
 
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
 
@@ -48,8 +55,12 @@ def expect(data, digest, label):
 
 
 def config_of(image):
-    start = image.index(b"IKCFG_ST") + 8
-    return gzip.decompress(image[start:image.index(b"IKCFG_ED", start)])
+    try:
+        start = image.index(b"IKCFG_ST") + 8
+        end = image.index(b"IKCFG_ED", start)
+    except ValueError as exc:
+        raise ValueError("Missing embedded kernel configuration markers") from exc
+    return gzip.decompress(image[start:end])
 
 
 def config_values(data):
@@ -60,6 +71,25 @@ def check_config(data):
     values = config_values(data)
     expect(b"\n".join(values), CONFIG_HASH, "kernel configuration")
     print(f"Matched {len(values)} assigned Kconfig values")
+
+
+def check_privacy(data, label):
+    if b"/home/" in data or b"/Users/" in data:
+        raise ValueError(f"Home directory in {label}")
+
+
+def check_revanta_config(data):
+    check_privacy(data, ".config")
+    values = set(data.splitlines())
+    for option in ("CC_STACKPROTECTOR_STRONG", "HARDENED_USERCOPY", "RANDOMIZE_BASE",
+                   "SLAB_FREELIST_HARDENED", "SLAB_FREELIST_RANDOM", "STRICT_KERNEL_RWX",
+                   "BPF_JIT_ALWAYS_ON", "REFCOUNT_FULL", "SECURITY_DMESG_RESTRICT",
+                   "SECURITY_PERF_EVENTS_RESTRICT"):
+        if f"CONFIG_{option}=y".encode() not in values:
+            raise ValueError(f"Revanta requires CONFIG_{option}=y")
+    for option in ("DEVMEM", "PROC_KCORE", "TOUCHSCREEN_HIMAX_CHIPSET"):
+        if f"CONFIG_{option}=y".encode() in values:
+            raise ValueError(f"Unexpected CONFIG_{option}=y")
 
 
 def references(archive):
@@ -100,7 +130,7 @@ def overlay_table(blobs):
     return header + entries + b"".join(blobs)
 
 
-def trees(out, rebuild, reference):
+def trees(out, rebuild, reference, revanta=None):
     directory = out / "row-trees"
     directory.mkdir(exist_ok=True)
     bases = []
@@ -114,7 +144,11 @@ def trees(out, rebuild, reference):
             blobs.append(path.read_bytes())
     base = b"".join(bases)
     table = overlay_table(overlays)
-    expect(base, BASE_HASH, "base trees")
+    if revanta is None:
+        expect(base, BASE_HASH, "base trees")
+    else:
+        for name, digest in PEARL_BASE_HASHES.items():
+            expect(bases[BASES.index(name)], digest, f"{name}.dtb")
     expect(table, TABLE_HASH, "overlay table")
     if reference:
         _, stock, dtbo = reference
@@ -137,30 +171,45 @@ def trees(out, rebuild, reference):
             raise ValueError(f"Stale {name}")
 
 
-def kernel_image(out, config):
+def kernel_image(out, config, revanta=None):
+    release = revanta if revanta is not None else RELEASE
     boot = out / "arch/arm64/boot"
     image = gzip.decompress((boot / "Image.gz").read_bytes())
     if image != (boot / "Image").read_bytes() or image[56:60] != b"ARM\x64":
         raise ValueError("Expected matching compressed and raw ARM64 images")
-    if b"Linux version " + RELEASE.encode() + b" " not in image or config_of(image) != config:
-        raise ValueError("Unexpected kernel release or embedded configuration")
+    banner = b"Linux version " + release.encode() + b" "
+    if banner not in image:
+        raise ValueError(f"Expected Linux version {release}")
+    if revanta is not None:
+        # The banner can occur more than once in the image.
+        for match in re.finditer(re.escape(banner) + rb"[^\0\n]*", image):
+            check_privacy(match.group(), "kernel banner")
+    if config_of(image) != config:
+        raise ValueError("Embedded configuration differs from .config")
     order = (out / "modules.order").read_bytes()
-    expect(order, MODULE_ORDER_HASH, "in-tree module list")
+    if revanta is None:
+        expect(order, MODULE_ORDER_HASH, "in-tree module list")
     modules = order.decode("ascii").splitlines()
-    if not modules or not (out / "Module.symvers").stat().st_size:
+    if not modules or (revanta is None and not (out / "Module.symvers").stat().st_size):
         raise ValueError("Missing module build output")
+    vermagic = b"vermagic=" + release.encode() + b" "
     for item in modules:
-        path = out / item.removeprefix("kernel/")
-        if not path.is_file() or b"vermagic=" + RELEASE.encode() + b" " not in path.read_bytes():
+        path = Path(item.removeprefix("kernel/"))
+        if path.is_absolute() or ".." in path.parts or path.suffix != ".ko":
+            raise ValueError(f"Invalid module path: {item}")
+        path = out / path
+        if not path.is_file() or vermagic not in path.read_bytes():
             raise ValueError(f"Missing or incompatible module: {item}")
-    print(f"Verified ARM64 {RELEASE}, embedded config and {len(modules)} in-tree modules")
+    print(f"Verified ARM64 {release}, embedded config and {len(modules)} in-tree modules")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["trees", "verify", "extract"])
     parser.add_argument("out", type=Path)
-    parser.add_argument("--stock", type=Path, help="S630601 ROW service ZIP")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--stock", type=Path, help="S630601 ROW service ZIP")
+    source.add_argument("--revanta", metavar="RELEASE", help="expected Revanta kernel release")
     args = parser.parse_args()
     out = args.out.resolve()
     if out == ROOT or ROOT in out.parents:
@@ -173,10 +222,13 @@ def main():
         (out / "stock.config").write_bytes(reference[0])
         return
     config = (out / ".config").read_bytes()
-    check_config(config)
-    trees(out, args.action == "trees", reference)
+    if args.revanta is None:
+        check_config(config)
+    else:
+        check_revanta_config(config)
+    trees(out, args.action == "trees", reference, args.revanta)
     if args.action == "verify":
-        kernel_image(out, config)
+        kernel_image(out, config, args.revanta)
 
 
 if __name__ == "__main__":

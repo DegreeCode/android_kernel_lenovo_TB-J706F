@@ -1,4 +1,4 @@
-# TB-J706F Wi-Fi, Android 11 ROW
+# TB-J706F Wi-Fi, Revanta and Android 11 ROW
 
 Reference firmware is TB-J706F_S630601_230828_ROW_SVC. The starting
 point is Lenovo's Android 10 kernel with the device changes carried to
@@ -13,6 +13,27 @@ Use a Linux x86-64 host with Python 3.9+, curl, tar, GNU make, GCC,
 OpenSSL development headers, Perl, cpio, xz, gzip, flex, bison, m4, bc
 and dtc 1.7.2.
 From the checkout root, use an output directory outside the source tree.
+
+## Revanta (`next`, Android 17)
+
+```sh
+build=../build-revanta
+python3 scripts/tb-j706f/toolchain.py "$build"
+export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=6
+scripts/tb-j706f/build.sh --a17 "$build" full
+scripts/tb-j706f/build.sh --a17 "$build" verify
+```
+
+Set a four-digit year, month 1–12 and positive build number for each mode.
+The example produces `4.14.357.revanta.2026.12.6` from the Makefile version.
+`dtbs` checks the hardened config and ROW trees. `full` (default) also builds
+and verifies the ARM64 image, embedded config and each module in
+`modules.order`. `verify` rechecks existing outputs without rebuilding.
+Use a separate build directory for stock builds.
+
+## Stock S630601 (Android 11)
+
+Use the original 4.14.190 sources and ROW config for stock builds.
 
 ```sh
 build=../build-row
