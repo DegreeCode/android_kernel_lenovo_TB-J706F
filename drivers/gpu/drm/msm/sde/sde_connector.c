@@ -847,7 +847,7 @@ int sde_connector_clk_ctrl(struct drm_connector *connector, bool enable)
 {
 	struct sde_connector *c_conn;
 	struct dsi_display *display;
-	u32 state = enable ? DSI_CLK_ON : DSI_CLK_OFF;
+	enum dsi_clk_state state = enable ? DSI_CLK_ON : DSI_CLK_OFF;
 	int rc = 0;
 
 	if (!connector) {

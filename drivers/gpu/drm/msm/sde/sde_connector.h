@@ -22,6 +22,7 @@
 #include "msm_prop.h"
 #include "sde_kms.h"
 #include "sde_fence.h"
+#include "dsi_clk.h"
 
 #define SDE_CONNECTOR_NAME_SIZE	16
 
@@ -193,9 +194,10 @@ struct sde_connector_ops {
 	 * clk_ctrl - perform clk enable/disable on the connector
 	 * @handle: Pointer to clk handle
 	 * @type: Type of clks
-	 * @enable: State of clks
+	 * @state: State of clks
 	 */
-	int (*clk_ctrl)(void *handle, u32 type, u32 state);
+	int (*clk_ctrl)(void *handle, enum dsi_clk_type type,
+			enum dsi_clk_state state);
 
 	/**
 	 * set_power - update dpms setting
