@@ -6125,4 +6125,18 @@ int cgroup_bpf_detach(struct cgroup *cgrp, struct bpf_prog *prog,
 	mutex_unlock(&cgroup_mutex);
 	return ret;
 }
+
+int cgroup_bpf_query(struct cgroup *cgrp, const union bpf_attr *attr,
+		     struct cgroup_bpf_query *query)
+{
+	int ret;
+
+	mutex_lock(&cgroup_mutex);
+	if (cgroup_is_dead(cgrp))
+		ret = -ENODEV;
+	else
+		ret = __cgroup_bpf_query(cgrp, attr, query);
+	mutex_unlock(&cgroup_mutex);
+	return ret;
+}
 #endif /* CONFIG_CGROUP_BPF */

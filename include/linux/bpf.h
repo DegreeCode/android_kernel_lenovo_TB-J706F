@@ -163,6 +163,7 @@ enum bpf_reg_type {
  * back to the verifier.
  */
 struct bpf_insn_access_aux {
+	enum bpf_attach_type expected_attach_type;
 	enum bpf_reg_type reg_type;
 	int ctx_field_size;
 };
@@ -193,6 +194,7 @@ struct bpf_verifier_ops {
 };
 
 struct bpf_prog_aux {
+	enum bpf_attach_type expected_attach_type;
 	atomic_t refcnt;
 	u32 used_map_cnt;
 	u32 max_ctx_offset;
@@ -232,6 +234,14 @@ struct bpf_array {
 };
 
 #define MAX_TAIL_CALL_CNT 32
+
+#define BPF_F_PROG_ACCESS_MASK (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)
+#define BPF_F_ACCESS_MASK (BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_PROG_ACCESS_MASK)
+
+static inline bool bpf_map_flags_access_ok(u32 flags)
+{
+	return (flags & BPF_F_PROG_ACCESS_MASK) != BPF_F_PROG_ACCESS_MASK;
+}
 
 struct bpf_event_entry {
 	struct perf_event *event;

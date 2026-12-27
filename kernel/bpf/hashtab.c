@@ -20,7 +20,7 @@
 
 #define HTAB_CREATE_FLAG_MASK						\
 	(BPF_F_NO_PREALLOC | BPF_F_NO_COMMON_LRU | BPF_F_NUMA_NODE |	\
-	 BPF_F_RDONLY | BPF_F_WRONLY)
+	 BPF_F_ACCESS_MASK)
 
 struct bucket {
 	struct hlist_nulls_head head;
@@ -254,8 +254,8 @@ static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
 		 */
 		return ERR_PTR(-EPERM);
 
-	if (attr->map_flags & ~HTAB_CREATE_FLAG_MASK)
-		/* reserved bits should not be used */
+	if (attr->map_flags & ~HTAB_CREATE_FLAG_MASK ||
+	    !bpf_map_flags_access_ok(attr->map_flags))
 		return ERR_PTR(-EINVAL);
 
 	if (!lru && percpu_lru)
@@ -1276,6 +1276,9 @@ const struct bpf_map_ops htab_lru_percpu_map_ops = {
 static struct bpf_map *fd_htab_map_alloc(union bpf_attr *attr)
 {
 	if (attr->value_size != sizeof(u32))
+		return ERR_PTR(-EINVAL);
+	/* No program-side access flags for maps containing descriptors. */
+	if (attr->map_flags & BPF_F_PROG_ACCESS_MASK)
 		return ERR_PTR(-EINVAL);
 	return htab_map_alloc(attr);
 }

@@ -7,6 +7,7 @@ usage() {
     echo "Usage: $0 BUILD_DIR [dtbs|full|verify] [STOCK_ROW_ZIP]" >&2
     echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
     echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
+    echo "       A17_STAGE=row (default) or net, BOOT_AUDIT=y for private RAM tests" >&2
     echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     echo "       AMP_MODE follows AUDIO_MODE, or set it to n for no CS35L41" >&2
     exit 2
@@ -35,6 +36,11 @@ case "$work" in
 esac
 
 if "$a17"; then
+    stage=${A17_STAGE:-row}
+    case "$stage" in
+        row|net) ;;
+        *) echo "Unknown A17_STAGE" >&2; exit 2 ;;
+    esac
     audit=${BOOT_AUDIT:-n}
     case "$audit" in
         y|n) ;;
@@ -84,7 +90,7 @@ if "$a17"; then
     ' "$src/Makefile") || { echo "Invalid kernel version in Makefile" >&2; exit 1; }
     suffix=".revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
     EXPECTED_RELEASE="$version$suffix"
-    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" --amps "$amps" "$out"
+    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" --amps "$amps" --stage "$stage" "$out"
 elif [ "$#" -eq 3 ]; then
     set -- "$out" --stock "$3"
 else
@@ -135,6 +141,13 @@ if "$a17"; then
         --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN \
         "$audio_action" TB_J706F_AUDIO "$headers_action" IKHEADERS \
         "$amp_action" SND_SOC_CS35L41
+    net_action=--disable
+    if [ "$stage" != row ]; then net_action=--enable; fi
+    # These five options are disabled in the ROW base. Clear them when
+    # reusing this output directory for a ROW regression test.
+    "$src/scripts/config" --file "$out/.config" "$net_action" NET_ACT_BPF \
+        "$net_action" NET_CLS_MATCHALL "$net_action" NET_ACT_POLICE \
+        "$net_action" NET_SCH_TBF "$net_action" XFRM_MIGRATE
     if [ "$audit" = y ]; then
         "$src/scripts/config" --file "$out/.config" --enable TB_J706F_RAM_AUDIT \
             --set-val LOG_BUF_SHIFT 21

@@ -968,6 +968,20 @@ static int check_stack_access(struct bpf_verifier_env *env,
 }
 
 /* check read/write into map element returned by bpf_map_lookup_elem() */
+static int check_map_access_type(const struct bpf_map *map,
+				 enum bpf_access_type access)
+{
+	if (access == BPF_WRITE && (map->map_flags & BPF_F_RDONLY_PROG)) {
+		verbose("write into read-only map forbidden\n");
+		return -EACCES;
+	}
+	if (access == BPF_READ && (map->map_flags & BPF_F_WRONLY_PROG)) {
+		verbose("read from write-only map forbidden\n");
+		return -EACCES;
+	}
+	return 0;
+}
+
 static int __check_map_access(struct bpf_verifier_env *env, u32 regno, int off,
 			    int size)
 {
@@ -1107,6 +1121,7 @@ static int check_ctx_access(struct bpf_verifier_env *env, int insn_idx, int off,
 			    enum bpf_access_type t, enum bpf_reg_type *reg_type)
 {
 	struct bpf_insn_access_aux info = {
+		.expected_attach_type = env->prog->aux->expected_attach_type,
 		.reg_type = *reg_type,
 	};
 
@@ -1332,6 +1347,9 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			return -EACCES;
 		}
 
+		err = check_map_access_type(reg->map_ptr, t);
+		if (err)
+			return err;
 		err = check_map_access(env, regno, off, size);
 		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(regs, value_regno);
@@ -1553,6 +1571,18 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 	if (err)
 		return err;
 
+	/* Check before variable lengths clear meta->raw_mode. This verifier
+	 * has no read-only helper argument qualifier for generic memory.
+	 * Only explicitly output-only helper buffers accept a restricted
+	 * map value, and these must permit writes.
+	 */
+	if ((type == PTR_TO_MAP_VALUE || type == PTR_TO_MAP_VALUE_OR_NULL) &&
+	    (reg->map_ptr->map_flags & BPF_F_PROG_ACCESS_MASK)) {
+		if (arg_type != ARG_PTR_TO_UNINIT_MEM ||
+		    check_map_access_type(reg->map_ptr, BPF_WRITE))
+			return -EACCES;
+	}
+
 	if (arg_type == ARG_ANYTHING) {
 		if (is_pointer_value(env, regno)) {
 			verbose("R%d leaks addr into helper function\n", regno);
@@ -1707,6 +1737,11 @@ static int check_map_func_compatibility(struct bpf_map *map, int func_id)
 {
 	if (!map)
 		return 0;
+
+	if ((func_id == BPF_FUNC_map_update_elem ||
+	     func_id == BPF_FUNC_map_delete_elem) &&
+	    check_map_access_type(map, BPF_WRITE))
+		return -EACCES;
 
 	/* We need a two way check, first is from map perspective ... */
 	switch (map->map_type) {
@@ -4420,6 +4455,17 @@ static int do_check(struct bpf_verifier_env *env)
 				if (is_pointer_value(env, BPF_REG_0)) {
 					verbose("R0 leaks addr as return value\n");
 					return -EACCES;
+				}
+
+				if (env->prog->type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR) {
+					const struct bpf_reg_state *r0 = cur_regs(env);
+
+					/* Address hooks return a boolean verdict. */
+					if (r0->type != SCALAR_VALUE ||
+					    !tnum_in(tnum_range(0, 1), r0->var_off)) {
+						verbose("invalid socket address verdict\n");
+						return -EACCES;
+					}
 				}
 
 process_bpf_exit:

@@ -1069,8 +1069,27 @@ struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
 }
 EXPORT_SYMBOL_GPL(bpf_prog_get_type);
 
-/* last field in 'union bpf_attr' used by this command */
-#define	BPF_PROG_LOAD_LAST_FIELD prog_flags
+/* Keep the existing tail checks for program names and device offload. */
+static int bpf_prog_load_check_attach_type(const union bpf_attr *attr)
+{
+	if (attr->prog_ifindex ||
+	    memchr_inv(attr->prog_name, 0, sizeof(attr->prog_name)))
+		return -EINVAL;
+	if (attr->prog_type != BPF_PROG_TYPE_CGROUP_SOCK_ADDR)
+		return attr->expected_attach_type ? -EINVAL : 0;
+
+	switch (attr->expected_attach_type) {
+	case BPF_CGROUP_INET4_BIND:
+	case BPF_CGROUP_INET6_BIND:
+	case BPF_CGROUP_INET4_CONNECT:
+	case BPF_CGROUP_INET6_CONNECT:
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+#define BPF_PROG_LOAD_LAST_FIELD expected_attach_type
 
 static int bpf_prog_load(union bpf_attr *attr)
 {
@@ -1080,7 +1099,7 @@ static int bpf_prog_load(union bpf_attr *attr)
 	char license[128];
 	bool is_gpl;
 
-	if (CHECK_ATTR(BPF_PROG_LOAD))
+	if (CHECK_ATTR(BPF_PROG_LOAD) || bpf_prog_load_check_attach_type(attr))
 		return -EINVAL;
 
 	if (attr->prog_flags & ~BPF_F_STRICT_ALIGNMENT)
@@ -1112,6 +1131,7 @@ static int bpf_prog_load(union bpf_attr *attr)
 	if (!prog)
 		return -ENOMEM;
 
+	prog->aux->expected_attach_type = attr->expected_attach_type;
 	err = security_bpf_prog_alloc(prog->aux);
 	if (err)
 		goto free_prog_nouncharge;
@@ -1270,6 +1290,12 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	case BPF_CGROUP_INET_SOCK_CREATE:
 		ptype = BPF_PROG_TYPE_CGROUP_SOCK;
 		break;
+	case BPF_CGROUP_INET4_BIND:
+	case BPF_CGROUP_INET6_BIND:
+	case BPF_CGROUP_INET4_CONNECT:
+	case BPF_CGROUP_INET6_CONNECT:
+		ptype = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
+		break;
 	case BPF_CGROUP_SOCK_OPS:
 		ptype = BPF_PROG_TYPE_SOCK_OPS;
 		break;
@@ -1283,6 +1309,12 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	prog = bpf_prog_get_type(attr->attach_bpf_fd, ptype);
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
+
+	if (ptype == BPF_PROG_TYPE_CGROUP_SOCK_ADDR &&
+	    prog->aux->expected_attach_type != attr->attach_type) {
+		bpf_prog_put(prog);
+		return -EINVAL;
+	}
 
 	cgrp = cgroup_get_from_fd(attr->target_fd);
 	if (IS_ERR(cgrp)) {
@@ -1322,6 +1354,12 @@ static int bpf_prog_detach(const union bpf_attr *attr)
 	case BPF_CGROUP_INET_SOCK_CREATE:
 		ptype = BPF_PROG_TYPE_CGROUP_SOCK;
 		break;
+	case BPF_CGROUP_INET4_BIND:
+	case BPF_CGROUP_INET6_BIND:
+	case BPF_CGROUP_INET4_CONNECT:
+	case BPF_CGROUP_INET6_CONNECT:
+		ptype = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
+		break;
 	case BPF_CGROUP_SOCK_OPS:
 		ptype = BPF_PROG_TYPE_SOCK_OPS;
 		break;
@@ -1347,6 +1385,60 @@ static int bpf_prog_detach(const union bpf_attr *attr)
 	return ret;
 }
 
+#define BPF_PROG_QUERY_LAST_FIELD query.prog_cnt
+
+static int bpf_prog_query(const union bpf_attr *attr,
+			  union bpf_attr __user *uattr, unsigned int size)
+{
+	u32 __user *prog_ids = u64_to_user_ptr(attr->query.prog_ids);
+	struct cgroup_bpf_query query = {};
+	struct cgroup *cgrp;
+	u32 copy;
+	int ret;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (size < offsetofend(union bpf_attr, query.prog_cnt) ||
+	    CHECK_ATTR(BPF_PROG_QUERY) ||
+	    (attr->query.query_flags & ~BPF_F_QUERY_EFFECTIVE))
+		return -EINVAL;
+
+	switch (attr->query.attach_type) {
+	case BPF_CGROUP_INET_INGRESS:
+	case BPF_CGROUP_INET_EGRESS:
+	case BPF_CGROUP_INET_SOCK_CREATE:
+	case BPF_CGROUP_INET4_BIND:
+	case BPF_CGROUP_INET6_BIND:
+	case BPF_CGROUP_INET4_CONNECT:
+	case BPF_CGROUP_INET6_CONNECT:
+	case BPF_CGROUP_SOCK_OPS:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	cgrp = cgroup_get_from_fd(attr->query.target_fd);
+	if (IS_ERR(cgrp))
+		return PTR_ERR(cgrp);
+	ret = cgroup_bpf_query(cgrp, attr, &query);
+	cgroup_put(cgrp);
+	if (ret)
+		return ret;
+
+	/* Faults on user memory must not block cgroup hierarchy changes. */
+	copy = min(attr->query.prog_cnt, query.prog_cnt);
+	if (put_user(query.attach_flags, &uattr->query.attach_flags) ||
+	    put_user(query.prog_cnt, &uattr->query.prog_cnt))
+		ret = -EFAULT;
+	else if (query.ids) {
+		if (copy_to_user(prog_ids, query.ids, copy * sizeof(*prog_ids)))
+			ret = -EFAULT;
+		else if (copy < query.prog_cnt)
+			ret = -ENOSPC;
+	}
+	kvfree(query.ids);
+	return ret;
+}
 #endif /* CONFIG_CGROUP_BPF */
 
 #define BPF_PROG_TEST_RUN_LAST_FIELD test.duration
@@ -1637,6 +1729,9 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 		break;
 	case BPF_PROG_DETACH:
 		err = bpf_prog_detach(&attr);
+		break;
+	case BPF_PROG_QUERY:
+		err = bpf_prog_query(&attr, uattr, size);
 		break;
 #endif
 	case BPF_PROG_TEST_RUN:

@@ -82,6 +82,7 @@ def main():
                         help="expect built-in CS35L41 (defaults to --audio, n for Phase 1B)")
     parser.add_argument("--solo", type=int, choices=(1, 2, 3, 4),
                         help="temporary test, power down all but this protected SPK")
+    parser.add_argument("--stage", choices=("row", "net"), default="row")
     args = parser.parse_args()
     amps = args.amps or args.audio
     if args.solo is not None and amps != "y":
@@ -96,6 +97,7 @@ def main():
         parser.error("Expected a Revanta build")
     config = (out / ".config").read_bytes()
     row.check_revanta_config(config, "y", args.audio, amps)
+    row.a17.verify(out, config, args.stage, True)
     row.trees(out, False, None, release)
     row.kernel_image(out, config, release, "y", args.audio, amps)
     data = pack(args.stock.read_bytes(), out / "arch/arm64/boot/Image",

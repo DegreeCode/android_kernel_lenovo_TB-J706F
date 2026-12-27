@@ -12,6 +12,7 @@
 #include <linux/atomic.h>
 #include <linux/cgroup.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/bpf.h>
 #include <linux/bpf-cgroup.h>
 #include <net/sock.h>
@@ -383,6 +384,58 @@ cleanup:
 	return err;
 }
 
+/* Caller holds cgroup_mutex across the count and the snapshot. The
+ * effective array can include ancestors beyond BPF_CGROUP_MAX_PROGS.
+ */
+int __cgroup_bpf_query(struct cgroup *cgrp, const union bpf_attr *attr,
+		       struct cgroup_bpf_query *query)
+{
+	enum bpf_attach_type type = attr->query.attach_type;
+	struct list_head *progs = &cgrp->bpf.progs[type];
+	struct bpf_prog_array *effective;
+	struct bpf_prog_list *pl;
+	u32 count, copy, i;
+
+	effective = rcu_dereference_protected(cgrp->bpf.effective[type],
+					       lockdep_is_held(&cgroup_mutex));
+	if (!effective)
+		return -ENODEV;
+
+	if (attr->query.query_flags & BPF_F_QUERY_EFFECTIVE) {
+		count = 0;
+		while (effective->progs[count])
+			count++;
+	} else {
+		count = prog_list_length(progs);
+	}
+
+	query->attach_flags = cgrp->bpf.flags[type];
+	query->prog_cnt = count;
+	copy = min(count, attr->query.prog_cnt);
+	if (!copy || !attr->query.prog_ids)
+		return 0;
+
+	query->ids = kvmalloc_array(copy, sizeof(*query->ids), GFP_KERNEL);
+	if (!query->ids)
+		return -ENOMEM;
+
+	if (attr->query.query_flags & BPF_F_QUERY_EFFECTIVE) {
+		for (i = 0; i < copy; i++)
+			query->ids[i] = effective->progs[i]->aux->id;
+	} else {
+		i = 0;
+		list_for_each_entry(pl, progs, node) {
+			if (!pl->prog)
+				continue;
+			query->ids[i++] = pl->prog->aux->id;
+			if (i == copy)
+				break;
+		}
+	}
+
+	return 0;
+}
+
 /**
  * __cgroup_bpf_run_filter_skb() - Run a program for packet filtering
  * @sk: The socket sending or receiving traffic
@@ -448,6 +501,34 @@ int __cgroup_bpf_run_filter_sk(struct sock *sk,
 	return ret == 1 ? 0 : -EPERM;
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_sk);
+
+int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,
+				      struct sockaddr *uaddr,
+				      enum bpf_attach_type type)
+{
+	struct bpf_sock_addr_kern ctx = {
+		.sk = sk,
+		.uaddr = uaddr,
+	};
+	struct cgroup *cgrp;
+	int ret;
+
+	/* The protocol hook has checked the address length for its family. */
+	if (!uaddr || (sk->sk_family != AF_INET && sk->sk_family != AF_INET6))
+		return -EINVAL;
+	if (type != BPF_CGROUP_INET4_BIND && type != BPF_CGROUP_INET6_BIND &&
+	    type != BPF_CGROUP_INET4_CONNECT && type != BPF_CGROUP_INET6_CONNECT)
+		return -EINVAL;
+
+	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	/* Address hooks can use per-CPU maps from process context. */
+	preempt_disable();
+	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], &ctx, BPF_PROG_RUN);
+	preempt_enable();
+
+	return ret == 1 ? 0 : -EPERM;
+}
+EXPORT_SYMBOL(__cgroup_bpf_run_filter_sock_addr);
 
 /**
  * __cgroup_bpf_run_filter_sock_ops() - Run a program on a sock

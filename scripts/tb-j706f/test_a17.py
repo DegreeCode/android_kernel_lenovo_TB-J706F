@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+from pathlib import Path
+import tempfile
+import unittest
+if __package__:
+    from . import a17
+else:
+    import a17
+
+
+class ProfileTest(unittest.TestCase):
+    def test_no_implicit_promotion(self):
+        a17.verify(None, b'', 'row', True)
+        with self.assertRaises(ValueError):
+            a17.verify(None, b'', 'unknown', False)
+
+    def exercise(self, stage, keys, symbols):
+        config = [f'CONFIG_{k}=y'.encode() for k in keys]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            table = out / 'System.map'
+            lines = [f'ff00 t {s}\n' for s in symbols]
+            table.write_text(''.join(lines))
+            data = b'\n'.join(config)
+            a17.verify(out, data, stage, True)
+            for entry in config:
+                with self.assertRaises(ValueError):
+                    a17.verify(out, data.replace(entry, entry[:-1] + b'm'), stage, False)
+            for line in lines:
+                table.write_text(''.join(lines).replace(line, line.replace(' t ', ' U ')))
+                with self.assertRaises(ValueError):
+                    a17.verify(out, data, stage, True)
+
+    def test_net(self):
+        self.exercise('net', a17.NETWORK, a17.NET_SYMBOLS)
