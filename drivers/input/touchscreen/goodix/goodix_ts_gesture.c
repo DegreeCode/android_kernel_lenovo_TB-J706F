@@ -181,9 +181,9 @@ static ssize_t gsx_gesture_data_show(struct goodix_ext_module *module,
 }
 
 const struct goodix_ext_attribute gesture_attrs[] = {
-	__EXTMOD_ATTR(type, 0666, gsx_gesture_type_show,
+	__EXTMOD_ATTR(type, 0660, gsx_gesture_type_show,
 		gsx_gesture_type_store),
-	__EXTMOD_ATTR(enable, 0666, gsx_gesture_enable_show,
+	__EXTMOD_ATTR(enable, 0660, gsx_gesture_enable_show,
 		gsx_gesture_enable_store),
 	__EXTMOD_ATTR(data, 0444, gsx_gesture_data_show, NULL)
 };

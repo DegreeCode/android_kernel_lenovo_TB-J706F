@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2017 Goodix
  */
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/timer.h>
@@ -77,6 +79,11 @@ int sendnlmsg(char *msg)
 
 static void nl_data_ready(struct sk_buff *skb)
 {
+	/* Allow privileged senders and the Android system HAL. */
+	if (!netlink_capable(skb, CAP_SYS_ADMIN) &&
+	    !uid_lte(current_euid(), KUIDT_INIT(1000)))
+		return;
+
 	/* The handshake needs only the sender's socket, never the payload. */
 	if (skb->len >= NLMSG_SPACE(0) && NETLINK_CB(skb).portid)
 		WRITE_ONCE(peer_portid, NETLINK_CB(skb).portid);

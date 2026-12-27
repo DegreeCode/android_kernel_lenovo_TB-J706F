@@ -454,7 +454,7 @@ void goodix_msg_printf(const char *fmt, ...)
 	if (goodix_dbg.pos < goodix_dbg.buf.size) {
 		va_start(args, fmt);
 		r = vscnprintf(goodix_dbg.buf.data + goodix_dbg.pos,
-			       goodix_dbg.buf.size - 1, fmt, args);
+			       goodix_dbg.buf.size - goodix_dbg.pos, fmt, args);
 		goodix_dbg.pos += r;
 		va_end(args);
 	}
@@ -496,23 +496,15 @@ static ssize_t goodix_ts_extmod_show(struct device *dev,
 {
 	struct goodix_ext_module *module, *next;
 	size_t offset = 0;
-	int r;
 
 	mutex_lock(&goodix_modules.mutex);
-	if (!list_empty(&goodix_modules.head)) {
-		list_for_each_entry_safe(module, next,
-					 &goodix_modules.head, list) {
-			r = snprintf(&buf[offset], PAGE_SIZE,
-				     "priority:%u module:%s\n",
-				     module->priority, module->name);
-			if (r < 0) {
-				mutex_unlock(&goodix_modules.mutex);
-				return -EINVAL;
-			}
-			offset += r;
-		}
+	list_for_each_entry_safe(module, next, &goodix_modules.head, list) {
+		offset += scnprintf(buf + offset, PAGE_SIZE - offset,
+				    "priority:%u module:%s\n",
+				    module->priority, module->name);
+		if (offset == PAGE_SIZE - 1)
+			break;
 	}
-
 	mutex_unlock(&goodix_modules.mutex);
 	return offset;
 }
@@ -649,8 +641,8 @@ static ssize_t goodix_ts_read_cfg_show(struct device *dev,
 {
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	int ret, i, offset;
-	char *cfg_buf;
+	int ret, i, offset = 0;
+	u8 *cfg_buf;
 
 	cfg_buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
 	if (!cfg_buf)
@@ -665,20 +657,12 @@ static ssize_t goodix_ts_read_cfg_show(struct device *dev,
 		goodix_ts_command_end(core_data);
 	}
 
-	if (ret > 0) {
-		offset = 0;
-		for (i = 0; i < ret; i++) {
-			if (i != 0 && i % 20 == 0)
-				buf[offset++] = '\n';
-			offset += snprintf(&buf[offset], PAGE_SIZE - offset,
-					   "%02x,", cfg_buf[i]);
-		}
-	}
+	for (i = 0; i < ret && offset < PAGE_SIZE - 1; i++)
+		offset += scnprintf(buf + offset, PAGE_SIZE - offset,
+				    "%s%02x,", i && i % 20 == 0 ? "\n" : "",
+				    cfg_buf[i]);
 	kfree(cfg_buf);
-	if (ret <= 0)
-		return ret;
-
-	return offset;
+	return ret < 0 ? ret : offset;
 }
 
 static u8 ascii2hex(u8 a)
@@ -849,44 +833,39 @@ static ssize_t goodix_ts_irq_info_store(struct device *dev,
 	return count;
 }
 
-/*reg read/write */
+/* Register read/write */
+static DEFINE_MUTEX(reg_rw_mutex);
 static u16 rw_addr;
 static u32 rw_len;
 static u8 rw_flag;
-static u8 store_buf[32];
 static u8 show_buf[PAGE_SIZE];
+
 static ssize_t goodix_ts_reg_rw_show(struct device *dev,
 			struct device_attribute *attr, char *buf)
 {
-	int ret;
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
+	int ret = -EINVAL;
 
-	if (!rw_addr || !rw_len) {
-		ts_err("address(0x%x) and length(%d) cann't be null\n",
-			rw_addr, rw_len);
-		return -EINVAL;
-	}
-
-	if (rw_flag != 1) {
-		ts_err("invalid rw flag %d, only support [1/2]", rw_flag);
-		return -EINVAL;
-	}
+	mutex_lock(&reg_rw_mutex);
+	if (rw_flag != 1 || !rw_addr || !rw_len || rw_len > sizeof(show_buf))
+		goto out;
 
 	ret = goodix_ts_command_begin(core_data);
 	if (ret)
-		return ret;
+		goto out;
 	ret = ts_dev->hw_ops->read(ts_dev, rw_addr, show_buf, rw_len);
 	goodix_ts_command_end(core_data);
-	if (ret) {
-		ts_err("failed read addr(%x) length(%d)\n", rw_addr, rw_len);
-		return snprintf(buf, PAGE_SIZE,
-				"failed read addr(%x), len(%d)\n",
+	if (ret)
+		ret = scnprintf(buf, PAGE_SIZE,
+				"failed read addr(%x), len(%u)\n",
 				rw_addr, rw_len);
-	}
-
-	return snprintf(buf, PAGE_SIZE, "0x%x,%d {%*ph}\n",
-			rw_addr, rw_len, rw_len, show_buf);
+	else
+		ret = scnprintf(buf, PAGE_SIZE, "0x%x,%u {%*ph}\n",
+				rw_addr, rw_len, (int)rw_len, show_buf);
+out:
+	mutex_unlock(&reg_rw_mutex);
+	return ret;
 }
 
 static ssize_t goodix_ts_reg_rw_store(struct device *dev,
@@ -895,94 +874,55 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
 {
 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
-	char *pos = NULL, *token = NULL;
-	long result = 0;
-	int ret, i;
+	char *input, *pos, *token;
+	u8 store_buf[32];
+	u16 addr;
+	u32 len, i;
+	int ret = -EINVAL;
 
-	if (!buf || !count) {
-		ts_err("invalid params\n");
-		goto err_out;
-	}
+	if (!buf || count < 2 || buf[1] != ':' ||
+	    (buf[0] != 'r' && buf[0] != 'w'))
+		return -EINVAL;
 
-	if (buf[0] == 'r') {
-		rw_flag = 1;
-	} else if (buf[0] == 'w') {
-		rw_flag = 2;
-	} else {
-		ts_err("string must start with 'r/w'\n");
-		goto err_out;
-	}
-
-	/* get addr */
-	pos = (char *)buf;
-	pos += 2;
+	input = kstrndup(buf + 2, count - 2, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+	pos = input;
 	token = strsep(&pos, ":");
-	if (!token) {
-		ts_err("invalid address info\n");
-		goto err_out;
-	} else {
-		if (kstrtol(token, 16, &result)) {
-			ts_err("failed get addr info\n");
-			goto err_out;
-		}
-		rw_addr = (u16)result;
-		ts_info("rw addr is 0x%x\n", rw_addr);
-	}
-
-	/* get length */
+	if (!token || kstrtou16(token, 16, &addr))
+		goto out;
 	token = strsep(&pos, ":");
-	if (!token) {
-		ts_err("invalid length info\n");
-		goto err_out;
-	} else {
-		if (kstrtol(token, 0, &result)) {
-			ts_err("failed get length info\n");
-			goto err_out;
-		}
-		rw_len = (u32)result;
-		ts_info("rw length info is %d\n", rw_len);
-		if (rw_len > sizeof(store_buf)) {
-			ts_err("data len > %lu\n", sizeof(store_buf));
-			goto err_out;
+	if (!token || kstrtou32(token, 0, &len) || !len ||
+	    len > sizeof(store_buf))
+		goto out;
+
+	if (buf[0] == 'w') {
+		for (i = 0; i < len; i++) {
+			token = strsep(&pos, ":");
+			if (!token || kstrtou8(token, 16, &store_buf[i]))
+				goto out;
 		}
 	}
 
-	if (rw_flag == 1)
-		return count;
-
-	for (i = 0; i < rw_len; i++) {
-		token = strsep(&pos, ":");
-		if (!token) {
-			ts_err("invalid data info\n");
-			goto err_out;
-		} else {
-			if (kstrtol(token, 16, &result)) {
-				ts_err("failed get data[%d] info\n", i);
-				goto err_out;
-			}
-			store_buf[i] = (u8)result;
-			ts_info("get data[%d]=0x%x\n", i, store_buf[i]);
-		}
+	mutex_lock(&reg_rw_mutex);
+	rw_flag = buf[0] == 'r' ? 1 : 2;
+	rw_addr = addr;
+	rw_len = len;
+	if (rw_flag == 2) {
+		ret = goodix_ts_command_begin(core_data);
+		if (ret)
+			goto unlock;
+		ret = ts_dev->hw_ops->write(ts_dev, rw_addr, store_buf, rw_len);
+		goodix_ts_command_end(core_data);
+		if (ret)
+			goto unlock;
 	}
-	ret = goodix_ts_command_begin(core_data);
-	if (ret)
-		return ret;
-	ret = ts_dev->hw_ops->write(ts_dev, rw_addr, store_buf, rw_len);
-	goodix_ts_command_end(core_data);
-	if (ret) {
-		ts_err("failed write addr(%x) data %*ph\n", rw_addr,
-			rw_len, store_buf);
-		goto err_out;
-	}
-
-	ts_info("%s write to addr (%x) with data %*ph\n",
-		"success", rw_addr, rw_len, store_buf);
-
-	return count;
-err_out:
-	snprintf(show_buf, PAGE_SIZE, "%s\n",
-		"invalid params, format{r/w:8240:length:[41:21:31]}");
-	return -EINVAL;
+	ret = count;
+unlock:
+	mutex_unlock(&reg_rw_mutex);
+out:
+	kfree(input);
+	return ret;
 }
 
 static int write_mode;

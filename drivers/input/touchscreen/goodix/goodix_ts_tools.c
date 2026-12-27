@@ -25,6 +25,7 @@
 #include <linux/list.h>
 #include <linux/ioctl.h>
 #include <linux/wait.h>
+#include <asm/unaligned.h>
 #include "goodix_ts_core.h"
 
 #define GOODIX_TOOLS_NAME		"gtp_tools"
@@ -47,6 +48,7 @@
 #define IRQ_FALG	(0x01 << 2)
 
 #define I2C_MSG_HEAD_LEN	20
+#define GOODIX_TOOLS_MAX_LENGTH	8192
 #define TS_REG_COORDS_BASE	0x4100
 
 /*
@@ -108,8 +110,9 @@ static int async_read(struct goodix_tools_dev *dev, void __user *arg)
 	}
 	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
 			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	length = get_unaligned_le32(i2c_msg_head + 4);
+	if (!length || length > GOODIX_TOOLS_MAX_LENGTH)
+		return -EINVAL;
 
 	databuf = kzalloc(length, GFP_KERNEL);
 	if (!databuf) {
@@ -154,8 +157,9 @@ static int read_config_data(struct goodix_ts_core *core, void __user *arg)
 	}
 	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
 		   + (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-		 + (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	length = get_unaligned_le32(i2c_msg_head + 4);
+	if (!length || length > GOODIX_TOOLS_MAX_LENGTH)
+		return -EINVAL;
 	ts_info("read config,reg_addr=0x%x, length=%d", reg_addr, length);
 	if (!reg_addr && length < GOODIX_CFG_LEN)
 		return -EINVAL;
@@ -226,8 +230,9 @@ static int sync_read(struct goodix_tools_dev *dev, void __user *arg)
 	}
 	tools_data.reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
 				+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	tools_data.length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-				+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	tools_data.length = get_unaligned_le32(i2c_msg_head + 4);
+	if (!tools_data.length || tools_data.length > GOODIX_TOOLS_MAX_LENGTH)
+		return -EINVAL;
 	tools_data.filled = false;
 	tools_data.cancelled = false;
 
@@ -292,8 +297,9 @@ static int async_write(struct goodix_tools_dev *dev, void __user *arg)
 	}
 	reg_addr = i2c_msg_head[0] + (i2c_msg_head[1] << 8)
 			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
-	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
-			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+	length = get_unaligned_le32(i2c_msg_head + 4);
+	if (!length || length > GOODIX_TOOLS_MAX_LENGTH)
+		return -EINVAL;
 
 	databuf = kzalloc(length, GFP_KERNEL);
 	if (!databuf) {
@@ -424,7 +430,8 @@ static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
 	case GTP_SEND_COMMAND:
 		ret = copy_from_user(&temp_cmd, (void __user *)arg,
 					sizeof(struct goodix_ts_cmd));
-		if (ret) {
+		if (ret || !temp_cmd.length ||
+		    temp_cmd.length > sizeof(temp_cmd.cmds)) {
 			ret = -EINVAL;
 			goto err_out;
 		}

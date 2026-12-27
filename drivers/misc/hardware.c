@@ -105,17 +105,21 @@ static struct smem_nv * smem_read_nv(void)
 	struct smem_nv * buf;
 	size_t size;
 
-	if (gsmem_nv != NULL)
-		return gsmem_nv;
+	mutex_lock(&hardware_list_mutex);
+	buf = gsmem_nv;
+	if (buf)
+		goto out;
 
 	buf = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_ID_VENDOR2, &size);
-	if (IS_ERR_OR_NULL(buf)) {
-		printk(KERN_ERR "SMEM_ID_VENDOR_READ_NV smem_alloc failed\n");
+	if (IS_ERR_OR_NULL(buf) || size < sizeof(struct smem_nv)) {
+		pr_err("Invalid SMEM_ID_VENDOR2 NV data\n");
 		buf = NULL;
+		goto out;
 	}
 
 	gsmem_nv = buf;
-
+out:
+	mutex_unlock(&hardware_list_mutex);
 	return buf;
 }
 

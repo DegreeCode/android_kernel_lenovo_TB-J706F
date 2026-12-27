@@ -336,7 +336,7 @@ int himax_common_proc_init(void)
 #endif
 
 #ifdef HX_HIGH_SENSE
-	himax_proc_HSEN_file = proc_create(HIMAX_PROC_HSEN_FILE, 0666,
+	himax_proc_HSEN_file = proc_create(HIMAX_PROC_HSEN_FILE, 0640,
 				himax_touch_proc_dir, &himax_proc_HSEN_ops);
 
 	if (himax_proc_HSEN_file == NULL) {
@@ -346,7 +346,7 @@ int himax_common_proc_init(void)
 
 #endif
 #ifdef HX_SMART_WAKEUP
-	himax_proc_SMWP_file = proc_create(HIMAX_PROC_SMWP_FILE, 0666,
+	himax_proc_SMWP_file = proc_create(HIMAX_PROC_SMWP_FILE, 0640,
 				himax_touch_proc_dir, &himax_proc_SMWP_ops);
 
 	if (himax_proc_SMWP_file == NULL) {
@@ -354,7 +354,7 @@ int himax_common_proc_init(void)
 		goto fail_2;
 	}
 
-	himax_proc_GESTURE_file = proc_create(HIMAX_PROC_GESTURE_FILE, 0666,
+	himax_proc_GESTURE_file = proc_create(HIMAX_PROC_GESTURE_FILE, 0640,
 			himax_touch_proc_dir, &himax_proc_Gesture_ops);
 
 	if (himax_proc_GESTURE_file == NULL) {

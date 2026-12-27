@@ -1,3 +1,4 @@
+#include <asm/unaligned.h>
 #include "goodix_cfg_bin.h"
 
 extern struct goodix_module goodix_modules;
@@ -14,8 +15,9 @@ static void goodix_cfg_pkg_leToCpu(struct goodix_cfg_package *pkg);
 static int goodix_parse_cfg_bin(struct goodix_cfg_bin *cfg_bin)
 {
 	u8 checksum;
-	int i, r;
-	u16 offset1, offset2;
+	unsigned int i, table_end, offset1, offset2;
+	const u8 *offsets;
+	int r;
 
 	if (!cfg_bin->bin_data || cfg_bin->bin_data_len == 0) {
 		ts_err("NO cfg_bin data, cfg_bin data length:%d",
@@ -25,7 +27,7 @@ static int goodix_parse_cfg_bin(struct goodix_cfg_bin *cfg_bin)
 	}
 
 	/* copy cfg_bin head info */
-	if (cfg_bin->bin_data_len < sizeof(struct goodix_cfg_bin_head)) {
+	if (cfg_bin->bin_data_len < TS_CFG_BIN_HEAD_LEN) {
 		ts_err("Invalid cfg_bin size:%d", cfg_bin->bin_data_len);
 		r = -EINVAL;
 		goto exit;
@@ -41,6 +43,11 @@ static int goodix_parse_cfg_bin(struct goodix_cfg_bin *cfg_bin)
 		r = -EINVAL;
 		goto exit;
 	}
+
+	table_end = TS_CFG_BIN_HEAD_LEN +
+		    cfg_bin->head.pkg_num * TS_CFG_OFFSET_LEN;
+	if (!cfg_bin->head.pkg_num || table_end > cfg_bin->bin_data_len)
+		return -EINVAL;
 
 	/*check cfg_bin valid*/
 	checksum = 0;
@@ -63,29 +70,23 @@ static int goodix_parse_cfg_bin(struct goodix_cfg_bin *cfg_bin)
 		goto exit;
 	}
 
-	/*get cfg_pkg's info*/
+	offsets = cfg_bin->bin_data + TS_CFG_BIN_HEAD_LEN;
 	for (i = 0; i < cfg_bin->head.pkg_num; i++) {
-		/*get cfg pkg length*/
-		if (i == cfg_bin->head.pkg_num - 1) {
-			offset1 = cfg_bin->bin_data[TS_CFG_BIN_HEAD_LEN + i * TS_CFG_OFFSET_LEN] +
-				(cfg_bin->bin_data[TS_CFG_BIN_HEAD_LEN + i * TS_CFG_OFFSET_LEN + 1] << 8);
+		offset1 = get_unaligned_le16(offsets);
+		offsets += TS_CFG_OFFSET_LEN;
+		if (i + 1 < cfg_bin->head.pkg_num)
+			offset2 = get_unaligned_le16(offsets);
+		else
+			offset2 = cfg_bin->bin_data_len;
 
-			cfg_bin->cfg_pkgs[i].pkg_len = cfg_bin->bin_data_len - offset1;
-		} else {
-			offset1 = cfg_bin->bin_data[TS_CFG_BIN_HEAD_LEN + i * TS_CFG_OFFSET_LEN] +
-				(cfg_bin->bin_data[TS_CFG_BIN_HEAD_LEN + i * TS_CFG_OFFSET_LEN + 1] << 8);
-
-			offset2 = cfg_bin->bin_data[TS_CFG_BIN_HEAD_LEN + i * TS_CFG_OFFSET_LEN + 2] +
-				(cfg_bin->bin_data[TS_CFG_BIN_HEAD_LEN + i * TS_CFG_OFFSET_LEN + 3] << 8);
-
-			if (offset2 <= offset1) {
-				ts_err("offset error,pkg:%d, offset1:%d, offset2:%d", i, offset1, offset2);
-				r = -EINVAL;
-				goto exit;
-			}
-
-			cfg_bin->cfg_pkgs[i].pkg_len = offset2 - offset1;
+		if (offset1 < table_end || offset1 >= cfg_bin->bin_data_len ||
+		    offset2 <= offset1 || offset2 > cfg_bin->bin_data_len ||
+		    offset2 - offset1 < TS_PKG_HEAD_LEN) {
+			ts_err("Invalid package %u offsets %u..%u", i,
+			       offset1, offset2);
+			return -EINVAL;
 		}
+		cfg_bin->cfg_pkgs[i].pkg_len = offset2 - offset1;
 		/*get cfg pkg head*/
 		memcpy(&cfg_bin->cfg_pkgs[i].cnst_info,
 		       &cfg_bin->bin_data[offset1], TS_PKG_CONST_INFO_LEN);
@@ -439,7 +440,7 @@ static int goodix_read_cfg_bin(struct device *dev, struct goodix_cfg_bin *cfg_bi
 		goto exit;
 	}
 
-	if (firmware->size <= 0) {
+	if (firmware->size < TS_CFG_BIN_HEAD_LEN || firmware->size > UINT_MAX) {
 		ts_err("request_firmware, cfg_bin length ERROR,len:%zu",
 		       firmware->size);
 		r = -EINVAL;

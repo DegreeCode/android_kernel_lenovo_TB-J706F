@@ -45,6 +45,7 @@
 #include <linux/kthread.h>
 #include <linux/completion.h>
 #include <linux/version.h>
+#include <asm/unaligned.h>
 
 #include "dbmdx-interface.h"
 #include "dbmdx-customer.h"
@@ -3216,10 +3217,11 @@ static ssize_t dbmdx_acoustic_model_build_gram_net_no_headers(
 
 	pos += head_size;
 
-	if (pos + gram_size > MAX_AMODEL_SIZE) {
+	if (gram_size > MAX_AMODEL_SIZE - pos - head_size - sizeof(u32)) {
 		dev_err(p->dev,
 			"%s: adding gram exceeds max size %zd>%d\n",
-			__func__, pos + gram_size + 6, MAX_AMODEL_SIZE);
+			__func__, pos + gram_size + head_size + sizeof(u32),
+			MAX_AMODEL_SIZE);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3263,10 +3265,11 @@ static ssize_t dbmdx_acoustic_model_build_gram_net_no_headers(
 
 	pos += head_size;
 
-	if (pos + net_size + 6 > MAX_AMODEL_SIZE) {
+	if (net_size > MAX_AMODEL_SIZE - pos - sizeof(u32)) {
 		dev_err(p->dev,
 			"%s: adding net exceeds max size %zd>%d\n",
-			__func__, pos + net_size + 6, MAX_AMODEL_SIZE);
+			__func__, pos + net_size + sizeof(u32),
+			MAX_AMODEL_SIZE);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3284,7 +3287,7 @@ static ssize_t dbmdx_acoustic_model_build_gram_net_no_headers(
 		goto out;
 	}
 
-	*(unsigned long *)(amodel_buf + pos + net_size) = checksum;
+	put_unaligned_le32((u32)checksum, amodel_buf + pos + net_size);
 
 	*amodel_size = (ssize_t)(pos + net_size + 4);
 
@@ -3325,10 +3328,11 @@ static ssize_t dbmdx_acoustic_model_build_single_no_headers(
 
 	pos += head_size;
 
-	if (pos + model_size > MAX_AMODEL_SIZE) {
+	if (model_size > MAX_AMODEL_SIZE - pos - sizeof(u32)) {
 		dev_err(p->dev,
 			"%s: model exceeds max size %zd>%d\n",
-			__func__, pos + model_size + 6, MAX_AMODEL_SIZE);
+			__func__, pos + model_size + sizeof(u32),
+			MAX_AMODEL_SIZE);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3348,7 +3352,7 @@ static ssize_t dbmdx_acoustic_model_build_single_no_headers(
 		goto out;
 	}
 
-	*(unsigned long *)(amodel_buf + pos) = checksum;
+	put_unaligned_le32((u32)checksum, amodel_buf + pos);
 
 	*amodel_size = (ssize_t)(pos + 4);
 
@@ -3375,6 +3379,10 @@ static ssize_t dbmdx_acoustic_model_build_from_multichunk_file(
 	ssize_t head_size = DBMDX_AMODEL_HEADER_SIZE;
 	ssize_t enc_head_size = DBMDX_AMODEL_HEADER_SIZE - 2;
 	size_t encoded_size;
+	u32 words;
+
+	if (file_size < 0)
+		return -EINVAL;
 
 	src_pos = 0;
 	target_pos = 0;
@@ -3403,31 +3411,27 @@ static ssize_t dbmdx_acoustic_model_build_from_multichunk_file(
 
 		memcpy(head + 2, file_data + src_pos, enc_head_size);
 
-		encoded_size = (size_t)(head[4] | (head[5]<<8) |
-					(head[6]<<16) | (head[7]<<24)) * 2;
-
+		words = get_unaligned_le32(head + 4);
 		src_pos += enc_head_size;
 
-		if (encoded_size > (file_size - src_pos)) {
-			dev_err(p->dev,	"%s: Encoded size > File size\n",
-					__func__);
+		if (words > (file_size - src_pos) / 2) {
+			dev_err(p->dev, "%s: Encoded size > File size\n",
+				__func__);
+			ret = -EINVAL;
+			goto out;
+		}
+		encoded_size = (size_t)words * 2;
+
+		if (target_pos + head_size + encoded_size + sizeof(u32) >
+		    MAX_AMODEL_SIZE) {
+			dev_err(p->dev, "%s: adding chunk exceeds max size\n",
+				__func__);
 			ret = -EINVAL;
 			goto out;
 		}
 
 		memcpy(amodel_buf + target_pos, head, head_size);
-
 		target_pos += head_size;
-
-		if (target_pos + encoded_size + 6 > MAX_AMODEL_SIZE) {
-			dev_err(p->dev,
-				"%s: adding chunk exceeds max size %zd>%d\n",
-				__func__,
-				target_pos + encoded_size + 6, MAX_AMODEL_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-
 		memcpy(amodel_buf + target_pos, file_data + src_pos,
 			encoded_size);
 
@@ -3456,7 +3460,7 @@ static ssize_t dbmdx_acoustic_model_build_from_multichunk_file(
 		goto out;
 	}
 
-	*(unsigned long *)(amodel_buf + target_pos) = checksum;
+	put_unaligned_le32((u32)checksum, amodel_buf + target_pos);
 
 	*amodel_size = (ssize_t)(target_pos + 4);
 
@@ -3487,7 +3491,7 @@ static ssize_t dbmdx_acoustic_model_build_from_svt_multichunk_file(
 
 	target_pos = 0;
 
-	if (file_size < 4) {
+	if (file_size < 8) {
 		dev_err(p->dev, "%s: File size is too small\n", __func__);
 		ret = -EINVAL;
 		goto out;
@@ -3516,8 +3520,7 @@ static ssize_t dbmdx_acoustic_model_build_from_svt_multichunk_file(
 	 */
 
 	/* The size is encoded in bytes */
-	net_size = (size_t)(file_data[0] | (file_data[1]<<8) |
-				(file_data[2]<<16) | (file_data[3]<<24));
+	net_size = get_unaligned_le32(file_data);
 
 	/* File size should be at least:
 	 * net_data_size + 4 bytes net_size + 4 bytes gram_size
@@ -3528,27 +3531,20 @@ static ssize_t dbmdx_acoustic_model_build_from_svt_multichunk_file(
 		goto out;
 	}
 
-	gram_size = (size_t)(file_data[net_size+4] |
-				(file_data[net_size+5]<<8) |
-				(file_data[net_size+6]<<16) |
-				(file_data[net_size+7]<<24));
+	gram_size = get_unaligned_le32(file_data + net_size + 4);
 
 	/* File size should be at least:
 	 * gram_data_size + net_data_size + 4 bytes net_size + 4 bytes gram_size
 	 */
-	if ((net_size + gram_size + 8) > file_size) {
+	if (gram_size > file_size - 8 - net_size) {
 		dev_err(p->dev,	"%s: Encoded size > File size\n", __func__);
 		ret = -EINVAL;
 		goto out;
 	}
 
-	if (net_size + gram_size +
-			DBMDX_AMODEL_HEADER_SIZE*2 > MAX_AMODEL_SIZE) {
-		dev_err(p->dev,
-				"%s: Amodel exceeds max amodel size %zd>%d\n",
-				__func__,
-				net_size + gram_size +
-				DBMDX_AMODEL_HEADER_SIZE*2, MAX_AMODEL_SIZE);
+	if (net_size + gram_size + 2 * head_size + sizeof(u32) >
+	    MAX_AMODEL_SIZE) {
+		dev_err(p->dev, "%s: Amodel exceeds max size\n", __func__);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3611,7 +3607,7 @@ static ssize_t dbmdx_acoustic_model_build_from_svt_multichunk_file(
 		goto out;
 	}
 
-	*(unsigned long *)(amodel_buf + target_pos) = checksum;
+	put_unaligned_le32((u32)checksum, amodel_buf + target_pos);
 
 	*amodel_size = (ssize_t)(target_pos + 4);
 
@@ -3695,12 +3691,18 @@ static int dbmdx_acoustic_model_build_from_external(struct dbmdx_private *p,
 	int chunk_idx;
 	size_t off = 0;
 	struct amodel_info *cur_amodel = NULL;
-	unsigned int cur_amodel_options = p->pdata->amodel_options;
+	unsigned int cur_amodel_options;
+	u32 chunk_size;
 	int ret = 0;
 
 	if (!p)
 		return -EAGAIN;
 
+	if (!amodel_data || size < 3)
+		return -EINVAL;
+
+	p->lock(p);
+	cur_amodel_options = p->pdata->amodel_options;
 	cur_val = amodel_data[0];
 	off += 1;
 
@@ -3725,61 +3727,51 @@ static int dbmdx_acoustic_model_build_from_external(struct dbmdx_private *p,
 	dev_dbg(p->dev, "%s: Num Of Amodel files %d\n", __func__,
 							num_of_amodel_files);
 
-	for (chunk_idx = 0; chunk_idx < num_of_amodel_files; chunk_idx++)
-		files_data[chunk_idx] = NULL;
+	if (num_of_amodel_files < 1 ||
+	    num_of_amodel_files > DBMDX_AMODEL_MAX_CHUNKS) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	for (chunk_idx = 0; chunk_idx < num_of_amodel_files; chunk_idx++) {
-
-		/* The size is encoded in bytes */
-		amodel_files_size[chunk_idx] = (ssize_t)(amodel_data[off] |
-						(amodel_data[off+1]<<8) |
-						(amodel_data[off+2]<<16) |
-						(amodel_data[off+3]<<24));
-		off += 4;
-		dev_dbg(p->dev, "%s: Chunk size %d\n", __func__,
-			(int)(amodel_files_size[chunk_idx]));
-
-		/* File size should be at least:
-		 * net_data_size + 4 bytes net_size + 4 bytes gram_size
-		 */
-		if (amodel_files_size[chunk_idx] > (size - off)) {
-			dev_err(p->dev,	"%s: Chunk size exceeds buffer size\n",
-					__func__);
+		if (size - off < sizeof(u32)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		chunk_size = get_unaligned_le32(amodel_data + off);
+		off += sizeof(u32);
+		if (!chunk_size || chunk_size > size - off) {
 			ret = -EINVAL;
 			goto out;
 		}
 
-		if (amodel_files_size[chunk_idx] == 0) {
-			dev_warn(p->dev, "%s Chunk size is 0. Ignore...\n",
-				__func__);
-			ret = -ENOENT;
-			goto out;
-		}
-
-		files_data[chunk_idx] = &(amodel_data[off]);
-		off += amodel_files_size[chunk_idx];
-
-		dev_dbg(p->dev, "%s Chunk #%d size=%zu bytes\n",
-			__func__, chunk_idx, amodel_files_size[chunk_idx]);
+		amodel_files_size[chunk_idx] = chunk_size;
+		files_data[chunk_idx] = amodel_data + off;
+		off += chunk_size;
 	}
 
 	if (amode == LOAD_AMODEL_PRIMARY) {
 		cur_amodel = &(p->primary_amodel);
-		p->pdata->amodel_options = amodel_options;
 	} else if (amode == LOAD_AMODEL_2NDARY) {
 		cur_amodel = &(p->secondary_amodel);
-		p->pdata->amodel_options = amodel_options;
 	}
 #ifdef DMBDX_OKG_AMODEL_SUPPORT
 	else if (amode == LOAD_AMODEL_OKG) {
 		cur_amodel = &(p->okg_amodel);
-		p->pdata->amodel_options = DBMDX_AMODEL_INCLUDES_HEADERS;
+		amodel_options = DBMDX_AMODEL_INCLUDES_HEADERS;
 	}
 #endif
 
 	if (cur_amodel == NULL) {
 		dev_err(p->dev,	"%s: amodel loading mode is not supported\n",
 			__func__);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (num_of_amodel_files < 2 &&
+	    !(amodel_options & (DBMDX_AMODEL_INCLUDES_HEADERS |
+				 DBMDX_AMODEL_SINGLE_FILE_NO_HEADER))) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3793,6 +3785,7 @@ static int dbmdx_acoustic_model_build_from_external(struct dbmdx_private *p,
 	}
 
 	cur_amodel->amodel_loaded = false;
+	p->pdata->amodel_options = amodel_options;
 
 	ret = dbmdx_acoustic_model_build(p,
 					num_of_amodel_files,
@@ -3803,8 +3796,6 @@ static int dbmdx_acoustic_model_build_from_external(struct dbmdx_private *p,
 					&cur_amodel->amodel_size,
 					&cur_amodel->num_of_amodel_chunks,
 					cur_amodel->amodel_chunks_size);
-
-	p->pdata->amodel_options = cur_amodel_options;
 
 	if (ret <= 0) {
 		dev_err(p->dev,	"%s: amodel build failed: %d\n",
@@ -3817,6 +3808,8 @@ static int dbmdx_acoustic_model_build_from_external(struct dbmdx_private *p,
 
 	cur_amodel->amodel_loaded = true;
 out:
+	p->pdata->amodel_options = cur_amodel_options;
+	p->unlock(p);
 	return ret;
 }
 #endif
@@ -12233,7 +12226,7 @@ static int dbmdx_va_amodel_load_dummy_model(struct dbmdx_private *p,
 		goto out;
 	}
 
-	*(unsigned long *)(amodel_buf + target_pos) = checksum;
+	put_unaligned_le32((u32)checksum, amodel_buf + target_pos);
 
 	*amodel_size = (ssize_t)(target_pos + 4);
 
@@ -16878,15 +16871,19 @@ static ssize_t dbmdx_raw_cmd_show(struct device *dev,
 #define __MAX_RAW_READ       16
 	u8 values[__MAX_RAW_READ];
 
+	p->lock(p);
 	read = p->chip->read(p, values, __MAX_RAW_READ);
+	p->unlock(p);
 
 	if (read > 0) {
+		if (read > __MAX_RAW_READ)
+			read = __MAX_RAW_READ;
 		for (i = 0; i < read; i++)
-			ret += snprintf(&buf[ret], PAGE_SIZE,
+			ret += scnprintf(&buf[ret], PAGE_SIZE - ret,
 							" %02x", values[i]);
 	}
 
-	ret += snprintf(&buf[ret], PAGE_SIZE, "\n");
+	ret += scnprintf(&buf[ret], PAGE_SIZE - ret, "\n");
 	return ret;
 #undef __MAX_RAW_READ
 }
@@ -16896,11 +16893,8 @@ static ssize_t dbmdx_raw_cmd_store(struct device *dev,
 					const char *buf, size_t size)
 {
 	struct dbmdx_private *p = dev_get_drvdata(dev);
-	const char *s = " ";
-	char *mbuf;
-	char *tok;
-	ssize_t i = 0, o;
-	int ret = 0;
+	char *mbuf, *cursor, *tok;
+	ssize_t i = 0, ret;
 #define __RAW_CMD_INPUT      500
 	u8 values[__RAW_CMD_INPUT];
 
@@ -16911,28 +16905,39 @@ static ssize_t dbmdx_raw_cmd_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	mbuf = kstrndup(buf, __RAW_CMD_INPUT * 3, GFP_KERNEL);
+	mbuf = kstrndup(buf, size, GFP_KERNEL);
 	if (!mbuf)
 		return -ENOMEM;
 
-	do {
-		tok = strsep(&mbuf, s);
-		if (tok) {
-			ret = kstrtou8(tok, 16, &values[i]);
-			if (ret)
-				break;
-			i++;
+	cursor = mbuf;
+	while ((tok = strsep(&cursor, " \t\r\n")) != NULL) {
+		if (!*tok)
+			continue;
+		if (i >= __RAW_CMD_INPUT) {
+			ret = -EINVAL;
+			goto out;
 		}
-	} while (tok);
-
-	if (ret == 0) {
-		o = dbmdx_send_data(p, values, i);
-		if (o != i) {
-			dev_err(p->dev, "%s: send %zd/%zd bytes\n",
-					 __func__, o, i);
-		}
+		ret = kstrtou8(tok, 16, &values[i]);
+		if (ret)
+			goto out;
+		i++;
 	}
-	return size;
+
+	if (!i) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	p->lock(p);
+	ret = dbmdx_send_data(p, values, i);
+	p->unlock(p);
+	if (ret == i)
+		ret = size;
+	else if (ret >= 0)
+		ret = -EIO;
+out:
+	kfree(mbuf);
+	return ret;
 #undef __RAW_CMD_INPUT
 }
 
@@ -19107,7 +19112,8 @@ static int dbmdx_external_amodel_put(const unsigned int __user *bytes,
 		dev_err(p->dev,
 			"%s: Error building amodel from provided buffer\n",
 			__func__);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto out_mem;
 	}
 
 out_mem:

@@ -2808,15 +2808,16 @@ int himax_touch_proc_init(void)
 		goto fail_10;
 	}
 
-	himax_proc_SENSE_ON_OFF_file = proc_create(HIMAX_PROC_SENSE_ON_OFF_FILE, 0666,
-					himax_touch_proc_dir, &himax_proc_sense_on_off_ops);
+	himax_proc_SENSE_ON_OFF_file = proc_create(HIMAX_PROC_SENSE_ON_OFF_FILE,
+			0640, himax_touch_proc_dir,
+			&himax_proc_sense_on_off_ops);
 	if (himax_proc_SENSE_ON_OFF_file == NULL) {
 		E(" %s: proc SENSE_ON_OFF file create failed!\n", __func__);
 		goto fail_16;
 	}
 
 #ifdef HX_ESD_RECOVERY
-	himax_proc_ESD_cnt_file = proc_create(HIMAX_PROC_ESD_CNT_FILE, 0666,
+	himax_proc_ESD_cnt_file = proc_create(HIMAX_PROC_ESD_CNT_FILE, 0640,
 					himax_touch_proc_dir, &himax_proc_esd_cnt_ops);
 
 	if (himax_proc_ESD_cnt_file == NULL) {
@@ -2825,7 +2826,7 @@ int himax_touch_proc_init(void)
 	}
 
 #endif
-	himax_proc_CRC_test_file = proc_create(HIMAX_PROC_CRC_TEST_FILE, 0666,
+	himax_proc_CRC_test_file = proc_create(HIMAX_PROC_CRC_TEST_FILE, 0640,
 					himax_touch_proc_dir, &himax_proc_CRC_test_ops);
 
 	if (himax_proc_CRC_test_file == NULL) {
@@ -2834,7 +2835,7 @@ int himax_touch_proc_init(void)
 	}
 
 #if defined(CONFIG_TOUCHSCREEN_HIMAX_ITO_TEST)
-	himax_proc_ito_test_file = proc_create(HIMAX_PROC_ITO_TEST_FILE, 0777,
+	himax_proc_ito_test_file = proc_create(HIMAX_PROC_ITO_TEST_FILE, 0640,
 					himax_touch_proc_dir, &himax_proc_ito_test_ops);
 
 	if (himax_proc_ito_test_file == NULL) {

@@ -381,7 +381,10 @@ int goodix_i2c_write(struct goodix_ts_device *dev, unsigned int reg,
 			.flags = !I2C_M_RD,
 	};
 
-	if (likely(len + TS_ADDR_LENGTH < sizeof(put_buf))) {
+	if (len > UINT_MAX - TS_ADDR_LENGTH)
+		return -EINVAL;
+
+	if (likely(len < sizeof(put_buf) - TS_ADDR_LENGTH)) {
 		/* code optimize,use stack memory*/
 		msg.buf = &put_buf[0];
 	} else {
@@ -422,7 +425,7 @@ int goodix_i2c_write(struct goodix_ts_device *dev, unsigned int reg,
 	}
 
 write_exit:
-	if (likely(len + TS_ADDR_LENGTH >= sizeof(put_buf)))
+	if (msg.buf != put_buf)
 		kfree(msg.buf);
 	return r;
 }
@@ -521,7 +524,10 @@ int goodix_i2c_write_nodelay(struct goodix_ts_device *dev, unsigned int reg,
 			.flags = !I2C_M_RD,
 	};
 
-	if (likely(len + TS_ADDR_LENGTH < sizeof(put_buf))) {
+	if (len > UINT_MAX - TS_ADDR_LENGTH)
+		return -EINVAL;
+
+	if (likely(len < sizeof(put_buf) - TS_ADDR_LENGTH)) {
 		/* code optimize,use stack memory*/
 		msg.buf = &put_buf[0];
 	} else {
@@ -561,7 +567,7 @@ int goodix_i2c_write_nodelay(struct goodix_ts_device *dev, unsigned int reg,
 	}
 
 write_exit:
-	if (likely(len + TS_ADDR_LENGTH >= sizeof(put_buf)))
+	if (msg.buf != put_buf)
 		kfree(msg.buf);
 	return r;
 }
@@ -587,7 +593,10 @@ int goodix_i2c_write_once(struct goodix_ts_device *dev, unsigned int reg,
 			.flags = !I2C_M_RD,
 	};
 
-	if (likely(len + TS_ADDR_LENGTH < sizeof(put_buf))) {
+	if (len > UINT_MAX - TS_ADDR_LENGTH)
+		return -EINVAL;
+
+	if (likely(len < sizeof(put_buf) - TS_ADDR_LENGTH)) {
 		/* code optimize,use stack memory*/
 		msg.buf = &put_buf[0];
 	} else {
@@ -616,7 +625,7 @@ int goodix_i2c_write_once(struct goodix_ts_device *dev, unsigned int reg,
 		address += transfer_length;
 	}
 
-	if (likely(len + TS_ADDR_LENGTH >= sizeof(put_buf)))
+	if (msg.buf != put_buf)
 		kfree(msg.buf);
 	return 0;
 }
@@ -648,7 +657,8 @@ int goodix_send_command(struct goodix_ts_device *dev,
 {
 	int ret;
 
-	if (!cmd || !cmd->initialized)
+	if (!cmd || !cmd->initialized || !cmd->length ||
+	    cmd->length > sizeof(cmd->cmds))
 		return -EINVAL;
 
 	ret = goodix_i2c_write(dev, cmd->cmd_reg, cmd->cmds, cmd->length);

@@ -936,7 +936,7 @@ static ssize_t channel_config_write(struct file *file,
 			case 'D':
 				store_offset = *token_chan - 'A';
 				token_val = strsep(&this_buf, " ");
-				if (!isdigit(*token_val))
+				if (!token_val || !isdigit(*token_val))
 					goto err;
 				break;
 			case 'a':
@@ -946,7 +946,7 @@ static ssize_t channel_config_write(struct file *file,
 				store_offset = *token_chan - 'a'
 					+ CHANNEL_NUM;
 				token_val = strsep(&this_buf, " ");
-				if (!isdigit(*token_val))
+				if (!token_val || !isdigit(*token_val))
 					goto err;
 				break;
 			default:
