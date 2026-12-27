@@ -62,6 +62,8 @@ AUDIO_DEPS = ("ARCH_SM6150", "ARCH_SDMMAGPIE", "SND_SOC", "SLIMBUS", "ION",
 AUDIO_INIT = (("audio_pdr_subsys_init", 4), ("audio_notifier_init", 6),
               ("apr_driver_init", 6), ("adsp_loader_init", 6), ("audio_q6_init", 6),
               ("sm6150_asoc_machine_driver_init", 6), ("audio_pdr_late_init", 7))
+AMP_MODULES = {"sound/soc/codecs/cs35l41/cirrus_wm_adsp.ko",
+               "sound/soc/codecs/cs35l41/cirrus_cs35l41.ko"}
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
 BASES = """
@@ -112,7 +114,7 @@ def check_privacy(data, label):
         raise ValueError(f"Home directory in {label}")
 
 
-def check_revanta_config(data, wlan="n", audio="n"):
+def check_revanta_config(data, wlan="n", audio="n", amps="n"):
     check_privacy(data, ".config")
     values = set(data.splitlines())
     for option in ("CC_STACKPROTECTOR_STRONG", "HARDENED_USERCOPY", "RANDOMIZE_BASE",
@@ -124,11 +126,14 @@ def check_revanta_config(data, wlan="n", audio="n"):
     for option in ("DEVMEM", "PROC_KCORE", "TOUCHSCREEN_HIMAX_CHIPSET"):
         if f"CONFIG_{option}=y".encode() in values:
             raise ValueError(f"Unexpected CONFIG_{option}=y")
-    # The original Revanta config predates the two integration symbols.
-    for option, mode in (("QCA_CLD_WLAN", wlan), ("TB_J706F_AUDIO", audio)):
+    if amps != "n" and amps != audio:
+        raise ValueError("Amplifier mode must match the SM6150 audio profile")
+    # Older profiles predate the respective driver symbols.
+    for option, mode in (("QCA_CLD_WLAN", wlan), ("TB_J706F_AUDIO", audio),
+                         ("SND_SOC_CS35L41", amps), ("SND_SOC_CS35L41_I2C", amps)):
         prefix = f"CONFIG_{option}=".encode()
         modes = [line for line in data.splitlines() if line.startswith(prefix)]
-        if modes != ([] if mode == "n" else [prefix + mode.encode()]):
+        if modes != [prefix + mode.encode()] and not (mode == "n" and not modes):
             raise ValueError(f"Expected CONFIG_{option}={mode}")
     if (b"CONFIG_QCA_CLD_WLAN_AUTOSTART=y" in values) != (wlan == "y"):
         raise ValueError("Unexpected CONFIG_QCA_CLD_WLAN_AUTOSTART setting")
@@ -227,26 +232,36 @@ def trees(out, rebuild, reference, revanta=None):
             raise ValueError(f"Stale {name}")
 
 
-def check_audio_init(symbols):
+def audio_init_address(symbols, function, level):
+    name = function.encode()
+    calls = re.findall(rb"^([0-9a-fA-F]+) \w __initcall_" + name + rb"(\w+)$", symbols, re.M)
+    if (len(calls) != 1 or calls[0][1] != str(level).encode() or
+            not re.search(rb"^\w+ [tT] " + name + rb"$", symbols, re.M)):
+        raise ValueError(f"Expected one built-in audio initcall at level {level} for {function}")
+    return int(calls[0][0], 16)
+
+
+def check_audio_init(symbols, amps="n"):
     # Compare linked initcall addresses, not object list or function addresses.
-    addresses = []
-    for function, level in AUDIO_INIT:
-        name = function.encode()
-        calls = re.findall(rb"^([0-9a-fA-F]+) \w __initcall_" + name + rb"(\w+)$", symbols, re.M)
-        if (len(calls) != 1 or calls[0][1] != str(level).encode() or
-                not re.search(rb"^\w+ [tT] " + name + rb"$", symbols, re.M)):
-            raise ValueError(f"Expected one built-in audio initcall at level {level} for {function}")
-        addresses.append(int(calls[0][0], 16))
-    if addresses != sorted(set(addresses)):
+    addresses = {name: audio_init_address(symbols, name, level) for name, level in AUDIO_INIT}
+    if list(addresses.values()) != sorted(set(addresses.values())):
         raise ValueError("Unexpected built-in audio initcall order")
+    if amps == "y":
+        amp = audio_init_address(symbols, "cs35l41_i2c_driver_init", 6)
+        if amp >= addresses["sm6150_asoc_machine_driver_init"] or amp in addresses.values():
+            raise ValueError("Expected CS35L41 initcall before the SM6150 machine")
+        if not re.search(rb"^[0-9a-fA-F]+ [tT] wm_adsp_protection_check$", symbols, re.M):
+            raise ValueError("Missing built-in wm_adsp_protection_check")
 
 
-def check_revanta_modules(out, modules, image, wlan, audio="n"):
+def check_revanta_modules(out, modules, image, wlan, audio="n", amps="n"):
     expected = REVANTA_MODULES | ({WLAN_MODULE} if wlan == "m" else set())
     if audio == "y":
         expected.add(KHEADERS_MODULE)
     elif audio == "m":
         expected.update(AUDIO_MODULES)
+    if amps == "m":
+        expected.update(AMP_MODULES)
     actual = set(modules)
     if len(modules) != len(actual):
         raise ValueError("Duplicate module in modules.order")
@@ -258,7 +273,9 @@ def check_revanta_modules(out, modules, image, wlan, audio="n"):
     if wlan == "y" or audio == "y":
         symbols = (out / "System.map").read_bytes()
     if audio == "y":
-        check_audio_init(symbols)
+        check_audio_init(symbols, amps)
+        if any((out / module).exists() for module in AMP_MODULES):
+            raise ValueError("Stale Cirrus module in built-in audio build")
     if wlan == "y":
         # This profile uses non-LTO initcall names from include/linux/init.h.
         calls = re.findall(rb"^\w+ \w __initcall_hdd_module_init(\w+)$", symbols, re.M)
@@ -268,7 +285,7 @@ def check_revanta_modules(out, modules, image, wlan, audio="n"):
         raise ValueError("Stale wlan.ko in non-module build")
 
 
-def kernel_image(out, config, revanta=None, wlan="n", audio="n"):
+def kernel_image(out, config, revanta=None, wlan="n", audio="n", amps="n"):
     release = revanta if revanta is not None else RELEASE
     boot = out / "arch/arm64/boot"
     image = gzip.decompress((boot / "Image.gz").read_bytes())
@@ -290,7 +307,7 @@ def kernel_image(out, config, revanta=None, wlan="n", audio="n"):
     if not modules or (revanta is None and not (out / "Module.symvers").stat().st_size):
         raise ValueError("Missing module build output")
     if revanta is not None:
-        check_revanta_modules(out, modules, image, wlan, audio)
+        check_revanta_modules(out, modules, image, wlan, audio, amps)
     vermagic = b"vermagic=" + release.encode() + b" "
     for item in modules:
         path = Path(item)
@@ -303,7 +320,7 @@ def kernel_image(out, config, revanta=None, wlan="n", audio="n"):
         if item == WLAN_MODULE:
             if WLAN_VERSION not in data or b"\0name=wlan\0" not in data:
                 raise ValueError("Unexpected WLAN driver version or module name in wlan.ko")
-        if item in AUDIO_MODULES or item == KHEADERS_MODULE:
+        if item in AUDIO_MODULES or item in AMP_MODULES or item == KHEADERS_MODULE:
             if b"\0name=" + path.stem.encode() + b"\0" not in data:
                 raise ValueError(f"Unexpected module name in {item}")
     print(f"Verified ARM64 {release}, embedded config and {len(modules)} in-tree modules")
@@ -320,11 +337,14 @@ def main():
                         help="expected Revanta WLAN build mode (default n)")
     parser.add_argument("--audio", choices=("y", "m", "n"),
                         help="expected Revanta SM6150 audio build mode (default n)")
+    parser.add_argument("--amps", choices=("y", "m", "n"),
+                        help="expected Revanta CS35L41 build mode (default n)")
     args = parser.parse_args()
-    if (args.wlan is not None or args.audio is not None) and args.revanta is None:
-        parser.error("--wlan and --audio require --revanta")
+    if any((args.wlan, args.audio, args.amps)) and args.revanta is None:
+        parser.error("--wlan, --audio and --amps require --revanta")
     wlan = args.wlan or "n"
     audio = args.audio or "n"
+    amps = args.amps or "n"
     out = args.out.resolve()
     if out == ROOT or ROOT in out.parents:
         parser.error("Use an output directory outside the kernel checkout")
@@ -339,10 +359,10 @@ def main():
     if args.revanta is None:
         check_config(config)
     else:
-        check_revanta_config(config, wlan, audio)
+        check_revanta_config(config, wlan, audio, amps)
     trees(out, args.action == "trees", reference, args.revanta)
     if args.action == "verify":
-        kernel_image(out, config, args.revanta, wlan, audio)
+        kernel_image(out, config, args.revanta, wlan, audio, amps)
 
 
 if __name__ == "__main__":

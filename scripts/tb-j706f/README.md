@@ -19,36 +19,76 @@ From the checkout root, use an output directory outside the source tree.
 ```sh
 build=../build-revanta
 python3 scripts/tb-j706f/toolchain.py "$build"
-export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=3
+export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=4
 scripts/tb-j706f/build.sh --a17 "$build" full
 scripts/tb-j706f/build.sh --a17 "$build" verify
 ```
 
 Set a four-digit year, month 1–12 and positive build number for each mode.
-The example produces `4.14.357.revanta.2026.12.3` from the Makefile version.
+The example produces `4.14.357.revanta.2026.12.4` from the Makefile version.
 `dtbs` checks the hardened config and ROW trees. `full` (default) also builds
 and verifies the ARM64 image, embedded config and each module in
 `modules.order`. `verify` rechecks existing outputs without rebuilding.
 Use a separate build directory for stock builds.
 
-### Phase 1B audio and Wi-Fi on the ROW kernel
+### Phase 1C amplifiers, audio and Wi-Fi on the ROW kernel
 
-`--a17` starts from the ROW configuration and applies both driver selections
-to the output config. The stock defconfig stays unchanged. `AUDIO_MODE`
-defaults to `WLAN_MODE`. Set `AUDIO_MODE=n` to reproduce the Wi-Fi-only
-profile. Use the same modes for `dtbs`, `full` and `verify`.
+`--a17` applies the driver selections to the output config and leaves the
+ROW defconfig unchanged. `WLAN_MODE` defaults to `y`. `AUDIO_MODE` follows
+`WLAN_MODE`, and `AMP_MODE` follows `AUDIO_MODE`. Each dependent mode
+must match its parent or be `n`. Use the same modes and build number
+for `dtbs`, `full` and `verify`.
 
-| WLAN_MODE | Output under BUILD_DIR | Expected result |
-| --- | --- | --- |
-| `y` (default) | `out-wlan-builtin` | Built-in WLAN and audio, 11 base modules plus `kernel/kheaders.ko` |
-| `m` | `out-wlan-module` | 11 base modules, `wlan.ko` and 30 audio modules |
-| `n` | `out-row` | Revanta baseline without either driver set, 11 modules |
+| WLAN_MODE | AUDIO_MODE | AMP_MODE | Output under BUILD_DIR | Expected modules |
+| --- | --- | --- | --- | --- |
+| `y` | `y` | `y` (default) | `out-wlan-builtin` | 12, including `kernel/kheaders.ko` |
+| `m` | `m` | `m` | `out-wlan-module` | 44, including `wlan.ko`, 30 Qualcomm and 2 Cirrus modules |
+| `y` | `y` | `n` | `out-wlan-builtin` | 12, Phase 1B without amplifiers |
+| `m` | `m` | `n` | `out-wlan-module` | 42, Phase 1B without amplifiers |
+| `y` | `n` | `n` | `out-wlan-builtin` | 11, built-in Wi-Fi only |
+| `m` | `n` | `n` | `out-wlan-module` | 12, including `wlan.ko` |
+| `n` | `n` | `n` | `out-row` | 11, Revanta baseline |
+
+The output directory depends only on `WLAN_MODE`. Use separate build
+roots to keep multiple audio or amplifier variants for comparison.
+For example, with the toolchain and version variables set as above,
+build and recheck the complete module set with these commands.
 
 ```sh
 WLAN_MODE=m scripts/tb-j706f/build.sh --a17 "$build" full
 WLAN_MODE=m scripts/tb-j706f/build.sh --a17 "$build" verify
 python3 -B -m unittest discover -s scripts/tb-j706f
 ```
+
+#### Cirrus CS35L41 quad speakers
+
+The [Cirrus Logic drivers](https://github.com/CirrusLogic/linux-drivers/tree/a26d9c6a30d77fcf75755c4617865bb5eef9a70e/sound/soc/codecs)
+provide the CS35L41 and WM ADSP source baseline. The voltage protection
+mixer controls use the [AOSP MSM codec](https://android.googlesource.com/kernel/msm/+/0e562665b49ed90edf58249959e03c682bd81e05/sound/soc/codecs/cs35l41.c)
+as a reference. The [Pearl codec port](../../sound/soc/codecs/cs35l41/)
+and [SM6150 machine driver](../../techpack/audio/asoc/sm6150.c) bind
+`SPK1` through `SPK4` in I2C address order `0x40` through `0x43`.
+The four amplifiers share two TERT MI2S slots at 48 kHz.
+
+The verifier checks both `CONFIG_SND_SOC_CS35L41` and
+`CONFIG_SND_SOC_CS35L41_I2C`. For `AMP_MODE=y`, it checks that the
+I2C driver registers at initcall level 6 before the SM6150 machine
+driver, that `wm_adsp_protection_check` is present in `System.map`,
+and that neither Cirrus module remains in the built-in output.
+For `AMP_MODE=m`, it checks the paths, internal names and vermagic of
+`cirrus_wm_adsp.ko` and `cirrus_cs35l41.ko` under
+`sound/soc/codecs/cs35l41/`. Direct calls to `row.py --revanta` must
+specify `--amps y` or `--amps m` for Phase 1C. Its default is `n`.
+
+Before testing playback, confirm all four probes, the S630601 protection
+firmware and per-speaker tuning, the HAL's device-specific calibration
+and the voltage protection settings. The driver checks the ROW firmware
+and tuning digests, keeps the output muted during the DSP handshake and
+latches off the affected amplifier on a protection fault. Stop testing
+if any check fails. Keep firmware and calibration data on the device.
+Build checks cannot confirm audible output, channel routing on rotation
+or recovery after suspend. With `AMP_MODE=n`, the Pearl tertiary links
+reject startup.
 
 #### Qualcomm audio
 
@@ -67,9 +107,6 @@ profile retains built-in kernel headers. Stock modules use different
 filenames and symbol CRCs. Never mix these profiles.
 
 The Pearl card keeps the ROW PCM ordering and primary microphone controls.
-The tertiary speaker links reject stream startup until the CS35L41 amplifier
-protection and tuning path is integrated. The test image is unsuitable
-for speaker playback.
 
 With an explicitly authorized device, capture a baseline on stock ROW and
 compare after temporary boot. Use fresh output paths outside the checkout.
@@ -137,7 +174,10 @@ After a successful built-in build, use the original unmodified S630601
 python3 scripts/tb-j706f/ramboot.py "$build" "$stock_boot" "$build/boot-wlan-ram.img"
 ```
 
-For a Wi-Fi-only build pass `--audio n` to `ramboot.py`. The tool
+For the built-in Phase 1C profile, `ramboot.py` expects audio and
+amplifiers by default. Pass `--amps n` for Phase 1B or `--audio n`
+for Wi-Fi only. These command-line options select the expected profile
+independently of the build script's environment variables. The tool
 checks the stock digest and revalidates the built-in build. It
 preserves the stock header settings, command line and ramdisk, replaces
 the kernel and base DTBs, and updates the v2 image ID. If the standard

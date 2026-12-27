@@ -30,6 +30,9 @@
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/info.h>
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+#include <sound/cs35l41.h>
+#endif
 #include <soc/snd_event.h>
 #include <soc/qcom/socinfo.h>
 #include <dsp/q6afe-v2.h>
@@ -48,6 +51,7 @@
 #include "codecs/wcd937x/wcd937x.h"
 
 #define DRV_NAME "sm6150-asoc-snd"
+#define PEARL_AMP_COUNT 4
 
 #define __CHIPSET__ "SM6150 "
 #define MSM_DAILINK_NAME(name) (__CHIPSET__#name)
@@ -219,6 +223,11 @@ enum pearl_control {
 };
 
 struct msm_asoc_mach_data {
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+	struct snd_soc_dai_link_component amps[PEARL_AMP_COUNT];
+	struct snd_soc_codec_conf amp_conf[PEARL_AMP_COUNT];
+	int tert_clk_port;
+#endif
 	struct gpio_desc *pearl_mic[3];
 	unsigned int pearl_ctl[PEARL_NUM_CONTROLS];
 	struct snd_info_entry *codec_root;
@@ -3166,22 +3175,86 @@ static int mi2s_auxpcm_get_format_value(int format)
 	return value;
 }
 
-static int mi2s_rx_sample_rate_put(struct snd_kcontrol *kcontrol,
-				   struct snd_ctl_elem_value *ucontrol)
+/* Both directions of the Pearl speaker bus use one sample and bit clock. */
+static int mi2s_set_bus_param(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol,
+			      struct dev_config *cfg, int param)
 {
+	unsigned int item = ucontrol->value.enumerated.item[0];
 	int idx = mi2s_get_port_idx(kcontrol);
+	struct dev_config *peer;
+	u32 *target, *shared = NULL, value;
+	bool pearl = false;
 
 	if (idx < 0)
 		return idx;
 
-	mi2s_rx_cfg[idx].sample_rate =
-		mi2s_get_sample_rate(ucontrol->value.enumerated.item[0]);
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+	if (idx == TERT_MI2S) {
+		const struct soc_enum *e = (void *)kcontrol->private_value;
+		struct snd_soc_codec *codec = snd_soc_kcontrol_codec(kcontrol);
+		struct msm_asoc_mach_data *pdata =
+			snd_soc_card_get_drvdata(codec->component.card);
 
-	pr_debug("%s: idx[%d]_rx_sample_rate = %d, item = %d\n", __func__,
-		 idx, mi2s_rx_cfg[idx].sample_rate,
-		 ucontrol->value.enumerated.item[0]);
+		pearl = pdata->amps[0].of_node != NULL;
+		if (pearl && item >= e->items)
+			return -EINVAL;
+	}
+#endif
 
-	return 0;
+	peer = cfg == mi2s_rx_cfg ? mi2s_tx_cfg : mi2s_rx_cfg;
+	switch (param) {
+	case SNDRV_PCM_HW_PARAM_RATE:
+		target = &cfg[idx].sample_rate;
+		shared = &peer[idx].sample_rate;
+		value = mi2s_get_sample_rate(item);
+		if (pearl && value != SAMPLING_RATE_48KHZ)
+			return -EINVAL;
+		break;
+	case SNDRV_PCM_HW_PARAM_FORMAT:
+		target = &cfg[idx].bit_format;
+		shared = &peer[idx].bit_format;
+		value = mi2s_auxpcm_get_format(item);
+		if (pearl && value != SNDRV_PCM_FORMAT_S16_LE &&
+		    value != SNDRV_PCM_FORMAT_S24_LE)
+			return -EINVAL;
+		break;
+	case SNDRV_PCM_HW_PARAM_CHANNELS:
+		if (pearl && item >= 2)
+			return -EINVAL;
+		target = &cfg[idx].channels;
+		value = item + 1;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (pearl) {
+		struct mi2s_conf *conf = &mi2s_intf_conf[TERT_MI2S];
+		int ret;
+
+		mutex_lock(&conf->lock);
+		ret = *target != value;
+		if (ret && conf->ref_cnt)
+			ret = -EBUSY;
+		else if (ret) {
+			*target = value;
+			if (shared)
+				*shared = value;
+		}
+		mutex_unlock(&conf->lock);
+		return ret;
+	}
+
+	*target = value;
+	return param == SNDRV_PCM_HW_PARAM_CHANNELS;
+}
+
+static int mi2s_rx_sample_rate_put(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	return mi2s_set_bus_param(kcontrol, ucontrol, mi2s_rx_cfg,
+				 SNDRV_PCM_HW_PARAM_RATE);
 }
 
 static int mi2s_rx_sample_rate_get(struct snd_kcontrol *kcontrol,
@@ -3205,19 +3278,8 @@ static int mi2s_rx_sample_rate_get(struct snd_kcontrol *kcontrol,
 static int mi2s_tx_sample_rate_put(struct snd_kcontrol *kcontrol,
 				   struct snd_ctl_elem_value *ucontrol)
 {
-	int idx = mi2s_get_port_idx(kcontrol);
-
-	if (idx < 0)
-		return idx;
-
-	mi2s_tx_cfg[idx].sample_rate =
-		mi2s_get_sample_rate(ucontrol->value.enumerated.item[0]);
-
-	pr_debug("%s: idx[%d]_tx_sample_rate = %d, item = %d\n", __func__,
-		 idx, mi2s_tx_cfg[idx].sample_rate,
-		 ucontrol->value.enumerated.item[0]);
-
-	return 0;
+	return mi2s_set_bus_param(kcontrol, ucontrol, mi2s_tx_cfg,
+				 SNDRV_PCM_HW_PARAM_RATE);
 }
 
 static int mi2s_tx_sample_rate_get(struct snd_kcontrol *kcontrol,
@@ -3256,16 +3318,8 @@ static int msm_mi2s_rx_ch_get(struct snd_kcontrol *kcontrol,
 static int msm_mi2s_rx_ch_put(struct snd_kcontrol *kcontrol,
 			      struct snd_ctl_elem_value *ucontrol)
 {
-	int idx = mi2s_get_port_idx(kcontrol);
-
-	if (idx < 0)
-		return idx;
-
-	mi2s_rx_cfg[idx].channels = ucontrol->value.enumerated.item[0] + 1;
-	pr_debug("%s: msm_mi2s_[%d]_rx_ch  = %d\n", __func__,
-		 idx, mi2s_rx_cfg[idx].channels);
-
-	return 1;
+	return mi2s_set_bus_param(kcontrol, ucontrol, mi2s_rx_cfg,
+				 SNDRV_PCM_HW_PARAM_CHANNELS);
 }
 
 static int msm_mi2s_tx_ch_get(struct snd_kcontrol *kcontrol,
@@ -3286,16 +3340,8 @@ static int msm_mi2s_tx_ch_get(struct snd_kcontrol *kcontrol,
 static int msm_mi2s_tx_ch_put(struct snd_kcontrol *kcontrol,
 			      struct snd_ctl_elem_value *ucontrol)
 {
-	int idx = mi2s_get_port_idx(kcontrol);
-
-	if (idx < 0)
-		return idx;
-
-	mi2s_tx_cfg[idx].channels = ucontrol->value.enumerated.item[0] + 1;
-	pr_debug("%s: msm_mi2s_[%d]_tx_ch  = %d\n", __func__,
-		 idx, mi2s_tx_cfg[idx].channels);
-
-	return 1;
+	return mi2s_set_bus_param(kcontrol, ucontrol, mi2s_tx_cfg,
+				 SNDRV_PCM_HW_PARAM_CHANNELS);
 }
 
 static int msm_mi2s_rx_format_get(struct snd_kcontrol *kcontrol,
@@ -3319,19 +3365,8 @@ static int msm_mi2s_rx_format_get(struct snd_kcontrol *kcontrol,
 static int msm_mi2s_rx_format_put(struct snd_kcontrol *kcontrol,
 				struct snd_ctl_elem_value *ucontrol)
 {
-	int idx = mi2s_get_port_idx(kcontrol);
-
-	if (idx < 0)
-		return idx;
-
-	mi2s_rx_cfg[idx].bit_format =
-		mi2s_auxpcm_get_format(ucontrol->value.enumerated.item[0]);
-
-	pr_debug("%s: idx[%d]_rx_format = %d, item = %d\n", __func__,
-		  idx, mi2s_rx_cfg[idx].bit_format,
-		  ucontrol->value.enumerated.item[0]);
-
-	return 0;
+	return mi2s_set_bus_param(kcontrol, ucontrol, mi2s_rx_cfg,
+				 SNDRV_PCM_HW_PARAM_FORMAT);
 }
 
 static int msm_mi2s_tx_format_get(struct snd_kcontrol *kcontrol,
@@ -3355,19 +3390,8 @@ static int msm_mi2s_tx_format_get(struct snd_kcontrol *kcontrol,
 static int msm_mi2s_tx_format_put(struct snd_kcontrol *kcontrol,
 				struct snd_ctl_elem_value *ucontrol)
 {
-	int idx = mi2s_get_port_idx(kcontrol);
-
-	if (idx < 0)
-		return idx;
-
-	mi2s_tx_cfg[idx].bit_format =
-		mi2s_auxpcm_get_format(ucontrol->value.enumerated.item[0]);
-
-	pr_debug("%s: idx[%d]_tx_format = %d, item = %d\n", __func__,
-		  idx, mi2s_tx_cfg[idx].bit_format,
-		  ucontrol->value.enumerated.item[0]);
-
-	return 0;
+	return mi2s_set_bus_param(kcontrol, ucontrol, mi2s_tx_cfg,
+				 SNDRV_PCM_HW_PARAM_FORMAT);
 }
 
 static int msm_aux_pcm_rx_format_get(struct snd_kcontrol *kcontrol,
@@ -6876,6 +6900,158 @@ static const struct snd_soc_dai_link pearl_tert_hostless = {
 	.codec_name = "snd-soc-dummy",
 };
 
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+static int pearl_tert_init(struct snd_soc_pcm_runtime *rtd)
+{
+	static const char * const widgets[] = {
+		"AMP Playback", "AMP Capture", "VMON ADC", "SPK",
+	};
+	struct snd_soc_component *component;
+	struct snd_soc_dapm_context *dapm;
+	char name[32];
+	int i, j, ret;
+
+	if (rtd->num_codecs != PEARL_AMP_COUNT)
+		return -EINVAL;
+
+	for (i = 0; i < rtd->num_codecs; i++) {
+		component = rtd->codec_dais[i]->component;
+		if (!component->name_prefix || !rtd->codec_dais[i]->codec)
+			return -EINVAL;
+		dapm = snd_soc_component_get_dapm(component);
+		for (j = 0; j < ARRAY_SIZE(widgets); j++) {
+			snprintf(name, sizeof(name), "%s %s",
+				 component->name_prefix, widgets[j]);
+			ret = snd_soc_dapm_ignore_suspend(dapm, name);
+			if (ret < 0)
+				return ret;
+		}
+	}
+	return 0;
+}
+
+/* Called with the TERT lock held on the last close or failed startup. */
+static void pearl_tert_power_down(struct snd_soc_card *card)
+{
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
+	struct afe_clk_set *clk = &mi2s_clk[TERT_MI2S];
+	int ret;
+
+	if (clk->enable) {
+		clk->enable = 0;
+		ret = afe_set_lpass_clock_v2(pdata->tert_clk_port, clk);
+		if (ret < 0) {
+			clk->enable = 1;
+			dev_err(card->dev, "Cannot stop TERT SCLK: %d\n", ret);
+		}
+	}
+	ret = msm_cdc_pinctrl_select_sleep_state(pdata->mi2s_gpio_p[TERT_MI2S]);
+	if (ret < 0)
+		dev_err(card->dev, "Cannot idle TERT pins: %d\n", ret);
+}
+
+static int pearl_tert_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(rtd->card);
+	struct mi2s_conf *conf = &mi2s_intf_conf[TERT_MI2S];
+	struct afe_clk_set *clk = &mi2s_clk[TERT_MI2S];
+	struct snd_soc_dai *dai;
+	int i, ret = 0;
+
+	if (rtd->num_codecs != PEARL_AMP_COUNT ||
+	    rtd->cpu_dai->id != TERT_MI2S)
+		return -EINVAL;
+
+	/*
+	 * Echo reference can start before playback. Check every amplifier
+	 * even when the shared clock is already running.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		for (i = 0; i < rtd->num_codecs; i++) {
+			ret = cs35l41_playback_ready(rtd->codec_dais[i]->codec);
+			if (ret)
+				return ret < 0 ? ret : -EIO;
+		}
+	}
+
+	mutex_lock(&conf->lock);
+	if (conf->ref_cnt)
+		goto active;
+
+	/* A failed release must not leave an untracked, duplicate vote. */
+	if (clk->enable) {
+		pearl_tert_power_down(rtd->card);
+		if (clk->enable) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+
+	pdata->tert_clk_port = msm_get_port_id(rtd->dai_link->id);
+	if (pdata->tert_clk_port < 0) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = msm_cdc_pinctrl_select_active_state(pdata->mi2s_gpio_p[TERT_MI2S]);
+	if (ret < 0)
+		goto rollback;
+
+	/*
+	 * Two I2S slots serve all four amps. S24_LE occupies 32 bits per
+	 * slot, so 48 kHz requires a 3.072 MHz bit clock in both directions.
+	 */
+	update_mi2s_clk_val(TERT_MI2S, substream->stream);
+	clk->enable = 1;
+	ret = afe_set_lpass_clock_v2(pdata->tert_clk_port, clk);
+	if (ret < 0) {
+		clk->enable = 0;
+		goto rollback;
+	}
+
+	ret = snd_soc_runtime_set_dai_fmt(rtd, SND_SOC_DAIFMT_CBS_CFS |
+					 SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF);
+	if (ret < 0)
+		goto rollback;
+	for (i = 0; i < rtd->num_codecs; i++) {
+		dai = rtd->codec_dais[i];
+		ret = snd_soc_codec_set_sysclk(dai->codec, CS35L41_CLKID_SCLK,
+					       0, clk->clk_freq_in_hz,
+					       SND_SOC_CLOCK_IN);
+		if (ret < 0)
+			goto rollback;
+		ret = snd_soc_dai_set_sysclk(dai, CS35L41_CLKID_SCLK,
+					     clk->clk_freq_in_hz, SND_SOC_CLOCK_IN);
+		if (ret < 0)
+			goto rollback;
+	}
+active:
+	conf->ref_cnt++;
+	ret = 0;
+	goto out;
+rollback:
+	pearl_tert_power_down(rtd->card);
+out:
+	mutex_unlock(&conf->lock);
+	return ret;
+}
+
+static void pearl_tert_shutdown(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+	struct mi2s_conf *conf = &mi2s_intf_conf[TERT_MI2S];
+
+	mutex_lock(&conf->lock);
+	if (conf->ref_cnt && --conf->ref_cnt == 0)
+		pearl_tert_power_down(rtd->card);
+	mutex_unlock(&conf->lock);
+}
+
+static const struct snd_soc_ops pearl_tert_ops = {
+	.startup = pearl_tert_startup,
+	.shutdown = pearl_tert_shutdown,
+};
+#else
 /* No amplifier clocks or streaming before CS35L41 protection is available. */
 static int pearl_tert_unavailable(struct snd_pcm_substream *substream)
 {
@@ -6885,6 +7061,7 @@ static int pearl_tert_unavailable(struct snd_pcm_substream *substream)
 static const struct snd_soc_ops pearl_tert_ops = {
 	.startup = pearl_tert_unavailable,
 };
+#endif
 
 static struct snd_soc_dai_link msm_bolero_fe_dai_links[] = {
 	{/* hw:x,37 */
@@ -8496,6 +8673,69 @@ static bool is_tert_mi2s(const struct snd_soc_dai_link *link)
 	       link->id == MSM_BACKEND_DAI_TERTIARY_MI2S_TX;
 }
 
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+static int pearl_bind_amps(struct snd_soc_card *card)
+{
+	struct device_node *np = card->dev->of_node;
+	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
+	const char *prefix;
+	char expected[8];
+	u32 count, addr;
+	int i, links = 0;
+
+	/*
+	 * Never renumber speaker controls on a partial probe. The stock HAL
+	 * assigns tuning and rotation by SPK1..4, in I2C address order.
+	 */
+	if (card->num_configs || !pdata->mi2s_gpio_p[TERT_MI2S] ||
+	    !mi2s_intf_conf[TERT_MI2S].msm_is_mi2s_master ||
+	    of_property_read_u32(np, "cirrus,prince-max-devs", &count) ||
+	    count != PEARL_AMP_COUNT ||
+	    of_count_phandle_with_args(np, "cirrus,prince-devs", NULL) != count ||
+	    of_property_count_strings(np, "cirrus,prince-dev-prefix") != count)
+		return -EINVAL;
+
+	for (i = 0; i < PEARL_AMP_COUNT; i++) {
+		struct device_node *amp;
+
+		amp = of_parse_phandle(np, "cirrus,prince-devs", i);
+		pdata->amps[i].of_node = amp;
+		snprintf(expected, sizeof(expected), "SPK%d", i + 1);
+		if (!amp || !of_device_is_available(amp) ||
+		    !of_device_is_compatible(amp, "cirrus,cs35l41") ||
+		    of_property_read_u32(amp, "reg", &addr) || addr != 0x40 + i ||
+		    !of_property_read_bool(amp, "cirrus,runtime-channel-switch") ||
+		    of_property_read_string_index(np, "cirrus,prince-dev-prefix",
+						  i, &prefix) ||
+		    strcmp(prefix, expected))
+			return -EINVAL;
+		pdata->amps[i].dai_name = "cs35l41-pcm";
+		pdata->amp_conf[i].of_node = amp;
+		pdata->amp_conf[i].name_prefix = prefix;
+	}
+
+	for (i = 0; i < card->num_links; i++) {
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+
+		if (link->ops != &pearl_tert_ops)
+			continue;
+		link->codecs = pdata->amps;
+		link->num_codecs = PEARL_AMP_COUNT;
+		if (link->dpcm_playback)
+			link->init = pearl_tert_init;
+		links++;
+	}
+	if (links != 2)
+		return -EINVAL;
+
+	card->codec_conf = pdata->amp_conf;
+	card->num_configs = PEARL_AMP_COUNT;
+	mi2s_rx_cfg[TERT_MI2S].bit_format = SNDRV_PCM_FORMAT_S24_LE;
+	mi2s_tx_cfg[TERT_MI2S] = mi2s_rx_cfg[TERT_MI2S];
+	return 0;
+}
+#endif
+
 static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev)
 {
 	struct snd_soc_card *card = NULL;
@@ -8570,6 +8810,12 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev)
 				dailink = &msm_sm6150_dai_links[total_links++];
 				*dailink = msm_mi2s_be_dai_links[i];
 				dailink->ops = &pearl_tert_ops;
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+				/* The ASoC core otherwise reinstates a single stub. */
+				dailink->codec_name = NULL;
+				dailink->codec_dai_name = NULL;
+				dailink->codec_of_node = NULL;
+#endif
 			}
 		} else {
 			memcpy(msm_sm6150_dai_links + total_links,
@@ -9163,6 +9409,10 @@ static void msm_i2s_auxpcm_deinit(void *data)
 	struct msm_asoc_mach_data *pdata = data;
 	int count;
 
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+	for (count = 0; count < PEARL_AMP_COUNT; count++)
+		of_node_put(pdata->amps[count].of_node);
+#endif
 	of_node_put(pdata->dmic01_gpio_p);
 	of_node_put(pdata->dmic23_gpio_p);
 	if (pdata->pearl_ctl[PEARL_PRI_BCLK])
@@ -9392,6 +9642,16 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(&pdev->dev, msm_i2s_auxpcm_deinit, pdata);
 	if (ret)
 		return ret;
+
+#if IS_ENABLED(CONFIG_SND_SOC_CS35L41)
+	if (is_pearl_card(pdev->dev.of_node)) {
+		ret = pearl_bind_amps(card);
+		if (ret) {
+			dev_err(&pdev->dev, "Invalid Pearl amplifier links\n");
+			return ret;
+		}
+	}
+#endif
 
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
 	if (ret == -EPROBE_DEFER) {

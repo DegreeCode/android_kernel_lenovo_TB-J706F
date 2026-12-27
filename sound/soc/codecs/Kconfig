@@ -425,6 +425,22 @@ config SND_SOC_CS35L35
 	tristate "Cirrus Logic CS35L35 CODEC"
 	depends on I2C
 
+config SND_SOC_CS35L41
+	tristate "Cirrus Logic CS35L41 quad amplifiers on TB-J706F"
+	depends on TB_J706F_AUDIO && I2C && OF
+	depends on SND_SOC_WM_ADSP=n
+	depends on CRYPTO_SHA256
+	select REGMAP_I2C
+	select SND_SOC_COMPRESS
+	help
+	  Support the four I2C amplifiers on the Pearl TERT MI2S bus.
+	  Use the Cirrus HALO firmware loader in place of legacy WM ADSP.
+	  Each output requires its matching ROW protection firmware, tuning
+	  and calibration before it can be enabled.
+
+config SND_SOC_CS35L41_I2C
+	def_tristate SND_SOC_CS35L41
+
 config SND_SOC_CS42L42
 	tristate "Cirrus Logic CS42L42 CODEC"
 	depends on I2C

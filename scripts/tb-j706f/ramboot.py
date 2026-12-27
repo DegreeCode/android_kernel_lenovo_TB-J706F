@@ -61,7 +61,12 @@ def main():
     parser.add_argument("output", type=Path, help="new file outside the source tree")
     parser.add_argument("--audio", choices=("y", "n"), default="y",
                         help="expect built-in audio (y) or a Phase 1A build (n)")
+    parser.add_argument("--amps", choices=("y", "n"),
+                        help="expect built-in CS35L41 (defaults to --audio, n for Phase 1B)")
     args = parser.parse_args()
+    amps = args.amps or args.audio
+    if amps == "y" and args.audio != "y":
+        parser.error("--amps y requires --audio y")
     if row.ROOT in args.output.resolve().parents:
         parser.error("Keep private boot images outside the checkout")
     out = args.build / "out-wlan-builtin"
@@ -69,9 +74,9 @@ def main():
     if ".revanta." not in release:
         parser.error("Expected a Revanta build")
     config = (out / ".config").read_bytes()
-    row.check_revanta_config(config, "y", args.audio)
+    row.check_revanta_config(config, "y", args.audio, amps)
     row.trees(out, False, None, release)
-    row.kernel_image(out, config, release, "y", args.audio)
+    row.kernel_image(out, config, release, "y", args.audio, amps)
     data = pack(args.stock.read_bytes(), out / "arch/arm64/boot/Image",
                 (out / "row-trees/base-trees.bin").read_bytes())
     os.umask(0o077)

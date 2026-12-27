@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Small synthetic fixtures for the Revanta WLAN and audio build checks."""
+"""Small synthetic fixtures for the Revanta WLAN, audio and amplifier checks."""
 import gzip
 import hashlib
 from pathlib import Path
@@ -24,7 +24,7 @@ BPF_JIT_ALWAYS_ON REFCOUNT_FULL SECURITY_DMESG_RESTRICT SECURITY_PERF_EVENTS_RES
 """.split()
 
 
-def config(mode, audio="n"):
+def config(mode, audio="n", amps="n"):
     lines = [f"CONFIG_{key}=y" for key in HARDENING]
     if mode != "n":
         lines.extend(f"CONFIG_{key}=y" for key in row.WLAN_DEPS)
@@ -35,6 +35,8 @@ def config(mode, audio="n"):
         lines.extend(f"CONFIG_{key}=y" for key in row.AUDIO_DEPS)
         lines.append(f"CONFIG_TB_J706F_AUDIO={audio}")
         lines.append("CONFIG_IKHEADERS=m" if audio == "y" else "CONFIG_IKHEADERS=y")
+    if amps != "n":
+        lines += [f"CONFIG_SND_SOC_CS35L41={amps}", f"CONFIG_SND_SOC_CS35L41_I2C={amps}"]
     return "\n".join(lines).encode() + b"\n"
 
 
@@ -78,13 +80,13 @@ check: ;
                 for obj in objects:
                     self.assertTrue((root / obj).with_suffix(".c").is_file(), obj)
 
-    def fixture(self, mode, audio="n"):
+    def fixture(self, mode, audio="n", amps="n"):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         out = Path(tmp.name)
         boot = out / "arch/arm64/boot"
         boot.mkdir(parents=True)
-        data = config(mode, audio)
+        data = config(mode, audio, amps)
         image = (bytes(56) + b"ARM\x64Linux version " + RELEASE.encode() + b" test\0"
                  + b"IKCFG_ST" + gzip.compress(data) + b"IKCFG_ED")
         modules = sorted(row.REVANTA_MODULES)
@@ -102,6 +104,13 @@ check: ;
                     symbols.write(f"{0x2000 + i * 8:x} t __initcall_{name}{level}\n")
         elif audio == "m":
             modules.extend(sorted(row.AUDIO_MODULES))
+        if amps == "y":
+            with (out / "System.map").open("a") as symbols:
+                symbols.write("1808 t cs35l41_i2c_driver_init\n"
+                              "2004 t __initcall_cs35l41_i2c_driver_init6\n"
+                              "1810 T wm_adsp_protection_check\n")
+        elif amps == "m":
+            modules.extend(sorted(row.AMP_MODULES))
         (boot / "Image").write_bytes(image)
         (boot / "Image.gz").write_bytes(gzip.compress(image))
         (out / "modules.order").write_text("".join(f"kernel/{name}\n" for name in modules))
@@ -256,6 +265,70 @@ check: ;
         order.write_text(order.read_text().replace("kernel/techpack/audio/adsp_loader_dlkm.ko\n", ""))
         with self.assertRaisesRegex(ValueError, "Missing modules"):
             row.kernel_image(out, data, RELEASE, "m", "m")
+
+    def test_amp_profiles(self):
+        for mode, count in (("y", 12), ("m", 44)):
+            with self.subTest(mode=mode):
+                out = self.fixture(mode, mode, mode)
+                data = config(mode, mode, mode)
+                row.check_revanta_config(data, mode, mode, mode)
+                row.kernel_image(out, data, RELEASE, mode, mode, mode)
+                self.assertEqual(len((out / "modules.order").read_text().splitlines()), count)
+        row.check_revanta_config(config("y", "y") + b"# CONFIG_SND_SOC_CS35L41 is not set\n"
+                                 b"CONFIG_SND_SOC_CS35L41_I2C=n\n", "y", "y")
+
+    def test_amp_config_follows_audio(self):
+        for mode in ("y", "m"):
+            other = "m" if mode == "y" else "y"
+            for audio in (other, "n"):
+                with self.assertRaisesRegex(ValueError, "Amplifier mode"):
+                    row.check_revanta_config(config(mode, audio, mode), mode, audio, mode)
+            data = config(mode, mode, mode)
+            with self.assertRaisesRegex(ValueError, "CS35L41"):
+                row.check_revanta_config(data, mode, mode)
+            for key in ("CONFIG_SND_SOC_CS35L41", "CONFIG_SND_SOC_CS35L41_I2C"):
+                item = f"{key}={mode}".encode()
+                for wrong in (b"", f"{key}={other}".encode(), item + b"\n" + item):
+                    with self.assertRaisesRegex(ValueError, key):
+                        row.check_revanta_config(data.replace(item, wrong), mode, mode, mode)
+
+    def test_amp_initcall_and_protection(self):
+        out = self.fixture("y", "y", "y")
+        path = out / "System.map"
+        symbols = path.read_bytes()
+        for wrong in (symbols.replace(b"driver_init6\n1810", b"driver_init7\n1810"),
+                      symbols.replace(b"2004 t", b"202c t"),
+                      symbols.replace(b"1808 t", b"1808 d"),
+                      symbols + b"2005 t __initcall_cs35l41_i2c_driver_init6\n",
+                      symbols.replace(b"protection_check", b"protection_check_stub"),
+                      symbols.replace(b"1810 T", b"1810 D")):
+            path.write_bytes(wrong)
+            with self.assertRaisesRegex(ValueError, "initcall|protection"):
+                row.kernel_image(out, config("y", "y", "y"), RELEASE, "y", "y", "y")
+        path.write_bytes(symbols)
+        module = out / "sound/soc/codecs/cs35l41/cirrus_cs35l41.ko"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        with self.assertRaisesRegex(ValueError, "Stale Cirrus"):
+            row.kernel_image(out, config("y", "y", "y"), RELEASE, "y", "y", "y")
+
+    def test_amp_module_identity_and_list(self):
+        out = self.fixture("m", "m", "m")
+        data = config("m", "m", "m")
+        order = out / "modules.order"
+        entries = order.read_text()
+        for module in ("cirrus_cs35l41", "cirrus_wm_adsp"):
+            name = f"sound/soc/codecs/cs35l41/{module}.ko"
+            path = out / name
+            payload = path.read_bytes()
+            path.write_bytes(payload.replace(b"name=" + module.encode(), b"name=other"))
+            with self.assertRaisesRegex(ValueError, "module name"):
+                row.kernel_image(out, data, RELEASE, "m", "m", "m")
+            path.write_bytes(payload)
+            order.write_text(entries.replace(f"kernel/{name}\n", ""))
+            with self.assertRaisesRegex(ValueError, "Missing modules"):
+                row.kernel_image(out, data, RELEASE, "m", "m", "m")
+            order.write_text(entries)
 
 
 class RamBootTest(unittest.TestCase):
