@@ -9,7 +9,7 @@ kernel=$(realpath "${1:?kernel source root}")
 out=$(realpath "${2:?kbuild output root}")
 job=$(realpath "${3:?phase job with Image and stage}")
 release=$(cat "$out/include/config/kernel.release")
-[[ "$release" =~ ^4\.14\.357\.revanta\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$release" =~ ^4\.14\.357[.-]revanta\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
 test "$(cat "$job/passed")" = "$release"
 cmp "$job/Image" "$out/arch/arm64/boot/Image"
 mod="$job/stage/lib/modules/$release/kernel/kernel/kheaders.ko"

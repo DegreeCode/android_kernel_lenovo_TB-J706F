@@ -34,7 +34,7 @@ typedef union {
 
 /* The 4.14 backport preserves the 5.10 attach IDs. */
 enum test_op { NEW_SOCKET, RELEASE, POST_BIND, UDP_SEND, UDP_RECV,
-               LOCAL_NAME, PEER_NAME, GET_OPTION, SET_OPTION };
+               LOCAL_NAME, PEER_NAME, GET_OPTION, SET_OPTION, SET_IP_TOS };
 
 struct route {
     enum test_op op;
@@ -237,6 +237,19 @@ static int trial(int cg, int af, const struct route *test, int reject)
     case SET_OPTION:
         ret = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         break;
+    case SET_IP_TOS:
+        opt = 0x10;
+        if (setsockopt(fd, IPPROTO_IP, IP_TOS, &opt, sizeof(opt)))
+            goto failed;
+        step = "readback";
+        opt = 0;
+        n = sizeof(opt);
+        ret = getsockopt(fd, IPPROTO_IP, IP_TOS, &opt, &n);
+        if (!ret && (n != sizeof(opt) || opt != 0x10)) {
+            errno = EPROTO;
+            goto failed;
+        }
+        break;
     }
     if (reject ? ret != -1 || errno != EPERM : ret != 0)
         goto failed;
@@ -285,7 +298,10 @@ static int child_tests(void)
     int cg = open(TEST_CG, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (cg < 0)
         return 1;
-    int failed = 0;
+    /* An allow-only hook must leave protocol options with the user buffer. */
+    const struct route tos = { SET_IP_TOS, "ip_tos", BPF_PROG_TYPE_CGROUP_SOCKOPT,
+                               BPF_CGROUP_SETSOCKOPT, 0, 0 };
+    int failed = trial(cg, AF_INET, &tos, 0);
     for (unsigned i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i)
         for (int v6 = 0; v6 <= 1; ++v6)
             for (int reject = 0; reject <= routes[i].may_deny; ++reject)

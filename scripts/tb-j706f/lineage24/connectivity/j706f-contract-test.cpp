@@ -109,6 +109,8 @@ static void checkManifest(const Map (&requiredMaps)[M], const Program (&required
 
 int main() {
     constexpr const char* rev = "4.14.357.revanta.2026.12.13";
+    assert(eligible(kMinimum, "4.14.357-revanta.2026.12.13", 37, 3700, "J706F", true, 4096, false));
+    assert(eligible(kMinimum+1, "4.14.358-revanta.2026.01.1", 37, 3700, "J706F", true, 4096, false));
     assert(eligible(kMinimum, rev, 37, 3700, "J706F", true, 4096, false));
     assert(!eligible(kMinimum, rev, 37, 3700, "J706F", true, 4096, true));
     assert(!eligible(kMinimum, rev, 37, 3700, "J706F", false, 4096, false));
@@ -119,6 +121,12 @@ int main() {
     assert(!eligible(kMinimum-1, "4.14.356.revanta.2026.12.13", 37, 3700, "J706F", true, 4096, false));
     assert(!eligible(kEnd, "4.15.0.revanta.2026.12.13", 37, 3700, "J706F", true, 4096, false));
     for (auto s : {"4.14.357", "4.14.357.revanta.2026.12.0", "4.14.357.revanta.2026.13.1",
+                   "4.14.357--revanta.2026.12.1", "4.14.357-.revanta.2026.12.1",
+                   "4.14.357_revanta.2026.12.1", "4.14.357revanta.2026.12.1",
+                   "4.14.358-revanta.2026.12.1", "4.14.357-revanta.2026.12",
+                   "4.14.357-revanta.2026.001.1", "4.14.357-revanta.2026.00.1",
+                   "4.14.357-revanta.2026.12.0", "4.14.357-revanta.2026.12.1-dirty",
+                   "4.14.357-revanta.26.12.1", "4.14.357-revanta-2026.12.1",
                    "4.14.357.revanta.2026.12.1+", "5.10.357.revanta.2026.12.13"}) {
         assert(!eligible(kMinimum, s, 37, 3700, "J706F", true, 4096, false));
     }

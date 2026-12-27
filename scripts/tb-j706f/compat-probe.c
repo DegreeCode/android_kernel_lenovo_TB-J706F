@@ -51,12 +51,14 @@ _Static_assert(offsetof(struct prog_query, prog_ids) == 16 &&
                sizeof(struct prog_query) == 32, "BPF_PROG_QUERY layout");
 
 static unsigned checks, failed, passed;
+static int strict_dma;
 
 /* Only literals or fixed static names are interpolated into JSON. */
 static void emit(const char *key, const char *status, const char *step,
                  int err, int64_t value)
 {
-    if (!strcmp(status, "error") || !strcmp(status, "invalid"))
+    if (!strcmp(status, "error") || !strcmp(status, "invalid") ||
+        (strict_dma && !strncmp(key, "dma_", 4) && strcmp(status, "ok")))
         ++failed;
     else if (!strcmp(status, "ok"))
         ++passed;
@@ -391,7 +393,9 @@ done:
 
 int main(void)
 {
+    const char *strict = getenv("COMPAT_PROBE_STRICT");
     long page = sysconf(_SC_PAGESIZE);
+    strict_dma = strict && !strcmp(strict, "1");
     printf("{\"schema\":1,\"checks\":{");
     filesystems();
     int v2 = mounted("cgroup2_mount", "/sys/fs/cgroup", CGROUP2_MAGIC);

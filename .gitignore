@@ -32,6 +32,9 @@
 *.o.*
 *.order
 *.patch
+!scripts/tb-j706f/lineage24/connectivity/j706f-loader.patch
+!scripts/tb-j706f/lineage24/objects/j706f-objects.patch
+/scripts/tb-j706f/**/__pycache__/
 *.s
 *.so
 *.so.dbg

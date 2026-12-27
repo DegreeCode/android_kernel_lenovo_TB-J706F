@@ -26,9 +26,33 @@ scripts/tb-j706f/build.sh --a17 "$build" verify
 
 Set a four-digit year, month 1–12 and positive build number for each mode.
 The example produces `4.14.357.revanta.2026.12.4` from the Makefile version.
+Set `RELEASE_SEP=-` for a checkvintf release such as `4.14.357-revanta.2026.12.4`.
+Use identical settings for building and verifying.
+
+A17 uses AOSP Clang 12.0.5 (r416183b, android-12.0.0_r1) by default.
+Use `toolchain.py --profile all` to prepare both compilers. Select a revision
+with `CLANG_TOOLCHAIN=clang-r377782d` or set `CLANG_DIR` to a toolchain
+directory. Clang 10 can emit below-SP accesses with `-Os`. Revanta image
+verification rejects affected prologues regardless of compiler.
+
+`A17_STAGE=fcm7 WLAN_MODE=m` uses the standalone
+`vendor/pearl_a17_wifi-perf_defconfig` with `-O2`. Built-in Wi-Fi uses
+`pearl/builtin.fragment` and `-Os` for the RAM boot budget. `BOOT_AUDIT=y`
+selects `audit.fragment`. For fcm7 bringup only, `CFI_PERMISSIVE=y` selects
+`cfi-permissive.fragment` to log CFI mismatches. Pass `--cfi-permissive`
+to direct `row.py` and `ramboot.py` checks for this diagnostic profile.
+The default and the separate CFI ELF qualification check require enforcement.
+
+For private S630601 RAM boots, `A17_STAGE=fcm7 WLAN_MODE=y BOOT_AUDIT=y`
+uses the ROW default for `CONFIG_BPF_UNPRIV_DEFAULT_OFF` (disabled). The
+Android 11 network statistics service needs access to pinned BPF maps during
+startup. Other fcm7 builds take the setting from the A17 defconfig.
+
 `dtbs` checks the hardened config and ROW trees. `full` (default) also builds
 and verifies the ARM64 image, embedded config and each module in
-`modules.order`. `verify` rechecks existing outputs without rebuilding.
+`modules.order`. It stages stripped modules in `OUT/modinst/lib/modules` and
+checks installed vermagic and signature trailers when `MODULE_SIG_ALL=y`.
+`verify` rechecks existing outputs without rebuilding.
 Use a separate build directory for stock builds.
 
 ### Phase 1C amplifiers, audio and Wi-Fi on the ROW kernel
@@ -146,7 +170,7 @@ on a userspace write to `/sys/kernel/boot_wlan/boot_wlan` on a system
 configured for `wlan.ko`. The module profile uses normal module init.
 Verify firmware loading, `wlan0`, HAL startup, traffic on both bands
 and suspend/resume separately on the device. A successful build does
-not establish any of these, or verify module signing or ROM packaging.
+not establish any of these, or verify signer trust or ROM packaging.
 
 The source revisions below come from the [CodeLinaro SMxxx0 QSSI14
 manifest](https://git.codelinaro.org/clo/la/la/vendor/manifest/-/blob/35425fcb4cc6e78b649ed522171d2279df8ef6d6/LA.UM.9.1.r1-16400-SMxxx0.QSSI14.0.xml#L72-74).
@@ -207,7 +231,7 @@ Use the original 4.14.190 sources and ROW config for stock builds.
 
 ```sh
 build=../build-row
-python3 scripts/tb-j706f/toolchain.py "$build"
+python3 scripts/tb-j706f/toolchain.py --profile row "$build"
 scripts/tb-j706f/build.sh "$build" full
 scripts/tb-j706f/build.sh "$build" verify
 ```

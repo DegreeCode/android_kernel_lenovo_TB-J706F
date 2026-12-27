@@ -25,6 +25,7 @@
 #include <qdf_threads.h>
 #include <qdf_types.h>
 #include <qdf_trace.h>
+#include <linux/completion.h>
 #include <linux/jiffies.h>
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
 #include <linux/sched.h>
@@ -34,13 +35,12 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/kthread.h>
+#include <linux/slab.h>
 #include <linux/stacktrace.h>
 #include <qdf_defer.h>
 #include <qdf_module.h>
 
 /* Function declarations and documenation */
-
-typedef int (*qdf_thread_os_func)(void *data);
 
 /**
  *  qdf_sleep() - sleep
@@ -141,17 +141,45 @@ qdf_export_symbol(qdf_create_thread);
 
 static uint16_t qdf_thread_id;
 
+struct qdf_thread_start {
+	qdf_thread_func callback;
+	void *context;
+	struct completion *started;
+};
+
+static int qdf_thread_trampoline(void *data)
+{
+	struct qdf_thread_start start = *(struct qdf_thread_start *)data;
+
+	kfree(data);
+	complete(start.started);
+	return start.callback(start.context);
+}
+
 qdf_thread_t *qdf_thread_run(qdf_thread_func callback, void *context)
 {
+	DECLARE_COMPLETION_ONSTACK(started);
+	struct qdf_thread_start *start;
 	struct task_struct *thread;
 
-	thread = kthread_create((qdf_thread_os_func)callback, context,
-				"qdf %u", qdf_thread_id++);
-	if (IS_ERR(thread))
+	start = kmalloc(sizeof(*start), GFP_KERNEL);
+	if (!start)
 		return NULL;
+	start->callback = callback;
+	start->context = context;
+	start->started = &started;
+
+	thread = kthread_create(qdf_thread_trampoline, start,
+				"qdf %u", qdf_thread_id++);
+	if (IS_ERR(thread)) {
+		kfree(start);
+		return NULL;
+	}
 
 	get_task_struct(thread);
 	wake_up_process(thread);
+	/* An immediate kthread_stop() could otherwise skip the trampoline. */
+	wait_for_completion(&started);
 
 	return thread;
 }

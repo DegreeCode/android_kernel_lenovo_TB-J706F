@@ -425,11 +425,18 @@ config SND_SOC_CS35L35
 	tristate "Cirrus Logic CS35L35 CODEC"
 	depends on I2C
 
+# The built-in machine driver calls the codec directly. In this tree
+# imply allows an explicit n but promotes m to y for a built-in user.
+config TB_J706F_AUDIO_BUILTIN
+	def_bool TB_J706F_AUDIO=y
+	imply SND_SOC_CS35L41
+
 config SND_SOC_CS35L41
 	tristate "Cirrus Logic CS35L41 quad amplifiers on TB-J706F"
 	depends on TB_J706F_AUDIO && I2C && OF
 	depends on SND_SOC_WM_ADSP=n
 	depends on CRYPTO_SHA256
+	depends on !TB_J706F_AUDIO_BUILTIN || (I2C=y && CRYPTO_SHA256=y)
 	select REGMAP_I2C
 	select SND_SOC_COMPRESS
 	help
@@ -440,6 +447,16 @@ config SND_SOC_CS35L41
 
 config SND_SOC_CS35L41_I2C
 	def_tristate SND_SOC_CS35L41
+
+config TB_J706F_AUDIO_DIAG
+	bool "TB-J706F speaker isolation diagnostics"
+	depends on SND_SOC_CS35L41
+	default n
+	help
+	  Allow the solo parameter at boot or module load to isolate one
+	  speaker for diagnostics. Values 1 through 4 select the speaker
+	  and 0 keeps the normal route. This does not disable protection
+	  or calibration checks. Leave disabled for normal operation.
 
 config SND_SOC_CS42L42
 	tristate "Cirrus Logic CS42L42 CODEC"

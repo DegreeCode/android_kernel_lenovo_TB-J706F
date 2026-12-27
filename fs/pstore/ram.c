@@ -43,30 +43,77 @@
 #define RAMOOPS_KERNMSG_HDR "===="
 #define MIN_MEM_SIZE 4096UL
 
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+/* An explicit zero or a value equal to the default still overrides Pearl. */
+static bool ramoops_geometry_set;
+
+static int ramoops_set_size(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_ulong(val, kp);
+
+	if (!ret)
+		ramoops_geometry_set = true;
+	return ret;
+}
+
+static const struct kernel_param_ops ramoops_size_ops = {
+	.set = ramoops_set_size,
+	.get = param_get_ulong,
+};
+#else
+#define ramoops_size_ops param_ops_ulong
+#endif
+
 static ulong record_size = MIN_MEM_SIZE;
-module_param(record_size, ulong, 0400);
+module_param_cb(record_size, &ramoops_size_ops, &record_size, 0400);
+__MODULE_PARM_TYPE(record_size, "ulong");
 MODULE_PARM_DESC(record_size,
 		"size of each dump done on oops/panic");
 
 static ulong ramoops_console_size = MIN_MEM_SIZE;
-module_param_named(console_size, ramoops_console_size, ulong, 0400);
+module_param_cb(console_size, &ramoops_size_ops, &ramoops_console_size, 0400);
+__MODULE_PARM_TYPE(console_size, "ulong");
 MODULE_PARM_DESC(console_size, "size of kernel console log");
 
 static ulong ramoops_ftrace_size = MIN_MEM_SIZE;
-module_param_named(ftrace_size, ramoops_ftrace_size, ulong, 0400);
+module_param_cb(ftrace_size, &ramoops_size_ops, &ramoops_ftrace_size, 0400);
+__MODULE_PARM_TYPE(ftrace_size, "ulong");
 MODULE_PARM_DESC(ftrace_size, "size of ftrace log");
 
 static ulong ramoops_pmsg_size = MIN_MEM_SIZE;
-module_param_named(pmsg_size, ramoops_pmsg_size, ulong, 0400);
+module_param_cb(pmsg_size, &ramoops_size_ops, &ramoops_pmsg_size, 0400);
+__MODULE_PARM_TYPE(pmsg_size, "ulong");
 MODULE_PARM_DESC(pmsg_size, "size of user space message log");
 
 static unsigned long long mem_address;
+#ifdef CONFIG_TB_J706F_RAM_AUDIT
+static int ramoops_set_address(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_ullong(val, kp);
+
+	if (!ret)
+		ramoops_geometry_set = true;
+	return ret;
+}
+
+static const struct kernel_param_ops ramoops_address_ops = {
+	.set = ramoops_set_address,
+	.get = param_get_ullong,
+};
+
+/* Retain the hardware parameter restriction of module_param_hw(). */
+__module_param_call(MODULE_PARAM_PREFIX, mem_address, &ramoops_address_ops,
+		    &mem_address, 0400, -1, KERNEL_PARAM_FL_HWPARAM);
+__MODULE_PARM_TYPE(mem_address, "ullong");
+#else
 module_param_hw(mem_address, ullong, other, 0400);
+#endif
 MODULE_PARM_DESC(mem_address,
 		"start of reserved RAM used to store oops/panic logs");
 
 static ulong mem_size;
-module_param(mem_size, ulong, 0400);
+module_param_cb(mem_size, &ramoops_size_ops, &mem_size, 0400);
+__MODULE_PARM_TYPE(mem_size, "ulong");
 MODULE_PARM_DESC(mem_size,
 		"size of reserved RAM used to store oops/panic logs");
 
@@ -978,9 +1025,7 @@ static void __init pearl_ramoops_defaults(void)
 	unsigned long pfn;
 	bool valid;
 
-	if (mem_size || mem_address || ramoops_ecc || mem_type ||
-	    record_size != MIN_MEM_SIZE || ramoops_console_size != MIN_MEM_SIZE ||
-	    ramoops_ftrace_size != MIN_MEM_SIZE || ramoops_pmsg_size != MIN_MEM_SIZE ||
+	if (ramoops_geometry_set || ramoops_ecc || mem_type ||
 	    !of_machine_is_compatible("qcom,sdmmagpiep"))
 		return;
 

@@ -17,10 +17,11 @@ for `VendorVars.j706f.bpf_backport` equal to `"true"` and
 `VendorVarTypes.j706f.bpf_backport` equal to `"bool"`. The C++ defaults and APEX additions use this same
 variable. The selection requires an ARM64 process on an aarch64 kernel with
 4 KiB pages, `ro.product.device=J706F`, released API 37.0 (`3700`), and an
-actual release of the form `4.14.357.revanta.2026.12.13` or a later 4.14
-patch level. The year, month and build suffix are parsed at runtime. A
-nonempty kernel override disqualifies the path. Other devices and versions
-use the standard loader and handler checks. The opt-in C++ code derives its
+actual release such as `4.14.357-revanta.2026.12.13` (ROM) or
+`4.14.357.revanta.2026.12.13` (legacy), including later 4.14 patch levels.
+The year, month and build suffix are parsed at runtime. A nonempty kernel
+override disqualifies the path. Other devices and versions use the standard
+loader and handler checks. The opt-in C++ code derives its
 kernel version from uname and removes the compile-time SDK assumption that
 would make old kernels appear new enough.
 

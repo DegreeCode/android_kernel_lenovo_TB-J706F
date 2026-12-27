@@ -814,6 +814,7 @@ static int cs35l41_transition(struct cs35l41_private *amp)
 		dev_err(amp->dev, "Protected amp stage %u failed: %d\n",
 			amp->stage, ret);
 		cs35l41_fail_closed(amp);
+		return ret;
 	}
 	mod_delayed_work(system_wq, &amp->monitor, 0);
 	return ret;
@@ -1412,8 +1413,15 @@ static int cs35l41_codec_probe(struct snd_soc_codec *codec)
 	if (ret || cs35l41_vpbr_check(cs35l41))
 		return -EIO;
 
-	if (cs35l41_excluded(cs35l41) && cs35l41_quiesce(cs35l41))
-		return -EIO;
+	mutex_lock(&cs35l41->amp_lock);
+	if (cs35l41_excluded(cs35l41) || cs35l41->quiesce_pending)
+		ret = cs35l41_quiesce(cs35l41);
+	if (ret && !cs35l41->stopping)
+		mod_delayed_work(system_wq, &cs35l41->monitor,
+				 msecs_to_jiffies(500));
+	mutex_unlock(&cs35l41->amp_lock);
+	if (ret)
+		return ret;
 
 	ret = wm_adsp2_codec_probe(&cs35l41->dsp, codec);
 	if (ret)
@@ -1972,6 +1980,11 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	return 0;
 
 err:
+	/* An early IRQ can have queued a shutdown retry before codec bind. */
+	mutex_lock(&cs35l41->amp_lock);
+	WRITE_ONCE(cs35l41->stopping, true);
+	mutex_unlock(&cs35l41->amp_lock);
+	cancel_delayed_work_sync(&cs35l41->monitor);
 	regulator_bulk_disable(cs35l41->num_supplies, cs35l41->supplies);
 	return ret;
 }

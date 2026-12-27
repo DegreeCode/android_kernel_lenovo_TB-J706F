@@ -95,6 +95,8 @@ static void run_probe(int grouped)
     if (!pid) {
         if (grouped && put(PEER PROCS, "0\n") < 0)
             _exit(125);
+        if (setenv("COMPAT_PROBE_STRICT", "1", 1))
+            _exit(126);
         execl("/probe", "probe", (char *)NULL);
         _exit(126);
     }
@@ -111,7 +113,7 @@ static void run_probe(int grouped)
         return;
     }
     printf("VIRT PROBE exit=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-    /* Individual permission/feature skips are in the probe JSON. */
+    /* DMA heaps are required here. Other skips are in the probe JSON. */
     report("probe_process", WIFEXITED(st) && !WEXITSTATUS(st) ? "PASS" : "FAIL", 0);
 }
 

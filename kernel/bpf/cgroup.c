@@ -1385,7 +1385,9 @@ int __cgroup_bpf_run_filter_setsockopt(struct sock *sk, int *level,
 		.sk = sk,
 		.level = *level,
 		.optname = *optname,
+		.optlen = *optlen,
 	};
+	u8 *original = NULL;
 	int ret, max_optlen;
 
 	/* Opportunistic check to see whether we have any BPF program
@@ -1406,11 +1408,17 @@ int __cgroup_bpf_run_filter_setsockopt(struct sock *sk, int *level,
 	if (max_optlen < 0)
 		return max_optlen;
 
-	ctx.optlen = *optlen;
-
 	if (copy_from_user(ctx.optval, optval, min(*optlen, max_optlen)) != 0) {
 		ret = -EFAULT;
 		goto out;
+	}
+
+	if (*optlen > 0 && *optlen <= max_optlen) {
+		original = kmemdup(ctx.optval, *optlen, GFP_USER);
+		if (!original) {
+			ret = -ENOMEM;
+			goto out;
+		}
 	}
 
 	lock_sock(sk);
@@ -1433,6 +1441,14 @@ int __cgroup_bpf_run_filter_setsockopt(struct sock *sk, int *level,
 		/* optlen within bounds, run kernel handler */
 		ret = 0;
 
+		/* Protocol handlers still require a user pointer. Leave the
+		 * caller's original arguments intact for an unchanged option.
+		 */
+		if (original && ctx.level == *level &&
+		    ctx.optname == *optname && ctx.optlen == *optlen &&
+		    !memcmp(ctx.optval, original, *optlen))
+			goto out;
+
 		/* export any potential modifications */
 		*level = ctx.level;
 		*optname = ctx.optname;
@@ -1443,12 +1459,12 @@ int __cgroup_bpf_run_filter_setsockopt(struct sock *sk, int *level,
 		if (ctx.optlen != 0) {
 			*optlen = ctx.optlen;
 			*kernel_optval = ctx.optval;
-			/* export and don't free sockopt buf */
-			return 0;
+			ctx.optval = NULL;
 		}
 	}
 
 out:
+	kfree(original);
 	sockopt_free_buf(&ctx);
 	return ret;
 }

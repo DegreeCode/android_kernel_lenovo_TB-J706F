@@ -152,6 +152,7 @@ int main(void)
         goto fail;
     step = "healthy";
     if (strstr(previous, "Kernel panic") || strstr(previous, "CFI failure") ||
+        strstr(previous, "fault=panic") || strstr(previous, "stack-protector:") ||
         strstr(previous, "Internal error:") || strstr(previous, MARKER "panic"))
         goto fail;
     puts("VIRT PASS ramoops prior=1 early=1 late=1 order=1");

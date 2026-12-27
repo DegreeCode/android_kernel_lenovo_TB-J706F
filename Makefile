@@ -955,7 +955,7 @@ export DISABLE_CFI_CLANG
 endif
 
 ifdef CONFIG_CFI
-# cfi-flags are re-tested in prepare-compiler-check
+# CFI_CFLAGS are re-tested in prepare-compiler-check
 CFI_CFLAGS	:= $(cfi-clang-flags)
 KBUILD_CFLAGS	+= $(CFI_CFLAGS)
 
@@ -1343,9 +1343,9 @@ ifdef CONFIG_LTO_CLANG
   endif
 endif
 # Make sure compiler supports LTO flags
-ifdef lto-flags
-  ifeq ($(call cc-option, $(lto-flags)),)
-	@echo Cannot use CONFIG_LTO: $(lto-flags) not supported by compiler \
+ifdef LTO_CFLAGS
+  ifeq ($(call cc-option, $(LTO_CFLAGS)),)
+	@echo Cannot use CONFIG_LTO: $(LTO_CFLAGS) not supported by compiler \
 		>&2 && exit 1
   endif
 endif
@@ -1363,9 +1363,9 @@ ifdef stackp-check
                   $(stackp-flag) available but compiler is broken >&2 && exit 1
   endif
 endif
-ifdef cfi-flags
-  ifeq ($(call cc-option, $(cfi-flags)),)
-	@echo Cannot use CONFIG_CFI: $(cfi-flags) not supported by compiler >&2 && exit 1
+ifdef CFI_CFLAGS
+  ifeq ($(call cc-option, $(CFI_CFLAGS)),)
+	@echo Cannot use CONFIG_CFI: $(CFI_CFLAGS) not supported by compiler >&2 && exit 1
   endif
 endif
 	@:

@@ -174,12 +174,18 @@ void kfence_report_error(unsigned long address, bool is_write, struct pt_regs *r
 	switch (type) {
 	case KFENCE_ERROR_OOB: {
 		const bool left_of_object = address < meta->addr;
+		const unsigned long end = meta->addr + meta->size;
+		unsigned long distance = 0;
+
+		if (left_of_object)
+			distance = meta->addr - address;
+		else if (address >= end)
+			distance = address - end;
 
 		pr_err("BUG: KFENCE: out-of-bounds %s in %pS\n\n", get_access_type(is_write),
 		       (void *)stack_entries[skipnr]);
 		pr_err("Out-of-bounds %s at 0x%p (%luB %s of kfence-#%td):\n",
-		       get_access_type(is_write), (void *)address,
-		       left_of_object ? meta->addr - address : address - meta->addr,
+		       get_access_type(is_write), (void *)address, distance,
 		       left_of_object ? "left" : "right", object_index);
 		break;
 	}

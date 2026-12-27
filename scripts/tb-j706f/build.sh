@@ -10,10 +10,13 @@ usage() {
     echo "       A17_STAGE=row (default), net, core or fcm7, BOOT_AUDIT=y for private RAM tests" >&2
     echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     echo "       AMP_MODE follows AUDIO_MODE, or set it to n for no CS35L41" >&2
+    echo "       AUDIO_DIAG=y enables --solo speaker diagnostics (default n)" >&2
+    echo "       CFI_PERMISSIVE=y for fcm7 bringup only, RELEASE_SEP=. (default) or -" >&2
     exit 2
 }
 
 a17=false
+stage=row
 if [ "${1-}" = --a17 ]; then
     a17=true
     shift
@@ -41,6 +44,16 @@ if "$a17"; then
         row|net|core|fcm7) ;;
         *) echo "Unknown A17_STAGE" >&2; exit 2 ;;
     esac
+    cfi_permissive=${CFI_PERMISSIVE:-n}
+    case "$cfi_permissive:$stage" in
+        n:*|y:fcm7) ;;
+        *) echo "CFI_PERMISSIVE must be n or y (fcm7 only)" >&2; exit 2 ;;
+    esac
+    sep=${RELEASE_SEP:-.}
+    case "$sep" in
+        .|-) ;;
+        *) echo "RELEASE_SEP must be . or -" >&2; exit 2 ;;
+    esac
     audit=${BOOT_AUDIT:-n}
     case "$audit" in
         y|n) ;;
@@ -67,6 +80,13 @@ if "$a17"; then
         n:*) amp_action=--disable ;;
         *) echo "AMP_MODE must be n or match AUDIO_MODE" >&2; exit 2 ;;
     esac
+    audio_diag=${AUDIO_DIAG:-n}
+    case "$audio_diag:$amps" in
+        n:*) diag_action=--undefine ;;
+        y:y|y:m) diag_action=--enable ;;
+        y:n) echo "AUDIO_DIAG=y requires CS35L41 amplifiers" >&2; exit 2 ;;
+        *) echo "AUDIO_DIAG must be y or n" >&2; exit 2 ;;
+    esac
     case ${REVANTA_YEAR-} in
         [0-9][0-9][0-9][0-9]) ;;
         *) echo "REVANTA_YEAR must be four digits" >&2; exit 2 ;;
@@ -76,7 +96,7 @@ if "$a17"; then
         *) echo "REVANTA_MONTH must be 1-12" >&2; exit 2 ;;
     esac
     case ${REVANTA_BUILD-} in
-        ''|*[!0-9]*) echo "REVANTA_BUILD must be a positive integer" >&2; exit 2 ;;
+        *[!0-9]*|??????????*) echo "REVANTA_BUILD must be 1-9 digits" >&2; exit 2 ;;
         *[1-9]*) ;;
         *) echo "REVANTA_BUILD must be a positive integer" >&2; exit 2 ;;
     esac
@@ -88,18 +108,25 @@ if "$a17"; then
             print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"]
         }
     ' "$src/Makefile") || { echo "Invalid kernel version in Makefile" >&2; exit 1; }
-    suffix=".revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
+    suffix="${sep}revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
     EXPECTED_RELEASE="$version$suffix"
     set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" --amps "$amps" --stage "$stage" "$out"
+    if [ "$cfi_permissive" = y ]; then set -- "$@" --cfi-permissive; fi
 elif [ "$#" -eq 3 ]; then
     set -- "$out" --stock "$3"
 else
     set -- "$out"
 fi
+check_audio_diag() {
+    actual=n
+    if grep -qx 'CONFIG_TB_J706F_AUDIO_DIAG=y' "$out/.config"; then actual=y; fi
+    [ "$actual" = "$audio_diag" ] || { echo "Unexpected AUDIO_DIAG setting" >&2; exit 1; }
+}
 if "$a17" && [ "$mode" = verify ]; then
     actual=n
     if grep -qx 'CONFIG_TB_J706F_RAM_AUDIT=y' "$out/.config"; then actual=y; fi
     [ "$actual" = "$audit" ] || { echo "Unexpected BOOT_AUDIT setting" >&2; exit 1; }
+    check_audio_diag
 fi
 if [ "$mode" = verify ]; then
     exec python3 "$here/row.py" verify "$@"
@@ -124,7 +151,7 @@ for tool in make gcc clang.real aarch64-linux-android-ld aarch64-linux-android-a
             aarch64-linux-android-elfedit flex bison bc m4 dtc cpio xz gzip perl; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
-if [ "${stage:-row}" = fcm7 ]; then
+if [ "$stage" = fcm7 ]; then
     for tool in ld.lld llvm-ar llvm-nm; do
         command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
     done
@@ -134,7 +161,7 @@ export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost
 export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 export KBUILD_BUILD_TIMESTAMP='Mon Aug 28 13:45:16 CST 2023'
 kmake() {
-    if [ "${stage:-row}" = fcm7 ]; then
+    if [ "$stage" = fcm7 ]; then
         # All Kconfig, link and install steps must see the same actual tools.
         set -- LLVM_IAS=1 AR=llvm-ar NM=llvm-nm LD=ld.lld "$@"
     fi
@@ -144,6 +171,8 @@ kmake() {
     else
         set -- LOCALVERSION=+ "$@"
     fi
+    # Include the compiler path in Kbuild's saved commands so switching
+    # revisions in a reused output directory invalidates old objects.
     make -j"${JOBS:-4}" -C "$out" -I"$rel" -f "$rel/Makefile" KBUILD_SRC="$rel" \
         ARCH=arm64 CC="$clang_bin/clang.real" CLANG_TRIPLE=aarch64-linux-gnu- \
         CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- \
@@ -151,72 +180,65 @@ kmake() {
         "KCFLAGS=-fdebug-prefix-map=$(dirname "$src")=." "$@"
 }
 
-defconfig=vendor/pearl_row_wifi-perf_defconfig
-if [ ! -f "$out/.config" ] ||
-   { "$a17" && [ "$src/arch/arm64/configs/$defconfig" -nt "$out/.config" ]; }; then
-    kmake "$defconfig"
-fi
-if "$a17"; then
+configure_a17() {
+    # Start fresh so changing stage or dropping a diagnostic fragment works
+    # even when the previous .config was generated with different tools.
+    fragments="$src/arch/arm64/configs/vendor/pearl"
+    set --
+    if [ "$stage" = fcm7 ]; then
+        kmake vendor/pearl_a17_wifi-perf_defconfig
+        if [ "$wlan" = y ]; then set -- "$@" "$fragments/builtin.fragment"; fi
+        if [ "$cfi_permissive" = y ]; then set -- "$@" "$fragments/cfi-permissive.fragment"; fi
+    else
+        kmake vendor/pearl_row_wifi-perf_defconfig
+        if [ "$stage" != row ]; then
+            "$src/scripts/config" --file "$out/.config" --enable NET_ACT_BPF \
+                --enable NET_CLS_MATCHALL --enable NET_ACT_POLICE \
+                --enable NET_SCH_TBF --enable XFRM_MIGRATE
+        fi
+        if [ "$stage" = core ]; then
+            for cfg in DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA \
+                EROFS_FS EROFS_FS_ZIP EROFS_FS_XATTR EROFS_FS_SECURITY \
+                EROFS_FS_POSIX_ACL EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI \
+                CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4 \
+                HIDRAW HID_PLAYSTATION PLAYSTATION_FF SONY_FF TB_J706F_GPU_MEM; do
+                "$src/scripts/config" --file "$out/.config" --enable "$cfg"
+            done
+        fi
+    fi
+    if [ "$audit" = y ]; then set -- "$@" "$fragments/audit.fragment"; fi
+    if [ "$#" -gt 0 ]; then
+        (cd "$out" && KCONFIG_CONFIG=.config "$src/scripts/kconfig/merge_config.sh" -m .config "$@")
+    fi
+    # The S630601 netd needs map access during the Android 11 RAM boot.
+    if [ "$stage:$wlan:$audit" = fcm7:y:y ]; then
+        "$src/scripts/config" --file "$out/.config" --disable BPF_UNPRIV_DEFAULT_OFF
+    fi
+    # Preserve WLAN-only, no-amplifier and baseline combinations.
     "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" \
         --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN \
         "$audio_action" TB_J706F_AUDIO "$headers_action" IKHEADERS \
-        "$amp_action" SND_SOC_CS35L41
-    net_action=--disable
-    if [ "$stage" != row ]; then net_action=--enable; fi
-    # These five options are disabled in the ROW base. Clear them when
-    # reusing this output directory for a ROW regression test.
-    "$src/scripts/config" --file "$out/.config" "$net_action" NET_ACT_BPF \
-        "$net_action" NET_CLS_MATCHALL "$net_action" NET_ACT_POLICE \
-        "$net_action" NET_SCH_TBF "$net_action" XFRM_MIGRATE
-    core_action=--disable
-    case "$stage" in
-        core|fcm7) core_action=--enable ;;
-    esac
-    # Selection is explicit, including rollback when an output tree is reused.
-    for cfg in DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA \
-        EROFS_FS EROFS_FS_ZIP EROFS_FS_XATTR EROFS_FS_SECURITY \
-        EROFS_FS_POSIX_ACL EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI \
-        CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4 \
-        HIDRAW HID_PLAYSTATION PLAYSTATION_FF SONY_FF TB_J706F_GPU_MEM; do
-        "$src/scripts/config" --file "$out/.config" "$core_action" "$cfg"
-    done
-    # The ROM profile needs userspace lmkd. Keep the stock LMK on ROW.
-    # Let Kconfig detect the compiler, assembler, linker and MM capabilities.
-    if [ "$stage" = fcm7 ]; then
-        "$src/scripts/config" --file "$out/.config" \
-            --disable CC_OPTIMIZE_FOR_PERFORMANCE --enable CC_OPTIMIZE_FOR_SIZE \
-            --disable ANDROID_LOW_MEMORY_KILLER --enable USERFAULTFD \
-            --disable LTO_NONE --enable LTO_CLANG --enable THINLTO \
-            --enable CFI_CLANG --enable CFI_CLANG_SHADOW --disable CFI_PERMISSIVE \
-            --disable ROP_PROTECTION_NONE --enable SHADOW_CALL_STACK \
-            --enable KFENCE --set-val KFENCE_SAMPLE_INTERVAL 100 \
-            --set-val KFENCE_NUM_OBJECTS 255
-    else
-        "$src/scripts/config" --file "$out/.config" \
-            --enable CC_OPTIMIZE_FOR_PERFORMANCE --disable CC_OPTIMIZE_FOR_SIZE \
-            --enable ANDROID_LOW_MEMORY_KILLER --disable USERFAULTFD \
-            --enable LTO_NONE --disable LTO_CLANG --disable CFI_CLANG \
-            --enable ROP_PROTECTION_NONE --disable SHADOW_CALL_STACK --disable KFENCE
-    fi
-    # The diagnostic image can also boot a disposable ARM64 virt guest.
-    # The QCOM console and the ROW command line remain unchanged.
-    serial_action=--disable
-    if [ "$core_action:$audit" = --enable:y ]; then serial_action=--enable; fi
-    "$src/scripts/config" --file "$out/.config" "$serial_action" SERIAL_AMBA_PL011 \
-        "$serial_action" SERIAL_AMBA_PL011_CONSOLE
-    if [ "$audit" = y ]; then
-        "$src/scripts/config" --file "$out/.config" --enable TB_J706F_RAM_AUDIT \
-            --set-val LOG_BUF_SHIFT 21
-    elif grep -q '^CONFIG_TB_J706F_RAM_AUDIT=y$' "$out/.config"; then
-        "$src/scripts/config" --file "$out/.config" --disable TB_J706F_RAM_AUDIT \
-            --undefine LOG_BUF_SHIFT
-    fi
+        "$amp_action" SND_SOC_CS35L41 "$diag_action" TB_J706F_AUDIO_DIAG
     if [ "$wlan" = y ]; then
         "$src/scripts/config" --file "$out/.config" --enable QCA_CLD_WLAN_AUTOSTART
+    elif [ "$stage:$wlan" = fcm7:n ]; then
+        "$src/scripts/config" --file "$out/.config" \
+            --disable CC_OPTIMIZE_FOR_PERFORMANCE --enable CC_OPTIMIZE_FOR_SIZE
     fi
+    case "$stage" in
+        row|net) "$src/scripts/config" --file "$out/.config" \
+            --disable SERIAL_AMBA_PL011 --disable SERIAL_AMBA_PL011_CONSOLE ;;
+    esac
+}
+
+if "$a17"; then
+    configure_a17
+elif [ ! -f "$out/.config" ]; then
+    kmake vendor/pearl_row_wifi-perf_defconfig
 fi
 kmake olddefconfig
 if "$a17"; then
+    check_audio_diag
     # Generate auto.conf up front so make need not restart with a relative -f path.
     kmake silentoldconfig
 fi

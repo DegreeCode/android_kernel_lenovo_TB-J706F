@@ -389,13 +389,25 @@ static void *kfence_guarded_alloc(struct kmem_cache *cache, size_t size, gfp_t g
 	return addr;
 }
 
-static void kfence_guarded_free(void *addr, struct kfence_metadata *meta, bool zombie)
+static void rcu_guarded_free(struct rcu_head *h);
+
+enum kfence_free_mode {
+	KFENCE_FREE,
+	KFENCE_FREE_RCU,
+	KFENCE_FREE_ZOMBIE,
+};
+
+static void kfence_guarded_free(void *addr, struct kfence_metadata *meta,
+				enum kfence_free_mode mode)
 {
+	const bool zombie = mode == KFENCE_FREE_ZOMBIE;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&meta->lock, flags);
 
-	if (meta->state != KFENCE_OBJECT_ALLOCATED || meta->addr != (unsigned long)addr) {
+	if (meta->state != KFENCE_OBJECT_ALLOCATED ||
+	    meta->addr != (unsigned long)addr ||
+	    meta->rcu_pending != (mode == KFENCE_FREE_RCU)) {
 		/* Invalid or double-free, bail out. */
 		atomic_long_inc(&counters[KFENCE_COUNTER_BUGS]);
 		kfence_report_error((unsigned long)addr, false, NULL, meta,
@@ -403,6 +415,20 @@ static void kfence_guarded_free(void *addr, struct kfence_metadata *meta, bool z
 		raw_spin_unlock_irqrestore(&meta->lock, flags);
 		return;
 	}
+
+	/*
+	 * Validate the caller's address before deferring. The callback only
+	 * has meta->addr. Keep the object accessible during the grace period,
+	 * but never queue the same rcu_head twice.
+	 */
+	if (mode == KFENCE_FREE && meta->cache &&
+	    unlikely(meta->cache->flags & SLAB_TYPESAFE_BY_RCU)) {
+		meta->rcu_pending = true;
+		raw_spin_unlock_irqrestore(&meta->lock, flags);
+		call_rcu(&meta->rcu_head, rcu_guarded_free);
+		return;
+	}
+	meta->rcu_pending = false;
 
 	/* Restore page protection if there was an OOB access. */
 	if (meta->unprotected_page) {
@@ -449,7 +475,7 @@ static void rcu_guarded_free(struct rcu_head *h)
 {
 	struct kfence_metadata *meta = container_of(h, struct kfence_metadata, rcu_head);
 
-	kfence_guarded_free((void *)meta->addr, meta, false);
+	kfence_guarded_free((void *)meta->addr, meta, KFENCE_FREE_RCU);
 }
 
 static bool __init kfence_init_pool(void)
@@ -743,7 +769,8 @@ void kfence_shutdown_cache(struct kmem_cache *s)
 			 * traces of the user of the object, the original
 			 * allocation, and caller to shutdown_cache().
 			 */
-			kfence_guarded_free((void *)meta->addr, meta, /*zombie=*/true);
+			kfence_guarded_free((void *)meta->addr, meta,
+					    KFENCE_FREE_ZOMBIE);
 		}
 	}
 
@@ -835,19 +862,10 @@ void __kfence_free(void *addr)
 {
 	struct kfence_metadata *meta = addr_to_metadata((unsigned long)addr);
 
-	/*
-	 * If the objects of the cache are SLAB_TYPESAFE_BY_RCU, defer freeing
-	 * the object, as the object page may be recycled for other-typed
-	 * objects once it has been freed. meta->cache may be NULL if the cache
-	 * was destroyed.
-	 */
 	if (KFENCE_WARN_ON(!meta))
 		return;
 
-	if (unlikely(meta->cache && (meta->cache->flags & SLAB_TYPESAFE_BY_RCU)))
-		call_rcu(&meta->rcu_head, rcu_guarded_free);
-	else
-		kfence_guarded_free(addr, meta, false);
+	kfence_guarded_free(addr, meta, KFENCE_FREE);
 }
 
 bool kfence_handle_page_fault(unsigned long addr, bool is_write, struct pt_regs *regs)

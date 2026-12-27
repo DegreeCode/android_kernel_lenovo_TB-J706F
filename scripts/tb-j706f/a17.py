@@ -37,7 +37,7 @@ erofs_module_init policydb_read kgsl_trace_gpu_mem_global memory_reclaim_write
 FCM7 = """
 CC_IS_CLANG AS_IS_LLVM LD_IS_LLD CFI_CLANG CFI CFI_CLANG_SHADOW LTO_CLANG
 THINLTO SHADOW_CALL_STACK HAVE_MOVE_PMD HAVE_MOVE_PUD KFENCE USERFAULTFD
-MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG CC_OPTIMIZE_FOR_SIZE VMAP_STACK
+MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG MODULE_SIG_ALL VMAP_STACK BPF_UNPRIV_DEFAULT_OFF
 """.split()
 FCM7_SYMBOLS = """
 __cfi_check __cfi_slowpath __kfence_alloc kfence_init kfence_handle_page_fault
@@ -45,14 +45,18 @@ SyS_close_range SyS_pidfd_getfd
 """.split()
 
 
-def verify(out, config, stage, linked):
+def verify(out, config, stage, linked, cfi_permissive=False):
+    if cfi_permissive and stage != "fcm7":
+        raise ValueError("Permissive CFI requires fcm7")
+    values = set(config.splitlines())
+    if not cfi_permissive and any(v.startswith(b"CONFIG_CFI_PERMISSIVE=") for v in values):
+        raise ValueError("CONFIG_CFI_PERMISSIVE requires explicit bringup mode")
     if stage == "row":
         return
     if stage not in ("net", "core", "fcm7"):
         raise ValueError("Unknown Android compatibility stage")
     required = set(NETWORK)
     symbols = set(NET_SYMBOLS)
-    values = set(config.splitlines())
     if stage in ("core", "fcm7"):
         required.update(CORE)
         symbols.update(CORE_SYMBOLS)
@@ -61,7 +65,18 @@ def verify(out, config, stage, linked):
     if stage == "fcm7":
         required.update(FCM7)
         symbols.update(FCM7_SYMBOLS)
-        for key in ("ANDROID_LOW_MEMORY_KILLER", "CFI_PERMISSIVE"):
+        modular = b"CONFIG_QCA_CLD_WLAN=m" in values
+        required.add("CC_OPTIMIZE_FOR_PERFORMANCE" if modular else "CC_OPTIMIZE_FOR_SIZE")
+        disabled = {"ANDROID_LOW_MEMORY_KILLER",
+                    "CC_OPTIMIZE_FOR_SIZE" if modular else "CC_OPTIMIZE_FOR_PERFORMANCE"}
+        if {b"CONFIG_QCA_CLD_WLAN=y", b"CONFIG_TB_J706F_RAM_AUDIT=y"} <= values:
+            required.remove("BPF_UNPRIV_DEFAULT_OFF")
+            disabled.add("BPF_UNPRIV_DEFAULT_OFF")
+            if b"# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set" not in values:
+                raise ValueError("ROW RAM boot requires CONFIG_BPF_UNPRIV_DEFAULT_OFF disabled")
+        if cfi_permissive:
+            required.add("CFI_PERMISSIVE")
+        for key in sorted(disabled):
             if any(v.startswith(f"CONFIG_{key}=".encode()) for v in values):
                 raise ValueError(f"fcm7 requires CONFIG_{key} disabled")
         for param in (b"KFENCE_SAMPLE_INTERVAL=100", b"KFENCE_NUM_OBJECTS=255"):

@@ -420,9 +420,13 @@ def main():
     parser.add_argument("--amps", choices=("y", "m", "n"),
                         help="expected Revanta CS35L41 build mode (default n)")
     parser.add_argument("--stage", choices=("row", "net", "core", "fcm7"), default="row")
+    parser.add_argument("--cfi-permissive", action="store_true",
+                        help="expect permissive CFI for an fcm7 bringup build")
     args = parser.parse_args()
     if (any((args.wlan, args.audio, args.amps)) or args.stage != "row") and args.revanta is None:
         parser.error("--wlan, --audio and --amps require --revanta")
+    if args.cfi_permissive and args.stage != "fcm7":
+        parser.error("--cfi-permissive requires --stage fcm7")
     wlan = args.wlan or "n"
     audio = args.audio or "n"
     amps = args.amps or "n"
@@ -441,7 +445,7 @@ def main():
         check_config(config)
     else:
         check_revanta_config(config, wlan, audio, amps)
-        a17.verify(out, config, args.stage, args.action == "verify")
+        a17.verify(out, config, args.stage, args.action == "verify", args.cfi_permissive)
     trees(out, args.action == "trees", reference, args.revanta)
     if args.action == "verify":
         kernel_image(out, config, args.revanta, wlan, audio, amps)

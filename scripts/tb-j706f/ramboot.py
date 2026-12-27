@@ -5,6 +5,7 @@ import argparse
 import gzip
 import hashlib
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -83,6 +84,8 @@ def main():
     parser.add_argument("--solo", type=int, choices=(1, 2, 3, 4),
                         help="temporary test, power down all but this protected SPK")
     parser.add_argument("--stage", choices=("row", "net", "core", "fcm7"), default="row")
+    parser.add_argument("--cfi-permissive", action="store_true",
+                        help="expect an fcm7 diagnostic build with permissive CFI")
     args = parser.parse_args()
     amps = args.amps or args.audio
     if args.solo is not None and amps != "y":
@@ -93,11 +96,11 @@ def main():
         parser.error("Keep private boot images outside the checkout")
     out = args.build / "out-wlan-builtin"
     release = (out / "include/config/kernel.release").read_text().strip()
-    if ".revanta." not in release:
+    if not re.fullmatch(r"4\.14\.[0-9]+[.-]revanta\.[0-9]{4}\.[0-9]{1,2}\.[0-9]+", release):
         parser.error("Expected a Revanta build")
     config = (out / ".config").read_bytes()
     row.check_revanta_config(config, "y", args.audio, amps)
-    row.a17.verify(out, config, args.stage, True)
+    row.a17.verify(out, config, args.stage, True, args.cfi_permissive)
     row.trees(out, False, None, release)
     row.kernel_image(out, config, release, "y", args.audio, amps)
     data = pack(args.stock.read_bytes(), out / "arch/arm64/boot/Image",

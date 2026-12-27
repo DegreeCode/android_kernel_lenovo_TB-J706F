@@ -4,7 +4,10 @@
 set -euo pipefail
 src=$(realpath "${1:-/content/k}")
 tools="${TOOLCHAIN_ROOT:-/content/build/tools}"
-export PATH="/content/bin:$tools/clang-r377782d/bin:$tools/aarch64-linux-android-4.9/bin:$tools/arm-linux-androideabi-4.9/bin:$PATH"
+clang_dir=${CLANG_DIR:-${CLANG_TOOLCHAIN:-clang-r416183b}}
+if [[ $clang_dir != */* ]]; then clang_dir="$tools/$clang_dir"; fi
+clang_dir=$(realpath -m "$clang_dir")
+export PATH="${clang_dir%/bin}/bin:/content/bin:$tools/aarch64-linux-android-4.9/bin:$tools/arm-linux-androideabi-4.9/bin:$PATH"
 out=$(mktemp -d)
 rel=$(realpath --relative-to="$out" "$src")
 run() {

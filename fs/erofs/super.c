@@ -758,6 +758,9 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	unsigned int org_mnt_opt = sbi->mount_opt;
+#ifdef CONFIG_EROFS_FS_ZIP
+	unsigned char org_cache_strategy = sbi->cache_strategy;
+#endif
 	int err;
 
 	DBG_BUGON(!sb_rdonly(sb));
@@ -774,6 +777,9 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 	return 0;
 out:
 	sbi->mount_opt = org_mnt_opt;
+#ifdef CONFIG_EROFS_FS_ZIP
+	sbi->cache_strategy = org_cache_strategy;
+#endif
 	return err;
 }
 

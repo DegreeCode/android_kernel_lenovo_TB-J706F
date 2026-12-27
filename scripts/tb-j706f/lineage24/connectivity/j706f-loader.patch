@@ -1,0 +1,715 @@
+diff --git a/bpf/headers/Android.bp b/bpf/headers/Android.bp
+--- a/bpf/headers/Android.bp
++++ b/bpf/headers/Android.bp
+@@ -66,3 +66,25 @@
+     test_suites: ["general-tests"],
+     min_sdk_version: "apex_inherit",
+ }
++
++// Only the opted-in product's two Tethering clients consume this default.
++soong_config_module_type {
++    name: "j706f_bpf_cc_defaults",
++    module_type: "cc_defaults",
++    config_namespace: "j706f",
++    bool_variables: ["bpf_backport"],
++    properties: ["cflags"],
++}
++
++j706f_bpf_cc_defaults {
++    name: "j706f_connectivity_bpf_defaults",
++    defaults_visibility: [
++        "//packages/modules/Connectivity/bpf/loader",
++        "//packages/modules/Connectivity/bpf/netd",
++    ],
++    soong_config_variables: {
++        bpf_backport: {
++            cflags: ["-DJ706F_BPF_BACKPORT"],
++        },
++    },
++}
+diff --git a/bpf/headers/include/bpf/J706fContract.h b/bpf/headers/include/bpf/J706fContract.h
+new file mode 100644
+--- /dev/null
++++ b/bpf/headers/include/bpf/J706fContract.h
+@@ -0,0 +1,231 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <linux/bpf.h>
++#include <cstddef>
++#include <cstdio>
++#include <cstring>
++#include <string_view>
++
++namespace android::bpf::j706f {
++
++inline constexpr unsigned kMinimum = (4U << 24) | (14U << 16) | 357U;
++inline constexpr unsigned kEnd = (4U << 24) | (15U << 16);
++inline constexpr int kPlatform = 3700;
++
++// The numeric value must agree with the actual release, not an override.
++// Each Revanta build appends its year, month and positive build number.
++inline bool eligible(unsigned version, std::string_view release, int api, int fullApi,
++                     std::string_view device, bool arm64, int pageSize, bool overridden) {
++    if (version < kMinimum || version >= kEnd || api != 37 || fullApi != kPlatform ||
++        device != "J706F" || !arm64 || pageSize != 4096 || overridden) return false;
++    char prefix[32];
++    int n = snprintf(prefix, sizeof(prefix), "4.14.%u", version & 0xffffU);
++    if (n <= 0 || static_cast<size_t>(n) >= sizeof(prefix) ||
++        release.substr(0, static_cast<size_t>(n)) != prefix) return false;
++    release.remove_prefix(static_cast<size_t>(n));
++    // checkvintf uses a dash. Legacy Revanta RAM builds use a dot.
++    constexpr std::string_view suffix = "revanta.";
++    if (release.empty() || (release.front() != '-' && release.front() != '.') ||
++        release.substr(1, suffix.size()) != suffix) return false;
++    release.remove_prefix(1 + suffix.size());
++    for (int field = 0; field < 3; ++field) {
++        unsigned digits = 0, value = 0;
++        while (!release.empty() && release.front() >= '0' && release.front() <= '9') {
++            if (++digits > 9) return false;
++            value = 10 * value + static_cast<unsigned>(release.front() - '0');
++            release.remove_prefix(1);
++        }
++        if (!value || (!field && digits != 4) || (field == 1 && (digits > 2 || value > 12))) return false;
++        if (field == 2) return release.empty();
++        if (release.empty() || release.front() != '.') return false;
++        release.remove_prefix(1);
++    }
++    return false;
++}
++
++struct Program {
++    const char* pin;
++    bpf_prog_type type;
++    bpf_attach_type attach;
++};
++struct Map {
++    const char* pin;
++    bpf_map_type type;
++    unsigned flags;
++};
++
++// Pin paths remain part of the existing Mainline ABI.
++inline constexpr Map kNetdMaps[] = {
++    {"/sys/fs/bpf/netd_shared/map_netd_configuration_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_blocked_ports_map", BPF_MAP_TYPE_ARRAY, BPF_F_MMAPABLE},
++    {"/sys/fs/bpf/netd_shared/map_netd_cookie_tag_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_uid_counterset_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_app_uid_stats_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_stats_map_A", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_stats_map_B", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_iface_stats_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_uid_owner_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_uid_permission_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map", BPF_MAP_TYPE_HASH, BPF_F_NO_PREALLOC},
++    {"/sys/fs/bpf/netd_shared/map_netd_ingress_discard_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_netd_pid_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_lock_array_test_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_lock_hash_test_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_sk_storage", BPF_MAP_TYPE_SK_STORAGE, BPF_F_NO_PREALLOC},
++    {"/sys/fs/bpf/netd_shared/map_netd_iface_index_name_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_packet_trace_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_packet_trace_ringbuf", BPF_MAP_TYPE_RINGBUF, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_data_saver_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_access_map", BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_blocked_uid_map", BPF_MAP_TYPE_HASH, BPF_F_NO_PREALLOC},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_uid_host_allowlist_map", BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC},
++    {"/sys/fs/bpf/netd_shared/map_netd_uid_migration_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_permission_propagation_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_ringbuf", BPF_MAP_TYPE_RINGBUF, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_cache_map", BPF_MAP_TYPE_LRU_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_local_net_cache_generation_id_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_loopback_access_ringbuf", BPF_MAP_TYPE_RINGBUF, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_loopback_access_cache_map", BPF_MAP_TYPE_LRU_HASH, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_loopback_access_metrics_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_loopback_checks_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_l4s_conn_counter", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/netd_shared/map_netd_l4s_accecn_enabled_map", BPF_MAP_TYPE_ARRAY, 0},
++};
++
++inline constexpr Program kNetdPrograms[] = {
++    {"/sys/fs/bpf/netd_shared/prog_netd_egress_stats",
++     BPF_PROG_TYPE_CGROUP_SKB, BPF_CGROUP_INET_EGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_ingress_stats",
++     BPF_PROG_TYPE_CGROUP_SKB, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_cgroupsock_inet_create",
++     BPF_PROG_TYPE_CGROUP_SOCK, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_cgroupsockrelease_inet_release",
++     BPF_PROG_TYPE_CGROUP_SOCK, BPF_CGROUP_INET_SOCK_RELEASE},
++    {"/sys/fs/bpf/netd_shared/prog_netd_bind4_inet4_bind",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_BIND},
++    {"/sys/fs/bpf/netd_shared/prog_netd_bind6_inet6_bind",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_BIND},
++    {"/sys/fs/bpf/netd_shared/prog_netd_connect4_inet4_connect",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT},
++    {"/sys/fs/bpf/netd_shared/prog_netd_connect6_inet6_connect",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_CONNECT},
++    {"/sys/fs/bpf/netd_shared/prog_netd_recvmsg4_udp4_recvmsg",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP4_RECVMSG},
++    {"/sys/fs/bpf/netd_shared/prog_netd_recvmsg6_udp6_recvmsg",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP6_RECVMSG},
++    {"/sys/fs/bpf/netd_shared/prog_netd_sendmsg4_udp4_sendmsg",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP4_SENDMSG},
++    {"/sys/fs/bpf/netd_shared/prog_netd_sendmsg6_udp6_sendmsg",
++     BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP6_SENDMSG},
++    {"/sys/fs/bpf/netd_shared/prog_netd_getsockopt_prog",
++     BPF_PROG_TYPE_CGROUP_SOCKOPT, BPF_CGROUP_GETSOCKOPT},
++    {"/sys/fs/bpf/netd_shared/prog_netd_setsockopt_prog",
++     BPF_PROG_TYPE_CGROUP_SOCKOPT, BPF_CGROUP_SETSOCKOPT},
++    {"/sys/fs/bpf/netd_shared/prog_netd_skfilter_ingress_xtbpf",
++     BPF_PROG_TYPE_SOCKET_FILTER, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_skfilter_egress_xtbpf",
++     BPF_PROG_TYPE_SOCKET_FILTER, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_skfilter_allowlist_xtbpf",
++     BPF_PROG_TYPE_SOCKET_FILTER, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_skfilter_denylist_xtbpf",
++     BPF_PROG_TYPE_SOCKET_FILTER, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/netd_shared/prog_netd_schedact_ingress_account",
++     BPF_PROG_TYPE_SCHED_ACT, BPF_CGROUP_INET_INGRESS},
++};
++
++inline constexpr Map kOffloadMaps[] = {
++    {"/sys/fs/bpf/tethering/map_offload_tether_error_map", BPF_MAP_TYPE_ARRAY, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_stats_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_limit_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_downstream6_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_downstream64_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_upstream6_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_downstream4_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_upstream4_map", BPF_MAP_TYPE_HASH, 0},
++    {"/sys/fs/bpf/tethering/map_offload_tether_dev_map", BPF_MAP_TYPE_DEVMAP_HASH, 0},
++};
++
++inline constexpr Program kOffloadPrograms[] = {
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_upstream4_ether",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_upstream4_rawip",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_upstream6_ether",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_upstream6_rawip",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_downstream4_ether",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_downstream4_rawip",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_downstream6_ether",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++    {"/sys/fs/bpf/tethering/prog_offload_schedcls_tether_downstream6_rawip",
++     BPF_PROG_TYPE_SCHED_CLS, BPF_CGROUP_INET_INGRESS},
++};
++
++
++// These two objects are built separately for J706F. Every entry must
++// select this ABI, so mixed or incomplete APEX updates fail closed.
++template <class Def>
++bool matches(const Def& def, const char* pin) {
++    return def.min_kver == kMinimum && def.max_kver == kEnd &&
++           def.min_api_level_full == kPlatform && def.max_api_level_full == kPlatform + 1 &&
++           strncmp(def.pin_location, pin, sizeof(def.pin_location)) == 0;
++}
++
++template <class Maps, class Sections, size_t M, size_t P>
++bool complete(const Maps& maps, const Sections& sections, const Map (&requiredMaps)[M],
++              const Program (&requiredPrograms)[P]) {
++    if (maps.size() != M || sections.size() != P) return false;
++    for (const auto& required : requiredMaps) {
++        unsigned matchesFound = 0;
++        for (const auto& map : maps) {
++            if (!matches(map, required.pin)) continue;
++            if (map.type != required.type || map.map_flags != required.flags) return false;
++            ++matchesFound;
++        }
++        if (matchesFound != 1) return false;
++    }
++    for (const auto& required : requiredPrograms) {
++        unsigned matchesFound = 0;
++        for (const auto& section : sections) {
++            if (!section.prog_def || section.data.empty()) return false;
++            const auto& def = *section.prog_def;
++            if (!matches(def, required.pin)) continue;
++            if (def.optional || def.type != required.type || def.attach_type != required.attach)
++                return false;
++            ++matchesFound;
++        }
++        if (matchesFound != 1) return false;
++    }
++    return true;
++}
++
++// Only typed maps of the two dedicated objects require these metadata
++// checks. Ring buffers have no typed keys/values and the raw loader omits
++// BTF for DEVMAP_HASH. The programs still need their object BTF.
++inline bool requiresMapBtf(const char* pin) {
++    for (const auto& map : kNetdMaps)
++        if (!strcmp(pin, map.pin)) return map.type != BPF_MAP_TYPE_RINGBUF;
++    for (const auto& map : kOffloadMaps)
++        if (!strcmp(pin, map.pin)) return map.type != BPF_MAP_TYPE_DEVMAP_HASH;
++    return false;
++}
++
++inline bool mapBtfMatches(const bpf_btf_info& object, unsigned objectBytes,
++                          const bpf_map_info& map, unsigned mapBytes,
++                          unsigned keyType, unsigned valueType) {
++    return objectBytes >= offsetof(bpf_btf_info, id) + sizeof(object.id) &&
++           mapBytes >= offsetof(bpf_map_info, btf_value_type_id) + sizeof(map.btf_value_type_id) &&
++           object.id && keyType && valueType && map.btf_id == object.id &&
++           map.btf_key_type_id == keyType && map.btf_value_type_id == valueType;
++}
++
++inline bool sameProgram(int expected, int attached) {
++    return expected > 0 && expected == attached;
++}
++
++}  // namespace android::bpf::j706f
+diff --git a/bpf/headers/include/bpf/J706fProfile.h b/bpf/headers/include/bpf/J706fProfile.h
+new file mode 100644
+--- /dev/null
++++ b/bpf/headers/include/bpf/J706fProfile.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "BpfUtils.h"
++#include "J706fContract.h"
++#include <unistd.h>
++
++namespace android::bpf {
++
++// This only selects an object set. The loader must still load, validate,
++// and pin the complete set. The handler must attach and query every hook.
++static inline bool isJ706FBackport() {
++#if defined(J706F_BPF_BACKPORT) && defined(__aarch64__)
++    static const bool selected = [] {
++        struct utsname sys = {};
++        char device[PROP_VALUE_MAX] = {};
++        char overrideValue[PROP_VALUE_MAX] = {};
++        if (uname(&sys) || __system_property_get("ro.product.device", device) <= 0) return false;
++        return j706f::eligible(kernelVer, sys.release, android_get_device_api_level(),
++                               api_level_full, device, !strcmp(sys.machine, "aarch64"),
++                               getpagesize(),
++                               __system_property_get("ro.bpf.kver_override", overrideValue) != 0);
++    }();
++    return selected;
++#else
++    return false;
++#endif
++}
++
++}  // namespace android::bpf
+diff --git a/bpf/headers/include/bpf/KernelUtils.h b/bpf/headers/include/bpf/KernelUtils.h
+--- a/bpf/headers/include/bpf/KernelUtils.h
++++ b/bpf/headers/include/bpf/KernelUtils.h
+@@ -35,10 +35,16 @@
+     unsigned kver_major = 0;
+     unsigned kver_minor = 0;
+     unsigned kver_sub = 0;
++#ifdef J706F_BPF_BACKPORT
++    // This product always uses the real release, including on the normal path.
++    if (sscanf(buf.release, "%u.%u.%u", &kver_major, &kver_minor, &kver_sub) != 3)
++        abort();
++#else
+     char kver_override[PROP_VALUE_MAX];
+     int kver_override_len = __system_property_get("ro.bpf.kver_override", kver_override);
+     if (sscanf(kver_override_len > 0 ? kver_override : buf.release, "%u.%u.%u",
+                &kver_major, &kver_minor, &kver_sub) < 2) abort();
++#endif
+     return KVER(kver_major, kver_minor, kver_sub);
+ }
+
+@@ -53,7 +59,8 @@
+ #endif
+
+ static constexpr unsigned minSupportedKernelVer =
+-#ifdef __ANDROID_APEX__  // Mainline code (incl. NetBpfLoad) in APEX shouldn't (yet) assume anything
++#if defined(__ANDROID_APEX__) || defined(J706F_BPF_BACKPORT)
++        // The compatibility build cannot infer kernel features from SDK level.
+         KVER(0, 0, 0);
+ #elif __ANDROID_API__ >= 10000 // tip of dev tree - we'll need to bump this manually as time advances
+         KVER(5, 10, 0);
+diff --git a/bpf/loader/Android.bp b/bpf/loader/Android.bp
+--- a/bpf/loader/Android.bp
++++ b/bpf/loader/Android.bp
+@@ -47,7 +47,7 @@
+ cc_binary {
+     name: "netbpfload",
+
+-    defaults: ["bpf_cc_defaults"],
++    defaults: ["bpf_cc_defaults", "j706f_connectivity_bpf_defaults"],
+     cflags: [
+         "-Wformat",
+         "-Wformat-signedness",
+diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
+--- a/bpf/loader/NetBpfLoad.cpp
++++ b/bpf/loader/NetBpfLoad.cpp
+@@ -64,6 +64,7 @@
+ #define BPF_UTILS_MORE_IS_FOO_HELPERS
+ #include "BpfSyscallWrappers.h"
+ #include "bpf/BpfUtils.h"
++#include "bpf/J706fProfile.h"
+ #include "bpf_map_def.h"
+
+ using android::base::borrowed_fd;
+@@ -384,11 +385,11 @@
+ }
+
+ static unsigned int sanitizeMapFlags(unsigned int map_flags) {
+-    if (!isAtLeastKernelVersion(5, 10)) map_flags &= ~BPF_F_MMAPABLE;
++    if (!isAtLeastKernelVersion(5, 10) && !isJ706FBackport()) map_flags &= ~BPF_F_MMAPABLE;
+     return map_flags;
+ }
+
+-static bool mapMatchesExpectations(const unique_fd& fd,
++static bool mapMatchesExpectations(const borrowed_fd& fd,
+                                    const struct bpf_map_def& mapDef, const enum bpf_map_type type) {
+     // bpfGetFd... family of functions require at minimum a 4.14 kernel,
+     // so on 4.9-T kernels just pretend the map matches our expectations.
+@@ -572,14 +573,14 @@
+         if (ret) return ret;
+     }
+
+-    if (!isAtLeastKernelVersion(5, 10)) {
++    if (!isAtLeastKernelVersion(5, 10) && !isJ706FBackport()) {
+         // Likely unnecessary on kernel 5.4 but untested.
+         sanitizeBtf(btf);
+     }
+
+     ret = btf__load_into_kernel(btf);
+     if (ret) {
+-        if (errno != EINVAL) {
++        if (isJ706FBackport() || errno != EINVAL) {
+             ALOGE("btf__load_into_kernel failed, errno: %d", errno);
+             return ret;
+         };
+@@ -666,6 +667,28 @@
+
+ static bool isBtfSupported(enum bpf_map_type type) {
+     return type != BPF_MAP_TYPE_DEVMAP_HASH && type != BPF_MAP_TYPE_RINGBUF;
++}
++
++// libbpf may retry map creation without BTF. Before pinning, compare
++// the kernel's actual map association with the still-open object and
++// the expected key/value IDs. Neither a BTF fd nor map shape suffices.
++static bool verifyJ706FMapBtf(const borrowed_fd& map, int btfFd,
++                              uint32_t keyType, uint32_t valueType) {
++    if (btfFd < 0 || !keyType || !valueType) return false;
++    bpf_btf_info objectInfo = {};
++    bpf_map_info mapInfo = {};
++    union bpf_attr objectAttr = {};
++    objectAttr.info.bpf_fd = static_cast<__u32>(btfFd);
++    objectAttr.info.info_len = sizeof(objectInfo);
++    objectAttr.info.info = ptr_to_u64(&objectInfo);
++    if (bpf(BPF_OBJ_GET_INFO_BY_FD, &objectAttr)) return false;
++    union bpf_attr mapAttr = {};
++    mapAttr.info.bpf_fd = static_cast<__u32>(map.get());
++    mapAttr.info.info_len = sizeof(mapInfo);
++    mapAttr.info.info = ptr_to_u64(&mapInfo);
++    if (bpf(BPF_OBJ_GET_INFO_BY_FD, &mapAttr)) return false;
++    return j706f::mapBtfMatches(objectInfo, objectAttr.info.info_len, mapInfo,
++                                mapAttr.info.info_len, keyType, valueType);
+ }
+
+ // Duplicates and stores the kernel_stats_map fd during BPF object loading.
+@@ -753,7 +776,7 @@
+         // Hence using an ARRAY instead of a DEVMAP simply makes life easier for userspace.
+         return BPF_MAP_TYPE_ARRAY;
+     }
+-    if (type == BPF_MAP_TYPE_DEVMAP_HASH && !isAtLeastKernelVersion(5, 4)) {
++    if (type == BPF_MAP_TYPE_DEVMAP_HASH && !isAtLeastKernelVersion(5, 4) && !isJ706FBackport()) {
+         // On Linux Kernels older than 5.4 this map type doesn't exist, but it can kind
+         // of be approximated: HASH has the same userspace visible api.
+         // However it cannot be used by ebpf programs in the same way.
+@@ -773,7 +796,7 @@
+     span<const char> btfData;
+     struct btf *btf = NULL;
+     auto btfGuard = base::make_scope_guard([&btf] { if (btf) btf__free(btf); });
+-    if (isAtLeastKernelVersion(4, 19)) {
++    if (isAtLeastKernelVersion(4, 19) || isJ706FBackport()) {
+         // On Linux Kernels older than 4.18 BPF_BTF_LOAD command doesn't exist.
+         ret = elfObj.readSectionByName(".BTF", btfData);
+         if (ret) {
+@@ -866,6 +889,12 @@
+
+             fd.reset(bpf(BPF_MAP_CREATE, req));
+             saved_errno = errno;
++            if (fd.ok() && isJ706FBackport() && j706f::requiresMapBtf(md[i].pin_location) &&
++                (!haveBtf || !verifyJ706FMapBtf(fd, btf__fd(btf), req.btf_key_type_id,
++                                                req.btf_value_type_id))) {
++                ALOGE("Required offload BTF missing or inconsistent for %s", md[i].name());
++                return -EINVAL;
++            }
+             if (fd.ok()) {
+                 ALOGD("bpf_create_map[%s] btf:%d -> %d",
+                       md[i].name(), haveBtf, fd.get());
+@@ -1010,7 +1039,7 @@
+ }
+
+ static enum bpf_attach_type fixup_attach(enum bpf_prog_type prog_type, enum bpf_attach_type expected_attach_type) {
+-    if (!isAtLeastKernelVersion(4, 19))
++    if (!isAtLeastKernelVersion(4, 19) && !isJ706FBackport())
+         if (prog_type == BPF_PROG_TYPE_CGROUP_SKB)
+             if (expected_attach_type == BPF_CGROUP_INET_EGRESS)
+                 return BPF_CGROUP_INET_INGRESS; // aka BPF_PROG_ATTACH_TYPE_DEFAULT
+@@ -1040,6 +1069,7 @@
+
+         bool reuse = false;
+         if (access(cs[i].prog_def->pin_location, F_OK) == 0) {
++            if (isJ706FBackport()) return -EEXIST;
+             fd.reset(retrieveProgram(cs[i].prog_def->pin_location));
+             ALOGD("New bpf prog load reusing prog %s, ret: %d (%s)", cs[i].prog_def->pin_location, fd.get(),
+                   !fd.ok() ? std::strerror(errno) : "ok");
+@@ -1213,6 +1243,14 @@
+             return -1;
+         }
+
++        if (isJ706FBackport() &&
++            !mapMatchesExpectations(bpf_map__fd(m), md[i], md[i].type)) return -ENOTUNIQ;
++        if (isJ706FBackport() && j706f::requiresMapBtf(md[i].pin_location) &&
++            !verifyJ706FMapBtf(bpf_map__fd(m), bpf_object__btf_fd(obj),
++                               bpf_map__btf_key_type_id(m), bpf_map__btf_value_type_id(m))) {
++            ALOGE("Required netd BTF missing or inconsistent for %s", md[i].name());
++            return -EINVAL;
++        }
+         int ret = pinMap(bpf_map__fd(m), md[i]);
+         if (ret) return ret;
+     }
+@@ -1233,6 +1271,7 @@
+         if (!bpf_program__autoload(prog)) continue;
+
+         if (access(cs[i].prog_def->pin_location, F_OK) == 0) {
++            if (isJ706FBackport()) return -EEXIST;
+             // TODO: Skip loading lower priority program
+             ALOGI("Higher priority program is already pinned, skip pinning %s", cs[i].prog_def->name());
+             continue;
+@@ -1275,7 +1314,8 @@
+     ret = bpf_object__load(obj);
+     if (ret) return ret;
+     // On Linux Kernels older than 4.18 BPF_BTF_LOAD command doesn't exist.
+-    if (isAtLeastKernelVersion(4, 19) && bpf_object__btf_fd(obj) < 0) return -1;
++    if ((isAtLeastKernelVersion(4, 19) || isJ706FBackport()) && bpf_object__btf_fd(obj) < 0)
++        return -1;
+
+     ret = pinMaps(obj, md);
+     if (ret) return ret;
+@@ -1348,7 +1388,37 @@
+ #define APEXROOT "/apex/com.android.tethering"
+ #define BPFROOT APEXROOT "/etc/bpf/mainline/"
+
++// Reject a mismatched APEX before creating a single permanent pin. The
++// verified read-only APEX must contain exactly one required variant per pin.
++template <size_t M, size_t P>
++static bool checkJ706FObject(const char* path, const j706f::Map (&maps)[M],
++                             const j706f::Program (&programs)[P]) {
++    ElfObject object(path);
++    span<const struct bpf_map_def> md;
++    vector<codeSection> cs;
++    if (object.readSectionByName(".android_maps", md) || readCodeSections(object, cs) ||
++        !j706f::complete(md, cs, maps, programs)) {
++        ALOGE("Incomplete J706F API 37 BPF object: %s", path);
++        return false;
++    }
++    return true;
++}
++
+ static bool loadAllObjects() {
++    if (isJ706FBackport()) {
++        const char* offload = BPFROOT "offload@j706f.o";
++        const char* netd = BPFROOT "netd@j706f.o";
++        if (!checkJ706FObject(offload, j706f::kOffloadMaps, j706f::kOffloadPrograms) ||
++            !checkJ706FObject(netd, j706f::kNetdMaps, j706f::kNetdPrograms)) return false;
++        // Preserve the API 37 object sequence. Neither loading backend
++        // may downgrade a required object, map type or attachment.
++        return loadObject(offload, /*libbpf*/false) &&
++               loadObject(BPFROOT "test.o") &&
++               loadObject(BPFROOT "clatd.o") &&
++               loadObject(BPFROOT "dscpPolicy.o") &&
++               loadObject(netd);
++    }
++
+     // Enable on kernels that have the BPF CFI backports, see: b/488034908
+     // b/494690861: funcs may trigger Real-time Kernel Protection (RKP)
+     bool funcs = isAtLeast26Q2 && isAtLeastKernelVersion(6, 6, 118);
+@@ -1559,23 +1629,30 @@
+         return 4;
+     }
+
++    // Only real Revanta 4.14 on this exact product/API can select the
++    // separately built objects. All original gates apply to other builds.
++    if (isJ706FBackport()) {
++        if (!runningAsRoot || !has_platform_netbpfload_rc) return 5;
++        ALOGI("J706F: requiring full API 37 BPF objects on kernel %07x", kernelVer);
++    }
++
+     // V bumps the kernel requirement up to 4.19
+     // see also: //system/netd/tests/kernel_test.cpp TestKernel419
+-    if (isAtLeastV && !isAtLeastKernelVersion(4, 19)) {
++    if (isAtLeastV && !isAtLeastKernelVersion(4, 19) && !isJ706FBackport()) {
+         ALOGE("Android V requires kernel 4.19.");
+         return 5;
+     }
+
+     // 25Q2 bumps the kernel requirement up to 5.4
+     // see also: //system/netd/tests/kernel_test.cpp TestKernel54
+-    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4)) {
++    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4) && !isJ706FBackport()) {
+         ALOGE("Android 25Q2 requires kernel 5.4.");
+         return 6;
+     }
+
+     // 25Q4 bumps the kernel requirement up to 5.10
+     // see also: //system/netd/tests/kernel_test.cpp TestKernel510
+-    if (isAtLeast25Q4 && !isAtLeastKernelVersion(5, 10)) {
++    if (isAtLeast25Q4 && !isAtLeastKernelVersion(5, 10) && !isJ706FBackport()) {
+         ALOGE("Android 25Q4 requires kernel 5.10.");
+         return 7;
+     }
+diff --git a/bpf/netd/Android.bp b/bpf/netd/Android.bp
+--- a/bpf/netd/Android.bp
++++ b/bpf/netd/Android.bp
+@@ -27,7 +27,7 @@
+         ],
+         symbol_file: "libnetd_updatable.map.txt",
+     },
+-    defaults: ["netd_defaults"],
++    defaults: ["netd_defaults", "j706f_connectivity_bpf_defaults"],
+     header_libs: [
+         "bpf_connectivity_headers",
+         "bpf_prog_mainline_headers",
+diff --git a/bpf/netd/BpfHandler.cpp b/bpf/netd/BpfHandler.cpp
+--- a/bpf/netd/BpfHandler.cpp
++++ b/bpf/netd/BpfHandler.cpp
+@@ -29,6 +29,7 @@
+
+ #include "BpfSyscallWrappers.h"
+ #include "bpf/BpfUtils.h"
++#include "bpf/J706fProfile.h"
+ #include "internal_net_api.h"
+
+ namespace android {
+@@ -40,6 +41,7 @@
+ using base::WaitForProperty;
+ using bpf::getSocketCookie;
+ using bpf::isAtLeastKernelVersion;
++using bpf::isJ706FBackport;
+ using bpf::isAtLeastT;
+ using bpf::isAtLeastU;
+ using bpf::isAtLeastV;
+@@ -73,6 +75,12 @@
+     if (bpf::attachProgram(type, cgroupProg, cgroupFd)) {
+         return Error(errno) << "Program " << programPath << " attach failed";
+     }
++    if (isJ706FBackport()) {
++        const int expected = bpf::bpfGetFdProgId(cgroupProg);
++        if (!bpf::j706f::sameProgram(expected, queryProgram(cgroupFd, type))) {
++            return Error() << "Unexpected cgroup program for " << programPath;
++        }
++    }
+     return {};
+ }
+
+@@ -88,8 +96,8 @@
+     // getsockopt bpf hook is not called if the device is running in compat mode.
+     if (isKernel64Bit() != isUserspace64bit() && !isAtLeastKernelVersion(6, 13)) return;
+
+-    // SO_ANDROID_DROP_REASON option is only supported on 5.10+.
+-    if (!isAtLeastKernelVersion(5, 10)) return;
++    // The dedicated 4.14 object must implement the 5.10 socket option too.
++    if (!isAtLeastKernelVersion(5, 10) && !isJ706FBackport()) return;
+
+     base::unique_fd sock(socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+     if (!sock.ok()) abort();
+@@ -130,17 +138,20 @@
+     }
+
+     // V bumps the kernel requirement up to 4.19
+-    if (isAtLeastV && !isAtLeastKernelVersion(4, 19)) {
++    if (isAtLeastV && !isAtLeastKernelVersion(4, 19) && !isJ706FBackport()) {
+         return Error() << "V+ platform with kernel version < 4.19.0 is unsupported";
+     }
+
+     // 25Q2 bumps the kernel requirement up to 5.4
+-    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4)) {
++    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4) && !isJ706FBackport()) {
+         return Error() << "25Q2+ platform with kernel version < 5.4.0 is unsupported";
+     }
+
+     unique_fd cg_fd(open(cg2_path, O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+     if (!cg_fd.ok()) return Error(errno) << "Opening cgroup dir failed";
++    if (isJ706FBackport() && access("/sys/fs/bpf/netd_shared/mainline_done", F_OK)) {
++        return Error(errno) << "Required network BPF objects were not published";
++    }
+
+     RETURN_IF_NOT_OK(checkProgramAccessible(XT_BPF_ALLOWLIST_PROG_PATH));
+     RETURN_IF_NOT_OK(checkProgramAccessible(XT_BPF_DENYLIST_PROG_PATH));
+@@ -159,7 +170,7 @@
+                                     cg_fd, BPF_CGROUP_INET_SOCK_CREATE));
+     }
+
+-    if (isAtLeastKernelVersion(5, 10)) {
++    if (isAtLeastKernelVersion(5, 10) || isJ706FBackport()) {
+         RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_INET_RELEASE_PROG_PATH,
+                                     cg_fd, BPF_CGROUP_INET_SOCK_RELEASE));
+     }
+@@ -167,7 +178,7 @@
+     if (isAtLeastV) {
+         // V requires 4.19+, so technically this 2nd 'if' is not required, but it
+         // doesn't hurt us to try to support AOSP forks that try to support older kernels.
+-        if (isAtLeastKernelVersion(4, 19)) {
++        if (isAtLeastKernelVersion(4, 19) || isJ706FBackport()) {
+             RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_CONNECT4_PROG_PATH,
+                                         cg_fd, BPF_CGROUP_INET4_CONNECT));
+             RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_CONNECT6_PROG_PATH,
+@@ -182,7 +193,7 @@
+                                         cg_fd, BPF_CGROUP_UDP6_SENDMSG));
+         }
+
+-        if (isAtLeastKernelVersion(5, 4)) {
++        if (isAtLeastKernelVersion(5, 4) || isJ706FBackport()) {
+             RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_GETSOCKOPT_PROG_PATH,
+                                         cg_fd, BPF_CGROUP_GETSOCKOPT));
+             RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_SETSOCKOPT_PROG_PATH,
+@@ -198,7 +209,7 @@
+         }
+     }
+
+-    if (isAtLeastKernelVersion(4, 19)) {
++    if (isAtLeastKernelVersion(4, 19) || isJ706FBackport()) {
+         RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_BIND4_PROG_PATH,
+                 cg_fd, BPF_CGROUP_INET4_BIND));
+         RETURN_IF_NOT_OK(attachProgramToCgroup(CGROUP_BIND6_PROG_PATH,
+@@ -213,14 +224,14 @@
+         if (queryProgram(cg_fd, BPF_CGROUP_INET6_BIND) <= 0) abort();
+     }
+
+-    if (isAtLeastKernelVersion(5, 10)) {
++    if (isAtLeastKernelVersion(5, 10) || isJ706FBackport()) {
+         if (queryProgram(cg_fd, BPF_CGROUP_INET_SOCK_RELEASE) <= 0) abort();
+     }
+
+     if (isAtLeastV) {
+         // V requires 4.19+, so technically this 2nd 'if' is not required, but it
+         // doesn't hurt us to try to support AOSP forks that try to support older kernels.
+-        if (isAtLeastKernelVersion(4, 19)) {
++        if (isAtLeastKernelVersion(4, 19) || isJ706FBackport()) {
+             if (queryProgram(cg_fd, BPF_CGROUP_INET4_CONNECT) <= 0) abort();
+             if (queryProgram(cg_fd, BPF_CGROUP_INET6_CONNECT) <= 0) abort();
+             if (queryProgram(cg_fd, BPF_CGROUP_UDP4_RECVMSG) <= 0) abort();
+@@ -229,7 +240,7 @@
+             if (queryProgram(cg_fd, BPF_CGROUP_UDP6_SENDMSG) <= 0) abort();
+         }
+
+-        if (isAtLeastKernelVersion(5, 4)) {
++        if (isAtLeastKernelVersion(5, 4) || isJ706FBackport()) {
+             if (queryProgram(cg_fd, BPF_CGROUP_GETSOCKOPT) <= 0) abort();
+             if (queryProgram(cg_fd, BPF_CGROUP_SETSOCKOPT) <= 0) abort();
+         }
+@@ -563,7 +574,7 @@
+
+     // On 5.10+ the BPF_CGROUP_INET_SOCK_RELEASE hook takes care of cookie tag map cleanup
+     // during socket destruction. As such the socket destroy listener is superfluous.
+-    if (!isAtLeastKernelVersion(5, 10)) {
++    if (!isAtLeastKernelVersion(5, 10) && !isJ706FBackport()) {
+         int socketProto;
+         socklen_t protoLen = sizeof(socketProto);
+         if (getsockopt(sockFd, SOL_SOCKET, SO_PROTOCOL, &socketProto, &protoLen)) {

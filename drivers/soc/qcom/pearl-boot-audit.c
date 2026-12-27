@@ -27,7 +27,9 @@ static unsigned int current_slot;
 void pearl_boot_stage(const char *stage)
 {
 	WRITE_ONCE(current_slot, 0);
+	smp_wmb(); /* Clear the previous slot before publishing the stage. */
 	WRITE_ONCE(current_stage, stage);
+	smp_wmb(); /* Publish the stage before its first nonzero slot. */
 	pr_notice("pearl-audit release=%s stage=%s\n", UTS_RELEASE, stage);
 }
 
@@ -38,9 +40,18 @@ void __init pearl_boot_slot(unsigned int slot)
 
 void pearl_boot_fault(const char *kind)
 {
+	const char *stage = READ_ONCE(current_stage);
+	unsigned int slot;
+
+	smp_rmb(); /* A new stage must not see the previous slot. */
+	slot = READ_ONCE(current_slot);
+	smp_rmb(); /* A new slot must also see the stage change. */
+	/* A panic can interrupt the writer. Never spin waiting for it. */
+	if (stage != READ_ONCE(current_stage))
+		slot = 0;
+
 	pr_emerg("pearl-audit release=%s fault=%s phase=%s slot=%u\n",
-		 UTS_RELEASE, kind, READ_ONCE(current_stage),
-		 READ_ONCE(current_slot));
+		 UTS_RELEASE, kind, stage, slot);
 }
 
 static int audit_panic(struct notifier_block *nb, unsigned long event, void *arg)

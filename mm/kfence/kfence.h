@@ -76,6 +76,7 @@ struct kfence_metadata {
 
 	/* The current state of the object; see above. */
 	enum kfence_object_state state;
+	bool rcu_pending;		/* Awaiting the free callback. */
 
 	/*
 	 * Allocated object address; cannot be calculated from size, because of

@@ -29,6 +29,7 @@ struct cs35l41_private {
 	unsigned int stage;
 	unsigned int fault_stage;
 	bool fault;
+	bool quiesce_pending;
 	bool stopping;
 	bool fast_enabled;
 	unsigned int poll_budget;

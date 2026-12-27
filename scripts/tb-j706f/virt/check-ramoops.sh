@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 kernel=$(realpath "${1:?Expected kernel source root}")
 image=$(realpath "${2:?Expected uncompressed Image}")
 release=${3:?Expected exact Revanta kernel release}
-[[ $release =~ ^4\.14\.357\.revanta\.[0-9]{4}\.[0-9]{1,2}\.[0-9]+$ ]]
+[[ $release =~ ^4\.14\.357[.-]revanta\.[0-9]{4}\.[0-9]{1,2}\.[0-9]+$ ]]
 mode=${4:-dt}
 case "$mode" in
     dt|params) ;;
@@ -40,10 +40,10 @@ gcc -O2 "$kernel/usr/gen_init_cpio.c" -o gen_init_cpio
 ./gen_init_cpio init.list | gzip -cn >initrd.gz
 
 machine=virt,gic-version=2,virtualization=on
-options=(-cpu cortex-a57 -smp 2 -m 1536 -monitor none -serial stdio -display none
-         -nic none -kernel "$image" -initrd initrd.gz)
+set -- -cpu cortex-a57 -smp 2 -m 1536 -monitor none -serial stdio -display none \
+    -nic none -kernel "$image" -initrd initrd.gz
 args='console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=7 panic=0 cma=32M enforcing=1'
-timeout 15 qemu-system-aarch64 -machine "$machine,dumpdtb=guest.dtb" "${options[@]}" \
+timeout 15 qemu-system-aarch64 -machine "$machine,dumpdtb=guest.dtb" "$@" \
     -append "$args" >dump.log 2>&1
 [[ $(fdtget -t s guest.dtb / compatible) == linux,dummy-virt ]]
 [[ $(fdtget -t x guest.dtb / '#address-cells') == 2 ]]
@@ -86,7 +86,7 @@ fi
 # Keep both boots inside one QEMU instance to retain the synthetic RAM.
 # A timeout or a second seed is a test failure, even if some lines match.
 status=0
-timeout 90 qemu-system-aarch64 -machine "$machine" "${options[@]}" -dtb guest.dtb \
+timeout 90 qemu-system-aarch64 -machine "$machine" "$@" -dtb guest.dtb \
     -append "$args" >serial.log 2>&1 || status=$?
 python3 - "$status" "$release" "$mode" <<'PY'
 import re

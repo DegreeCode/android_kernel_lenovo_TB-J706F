@@ -15,13 +15,27 @@
 /* Optional RAM-boot isolation. No sysfs parameter or runtime override.
  * A nonzero selector can only remove outputs from the normal route.
  */
+#ifdef CONFIG_TB_J706F_AUDIO_DIAG
 static unsigned int cs35l41_solo;
 module_param_named(solo, cs35l41_solo, uint, 0);
 MODULE_PARM_DESC(solo, "ROW isolation: 0 normal, 1..4 allow only this SPK");
+#endif
+
+static unsigned int cs35l41_solo_speaker(void)
+{
+#ifdef CONFIG_TB_J706F_AUDIO_DIAG
+	if (cs35l41_solo <= 4)
+		return cs35l41_solo;
+	pr_warn_once("cs35l41: ignoring invalid solo=%u\n", cs35l41_solo);
+#endif
+	return 0;
+}
 
 static bool cs35l41_excluded(struct cs35l41_private *amp)
 {
-	return cs35l41_solo && amp->speaker != cs35l41_solo;
+	unsigned int solo = cs35l41_solo_speaker();
+
+	return solo && amp->speaker != solo;
 }
 
 enum pearl_amp_stat {
@@ -66,11 +80,14 @@ static int cs35l41_quiesce(struct cs35l41_private *amp)
 		    !regmap_read(amp->regmap, CS35L41_PWR_CTRL1, &ctl) &&
 		    !(ctl & CS35L41_GLOBAL_EN_MASK) && !ret) {
 			amp->enabled = false;
+			amp->quiesce_pending = false;
 			return 0;
 		}
 		usleep_range(1000, 1200);
 	}
-	dev_crit(amp->dev, "Unable to confirm amplifier shutdown\n");
+	if (!amp->quiesce_pending)
+		dev_crit(amp->dev, "Unable to confirm amplifier shutdown\n");
+	amp->quiesce_pending = true;
 	return -EIO;
 }
 
@@ -80,7 +97,7 @@ static void cs35l41_fail_closed(struct cs35l41_private *amp)
 		amp->fault_stage = amp->stage ?: PEARL_IO;
 	amp->fault = true;
 	cs35l41_quiesce(amp);
-	if (!amp->stopping && amp->codec)
+	if (!amp->stopping && (amp->codec || amp->quiesce_pending))
 		mod_delayed_work(system_wq, &amp->monitor, 0);
 }
 
@@ -379,8 +396,15 @@ static void cs35l41_monitor(struct work_struct *work)
 	int slot, balance;
 
 	mutex_lock(&amp->amp_lock);
-	if (amp->stopping || !amp->codec)
+	if (amp->stopping)
 		goto out;
+	/* Shutdown only needs the regmap, even if codec probe failed. */
+	if (amp->quiesce_pending)
+		cs35l41_quiesce(amp);
+	if (!amp->codec)
+		goto requeue;
+	if (amp->fault)
+		goto publish;
 	if (READ_ONCE(amp->dsp.booted))
 		flags |= BIT(PEARL_FIRMWARE);
 	if (wm_adsp_protection_ready(&amp->dsp))
@@ -390,8 +414,6 @@ static void cs35l41_monitor(struct work_struct *work)
 	if ((flags & BIT(PEARL_CAL)) && (flags & BIT(PEARL_VPBR)))
 		flags |= BIT(PEARL_READY);
 
-	if (amp->fault)
-		goto publish;
 	if (cs35l41_excluded(amp)) {
 		amp->stage = PEARL_MUTE;
 		if (amp->enabled ||
@@ -405,7 +427,7 @@ static void cs35l41_monitor(struct work_struct *work)
 		flags |= BIT(PEARL_EXCLUDED);
 		if (amp->stream_ready)
 			delay = 100;
-	} else if (cs35l41_solo) {
+	} else if (cs35l41_solo_speaker()) {
 		flags |= BIT(PEARL_SOLO);
 	}
 
@@ -449,6 +471,9 @@ publish:
 		delay = 0;
 	}
 	cs35l41_publish(amp, flags);
+requeue:
+	if (amp->quiesce_pending)
+		delay = 500;
 	if (delay)
 		mod_delayed_work(system_wq, &amp->monitor, msecs_to_jiffies(delay));
 out:

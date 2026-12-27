@@ -16,7 +16,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 export LC_ALL=C
 mkdir -p include/linux
-cp "$tools"/include/uapi/linux/{close_range,dma-buf,dma-heap,memfd}.h include/linux/
+cp "$tools"/include/uapi/linux/{close_range,dma-buf,dma-heap,memfd}.h \
+    include/linux/
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -static -Iinclude)
 units=("$here/init.c" "$here/netcheck.c" "$here/maptest.c" "$here/phase3test.c")
 if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
@@ -24,18 +25,16 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     python3 -B "$suite/platform/check_elf.py" "$objects/bpfRingbufProg.bpf" ringtest-object.h
     python3 -B "$suite/objects/qa/check_elf.py" "$objects"
     python3 -B "$suite/objects/runtime/generate.py" "$objects" object-fixture.h
-    mkdir -p include/linux
     cp "$tools"/include/uapi/linux/{bpf.h,bpf_common.h,btf.h} include/linux/
-    flags+=(-DJ706F_ANDROID17_OBJECTS -I. -Iinclude)
+    flags+=(-DJ706F_ANDROID17_OBJECTS -I.)
     units+=("$suite/btf/btftest.c" "$suite/socket/socktest.c"
             "$suite/platform/ringtest.c" "$suite/objects/runtime/objecttest.c"
             "$suite/objects/runtime/traffic.c")
 fi
 if [[ ${J706F_FCM7:-n} == y ]]; then
     memory="$here/../fcm7/guest"
-    mkdir -p include/linux
     cp "$tools/include/uapi/linux/userfaultfd.h" include/linux/
-    flags+=(-DJ706F_FCM7 -Iinclude)
+    flags+=(-DJ706F_FCM7)
     units+=("$memory"/{movetest,sampling,mmtest,uffdtest,unix_dgram}.c)
     secilc -c 30 -U deny -o guest.policy -f /dev/null "$memory/guest.cil"
 fi
