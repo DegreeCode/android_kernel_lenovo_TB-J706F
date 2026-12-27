@@ -657,6 +657,22 @@ struct wm_coeff_ctl {
  * supplied by the kernel.
  */
 #define CSPL_ALGORITHM		0xcd
+#define CSPL_HALO_ALGORITHM	0x400a4
+#define CSPL_CAL_VALID		1
+#define CSPL_CAL_APPLIED	2
+#define CSPL_HALO_RUNNING	2
+
+/* S630601 adev_cirrus_load_cali_init accepts the low 16-bit factory R
+ * in this interval. Reject a missing file, sign extension, or a value
+ * outside the ROW speaker range. There is no generic substitute.
+ */
+static bool wm_cspl_valid_r(__be32 word)
+{
+	u32 r = be32_to_cpu(word);
+
+	return r >= 0x1fb1 && r <= 0x2c40;
+}
+
 #define CSPL_IMAGE		"cs35l41-dsp1-spk-prot.wmfw"
 #define CSPL_CMD_UPDATE		8
 #define CSPL_RUNNING		0
@@ -668,6 +684,10 @@ enum cspl_control {
 	CSPL_STATE,
 	CSPL_ERRORNO,
 	CSPL_CAL_SELECTED,
+	CSPL_CAL_STATUS,
+	CSPL_CAL_CHECKSUM,
+	CSPL_CAL_SET_STATUS,
+	CSPL_HALO_STATE,
 	CSPL_POWER,
 	CSPL_COMMAND,
 	CSPL_PARAMS,
@@ -681,6 +701,10 @@ static const char * const cspl_names[] = {
 	[CSPL_STATE] = "CSPL_STATE",
 	[CSPL_ERRORNO] = "CSPL_ERRORNO",
 	[CSPL_CAL_SELECTED] = "CAL_R_SELECTED",
+	[CSPL_CAL_STATUS] = "CAL_STATUS",
+	[CSPL_CAL_CHECKSUM] = "CAL_CHECKSUM",
+	[CSPL_CAL_SET_STATUS] = "CAL_SET_STATUS",
+	[CSPL_HALO_STATE] = "HALO_STATE",
 	[CSPL_POWER] = "SPK_OUTPUT_POWER",
 	[CSPL_COMMAND] = "CSPL_COMMAND",
 	[CSPL_PARAMS] = "CSPL_UPDATE_PARAMS_CONFIG",
@@ -1318,13 +1342,12 @@ static int wm_coeff_put(struct snd_kcontrol *kctl,
 
 		memcpy(&word, p, sizeof(word));
 		if (ctl == &cspl->ctrl[CSPL_CAL_R]) {
-			/* Positive, signed 24-bit HALO resistance. */
-			if (!word || be32_to_cpu(word) > 0x7fffff) {
+			if (!wm_cspl_valid_r(word)) {
 				ret = -ERANGE;
 				goto unlock;
 			}
-			if (ctl->dsp->running &&
-			    (!ctl->set || memcmp(ctl->cache, p, sizeof(word)))) {
+			if ((ctl->dsp->running && !ctl->set) ||
+			    (ctl->set && memcmp(ctl->cache, p, sizeof(word)))) {
 				ret = -EBUSY;
 				goto unlock;
 			}
@@ -1665,10 +1688,14 @@ static int wm_cspl_descriptor(struct wm_adsp *dsp,
 	struct wm_coeff_ctl *ctl;
 	int i;
 
-	if (region->alg != CSPL_ALGORITHM || !name)
+	if (!name)
 		return 0;
 	for (i = 0; i < ARRAY_SIZE(cspl_names); ++i) {
-		if (n != strlen(cspl_names[i]) || memcmp(name, cspl_names[i], n))
+		unsigned int alg = i == CSPL_HALO_STATE ?
+					CSPL_HALO_ALGORITHM : CSPL_ALGORITHM;
+
+		if (region->alg != alg || n != strlen(cspl_names[i]) ||
+		    memcmp(name, cspl_names[i], n))
 			continue;
 		ctl = &dsp->cspl->ctrl[i];
 		if (ctl->enabled || type != SNDRV_CTL_ELEM_TYPE_BYTES ||
@@ -1689,7 +1716,8 @@ static bool wm_cspl_ready(struct wm_adsp *dsp)
 {
 	return dsp->cspl && dsp->booted && !dsp->fatal_error &&
 	       dsp->fw == WM_ADSP_FW_SPK_PROT &&
-	       dsp->cspl->ctrl[CSPL_CAL_R].set;
+	       dsp->cspl->ctrl[CSPL_CAL_R].set &&
+	       wm_cspl_valid_r(dsp->cspl->cache[CSPL_CAL_R]);
 }
 
 bool wm_adsp_protection_ready(struct wm_adsp *dsp)
@@ -1755,9 +1783,16 @@ static int wm_cspl_check(struct wm_adsp *dsp)
 	ret = wm_cspl_read(dsp, CSPL_CAL_R, &val);
 	if (ret || val != be32_to_cpu(dsp->cspl->cache[CSPL_CAL_R]))
 		return ret ?: -EBADMSG;
+	/* Only the DSP may report which calibration it selected. */
+	ret = wm_cspl_read(dsp, CSPL_CAL_SET_STATUS, &val);
+	if (ret || val != CSPL_CAL_APPLIED)
+		return ret ?: -ENOMSG;
 	ret = wm_cspl_read(dsp, CSPL_CAL_SELECTED, &val);
 	if (ret || val != be32_to_cpu(dsp->cspl->cache[CSPL_CAL_R]))
 		return ret ?: -ERANGE;
+	ret = wm_cspl_read(dsp, CSPL_HALO_STATE, &val);
+	if (ret || val != CSPL_HALO_RUNNING)
+		return ret ?: -EHOSTDOWN;
 	return 0;
 }
 
@@ -1841,22 +1876,47 @@ static int wm_coeff_init_control_caches(struct wm_adsp *dsp)
 	return 0;
 }
 
+/* Cirrus CS35L41 protection boot protocol. The ROW HAL supplies a
+ * separate factory R for each channel. After validation, submit the
+ * three input words before the core starts. Never set CAL_R_SELECTED,
+ * CAL_SET_STATUS or an assumed calibration temperature here.
+ */
+static int wm_cspl_submit(struct wm_adsp *dsp)
+{
+	struct wm_cspl *cspl = dsp->cspl;
+	__be32 status = cpu_to_be32(CSPL_CAL_VALID);
+	__be32 checksum;
+	int ret;
+
+	if (!wm_cspl_ready(dsp) || dsp->running)
+		return -EAGAIN;
+	checksum = cpu_to_be32(be32_to_cpu(cspl->cache[CSPL_CAL_R]) +
+			       CSPL_CAL_VALID);
+	ret = wm_coeff_write_control(&cspl->ctrl[CSPL_CAL_R],
+				     &cspl->cache[CSPL_CAL_R], sizeof(__be32));
+	if (ret)
+		return ret;
+	ret = wm_coeff_write_control(&cspl->ctrl[CSPL_CAL_STATUS],
+				     &status, sizeof(status));
+	if (ret)
+		return ret;
+	ret = wm_coeff_write_control(&cspl->ctrl[CSPL_CAL_CHECKSUM],
+				     &checksum, sizeof(checksum));
+	if (ret || !cspl->ctrl[CSPL_CH_BAL].set)
+		return ret;
+	return wm_coeff_write_control(&cspl->ctrl[CSPL_CH_BAL],
+				      &cspl->cache[CSPL_CH_BAL], sizeof(__be32));
+}
+
 static int wm_coeff_sync_controls(struct wm_adsp *dsp)
 {
 	struct wm_coeff_ctl *ctl;
-	int i, ret;
+	int ret;
 
 	if (dsp->cspl) {
-		if (!wm_cspl_ready(dsp))
-			return -EAGAIN;
-		for (i = 0; i < ARRAY_SIZE(dsp->cspl->cache); ++i) {
-			ctl = &dsp->cspl->ctrl[i];
-			if (!ctl->set)
-				continue;
-			ret = wm_coeff_write_control(ctl, ctl->cache, ctl->len);
-			if (ret)
-				return ret;
-		}
+		ret = wm_cspl_submit(dsp);
+		if (ret)
+			return ret;
 	}
 
 	list_for_each_entry(ctl, &dsp->ctl_list, list) {
@@ -3646,7 +3706,7 @@ static int wm_cspl_bind_regions(struct wm_adsp *dsp)
 			return -EINVAL;
 		}
 		region = wm_adsp_find_alg_region(dsp, ctl->alg_region.type,
-						  CSPL_ALGORITHM);
+						  ctl->alg_region.alg);
 		if (!region)
 			return -EINVAL;
 		ctl->alg_region.base = region->base;

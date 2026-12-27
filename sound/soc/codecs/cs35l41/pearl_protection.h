@@ -20,6 +20,7 @@ enum pearl_amp_stat {
 	PEARL_GLOBAL, PEARL_MBOX, PEARL_ACK, PEARL_ALGO, PEARL_CSPL_ERROR,
 	PEARL_CAL_WRITE, PEARL_CAL_SELECT, PEARL_PROTOCOL, PEARL_FEEDBACK,
 	PEARL_DELTA, PEARL_MUTE, PEARL_SHUTDOWN, PEARL_IO,
+	PEARL_CAL_APPLY, PEARL_HALO,
 };
 
 static int cs35l41_mute(struct cs35l41_private *amp, bool mute)
@@ -216,6 +217,12 @@ static int cs35l41_check_running(struct cs35l41_private *amp)
 		case -EBADMSG:
 			amp->stage = PEARL_CAL_WRITE;
 			break;
+		case -ENOMSG:
+			amp->stage = PEARL_CAL_APPLY;
+			break;
+		case -EHOSTDOWN:
+			amp->stage = PEARL_HALO;
+			break;
 		case -ERANGE:
 			amp->stage = PEARL_CAL_SELECT;
 			break;
@@ -292,6 +299,8 @@ static struct attribute *cs35l41_stats[] = {
 	[PEARL_MUTE] = PEARL_STAT(stop_mute),
 	[PEARL_SHUTDOWN] = PEARL_STAT(stop_shutdown),
 	[PEARL_IO] = PEARL_STAT(stop_io),
+	[PEARL_CAL_APPLY] = PEARL_STAT(stop_cal_apply),
+	[PEARL_HALO] = PEARL_STAT(stop_halo),
 	NULL,
 };
 #undef PEARL_STAT
