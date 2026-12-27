@@ -59,6 +59,8 @@ def main():
     parser.add_argument("build", type=Path, help="same BUILD_DIR as build.sh --a17")
     parser.add_argument("stock", type=Path, help="unmodified ROW S630601 boot.img")
     parser.add_argument("output", type=Path, help="new file outside the source tree")
+    parser.add_argument("--audio", choices=("y", "n"), default="y",
+                        help="expect built-in audio (y) or a Phase 1A build (n)")
     args = parser.parse_args()
     if row.ROOT in args.output.resolve().parents:
         parser.error("Keep private boot images outside the checkout")
@@ -67,9 +69,9 @@ def main():
     if ".revanta." not in release:
         parser.error("Expected a Revanta build")
     config = (out / ".config").read_bytes()
-    row.check_revanta_config(config, "y")
+    row.check_revanta_config(config, "y", args.audio)
     row.trees(out, False, None, release)
-    row.kernel_image(out, config, release, "y")
+    row.kernel_image(out, config, release, "y", args.audio)
     data = pack(args.stock.read_bytes(), out / "arch/arm64/boot/Image",
                 (out / "row-trees/base-trees.bin").read_bytes())
     os.umask(0o077)

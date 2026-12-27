@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Small synthetic fixtures for the Revanta WLAN build checks."""
+"""Small synthetic fixtures for the Revanta WLAN and audio build checks."""
 import gzip
 import hashlib
 from pathlib import Path
@@ -16,7 +16,7 @@ else:
     import row
 
 
-RELEASE = "4.14.357.revanta.2026.12.2"
+RELEASE = "4.14.357.revanta.2026.12.3"
 HARDENING = """
 CC_STACKPROTECTOR_STRONG HARDENED_USERCOPY RANDOMIZE_BASE
 SLAB_FREELIST_HARDENED SLAB_FREELIST_RANDOM STRICT_KERNEL_RWX
@@ -24,17 +24,21 @@ BPF_JIT_ALWAYS_ON REFCOUNT_FULL SECURITY_DMESG_RESTRICT SECURITY_PERF_EVENTS_RES
 """.split()
 
 
-def config(mode):
+def config(mode, audio="n"):
     lines = [f"CONFIG_{key}=y" for key in HARDENING]
     if mode != "n":
         lines.extend(f"CONFIG_{key}=y" for key in row.WLAN_DEPS)
         lines.extend([f"CONFIG_QCA_CLD_WLAN={mode}", 'CONFIG_QCA_CLD_WLAN_PROFILE="default"'])
     if mode == "y":
         lines.append("CONFIG_QCA_CLD_WLAN_AUTOSTART=y")
+    if audio != "n":
+        lines.extend(f"CONFIG_{key}=y" for key in row.AUDIO_DEPS)
+        lines.append(f"CONFIG_TB_J706F_AUDIO={audio}")
+        lines.append("CONFIG_IKHEADERS=m" if audio == "y" else "CONFIG_IKHEADERS=y")
     return "\n".join(lines).encode() + b"\n"
 
 
-class WlanTest(unittest.TestCase):
+class RevantaTest(unittest.TestCase):
     def test_kbuild_selects_snoc_sources(self):
         # Parse the real Kbuild from a separate object directory. No compiler
         # or Kconfig binaries are needed for this source selection check.
@@ -74,13 +78,13 @@ check: ;
                 for obj in objects:
                     self.assertTrue((root / obj).with_suffix(".c").is_file(), obj)
 
-    def fixture(self, mode):
+    def fixture(self, mode, audio="n"):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         out = Path(tmp.name)
         boot = out / "arch/arm64/boot"
         boot.mkdir(parents=True)
-        data = config(mode)
+        data = config(mode, audio)
         image = (bytes(56) + b"ARM\x64Linux version " + RELEASE.encode() + b" test\0"
                  + b"IKCFG_ST" + gzip.compress(data) + b"IKCFG_ED")
         modules = sorted(row.REVANTA_MODULES)
@@ -90,14 +94,23 @@ check: ;
                                              b"ffff800011111000 t __initcall_hdd_module_init7\n")
         elif mode == "m":
             modules.append(row.WLAN_MODULE)
+        if audio == "y":
+            modules.append(row.KHEADERS_MODULE)
+            with (out / "System.map").open("a") as symbols:
+                for i, (name, level) in enumerate(row.AUDIO_INIT):
+                    symbols.write(f"{0x1800 - i * 8:x} t {name}\n")
+                    symbols.write(f"{0x2000 + i * 8:x} t __initcall_{name}{level}\n")
+        elif audio == "m":
+            modules.extend(sorted(row.AUDIO_MODULES))
         (boot / "Image").write_bytes(image)
         (boot / "Image.gz").write_bytes(gzip.compress(image))
         (out / "modules.order").write_text("".join(f"kernel/{name}\n" for name in modules))
         for name in modules:
             module = out / name
             module.parent.mkdir(parents=True, exist_ok=True)
-            version = b"name=wlan\0" + row.WLAN_VERSION if name == row.WLAN_MODULE else b""
-            module.write_bytes(b"vermagic=" + RELEASE.encode() + b" SMP\0" + version)
+            version = row.WLAN_VERSION if name == row.WLAN_MODULE else b""
+            module.write_bytes(b"vermagic=" + RELEASE.encode() + b" SMP\0name="
+                               + module.stem.encode() + b"\0" + version)
         return out
 
     def test_profiles(self):
@@ -167,6 +180,82 @@ check: ;
         module.touch()
         with self.assertRaisesRegex(ValueError, "Stale"):
             row.kernel_image(out, config("n"), RELEASE)
+
+    def test_audio_profiles(self):
+        self.assertEqual(len(row.AUDIO_MODULES), 30)
+        for wlan, audio in (("y", "y"), ("m", "m")):
+            with self.subTest(wlan=wlan, audio=audio):
+                out = self.fixture(wlan, audio)
+                data = config(wlan, audio)
+                row.check_revanta_config(data, wlan, audio)
+                row.kernel_image(out, data, RELEASE, wlan, audio)
+
+    def test_audio_kbuild(self):
+        makefile = """
+src := techpack/audio
+include $(srctree)/$(src)/Kbuild
+modules := $(obj-$(CONFIG_TB_J706F_AUDIO))
+$(info modules=$(modules))
+$(info objects=$(foreach m,$(modules),$($(m:.o=-y))))
+check: ;
+"""
+        for mode in ("y", "m"):
+            with self.subTest(audio=mode), TemporaryDirectory() as out:
+                result = subprocess.run(
+                    ["make", "-s", "-f", "-", "check", f"srctree={row.ROOT}",
+                     f"CONFIG_TB_J706F_AUDIO={mode}"],
+                    cwd=out, input=makefile, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selected = dict(line.split("=", 1) for line in result.stdout.splitlines())
+                names = selected["modules"].split()
+                self.assertEqual(len(names), 30)
+                self.assertEqual({f"techpack/audio/{name[:-2]}.ko" for name in names},
+                                 row.AUDIO_MODULES)
+                order = ["q6_notifier_dlkm.o", "apr_dlkm.o", "adsp_loader_dlkm.o",
+                         "q6_dlkm.o", "machine_dlkm.o"]
+                self.assertEqual([m for m in names if m in order], order)
+                objects = selected["objects"].split()
+                self.assertIn("dsp/adsp-loader.o", objects)
+                self.assertEqual(len(objects), len(set(objects)))
+                for obj in objects:
+                    self.assertTrue((row.ROOT / "techpack/audio" / obj).with_suffix(".c").is_file(), obj)
+
+    def test_audio_config(self):
+        for audio in ("y", "m"):
+            data = config("y", audio)
+            with self.assertRaisesRegex(ValueError, "TB_J706F_AUDIO"):
+                row.check_revanta_config(data, "y")
+            with self.assertRaisesRegex(ValueError, "IKHEADERS"):
+                row.check_revanta_config(data.replace(b"IKHEADERS", b"IGNORED"), "y", audio)
+            for dep in row.AUDIO_DEPS:
+                with self.subTest(dep=dep), self.assertRaisesRegex(ValueError, dep):
+                    row.check_revanta_config(data.replace(f"CONFIG_{dep}=y".encode(), b""), "y", audio)
+
+    def test_audio_initcall_order_and_levels(self):
+        out = self.fixture("y", "y")
+        data = config("y", "y")
+        path = out / "System.map"
+        original = path.read_bytes()
+        for wrong in (original.replace(b"audio_pdr_subsys_init4", b"audio_pdr_subsys_init6"),
+                      original.replace(b"audio_pdr_late_init7", b"audio_pdr_late_init6"),
+                      original.replace(b"adsp_loader_init6", b"missing"),
+                      original.replace(b"2010 t", b"202e t"),
+                      original + b"3000 t __initcall_apr_driver_init6\n"):
+            path.write_bytes(wrong)
+            with self.assertRaisesRegex(ValueError, "audio initcall"):
+                row.kernel_image(out, data, RELEASE, "y", "y")
+
+    def test_audio_module_identity_and_list(self):
+        out = self.fixture("m", "m")
+        data = config("m", "m")
+        module = out / "techpack/audio/adsp_loader_dlkm.ko"
+        module.write_bytes(module.read_bytes().replace(b"name=adsp_loader_dlkm", b"name=apr_dlkm"))
+        with self.assertRaisesRegex(ValueError, "adsp_loader_dlkm"):
+            row.kernel_image(out, data, RELEASE, "m", "m")
+        order = out / "modules.order"
+        order.write_text(order.read_text().replace("kernel/techpack/audio/adsp_loader_dlkm.ko\n", ""))
+        with self.assertRaisesRegex(ValueError, "Missing modules"):
+            row.kernel_image(out, data, RELEASE, "m", "m")
 
 
 class RamBootTest(unittest.TestCase):

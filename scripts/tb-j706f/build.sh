@@ -7,6 +7,7 @@ usage() {
     echo "Usage: $0 BUILD_DIR [dtbs|full|verify] [STOCK_ROW_ZIP]" >&2
     echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
     echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
+    echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     exit 2
 }
 
@@ -40,6 +41,13 @@ if "$a17"; then
         n) wlan_action=--disable ;;
         *) echo "WLAN_MODE must be y, m or n" >&2; exit 2 ;;
     esac
+    audio=${AUDIO_MODE:-$wlan}
+    case "$audio:$wlan" in
+        y:y) audio_action=--enable; headers_action=--module ;;
+        m:m) audio_action=--module; headers_action=--enable ;;
+        n:*) audio_action=--disable; headers_action=--enable ;;
+        *) echo "AUDIO_MODE must be n or match WLAN_MODE" >&2; exit 2 ;;
+    esac
     case ${REVANTA_YEAR-} in
         [0-9][0-9][0-9][0-9]) ;;
         *) echo "REVANTA_YEAR must be four digits" >&2; exit 2 ;;
@@ -63,7 +71,7 @@ if "$a17"; then
     ' "$src/Makefile") || { echo "Invalid kernel version in Makefile" >&2; exit 1; }
     suffix=".revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
     EXPECTED_RELEASE="$version$suffix"
-    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" "$out"
+    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" "$out"
 elif [ "$#" -eq 3 ]; then
     set -- "$out" --stock "$3"
 else
@@ -106,7 +114,8 @@ if [ ! -f "$out/.config" ] ||
 fi
 if "$a17"; then
     "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" \
-        --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN
+        --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN \
+        "$audio_action" TB_J706F_AUDIO "$headers_action" IKHEADERS
     if [ "$wlan" = y ]; then
         "$src/scripts/config" --file "$out/.config" --enable QCA_CLD_WLAN_AUTOSTART
     fi

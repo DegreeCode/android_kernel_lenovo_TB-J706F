@@ -99,6 +99,8 @@ source "drivers/video/Kconfig"
 
 source "sound/Kconfig"
 
+source "techpack/audio/Kconfig"
+
 source "drivers/hid/Kconfig"
 
 source "drivers/usb/Kconfig"

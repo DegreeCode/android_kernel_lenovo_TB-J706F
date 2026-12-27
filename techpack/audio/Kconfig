@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TB_J706F_AUDIO
+	tristate "TB-J706F SM6150 audio and ADSP drivers"
+	depends on ARCH_SM6150 && ARCH_SDMMAGPIE && SND_SOC && SLIMBUS
+	depends on MSM_SUBSYSTEM_RESTART && MSM_PIL_SSR_GENERIC
+	depends on MSM_SERVICE_LOCATOR && MSM_SERVICE_NOTIFIER
+	depends on RPMSG_QCOM_GLINK_SMEM && MSM_ADSPRPC && ION
+	help
+	  Build the SM6150 audio host stack, including APR, Q6, sound
+	  codecs and the asynchronous ADSP loader. Use Y for testing
+	  with the original ROW vendor or M to build the DLKM set.
+	  The firmware request is triggered by userspace in early-boot.

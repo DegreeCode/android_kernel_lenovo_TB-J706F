@@ -1,4 +1,4 @@
-# TB-J706F Wi-Fi, Revanta and Android 11 ROW
+# TB-J706F Revanta, Wi-Fi, audio and Android 11 ROW
 
 Reference firmware is TB-J706F_S630601_230828_ROW_SVC. The starting
 point is Lenovo's Android 10 kernel with the device changes carried to
@@ -19,35 +19,86 @@ From the checkout root, use an output directory outside the source tree.
 ```sh
 build=../build-revanta
 python3 scripts/tb-j706f/toolchain.py "$build"
-export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=6
+export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=3
 scripts/tb-j706f/build.sh --a17 "$build" full
 scripts/tb-j706f/build.sh --a17 "$build" verify
 ```
 
 Set a four-digit year, month 1–12 and positive build number for each mode.
-The example produces `4.14.357.revanta.2026.12.6` from the Makefile version.
+The example produces `4.14.357.revanta.2026.12.3` from the Makefile version.
 `dtbs` checks the hardened config and ROW trees. `full` (default) also builds
 and verifies the ARM64 image, embedded config and each module in
 `modules.order`. `verify` rechecks existing outputs without rebuilding.
 Use a separate build directory for stock builds.
 
-### Phase 1A Wi-Fi on the ROW kernel
+### Phase 1B audio and Wi-Fi on the ROW kernel
 
-`--a17` starts from the ROW configuration and applies the WLAN selection
-to the output config. The stock defconfig stays unchanged. Use the same
-`WLAN_MODE` for `dtbs`, `full` and `verify`.
+`--a17` starts from the ROW configuration and applies both driver selections
+to the output config. The stock defconfig stays unchanged. `AUDIO_MODE`
+defaults to `WLAN_MODE`. Set `AUDIO_MODE=n` to reproduce the Wi-Fi-only
+profile. Use the same modes for `dtbs`, `full` and `verify`.
 
 | WLAN_MODE | Output under BUILD_DIR | Expected result |
 | --- | --- | --- |
-| `y` (default) | `out-wlan-builtin` | WCN3990 built into Image, 11 other modules |
-| `m` | `out-wlan-module` | 11 existing modules plus `drivers/staging/qcacld-3.0/wlan.ko` |
-| `n` | `out-row` | Revanta baseline without qcacld, 11 modules |
+| `y` (default) | `out-wlan-builtin` | Built-in WLAN and audio, 11 base modules plus `kernel/kheaders.ko` |
+| `m` | `out-wlan-module` | 11 base modules, `wlan.ko` and 30 audio modules |
+| `n` | `out-row` | Revanta baseline without either driver set, 11 modules |
 
 ```sh
 WLAN_MODE=m scripts/tb-j706f/build.sh --a17 "$build" full
 WLAN_MODE=m scripts/tb-j706f/build.sh --a17 "$build" verify
-python3 -B -m unittest scripts/tb-j706f/test_row.py
+python3 -B -m unittest discover -s scripts/tb-j706f
 ```
+
+#### Qualcomm audio
+
+The [SM6150 source](https://git.codelinaro.org/clo/la/platform/vendor/opensource/audio-kernel/-/tree/0bee762563a44d3a824360c4bb7359ae039ad793)
+is pinned by the same 16400 manifest as WLAN. The in-tree Kbuild groups
+the SM6150 sources into 30 composite objects and uses the matching private
+configuration header. The PDR notifier chain is initialized before APR and
+the loader. Firmware loading still starts asynchronously when the ROW
+early-boot action writes to `/sys/kernel/boot_adsp/boot`.
+
+The built-in test profile moves the compressed kernel header archive to
+`kheaders.ko` to leave room for the audio code in the RAM image.
+`/sys/kernel/kheaders.tar.xz` is unavailable until that matching module
+is loaded. The embedded kernel configuration remains enabled. The module
+profile retains built-in kernel headers. Stock modules use different
+filenames and symbol CRCs. Never mix these profiles.
+
+The Pearl card keeps the ROW PCM ordering and primary microphone controls.
+The tertiary speaker links reject stream startup until the CS35L41 amplifier
+protection and tuning path is integrated. The test image is unsuitable
+for speaker playback.
+
+With an explicitly authorized device, capture a baseline on stock ROW and
+compare after temporary boot. Use fresh output paths outside the checkout.
+
+```sh
+python3 scripts/tb-j706f/sensors.py --adb --save "$build/stock-sensors.json"
+python3 scripts/tb-j706f/sensors.py --adb --compare "$build/stock-sensors.json" --out "$build/audio-sensors.json"
+```
+
+The comparison uses SensorService names and types, unique handles and
+the HAL total. Flags also use hexadecimal notation, so counting every
+`0x` token overcounts the sensors. Recent event counts depend on which
+clients are active and are reported separately.
+
+For a five-second event test, build `sensor_events.c` with an Android
+NDK toolchain outside the kernel object directory.
+
+```sh
+aarch64-linux-android30-clang -O2 scripts/tb-j706f/sensor_events.c -landroid -o "$build/sensor-events"
+```
+
+Run the probe as the Android shell on the authorized ROW device and
+remove the temporary executable afterwards. It reports only the event
+counts for acceleration, rotation rate, magnetic field, ambient light
+and proximity, in that order. Exit 0 means all five delivered events,
+1 indicates missing events, and 2 indicates a test error. This does
+not test measurement accuracy, placement or calibration.
+
+#### WCN3990 Wi-Fi
 
 The built-in profile queues host registration once both late init and
 the ICNSS platform probe have run, in either order. ICNSS starts the
@@ -86,7 +137,8 @@ After a successful built-in build, use the original unmodified S630601
 python3 scripts/tb-j706f/ramboot.py "$build" "$stock_boot" "$build/boot-wlan-ram.img"
 ```
 
-This checks the stock digest and revalidates the built-in build. It
+For a Wi-Fi-only build pass `--audio n` to `ramboot.py`. The tool
+checks the stock digest and revalidates the built-in build. It
 preserves the stock header settings, command line and ramdisk, replaces
 the kernel and base DTBs, and updates the v2 image ID. If the standard
 `Image.gz` exceeds the spacing between the ROW load addresses, it
