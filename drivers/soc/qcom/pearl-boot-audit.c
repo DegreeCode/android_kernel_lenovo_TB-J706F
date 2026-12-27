@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Bounded RAM boot diagnostics. No access to old or raw logs from userspace. */
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/kmsg_dump.h>
+#include <linux/kobject.h>
+#include <linux/sched.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/timekeeping.h>
+#include <linux/workqueue.h>
+
+static struct kobject *audit_dir;
+static struct kmsg_dumper cursor = { .active = true };
+static char line[4096];
+static unsigned long published;
+static bool unavailable;
+
+static ssize_t present_show(struct kobject *kobj, struct kobj_attribute *attr,
+			    char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "1\n");
+}
+
+#define OBSERVATION(name) __ATTR(name, 0444, present_show, NULL)
+enum observation {
+	BOOT, BUG_SEEN, OOPS, WARN_SEEN, REFCOUNT, PANIC, GAP,
+	SEC_60, SEC_180, SEC_300, FINISHED
+};
+
+static struct kobj_attribute markers[] = {
+	[BOOT] = OBSERVATION(banner),
+	[BUG_SEEN] = OBSERVATION(bug),
+	[OOPS] = OBSERVATION(oops),
+	[WARN_SEEN] = OBSERVATION(warning),
+	[REFCOUNT] = OBSERVATION(refcount),
+	[PANIC] = OBSERVATION(panic),
+	[GAP] = OBSERVATION(incomplete),
+	[SEC_60] = OBSERVATION(sample_60),
+	[SEC_180] = OBSERVATION(sample_180),
+	[SEC_300] = OBSERVATION(sample_300),
+	[FINISHED] = OBSERVATION(finished),
+};
+
+static void publish(enum observation id)
+{
+	if (published & BIT(id))
+		return;
+	if (sysfs_create_file(audit_dir, &markers[id].attr)) {
+		unavailable = true;
+		return;
+	}
+	published |= BIT(id);
+}
+
+static void inspect_record(size_t len)
+{
+	if (!len || len >= sizeof(line) - 1) {
+		publish(GAP);
+		return;
+	}
+	line[len] = 0;
+	if (strnstr(line, "Linux version ", len))
+		publish(BOOT);
+	if (strnstr(line, "BUG:", len))
+		publish(BUG_SEEN);
+	if (strnstr(line, "Oops:", len) ||
+	    strnstr(line, "Internal error:", len))
+		publish(OOPS);
+	if (strnstr(line, "WARNING: CPU:", len))
+		publish(WARN_SEEN);
+	if (strnstr(line, "refcount_t:", len))
+		publish(REFCOUNT);
+	if (strnstr(line, "Kernel panic", len))
+		publish(PANIC);
+}
+
+static void sample(struct work_struct *work);
+static DECLARE_DEFERRABLE_WORK(audit_work, sample);
+
+/*
+ * There is one reader. kmsg_dump_get_line() advances over overwritten
+ * records, so a sequence jump makes a negative result inconclusive.
+ * The cursor starts at sequence zero, independent of userspace clear_seq.
+ */
+static void sample(struct work_struct *work)
+{
+	unsigned int limit = 8192;
+	u64 seq = cursor.cur_seq;
+	u64 elapsed = ktime_get_boot_ns() / NSEC_PER_SEC;
+	size_t len;
+
+	while (kmsg_dump_get_line(&cursor, false, line, sizeof(line), &len)) {
+		seq++;
+		if (cursor.cur_seq != seq) {
+			publish(GAP);
+			seq = cursor.cur_seq;
+		}
+		inspect_record(len);
+		if (!--limit) {
+			schedule_delayed_work(&audit_work, 1);
+			return;
+		}
+		cond_resched();
+	}
+	memset(line, 0, sizeof(line));
+	if (test_taint(TAINT_WARN))
+		publish(WARN_SEEN);
+	if (test_taint(TAINT_DIE))
+		publish(OOPS);
+	if (unavailable)
+		publish(GAP);
+	if (elapsed >= 60)
+		publish(SEC_60);
+	if (elapsed >= 180)
+		publish(SEC_180);
+	if (elapsed >= 300)
+		publish(SEC_300);
+	if (elapsed >= 900) {
+		publish(FINISHED);
+		return;
+	}
+	schedule_delayed_work(&audit_work, 3 * HZ);
+}
+
+static int __init pearl_boot_audit_init(void)
+{
+	audit_dir = kobject_create_and_add("pearl_boot", kernel_kobj);
+	if (!audit_dir)
+		return -ENOMEM;
+	schedule_delayed_work(&audit_work, 0);
+	return 0;
+}
+late_initcall(pearl_boot_audit_init);

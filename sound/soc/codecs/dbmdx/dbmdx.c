@@ -19383,7 +19383,7 @@ static int dbmdx_screen_status_set(struct snd_kcontrol *kcontrol,
 
 	dev_info(p->dev, "%s: ##screen_status cmd=0x%x\n", __func__,
 		 (unsigned int)value);
-	WRITE_ONCE(p->screen_status, (unsigned int)value);
+	dbmdx_pcm_set_screen(p, value);
 	return 0;
 }
 

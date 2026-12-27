@@ -15,6 +15,7 @@
 
 #define DEBUG
 #include <linux/workqueue.h>
+#include <linux/msm_drm_notify.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -39,6 +40,11 @@ struct snd_dbmdx_runtime_data {
 	bool running;
 	bool resetting;
 	bool replayed;
+	bool display_registered;
+	bool hal_went_off;
+	bool panel_blanked;
+	bool panel_resumed;
+	bool start_after_resume;
 	unsigned int generation;
 	unsigned int last_usecase;
 	unsigned int starts;
@@ -51,6 +57,63 @@ struct snd_dbmdx_runtime_data {
 
 static struct snd_dbmdx_runtime_data g_runtime_data;
 static DEFINE_SPINLOCK(dbmdx_pcm_lock);
+
+/*
+ * ROW sometimes idles the DSP at display timeout and omits Screen Status
+ * on wake. Only a completed primary panel power cycle can corroborate a
+ * stale HAL off state. Never start work or change the mixer from DRM.
+ */
+#if IS_ENABLED(CONFIG_TB_J706F_AUDIO) && IS_REACHABLE(CONFIG_DRM_MSM)
+static int dbmdx_display_event(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	const struct msm_drm_notifier *ev = data;
+	struct snd_dbmdx_runtime_data *r = &g_runtime_data;
+	unsigned long flags;
+	const int *blank;
+
+	if (!ev || ev->id != MSM_DRM_PRIMARY_DISPLAY || !ev->data)
+		return NOTIFY_DONE;
+
+	blank = ev->data;
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	if (event == MSM_DRM_EARLY_EVENT_BLANK &&
+	    *blank == MSM_DRM_BLANK_POWERDOWN) {
+		r->panel_blanked = true;
+		r->panel_resumed = false;
+		r->start_after_resume = false;
+	} else if (event == MSM_DRM_EVENT_BLANK &&
+		   *blank == MSM_DRM_BLANK_UNBLANK && r->panel_blanked) {
+		r->panel_blanked = false;
+		r->panel_resumed = r->hal_went_off;
+	}
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block dbmdx_display_notifier = {
+	.notifier_call = dbmdx_display_event,
+};
+#endif
+
+void dbmdx_pcm_set_screen(struct dbmdx_private *p, unsigned int value)
+{
+	struct snd_dbmdx_runtime_data *r = &g_runtime_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	if (r->p == p) {
+		if (value)
+			r->hal_went_off = false;
+		else if (READ_ONCE(p->screen_status))
+			r->hal_went_off = true;
+		/* A new HAL report supersedes any earlier unblank. */
+		r->panel_resumed = false;
+		r->start_after_resume = false;
+	}
+	WRITE_ONCE(p->screen_status, value);
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+}
 
 static bool dbmdx_capture_disabled(struct dbmdx_private *p)
 {
@@ -99,6 +162,23 @@ out:
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
 }
 
+#ifdef DBMDX_I2S_BUFFERING_SUPPORTED
+/* Called under p_lock, in the same lock order as firmware change. */
+static bool dbmdx_screen_allows_start(struct dbmdx_private *p)
+{
+	struct snd_dbmdx_runtime_data *r = &g_runtime_data;
+	unsigned long flags;
+	bool on;
+
+	spin_lock_irqsave(&dbmdx_pcm_lock, flags);
+	on = READ_ONCE(p->screen_status) ||
+	     (r->p == p && r->dbmdx_pcm_workq && !r->resetting &&
+	      r->capture_requested && r->start_after_resume);
+	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+	return on;
+}
+#endif
+
 static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id,
 				   unsigned int generation)
 {
@@ -121,7 +201,7 @@ static int start_usecase_streaming(struct dbmdx_private *p, unsigned int *id,
 	}
 	uc = p->va_ve_flags.cur_usecase;
 	/* Leave the idle DSP asleep if the display is already off. */
-	if (!uc && !READ_ONCE(p->screen_status)) {
+	if (!uc && !dbmdx_screen_allows_start(p)) {
 		ret = DBMDX_CAPTURE_SKIPPED;
 		goto out;
 	}
@@ -305,6 +385,9 @@ static int dbmdx_pcm_trigger(struct snd_pcm_substream *substream, int cmd,
 	}
 
 	prtd->capture_requested = cmd == SNDRV_PCM_TRIGGER_START;
+	/* A START made before unblank cannot inherit it later. */
+	prtd->start_after_resume = prtd->capture_requested &&
+				   prtd->panel_resumed;
 	prtd->stop_retried = false;
 	prtd->replayed = false;
 	/* STOP also cancels a replay while the firmware is unavailable. */
@@ -386,9 +469,18 @@ int dbmdx_snd_init(struct dbmdx_private *p)
 	else
 		prtd->dbmdx_pcm_workq = wq;
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
-	if (ret)
+	if (ret) {
 		destroy_workqueue(wq);
-	return ret;
+		return ret;
+	}
+
+#if IS_ENABLED(CONFIG_TB_J706F_AUDIO) && IS_REACHABLE(CONFIG_DRM_MSM)
+	if (!msm_drm_register_client(&dbmdx_display_notifier))
+		prtd->display_registered = true;
+	else
+		dev_warn(p->dev, "Using only HAL screen notifications\n");
+#endif
+	return 0;
 }
 
 void dbmdx_snd_deinit(struct dbmdx_private *p)
@@ -409,6 +501,11 @@ void dbmdx_snd_deinit(struct dbmdx_private *p)
 	prtd->stop_pending = false;
 	prtd->stop_retried = false;
 	spin_unlock_irqrestore(&dbmdx_pcm_lock, flags);
+
+#if IS_ENABLED(CONFIG_TB_J706F_AUDIO) && IS_REACHABLE(CONFIG_DRM_MSM)
+	if (prtd->display_registered)
+		msm_drm_unregister_client(&dbmdx_display_notifier);
+#endif
 
 	/* Both codecs share dev. ASoC unregisters the newest codec first. */
 	snd_soc_unregister_codec(p->dev);

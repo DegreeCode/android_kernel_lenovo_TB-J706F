@@ -35,6 +35,11 @@ case "$work" in
 esac
 
 if "$a17"; then
+    audit=${BOOT_AUDIT:-n}
+    case "$audit" in
+        y|n) ;;
+        *) echo "BOOT_AUDIT must be y or n" >&2; exit 2 ;;
+    esac
     wlan=${WLAN_MODE:-y}
     case "$wlan" in
         y) wlan_action=--enable; out="$work/out-wlan-builtin" ;;
@@ -85,6 +90,11 @@ elif [ "$#" -eq 3 ]; then
 else
     set -- "$out"
 fi
+if "$a17" && [ "$mode" = verify ]; then
+    actual=n
+    if grep -qx 'CONFIG_TB_J706F_RAM_AUDIT=y' "$out/.config"; then actual=y; fi
+    [ "$actual" = "$audit" ] || { echo "Unexpected BOOT_AUDIT setting" >&2; exit 1; }
+fi
 if [ "$mode" = verify ]; then
     exec python3 "$here/row.py" verify "$@"
 fi
@@ -125,6 +135,13 @@ if "$a17"; then
         --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN \
         "$audio_action" TB_J706F_AUDIO "$headers_action" IKHEADERS \
         "$amp_action" SND_SOC_CS35L41
+    if [ "$audit" = y ]; then
+        "$src/scripts/config" --file "$out/.config" --enable TB_J706F_RAM_AUDIT \
+            --set-val LOG_BUF_SHIFT 21
+    elif grep -q '^CONFIG_TB_J706F_RAM_AUDIT=y$' "$out/.config"; then
+        "$src/scripts/config" --file "$out/.config" --disable TB_J706F_RAM_AUDIT \
+            --undefine LOG_BUF_SHIFT
+    fi
     if [ "$wlan" = y ]; then
         "$src/scripts/config" --file "$out/.config" --enable QCA_CLD_WLAN_AUTOSTART
     fi

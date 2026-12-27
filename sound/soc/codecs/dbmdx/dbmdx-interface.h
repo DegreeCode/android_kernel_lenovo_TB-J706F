@@ -918,7 +918,13 @@ int dbmdx_snd_init(struct dbmdx_private *p);
 void dbmdx_snd_deinit(struct dbmdx_private *p);
 #ifdef CONFIG_SND_SOC_DBMDX_I2S_CAPTURE_DEVICE
 void dbmdx_pcm_firmware_change(struct dbmdx_private *p, bool ready);
+void dbmdx_pcm_set_screen(struct dbmdx_private *p, unsigned int value);
 #else
+static inline void dbmdx_pcm_set_screen(struct dbmdx_private *p,
+					unsigned int value)
+{
+	WRITE_ONCE(p->screen_status, value);
+}
 static inline void dbmdx_pcm_firmware_change(struct dbmdx_private *p,
 					     bool ready)
 {
