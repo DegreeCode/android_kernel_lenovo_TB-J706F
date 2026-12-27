@@ -187,6 +187,9 @@ enum bpf_attach_type {
 #define BPF_F_RDONLY_PROG	(1U << 7)
 #define BPF_F_WRONLY_PROG	(1U << 8)
 
+/* Map the value pages of a plain array into userspace. */
+#define BPF_F_MMAPABLE		(1U << 10)
+
 /* Query the inherited program chain as well as local attachments. */
 #define BPF_F_QUERY_EFFECTIVE	(1U << 0)
 

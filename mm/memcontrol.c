@@ -5491,6 +5491,72 @@ static int memory_stat_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/*
+ * Userspace-directed reclaim is scoped to this non-root v2 subtree. The
+ * caller owns a kernfs active reference. Do not acquire cgroup_mutex here:
+ * cgroup removal may be waiting for this write to complete.
+ */
+static ssize_t memory_reclaim_write(struct kernfs_open_file *of, char *buf,
+				    size_t nbytes, loff_t off)
+{
+	static const char key[] = "swappiness=";
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	unsigned int retries = MEM_CGROUP_RECLAIM_RETRIES;
+	unsigned long requested, remaining, target;
+	int swappiness, err;
+	char *size;
+
+	if (!memcg || mem_cgroup_disabled() || mem_cgroup_is_root(memcg))
+		return -EINVAL;
+
+	buf = strstrip(buf);
+	if (*buf < '0' || *buf > '9')
+		return -EINVAL;
+	size = strsep(&buf, " \t");
+	err = page_counter_memparse(size, "", &requested);
+	if (err)
+		return err;
+
+	swappiness = mem_cgroup_swappiness(memcg);
+	if (buf) {
+		buf = skip_spaces(buf);
+		if (strncmp(buf, key, sizeof(key) - 1) ||
+		    kstrtoint(buf + sizeof(key) - 1, 10, &swappiness) ||
+		    swappiness < 0 || swappiness > 200)
+			return -EINVAL;
+	}
+
+	/* Do not chase concurrent charges beyond the initial usage. */
+	target = min(requested, page_counter_read(&memcg->memory));
+	remaining = target;
+	while (remaining) {
+		unsigned long reclaimed;
+
+		if (signal_pending(current))
+			return -EINTR;
+		/* CSS_DYING precedes kernfs deactivation on this kernel. */
+		if (READ_ONCE(memcg->css.flags) & CSS_DYING)
+			return -EAGAIN;
+
+		/* The scanner enforces a minimum of SWAP_CLUSTER_MAX. */
+		reclaimed = mem_cgroup_proactive_reclaim(memcg, remaining / 4,
+							 swappiness);
+		if (signal_pending(current))
+			return -EINTR;
+		if (!reclaimed) {
+			if (!retries)
+				return -EAGAIN;
+			if (!--retries)
+				lru_add_drain_all();
+		}
+		remaining -= min(remaining, reclaimed);
+		cond_resched();
+	}
+	if (target < requested)
+		return -EAGAIN;
+	return nbytes;
+}
+
 static struct cftype memory_files[] = {
 	{
 		.name = "current",
@@ -5514,6 +5580,11 @@ static struct cftype memory_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = memory_max_show,
 		.write = memory_max_write,
+	},
+	{
+		.name = "reclaim",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = memory_reclaim_write,
 	},
 	{
 		.name = "events",

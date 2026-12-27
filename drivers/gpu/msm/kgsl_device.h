@@ -478,6 +478,10 @@ struct kgsl_process_private {
 		atomic64_t max;
 	} stats[KGSL_MEM_ENTRY_MAX];
 	atomic64_t gpumem_mapped;
+#ifdef CONFIG_TB_J706F_GPU_MEM
+	/* Committed KGSL allocations, including imported buffers. */
+	atomic64_t trace_bytes;
+#endif
 	struct idr syncsource_idr;
 	spinlock_t syncsource_lock;
 	int fd_count;
@@ -567,6 +571,12 @@ struct kgsl_snapshot_object {
 };
 
 struct kgsl_device *kgsl_get_device(int dev_idx);
+
+#ifdef CONFIG_TB_J706F_GPU_MEM
+void kgsl_trace_gpu_mem_global(s64 delta);
+#else
+static inline void kgsl_trace_gpu_mem_global(s64 delta) { }
+#endif
 
 static inline void kgsl_process_add_stats(struct kgsl_process_private *priv,
 	unsigned int type, uint64_t size)

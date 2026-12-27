@@ -70,12 +70,17 @@ on a tablet.
   and [program map permissions](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/9532589a64385e8af540ad31fdedad58684e0dd0).
   The added program type covers IPv4 and IPv6 bind and TCP/UDP connect.
   The implementation does not advertise intervening ABI numbers. Socket
-  storage, additional socket hooks, BTF, mmapable maps and ring buffers
-  require further work before targeting Android 17 userdebug.
+  storage, additional socket hooks, BTF and ring buffers
+  require further work before targeting Android 17 userdebug. Plain ARRAY
+  maps implement [mmapable values](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/b57b66b87a4341404c1f44463eba7c171610d748)
+  with page-separated metadata and a shared file lifetime.
 * The cgroup v2 freezer follows [Linux](https://github.com/torvalds/linux/commit/76f969e8948d82e78e1bc4beb6b9465908e74873),
   the [SM6125 backport](https://github.com/LineageOS/android_kernel_xiaomi_sm6125/commit/3a42bdce1db0a51181df85471f2e3e450a82b520)
   and [stable fixes](https://github.com/gregkh/linux/blob/013075f5de70b3c9e3d12bd3fd15e18faad91552/kernel/cgroup/freezer.c).
-  The legacy freezer and LMK remain available for ROW.
+  The legacy freezer and LMK remain available for ROW. The non-root
+  memory controller accepts bytes and optional per-request swappiness
+  from 0 through 200 for [proactive reclaim](https://github.com/torvalds/linux/commit/68a1436bde00b40327efe27926076b53088775a3).
+  It never changes the global swappiness value.
 * DMA heaps adapt [the Linux core](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/drivers/dma-buf/dma-heap.c),
   [page helpers](https://github.com/torvalds/linux/blob/2c85ebc57b3e1817b6ce1a6b703928e113a90442/drivers/dma-buf/heaps/heap-helpers.c)
   and [Android CMA](https://android.googlesource.com/kernel/common/+/250657e3e4fa0189d0ebf710093551ba4a1ea9c1/drivers/dma-buf/heaps/cma_heap.c).
@@ -90,3 +95,15 @@ on a tablet.
   and [Linux LZ4](https://github.com/torvalds/linux/blob/830b3c68c1fb1e9176028d02ef86f3cf76aa2476/lib/lz4/lz4_decompress.c).
   Use 4 KiB blocks and LZ4. The Zstd crypto option does not enable EROFS
   Zstd, fragments or chunk-based images. Keep ROW F2FS and ext4 intact.
+
+
+The core profile also enables the existing HID drivers required by the
+LineageOS FCM 7 configuration. The [KGSL memory event](https://android.googlesource.com/kernel/msm/+/1c239c67a9ffe724b410a06918c61b829a9c8304/drivers/gpu/msm/kgsl_device.h#1080)
+tracks object commit and release. Imported pages shared across processes
+are counted once globally when KGSL can allocate its alias record.
+
+A virtual guest lacks Qualcomm socinfo shared memory. The harness enables
+virtualization extensions for the ARM firmware interface and reports the
+missing SoC identifier separately. All warning sites on real hardware
+must be investigated. A zero userspace exit code alone cannot certify
+DMA mappings. Check the kernel log for page accounting errors as well.

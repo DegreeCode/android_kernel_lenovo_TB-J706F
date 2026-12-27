@@ -16,6 +16,7 @@
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
 #include <linux/mmzone.h>
+#include <linux/mm.h>
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
 #include <linux/license.h>
@@ -313,9 +314,49 @@ static ssize_t bpf_dummy_write(struct file *filp, const char __user *buf,
 	return -EINVAL;
 }
 
+#ifdef CONFIG_MMU
+static int bpf_map_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct bpf_map *map = file->private_data;
+	fmode_t access = FMODE_READ;
+	int err;
+
+	if (!map->ops->map_mmap)
+		return -ENOTSUPP;
+	/* A shared read-only fd keeps VM_MAYSHARE but loses VM_SHARED. */
+	if (!(vma->vm_flags & VM_MAYSHARE))
+		return -EINVAL;
+	if ((vma->vm_flags & VM_EXEC) || !(file->f_mode & FMODE_READ) ||
+	    (map->map_flags & BPF_F_WRONLY))
+		return -EACCES;
+
+	if (vma->vm_flags & VM_WRITE) {
+		if (!(vma->vm_flags & VM_SHARED) || !(file->f_mode & FMODE_WRITE) ||
+		    (map->map_flags & (BPF_F_RDONLY | BPF_F_RDONLY_PROG)))
+			return -EACCES;
+		access |= FMODE_WRITE;
+	} else {
+		vma->vm_flags &= ~VM_MAYWRITE;
+	}
+	vma->vm_flags &= ~VM_MAYEXEC;
+
+	err = security_bpf_map(map, access);
+	if (err)
+		return err;
+
+	/* vm_file pins the file, which owns the map reference until the
+	 * last close or unmap, including inherited and split VMAs.
+	 */
+	return map->ops->map_mmap(map, vma);
+}
+#endif
+
 const struct file_operations bpf_map_fops = {
 #ifdef CONFIG_PROC_FS
 	.show_fdinfo	= bpf_map_show_fdinfo,
+#endif
+#ifdef CONFIG_MMU
+	.mmap		= bpf_map_mmap,
 #endif
 	.release	= bpf_map_release,
 	.read		= bpf_dummy_read,

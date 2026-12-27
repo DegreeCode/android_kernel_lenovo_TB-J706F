@@ -14,13 +14,17 @@
 #include <linux/err.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/vmalloc.h>
+#ifdef CONFIG_MMU
+#include <asm/shmparam.h>
+#endif
 #include <linux/filter.h>
 #include <linux/perf_event.h>
 
 #include "map_in_map.h"
 
 #define ARRAY_CREATE_FLAG_MASK \
-	(BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK)
+	(BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK | BPF_F_MMAPABLE)
 
 static void bpf_array_free_percpu(struct bpf_array *array)
 {
@@ -51,10 +55,21 @@ static int bpf_array_alloc_percpu(struct bpf_array *array)
 	return 0;
 }
 
+/* Keep the map header naturally aligned at the allocation base. Map
+ * only value pages, with one common offset for the JIT and both APIs.
+ */
+static u32 array_value_offset(u32 flags)
+{
+	if (flags & BPF_F_MMAPABLE)
+		return PAGE_ALIGN(sizeof(struct bpf_array));
+	return offsetof(struct bpf_array, value);
+}
+
 /* Called from syscall */
 static struct bpf_map *array_map_alloc(union bpf_attr *attr)
 {
 	bool percpu = attr->map_type == BPF_MAP_TYPE_PERCPU_ARRAY;
+	bool mmapable = attr->map_flags & BPF_F_MMAPABLE;
 	int ret, numa_node = bpf_map_attr_numa_node(attr);
 	u32 elem_size, index_mask, max_entries;
 	bool unpriv = !capable(CAP_SYS_ADMIN);
@@ -69,7 +84,11 @@ static struct bpf_map *array_map_alloc(union bpf_attr *attr)
 	    (percpu && numa_node != NUMA_NO_NODE))
 		return ERR_PTR(-EINVAL);
 
-	if (attr->value_size > KMALLOC_MAX_SIZE)
+	if (mmapable && (!IS_ENABLED(CONFIG_MMU) ||
+			 attr->map_type != BPF_MAP_TYPE_ARRAY))
+		return ERR_PTR(-EINVAL);
+
+	if (attr->value_size > KMALLOC_MAX_SIZE || attr->value_size > U32_MAX - 7)
 		/* if value_size is bigger, the user space won't be able to
 		 * access the elements.
 		 */
@@ -99,10 +118,17 @@ static struct bpf_map *array_map_alloc(union bpf_attr *attr)
 	}
 
 	array_size = sizeof(*array);
-	if (percpu)
-		array_size += (u64) max_entries * sizeof(void *);
-	else
-		array_size += (u64) max_entries * elem_size;
+	if (percpu) {
+		array_size += (u64)max_entries * sizeof(void *);
+	} else if (mmapable) {
+		/* Include header padding and any speculative index padding
+		 * in the memlock charge. Only logical entries are mappable.
+		 */
+		array_size = array_value_offset(attr->map_flags) +
+			     PAGE_ALIGN((u64)max_entries * elem_size);
+	} else {
+		array_size += (u64)max_entries * elem_size;
+	}
 
 	/* make sure there is no u32 overflow later in round_up() */
 	cost = array_size;
@@ -120,7 +146,17 @@ static struct bpf_map *array_map_alloc(union bpf_attr *attr)
 		return ERR_PTR(ret);
 
 	/* allocate all map elements and zero-initialize them */
-	array = bpf_map_area_alloc(array_size, numa_node);
+#ifdef CONFIG_MMU
+	if (mmapable) {
+		/* Only vmalloc allocations tagged VM_USERMAP are remappable. */
+		array = __vmalloc_node_range(array_size, SHMLBA, VMALLOC_START,
+					     VMALLOC_END, GFP_KERNEL | __GFP_ZERO |
+					     __GFP_NORETRY | __GFP_NOWARN,
+					     PAGE_KERNEL, VM_USERMAP, numa_node,
+					     __builtin_return_address(0));
+	} else
+#endif
+		array = bpf_map_area_alloc(array_size, numa_node);
 	if (!array)
 		return ERR_PTR(-ENOMEM);
 	array->index_mask = index_mask;
@@ -153,7 +189,8 @@ static void *array_map_lookup_elem(struct bpf_map *map, void *key)
 	if (unlikely(index >= array->map.max_entries))
 		return NULL;
 
-	return array->value + array->elem_size * (index & array->index_mask);
+	return (char *)array + array_value_offset(map->map_flags) +
+	       array->elem_size * (index & array->index_mask);
 }
 
 /* emit BPF instructions equivalent to C code of array_map_lookup_elem() */
@@ -166,7 +203,8 @@ static u32 array_map_gen_lookup(struct bpf_map *map, struct bpf_insn *insn_buf)
 	const int map_ptr = BPF_REG_1;
 	const int index = BPF_REG_2;
 
-	*insn++ = BPF_ALU64_IMM(BPF_ADD, map_ptr, offsetof(struct bpf_array, value));
+	*insn++ = BPF_ALU64_IMM(BPF_ADD, map_ptr,
+				array_value_offset(map->map_flags));
 	*insn++ = BPF_LDX_MEM(BPF_W, ret, index, 0);
 	if (map->unpriv_array) {
 		*insn++ = BPF_JMP_IMM(BPF_JGE, ret, map->max_entries, 4);
@@ -266,7 +304,7 @@ static int array_map_update_elem(struct bpf_map *map, void *key, void *value,
 		memcpy(this_cpu_ptr(array->pptrs[index & array->index_mask]),
 		       value, map->value_size);
 	else
-		memcpy(array->value +
+		memcpy((char *)array + array_value_offset(map->map_flags) +
 		       array->elem_size * (index & array->index_mask),
 		       value, map->value_size);
 	return 0;
@@ -334,6 +372,28 @@ static void array_map_free(struct bpf_map *map)
 	bpf_map_area_free(array);
 }
 
+#ifdef CONFIG_MMU
+static int array_map_mmap(struct bpf_map *map, struct vm_area_struct *vma)
+{
+	struct bpf_array *array = container_of(map, struct bpf_array, map);
+	unsigned long pages, len, header;
+
+	if (!(map->map_flags & BPF_F_MMAPABLE))
+		return -EINVAL;
+
+	/* Creation caps the entire page-aligned allocation below U32_MAX.
+	 * Compare in pages before adding the header or shifting the offset.
+	 */
+	pages = PAGE_ALIGN((u64)map->max_entries * array->elem_size) >> PAGE_SHIFT;
+	len = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+	if (!len || vma->vm_pgoff >= pages || len > pages - vma->vm_pgoff)
+		return -EINVAL;
+
+	header = array_value_offset(map->map_flags) >> PAGE_SHIFT;
+	return remap_vmalloc_range(vma, array, header + vma->vm_pgoff);
+}
+#endif
+
 const struct bpf_map_ops array_map_ops = {
 	.map_alloc = array_map_alloc,
 	.map_free = array_map_free,
@@ -342,6 +402,9 @@ const struct bpf_map_ops array_map_ops = {
 	.map_update_elem = array_map_update_elem,
 	.map_delete_elem = array_map_delete_elem,
 	.map_gen_lookup = array_map_gen_lookup,
+#ifdef CONFIG_MMU
+	.map_mmap = array_map_mmap,
+#endif
 };
 
 const struct bpf_map_ops percpu_array_map_ops = {

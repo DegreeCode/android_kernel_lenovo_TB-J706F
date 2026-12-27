@@ -358,6 +358,21 @@ static void devices(void)
 }
 
 extern int netcheck(void);
+extern int maptest(void);
+
+static void reclaim_test(void)
+{
+    const char *path = PEER "/memory.reclaim";
+    int rc = put(path, "0 swappiness=0\n");
+    if (rc < 0) {
+        report("memory_reclaim", errno == ENOENT ? "SKIP" : "FAIL", errno);
+        return;
+    }
+    int ok = put(path, "0 swappiness=200\n") == 0 &&
+             put(path, "0 swappiness=201\n") < 0 && errno == EINVAL &&
+             put(path, "4096\n") < 0 && errno == EAGAIN;
+    report("memory_reclaim", ok ? "PASS" : "FAIL", ok ? 0 : errno);
+}
 
 int main(void)
 {
@@ -395,7 +410,10 @@ int main(void)
             report("probe_cgroup", "FAIL", errno);
             run_probe(0);
         } else {
+            reclaim_test();
             run_probe(1);
+            int map = maptest();
+            report("array_mmap", map == 0 ? "PASS" : map == 4 ? "SKIP" : "FAIL", 0);
             report("sock_addr", netcheck() == 0 ? "PASS" : "FAIL", 0);
             freeze_test();
             if (rmdir(PEER))

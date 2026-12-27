@@ -21,11 +21,12 @@ FS_VERITY FS_VERITY_BUILTIN_SIGNATURES INCREMENTAL_FS
 EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP
 EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI LIBCRC32C LZ4_DECOMPRESS
 CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4
+HIDRAW HID_PLAYSTATION PLAYSTATION_FF HID_SONY SONY_FF TB_J706F_GPU_MEM TRACE_GPU_MEM
 """.split()
 CORE_SYMBOLS = """
 cgroup_freeze cgroup_enter_frozen cgroup_leave_frozen cgroup_update_frozen
 dma_heap_add dma_heap_init system_heap_create cma_heap_create
-erofs_module_init policydb_read
+erofs_module_init policydb_read kgsl_trace_gpu_mem_global memory_reclaim_write
 """.split()
 
 
@@ -49,6 +50,9 @@ def verify(out, config, stage, linked):
         table = (out / "System.map").read_text().splitlines()
         found = {m.group(1) for line in table if
                  (m := re.fullmatch(r"[0-9a-f]+ [Tt] (\w+)", line))}
+        if stage == "core" and not any(re.fullmatch(
+                r"[0-9a-f]+ [Dd] __tracepoint_gpu_mem_total", line) for line in table):
+            raise ValueError("Missing linked GPU memory tracepoint")
         if symbols - found:
             raise ValueError(f"Missing {stage} symbols: {sorted(symbols - found)}")
         print(f"Verified {stage} profile with {len(required)} options and "

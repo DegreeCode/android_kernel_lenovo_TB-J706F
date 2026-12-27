@@ -24,3 +24,13 @@ config QCOM_ADRENO_DEFAULT_GOVERNOR
 config QCOM_KGSL_IOMMU
 	bool
 	default y if QCOM_KGSL && (MSM_IOMMU || ARM_SMMU)
+
+config TB_J706F_GPU_MEM
+	bool "Trace GPU memory ownership on TB-J706F"
+	depends on ARM64 && QCOM_KGSL=y && QCOM_KGSL_IOMMU
+	depends on DMA_SHARED_BUFFER && EVENT_TRACING
+	select TRACE_GPU_MEM
+	help
+	  Publish gpu_mem_total for the Adreno GPU on Pearl. Track changes
+	  to per-process allocations, imports and device-wide memory. The
+	  counters also run while no trace consumer is attached.

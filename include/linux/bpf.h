@@ -19,6 +19,7 @@
 struct perf_event;
 struct bpf_prog;
 struct bpf_map;
+struct vm_area_struct;
 
 /* map is generic key/value storage optionally accesible by eBPF programs */
 struct bpf_map_ops {
@@ -45,6 +46,9 @@ struct bpf_map_ops {
 	void (*map_fd_put_ptr)(struct bpf_map *map, void *ptr, bool need_defer);
 	u32 (*map_gen_lookup)(struct bpf_map *map, struct bpf_insn *insn_buf);
 	u32 (*map_fd_sys_lookup_elem)(void *ptr);
+#ifdef CONFIG_MMU
+	int (*map_mmap)(struct bpf_map *map, struct vm_area_struct *vma);
+#endif
 };
 
 struct bpf_map {

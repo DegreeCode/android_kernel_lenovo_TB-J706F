@@ -13,7 +13,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 export LC_ALL=C
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -static)
-"$cc" "${flags[@]}" -o init "$here/init.c" "$here/netcheck.c"
+"$cc" "${flags[@]}" -o init "$here/init.c" "$here/netcheck.c" "$here/maptest.c"
 # In the guest CMA comes from the command line instead of the Pearl DT.
 sed 's@/dev/dma_heap/linux,cma@/dev/dma_heap/reserved@g' "$here/../compat-probe.c" >probe.c
 "$cc" "${flags[@]}" -o probe probe.c
@@ -40,8 +40,18 @@ LIST
 gcc -O2 "$tools/usr/gen_init_cpio.c" -o gen_init_cpio
 ./gen_init_cpio init.list | gzip -cn >initrd.gz
 sha256sum "$image"
-timeout 240 qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a57 \
+timeout 240 qemu-system-aarch64 -machine virt,gic-version=2,virtualization=on -cpu cortex-a57 \
     -smp 2 -m 1536 -monitor none -serial stdio -display none -no-reboot -nic none \
     -kernel "$image" -initrd initrd.gz \
     -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M' | tee guest.log
 grep -q '^VIRT DONE failures=0 skips=0' guest.log
+if grep -Eq 'BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|VIRT FAIL|VIRT SKIP' guest.log; then
+    echo "Guest kernel or functional failure" >&2
+    exit 1
+fi
+# virt lacks the Qualcomm socinfo shared memory. Report all warnings and
+# fail if any other site is involved. No exception applies to the tablet.
+grep 'WARNING: CPU:' guest.log || true
+if grep 'WARNING: CPU:' guest.log | grep -vE 'drivers/soc/qcom/socinfo.c:[0-9]+ socinfo_init\+'; then
+    exit 1
+fi

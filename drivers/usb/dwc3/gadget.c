@@ -381,32 +381,6 @@ int dwc3_send_gadget_generic_command(struct dwc3 *dwc, unsigned cmd, u32 param)
 	return ret;
 }
 
-/* Endpoint commands run with dwc->lock held, so the sleeping remote
- * wakeup path cannot be used here.
- */
-static int dwc3_wakeup_for_transfer(struct dwc3 *dwc)
-{
-	int retries = 20000;
-	int ret;
-	u32 reg;
-
-	ret = dwc3_gadget_set_link_state(dwc, DWC3_LINK_STATE_RECOV);
-	if (ret < 0)
-		return ret;
-
-	if (dwc->revision < DWC3_REVISION_194A) {
-		reg = dwc3_readl(dwc->regs, DWC3_DCTL);
-		reg &= ~DWC3_DCTL_ULSTCHNGREQ_MASK;
-		dwc3_writel(dwc->regs, DWC3_DCTL, reg);
-	}
-
-	while (retries--)
-		if (dwc3_gadget_get_link_state(dwc) == DWC3_LINK_STATE_U0)
-			return 0;
-
-	return -ETIMEDOUT;
-}
-
 /**
  * dwc3_send_gadget_ep_cmd - issue an endpoint command
  * @dep: the endpoint to which the command is going to be issued
@@ -454,20 +428,11 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned cmd,
 			dwc3_writel(dwc->regs, DWC3_GUSB2PHYCFG(0), reg);
 	}
 
-	if (DWC3_DEPCMD_CMD(cmd) == DWC3_DEPCMD_STARTTRANSFER) {
-		int link_state;
-
-		link_state = dwc3_gadget_get_link_state(dwc);
-		if (link_state == DWC3_LINK_STATE_U1 ||
-		    link_state == DWC3_LINK_STATE_U2 ||
-		    link_state == DWC3_LINK_STATE_U3) {
-			int err = dwc3_wakeup_for_transfer(dwc);
-
-			dev_WARN_ONCE(dwc->dev, err, "wakeup failed --> %d\n",
-					err);
-		}
-	}
-
+	/*
+	 * DSTS can still report suspend after the wake interrupt. Starting
+	 * a transfer must not request remote wake on behalf of a function.
+	 * Clearing SUSPHY above supplies the clocks needed for USB2 L1.
+	 */
 	dwc3_writel(dep->regs, DWC3_DEPCMDPAR0, params->param0);
 	dwc3_writel(dep->regs, DWC3_DEPCMDPAR1, params->param1);
 	dwc3_writel(dep->regs, DWC3_DEPCMDPAR2, params->param2);

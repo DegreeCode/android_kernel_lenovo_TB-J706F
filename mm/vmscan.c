@@ -84,6 +84,9 @@ struct scan_control {
 	 */
 	struct mem_cgroup *target_mem_cgroup;
 
+	/* Non-NULL only for synchronous memory.reclaim writes. */
+	const int *proactive_swappiness;
+
 	/* Scan (total_size >> priority) pages at once */
 	int priority;
 
@@ -163,6 +166,17 @@ int vm_swappiness = 60;
  * zones.
  */
 unsigned long vm_total_pages;
+
+static bool abort_proactive_reclaim(struct scan_control *sc)
+{
+#ifdef CONFIG_MEMCG
+	return sc->proactive_swappiness &&
+	       (signal_pending(current) ||
+		(READ_ONCE(sc->target_mem_cgroup->css.flags) & CSS_DYING));
+#else
+	return false;
+#endif
+}
 
 static LIST_HEAD(shrinker_list);
 static DECLARE_RWSEM(shrinker_rwsem);
@@ -1921,6 +1935,10 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 	mem_cgroup_uncharge_list(&page_list);
 	free_hot_cold_page_list(&page_list, true);
 
+	/* An explicit request is not a node-wide pressure event. */
+	if (sc->proactive_swappiness)
+		goto out_trace;
+
 	/*
 	 * If reclaim is isolating dirty pages under writeback, it implies
 	 * that the long-lived page allocation rate is exceeding the page
@@ -1987,6 +2005,7 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 	    current_may_throttle())
 		wait_iff_congested(pgdat, BLK_RW_ASYNC, HZ/10);
 
+out_trace:
 	trace_mm_vmscan_lru_shrink_inactive(pgdat->node_id,
 			nr_scanned, nr_reclaimed,
 			stat.nr_dirty,  stat.nr_writeback,
@@ -2271,7 +2290,8 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 			   struct scan_control *sc, unsigned long *nr,
 			   unsigned long *lru_pages)
 {
-	int swappiness = mem_cgroup_swappiness(memcg);
+	int swappiness = sc->proactive_swappiness ? *sc->proactive_swappiness :
+			 mem_cgroup_swappiness(memcg);
 	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	u64 fraction[2];
 	u64 denominator = 0;	/* gcc */
@@ -2524,6 +2544,12 @@ static void shrink_node_memcg(struct pglist_data *pgdat, struct mem_cgroup *memc
 
 		cond_resched();
 
+		/* Count earlier lruvecs and bound overreclaim on this LRU. */
+		if (sc->proactive_swappiness &&
+		    (abort_proactive_reclaim(sc) ||
+		     sc->nr_reclaimed + nr_reclaimed >= nr_to_reclaim))
+			break;
+
 		if (nr_reclaimed < nr_to_reclaim || scan_adjusted)
 			continue;
 
@@ -2698,6 +2724,10 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 			unsigned long reclaimed;
 			unsigned long scanned;
 
+			if (abort_proactive_reclaim(sc)) {
+				mem_cgroup_iter_break(root, memcg);
+				break;
+			}
 			if (mem_cgroup_low(root, memcg)) {
 				if (!sc->memcg_low_reclaim) {
 					sc->memcg_low_skipped = 1;
@@ -2715,10 +2745,11 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 				shrink_slab(sc->gfp_mask, pgdat->node_id,
 					    memcg, sc->priority);
 
-			/* Record the group's reclaim efficiency */
-			vmpressure(sc->gfp_mask, memcg, false,
-				   sc->nr_scanned - scanned,
-				   sc->nr_reclaimed - reclaimed);
+			/* Proactive reclaim is not socket pressure. */
+			if (!sc->proactive_swappiness)
+				vmpressure(sc->gfp_mask, memcg, false,
+					   sc->nr_scanned - scanned,
+					   sc->nr_reclaimed - reclaimed);
 
 			/*
 			 * Direct reclaim and kswapd have to scan all memory
@@ -2749,11 +2780,12 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 		 * making the cost model (i.e. scan:free) different from that
 		 * of LRU.
 		 */
-		vmpressure(sc->gfp_mask, sc->target_mem_cgroup, true,
-			   sc->nr_scanned - nr_scanned,
-			   sc->nr_reclaimed - nr_reclaimed);
+		if (!sc->proactive_swappiness)
+			vmpressure(sc->gfp_mask, sc->target_mem_cgroup, true,
+				   sc->nr_scanned - nr_scanned,
+				   sc->nr_reclaimed - nr_reclaimed);
 
-		if (reclaim_state) {
+		if (reclaim_state && !sc->proactive_swappiness) {
 			sc->nr_reclaimed += reclaim_state->reclaimed_slab;
 			reclaim_state->reclaimed_slab = 0;
 		}
@@ -2770,7 +2802,7 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	 * sleep. On reclaim progress, reset the failure counter. A
 	 * successful direct reclaim run will revive a dormant kswapd.
 	 */
-	if (reclaimable)
+	if (reclaimable && !sc->proactive_swappiness)
 		pgdat->kswapd_failures = 0;
 
 	return reclaimable;
@@ -2949,8 +2981,11 @@ retry:
 		__count_zid_vm_events(ALLOCSTALL, sc->reclaim_idx, 1);
 
 	do {
-		vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
-				sc->priority);
+		if (!sc->proactive_swappiness)
+			vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
+					sc->priority);
+		else if (abort_proactive_reclaim(sc))
+			break;
 		sc->nr_scanned = 0;
 		shrink_zones(zonelist, sc);
 
@@ -2987,7 +3022,7 @@ retry:
 		return 1;
 
 	/* Untapped cgroup reserves?  Don't OOM, retry. */
-	if (sc->memcg_low_skipped) {
+	if (sc->memcg_low_skipped && !sc->proactive_swappiness) {
 		sc->priority = initial_priority;
 		sc->memcg_low_reclaim = 1;
 		sc->memcg_low_skipped = 0;
@@ -3206,10 +3241,9 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 	return sc.nr_reclaimed;
 }
 
-unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
-					   unsigned long nr_pages,
-					   gfp_t gfp_mask,
-					   bool may_swap)
+static unsigned long reclaim_memcg_pages(struct mem_cgroup *memcg,
+					 unsigned long nr_pages, gfp_t gfp_mask,
+					 bool may_swap, const int *swappiness)
 {
 	struct zonelist *zonelist;
 	unsigned long nr_reclaimed;
@@ -3226,6 +3260,7 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 		.may_writepage = !laptop_mode,
 		.may_unmap = 1,
 		.may_swap = may_swap,
+		.proactive_swappiness = swappiness,
 	};
 
 	/*
@@ -3242,17 +3277,35 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 					    sc.gfp_mask,
 					    sc.reclaim_idx);
 
-	psi_memstall_enter(&pflags);
+	if (!swappiness)
+		psi_memstall_enter(&pflags);
 	noreclaim_flag = memalloc_noreclaim_save();
 
 	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
-	psi_memstall_leave(&pflags);
+	if (!swappiness)
+		psi_memstall_leave(&pflags);
 
 	trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
 
 	return nr_reclaimed;
+}
+
+unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+					   unsigned long nr_pages,
+					   gfp_t gfp_mask,
+					   bool may_swap)
+{
+	return reclaim_memcg_pages(memcg, nr_pages, gfp_mask, may_swap, NULL);
+}
+
+unsigned long mem_cgroup_proactive_reclaim(struct mem_cgroup *memcg,
+					   unsigned long nr_pages,
+					   int swappiness)
+{
+	return reclaim_memcg_pages(memcg, nr_pages, GFP_KERNEL,
+				    swappiness != 0, &swappiness);
 }
 #endif
 

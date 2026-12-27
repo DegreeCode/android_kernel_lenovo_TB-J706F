@@ -37,6 +37,10 @@
 #include <uapi/linux/sched/types.h>
 #include <soc/qcom/boot_stats.h>
 
+#ifdef CONFIG_TB_J706F_GPU_MEM
+#include <trace/events/gpu_mem.h>
+#endif
+
 #include "kgsl.h"
 #include "kgsl_debugfs.h"
 #include "kgsl_log.h"
@@ -85,6 +89,10 @@ struct dmabuf_list_entry {
 	struct page *firstpage;
 	struct list_head node;
 	struct list_head dmabuf_list;
+#ifdef CONFIG_TB_J706F_GPU_MEM
+	unsigned int trace_users;
+	u64 trace_size;
+#endif
 };
 
 struct kgsl_dma_buf_meta {
@@ -399,6 +407,62 @@ static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
 	}
 }
 
+#ifdef CONFIG_TB_J706F_GPU_MEM
+/* Pearl has a single GPU. PID zero reports bytes across all owners. */
+void kgsl_trace_gpu_mem_global(s64 delta)
+{
+	static atomic64_t total = ATOMIC64_INIT(0);
+	u64 bytes = atomic64_add_return(delta, &total);
+
+	trace_gpu_mem_total(0, 0, bytes);
+}
+
+static void kgsl_trace_gpu_entry(struct kgsl_mem_entry *entry, bool add)
+{
+	struct kgsl_process_private *priv = entry->priv;
+	struct kgsl_memdesc *desc = &entry->memdesc;
+	struct dmabuf_list_entry *dle = NULL;
+	s64 bytes = desc->size;
+	u64 total;
+
+	/* Sparse physical storage is charged once, not again for its VA. */
+	if (desc->flags & KGSL_MEMFLAGS_SPARSE_VIRT)
+		return;
+	total = atomic64_add_return(add ? bytes : -bytes, &priv->trace_bytes);
+	trace_gpu_mem_total(0, pid_nr(priv->pid), total);
+
+	if (desc->ops == &kgsl_dmabuf_ops) {
+		struct kgsl_dma_buf_meta *meta = entry->priv_data;
+
+		dle = meta->dle;
+	}
+	if (!dle) {
+		kgsl_trace_gpu_mem_global(add ? bytes : -bytes);
+		return;
+	}
+
+	/*
+	 * Every importer has an entry, but only the first committed import
+	 * charges the shared backing globally. The entry holds its reference
+	 * to dle until remove_dmabuf_list() at final teardown.
+	 */
+	spin_lock(&kgsl_dmabuf_lock);
+	if (add) {
+		if (!dle->trace_users++) {
+			dle->trace_size = bytes;
+			kgsl_trace_gpu_mem_global(bytes);
+		}
+	} else if (!--dle->trace_users) {
+		kgsl_trace_gpu_mem_global(-(s64)dle->trace_size);
+	}
+	spin_unlock(&kgsl_dmabuf_lock);
+}
+#else
+static inline void kgsl_trace_gpu_entry(struct kgsl_mem_entry *entry, bool add)
+{
+}
+#endif
+
 void
 kgsl_mem_entry_destroy(struct kref *kref)
 {
@@ -409,6 +473,8 @@ kgsl_mem_entry_destroy(struct kref *kref)
 
 	if (entry == NULL)
 		return;
+
+	kgsl_trace_gpu_entry(entry, false);
 
 	/* pull out the memtype before the flags get cleared */
 	memtype = kgsl_memdesc_usermem_type(&entry->memdesc);
@@ -458,6 +524,7 @@ static void kgsl_mem_entry_commit_process(struct kgsl_mem_entry *entry)
 	if (!entry)
 		return;
 
+	kgsl_trace_gpu_entry(entry, true);
 	spin_lock(&entry->priv->mem_lock);
 	idr_replace(&entry->priv->mem_idr, entry, entry->id);
 	spin_unlock(&entry->priv->mem_lock);

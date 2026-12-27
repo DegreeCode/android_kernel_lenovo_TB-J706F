@@ -111,6 +111,12 @@ extern unsigned long highest_memmap_pfn;
  */
 extern int isolate_lru_page(struct page *page);
 extern void putback_lru_page(struct page *page);
+#ifdef CONFIG_MEMCG
+struct mem_cgroup;
+unsigned long mem_cgroup_proactive_reclaim(struct mem_cgroup *memcg,
+					   unsigned long nr_pages,
+					   int swappiness);
+#endif
 
 /*
  * in mm/rmap.c:

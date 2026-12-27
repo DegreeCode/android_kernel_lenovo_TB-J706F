@@ -168,32 +168,41 @@ static int heap_end_partial(struct dma_buf *dmabuf,
 	return heap_end_cpu_access(dmabuf, direction);
 }
 
-static int heap_fault(struct vm_fault *vmf)
-{
-	struct heap_helper_buffer *buffer = vmf->vma->vm_private_data;
-
-	if (vmf->pgoff >= buffer->pagecount)
-		return VM_FAULT_SIGBUS;
-	vmf->page = buffer->pages[vmf->pgoff];
-	get_page(vmf->page);
-	return 0;
-}
-
-static const struct vm_operations_struct heap_vm_ops = {
-	.fault = heap_fault,
-};
-
 static int heap_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 {
 	struct heap_helper_buffer *buffer = dmabuf->priv;
+	unsigned long addr = vma->vm_start;
+	unsigned long left = vma_pages(vma);
+	pgoff_t first = vma->vm_pgoff;
+	int ret;
 
-	if (!(vma->vm_flags & VM_MAYSHARE) ||
-	    vma->vm_pgoff >= buffer->pagecount ||
-	    vma_pages(vma) > buffer->pagecount - vma->vm_pgoff)
+	if (!(vma->vm_flags & VM_MAYSHARE) || first >= buffer->pagecount ||
+	    left > buffer->pagecount - first)
 		return -EINVAL;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-	vma->vm_ops = &heap_vm_ops;
-	vma->vm_private_data = buffer;
+
+	/*
+	 * 4.14 stores PageKmemcg in _mapcount for __GFP_ACCOUNT pages.
+	 * Mapping them through file rmap would overwrite that sentinel.
+	 * As in ION, the VMA's dma-buf file pins the complete allocation.
+	 * Map only the requested range, coalescing contiguous PFNs.
+	 */
+	while (left) {
+		unsigned long pfn = page_to_pfn(buffer->pages[first]);
+		unsigned long nr = 1;
+
+		while (nr < left &&
+		       page_to_pfn(buffer->pages[first + nr]) == pfn + nr)
+			nr++;
+
+		ret = remap_pfn_range(vma, addr, pfn, nr << PAGE_SHIFT,
+				      vma->vm_page_prot);
+		if (ret)
+			return ret;
+
+		addr += nr << PAGE_SHIFT;
+		first += nr;
+		left -= nr;
+	}
 	return 0;
 }
 

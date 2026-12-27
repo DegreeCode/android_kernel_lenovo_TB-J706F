@@ -154,7 +154,8 @@ if "$a17"; then
     for cfg in DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA \
         EROFS_FS EROFS_FS_ZIP EROFS_FS_XATTR EROFS_FS_SECURITY \
         EROFS_FS_POSIX_ACL EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI \
-        CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4; do
+        CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4 \
+        HIDRAW HID_PLAYSTATION PLAYSTATION_FF SONY_FF TB_J706F_GPU_MEM; do
         "$src/scripts/config" --file "$out/.config" "$core_action" "$cfg"
     done
     # The diagnostic image can also boot a disposable ARM64 virt guest.

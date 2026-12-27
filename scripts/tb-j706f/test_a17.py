@@ -20,14 +20,15 @@ class ProfileTest(unittest.TestCase):
             out = Path(tmp)
             table = out / 'System.map'
             lines = [f'ff00 t {s}\n' for s in symbols]
-            table.write_text(''.join(lines))
+            extra = 'ff00 D __tracepoint_gpu_mem_total\n' if stage == 'core' else ''
+            table.write_text(''.join(lines) + extra)
             data = b'\n'.join(config)
             a17.verify(out, data, stage, True)
             for entry in config:
                 with self.assertRaises(ValueError):
                     a17.verify(out, data.replace(entry, entry[:-1] + b'm'), stage, False)
             for line in lines:
-                table.write_text(''.join(lines).replace(line, line.replace(' t ', ' U ')))
+                table.write_text(''.join(lines).replace(line, line.replace(' t ', ' U ')) + extra)
                 with self.assertRaises(ValueError):
                     a17.verify(out, data, stage, True)
 
@@ -41,3 +42,11 @@ class ProfileTest(unittest.TestCase):
         data = ''.join(f'CONFIG_{k}=y\n' for k in a17.NETWORK + a17.CORE)
         with self.assertRaisesRegex(ValueError, 'PSI'):
             a17.verify(None, (data + 'CONFIG_PSI_DEFAULT_DISABLED=y\n').encode(), 'core', False)
+
+    def test_gpu_data_symbol(self):
+        data = ''.join(f'CONFIG_{k}=y\n' for k in a17.NETWORK + a17.CORE).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / 'System.map').write_text('ff00 U __tracepoint_gpu_mem_total\n')
+            with self.assertRaisesRegex(ValueError, 'tracepoint'):
+                a17.verify(out, data, 'core', True)
