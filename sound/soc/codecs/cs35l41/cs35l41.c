@@ -191,6 +191,20 @@ static int cs35l41_halo_booted_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* ROW clears this flag before disabling DSP1 Preload. Only the DAPM
+ * power sequence may start or stop the DSP. Reject forged running state.
+ */
+static int cs35l41_halo_booted_put(struct snd_kcontrol *ctl,
+				    struct snd_ctl_elem_value *value)
+{
+	struct cs35l41_private *amp =
+		snd_soc_codec_get_drvdata(snd_soc_kcontrol_codec(ctl));
+
+	if (value->value.integer.value[0])
+		return -EPERM;
+	return READ_ONCE(amp->enabled) ? -EBUSY : 0;
+}
+
 static const struct snd_kcontrol_new amp_enable =
 	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
 
@@ -440,7 +454,7 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 		       1, 0, snd_soc_get_volsw, cs35l41_slot_put),
 	SOC_ENUM("PCM Soft Ramp", pcm_sft_ramp),
 	SOC_SINGLE_EXT("DSP Booted", SND_SOC_NOPM, 0, 1, 0,
-			cs35l41_halo_booted_get, NULL),
+			cs35l41_halo_booted_get, cs35l41_halo_booted_put),
 	WM_ADSP_FW_CONTROL("DSP1", 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 };
@@ -685,9 +699,17 @@ static int cs35l41_power_up(struct cs35l41_private *amp)
 	ret = regmap_read(amp->regmap, CS35L41_CSPL_MBOX_STS, &val);
 	if (ret)
 		return ret;
-	if (val != CSPL_MBOX_STS_PAUSED && val != CSPL_MBOX_STS_RUNNING)
+	switch (val) {
+	case CSPL_MBOX_STS_RDY_FOR_REINIT:
+		ret = cs35l41_set_csplmboxcmd(amp, CSPL_MBOX_CMD_REINIT);
+		break;
+	case CSPL_MBOX_STS_PAUSED:
+	case CSPL_MBOX_STS_RUNNING:
+		ret = cs35l41_set_csplmboxcmd(amp, CSPL_MBOX_CMD_RESUME);
+		break;
+	default:
 		return -EIO;
-	ret = cs35l41_set_csplmboxcmd(amp, CSPL_MBOX_CMD_RESUME);
+	}
 	if (ret)
 		return ret;
 	for (i = 0; i < 10; ++i) {
@@ -1353,7 +1375,7 @@ static int cs35l41_codec_probe(struct snd_soc_codec *codec)
 		return ret;
 
 	cs35l41->codec = codec;
-	cs35l41->stopping = false;
+	WRITE_ONCE(cs35l41->stopping, false);
 	ret = cs35l41_delta_init(cs35l41);
 	if (!ret) {
 		cs35l41->status = BIT(PEARL_BOUND);
@@ -1366,6 +1388,7 @@ static int cs35l41_codec_probe(struct snd_soc_codec *codec)
 		cs35l41->codec = NULL;
 		return ret;
 	}
+	cs35l41->dsp.cal_received = cs35l41_cal_received;
 	cs35l41->poll_budget = 160;
 	mod_delayed_work(system_wq, &cs35l41->monitor, msecs_to_jiffies(250));
 	return 0;

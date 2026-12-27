@@ -1336,6 +1336,8 @@ static int wm_coeff_put(struct snd_kcontrol *kctl,
 		}
 		memcpy(ctl->cache, p, sizeof(word));
 		ctl->set = 1;
+		if (ctl == &cspl->ctrl[CSPL_CAL_R] && ctl->dsp->cal_received)
+			ctl->dsp->cal_received(ctl->dsp);
 		goto unlock;
 	}
 
@@ -2622,7 +2624,7 @@ static void *wm_adsp_read_algs(struct wm_adsp *dsp, size_t n_algs,
 	void *alg;
 	unsigned int reg;
 	int ret;
-	__be32 val;
+	unsigned int val;
 
 	if (n_algs == 0) {
 		adsp_err(dsp, "No algorithms\n");
@@ -2637,16 +2639,16 @@ static void *wm_adsp_read_algs(struct wm_adsp *dsp, size_t n_algs,
 	/* Read the terminator first to validate the length */
 	reg = dsp->ops->region_to_reg(mem, pos + len);
 
-	ret = regmap_raw_read(dsp->regmap, reg, &val, sizeof(val));
+	ret = regmap_read(dsp->regmap, reg, &val);
 	if (ret != 0) {
 		adsp_err(dsp, "Failed to read algorithm list end: %d\n",
 			ret);
 		return ERR_PTR(ret);
 	}
 
-	if (be32_to_cpu(val) != 0xbedead) {
+	if (val != 0xbedead) {
 		adsp_warn(dsp, "Algorithm list end %x 0x%x != 0xbedead\n",
-			  reg, be32_to_cpu(val));
+			  reg, val);
 		if (dsp->cspl)
 			return ERR_PTR(-EINVAL);
 	}
@@ -3003,7 +3005,7 @@ static int wm_halo_create_regions(struct wm_adsp *dsp, __be32 id,
 
 static int wm_halo_setup_algs(struct wm_adsp *dsp)
 {
-	struct wmfw_halo_id_hdr halo_id;
+	struct wmfw_halo_id_hdr *halo_id;
 	struct wmfw_halo_alg_hdr *halo_alg;
 	const struct wm_adsp_region *mem;
 	unsigned int pos, len, block_rev;
@@ -3014,40 +3016,49 @@ static int wm_halo_setup_algs(struct wm_adsp *dsp)
 	if (WARN_ON(!mem))
 		return -EINVAL;
 
-	ret = regmap_raw_read(dsp->regmap, mem->base, &halo_id,
-			      sizeof(halo_id));
+	/* GENI uses DMA above 32 bytes. A VMAP_STACK address cannot be
+	 * mapped by the controller for the 40-byte HALO identity block.
+	 */
+	halo_id = kmalloc(sizeof(*halo_id), GFP_KERNEL | GFP_DMA);
+	if (!halo_id)
+		return -ENOMEM;
+	ret = regmap_raw_read(dsp->regmap, mem->base, halo_id,
+			      sizeof(*halo_id));
 	if (ret != 0) {
 		adsp_err(dsp, "Failed to read algorithm info: %d\n",
 			 ret);
-		return ret;
+		goto free_id;
 	}
 
-	block_rev = be32_to_cpu(halo_id.fw.block_rev) >> 16;
+	block_rev = be32_to_cpu(halo_id->fw.block_rev) >> 16;
 	switch (block_rev) {
 	case 3:
 		break;
 	default:
 		adsp_err(dsp, "Unknown firmware ID block version 0x%x\n",
 			 block_rev);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto free_id;
 	}
 
-	n_algs = be32_to_cpu(halo_id.n_algs);
+	n_algs = be32_to_cpu(halo_id->n_algs);
 
-	wmfw_v3_parse_id_header(dsp, &halo_id.fw, n_algs);
+	wmfw_v3_parse_id_header(dsp, &halo_id->fw, n_algs);
 
-	ret = wm_halo_create_regions(dsp, halo_id.fw.id,
-				     halo_id.xm_base, halo_id.ym_base);
+	ret = wm_halo_create_regions(dsp, halo_id->fw.id,
+				     halo_id->xm_base, halo_id->ym_base);
 	if (ret)
-		return ret;
+		goto free_id;
 
 	/* Calculate offset and length in DSP words */
-	pos = sizeof(halo_id) / sizeof(u32);
+	pos = sizeof(*halo_id) / sizeof(u32);
 	len = (sizeof(*halo_alg) * n_algs) / sizeof(u32);
 
 	halo_alg = wm_adsp_read_algs(dsp, n_algs, mem, pos, len);
-	if (IS_ERR(halo_alg))
-		return PTR_ERR(halo_alg);
+	if (IS_ERR(halo_alg)) {
+		ret = PTR_ERR(halo_alg);
+		goto free_id;
+	}
 
 	for (i = 0; i < n_algs; i++) {
 		adsp_info(dsp,
@@ -3068,6 +3079,8 @@ static int wm_halo_setup_algs(struct wm_adsp *dsp)
 
 out:
 	kfree(halo_alg);
+free_id:
+	kfree(halo_id);
 	return ret;
 }
 

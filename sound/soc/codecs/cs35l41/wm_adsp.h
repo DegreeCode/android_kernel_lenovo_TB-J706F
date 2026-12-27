@@ -71,6 +71,7 @@ struct wm_adsp {
 
 	struct wm_adsp_ops *ops;
 	struct wm_cspl *cspl;
+	void (*cal_received)(struct wm_adsp *dsp);
 
 	unsigned int base;
 	unsigned int base_sysinfo;

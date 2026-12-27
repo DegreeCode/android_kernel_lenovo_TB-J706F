@@ -258,6 +258,39 @@ static const struct attribute_group cs35l41_stat_group = {
 	.is_visible = cs35l41_stat_visible,
 };
 
+/* In this 4.14 tree sysfs_update_group() recreates named directories.
+ * Keep the directory and update only the attributes whose state changed.
+ */
+static void cs35l41_publish(struct cs35l41_private *amp, unsigned long flags)
+{
+	struct kobject *kobj = &amp->dev->kobj;
+	const char *name = cs35l41_stat_group.name;
+	unsigned long stale = amp->status & ~flags;
+	unsigned long missing = flags & ~amp->status;
+	unsigned int i;
+
+	for_each_set_bit(i, &stale, ARRAY_SIZE(cs35l41_stats) - 1) {
+		sysfs_remove_file_from_group(kobj, cs35l41_stats[i], name);
+		amp->status &= ~BIT(i);
+	}
+	for_each_set_bit(i, &missing, ARRAY_SIZE(cs35l41_stats) - 1) {
+		if (sysfs_add_file_to_group(kobj, cs35l41_stats[i], name))
+			dev_warn_ratelimited(amp->dev, "CSPL status unavailable\n");
+		else
+			amp->status |= BIT(i);
+	}
+}
+
+/* Called under dsp->pwr_lock. Never take amp_lock in this callback. */
+static void cs35l41_cal_received(struct wm_adsp *dsp)
+{
+	struct cs35l41_private *amp =
+		container_of(dsp, struct cs35l41_private, dsp);
+
+	if (!READ_ONCE(amp->stopping))
+		mod_delayed_work(system_wq, &amp->monitor, 0);
+}
+
 static void cs35l41_monitor(struct work_struct *work)
 {
 	struct cs35l41_private *amp =
@@ -315,11 +348,7 @@ publish:
 		flags = BIT(PEARL_BOUND) | BIT(PEARL_FAULT);
 		delay = 0;
 	}
-	if (flags != amp->status) {
-		WRITE_ONCE(amp->status, flags);
-		if (sysfs_update_group(&amp->dev->kobj, &cs35l41_stat_group))
-			dev_warn(amp->dev, "CSPL status unavailable\n");
-	}
+	cs35l41_publish(amp, flags);
 	if (delay)
 		mod_delayed_work(system_wq, &amp->monitor, msecs_to_jiffies(delay));
 out:
@@ -329,7 +358,10 @@ out:
 void cs35l41_stop(struct cs35l41_private *amp)
 {
 	mutex_lock(&amp->amp_lock);
-	amp->stopping = true;
+	WRITE_ONCE(amp->stopping, true);
+	mutex_lock(&amp->dsp.pwr_lock);
+	amp->dsp.cal_received = NULL;
+	mutex_unlock(&amp->dsp.pwr_lock);
 	cs35l41_quiesce(amp);
 	mutex_unlock(&amp->amp_lock);
 	cancel_delayed_work_sync(&amp->monitor);
