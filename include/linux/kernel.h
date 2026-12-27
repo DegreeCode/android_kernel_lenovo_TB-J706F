@@ -236,6 +236,12 @@ extern int _cond_resched(void);
 # define sched_annotate_sleep() do { } while (0)
 #endif
 
+#ifdef CONFIG_DEBUG_ATOMIC_SLEEP
+#define cant_sleep() WARN_ON_ONCE(preemptible())
+#else
+#define cant_sleep() do { } while (0)
+#endif
+
 #define might_sleep_if(cond) do { if (cond) might_sleep(); } while (0)
 
 /**

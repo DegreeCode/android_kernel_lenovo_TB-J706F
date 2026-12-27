@@ -238,7 +238,8 @@ static void *func_remove(struct tracepoint_func **funcs,
  * Add the probe function to a tracepoint.
  */
 static int tracepoint_add_func(struct tracepoint *tp,
-			       struct tracepoint_func *func, int prio)
+			       struct tracepoint_func *func, int prio,
+			       bool may_exist)
 {
 	struct tracepoint_func *old, *tp_funcs;
 	int ret;
@@ -253,7 +254,8 @@ static int tracepoint_add_func(struct tracepoint *tp,
 			lockdep_is_held(&tracepoints_mutex));
 	old = func_add(&tp_funcs, func, prio);
 	if (IS_ERR(old)) {
-		WARN_ON_ONCE(PTR_ERR(old) != -ENOMEM);
+		WARN_ON_ONCE(PTR_ERR(old) != -ENOMEM &&
+			     !(may_exist && PTR_ERR(old) == -EEXIST));
 		return PTR_ERR(old);
 	}
 
@@ -305,8 +307,31 @@ static int tracepoint_remove_func(struct tracepoint *tp,
 	return 0;
 }
 
+static int __tracepoint_probe_register(struct tracepoint *tp, void *probe,
+				       void *data, int prio, bool may_exist)
+{
+	struct tracepoint_func tp_func;
+	int ret;
+
+	mutex_lock(&tracepoints_mutex);
+	tp_func.func = probe;
+	tp_func.data = data;
+	tp_func.prio = prio;
+	ret = tracepoint_add_func(tp, &tp_func, prio, may_exist);
+	mutex_unlock(&tracepoints_mutex);
+	return ret;
+}
+
+/* A duplicate tuple from a raw BPF attachment is a normal user error. */
+int tracepoint_probe_register_may_exist(struct tracepoint *tp, void *probe,
+				       void *data)
+{
+	return __tracepoint_probe_register(tp, probe, data,
+					   TRACEPOINT_DEFAULT_PRIO, true);
+}
+
 /**
- * tracepoint_probe_register -  Connect a probe to a tracepoint
+ * tracepoint_probe_register_prio - Connect a probe with priority
  * @tp: tracepoint
  * @probe: probe handler
  * @data: tracepoint data
@@ -321,16 +346,7 @@ static int tracepoint_remove_func(struct tracepoint *tp,
 int tracepoint_probe_register_prio(struct tracepoint *tp, void *probe,
 				   void *data, int prio)
 {
-	struct tracepoint_func tp_func;
-	int ret;
-
-	mutex_lock(&tracepoints_mutex);
-	tp_func.func = probe;
-	tp_func.data = data;
-	tp_func.prio = prio;
-	ret = tracepoint_add_func(tp, &tp_func, prio);
-	mutex_unlock(&tracepoints_mutex);
-	return ret;
+	return __tracepoint_probe_register(tp, probe, data, prio, false);
 }
 EXPORT_SYMBOL_GPL(tracepoint_probe_register_prio);
 

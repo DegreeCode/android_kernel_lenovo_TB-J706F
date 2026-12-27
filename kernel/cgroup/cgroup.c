@@ -657,6 +657,7 @@ EXPORT_SYMBOL_GPL(of_css);
  * haven't been created.
  */
 struct css_set init_css_set = {
+	.dfl_cgrp		= &cgrp_dfl_root.cgrp,
 	.refcount		= REFCOUNT_INIT(1),
 	.dom_cset		= &init_css_set,
 	.tasks			= LIST_HEAD_INIT(init_css_set.tasks),
@@ -1971,8 +1972,11 @@ int cgroup_setup_root(struct cgroup_root *root, u16 ss_mask, int ref_flags)
 	if (ret)
 		goto destroy_root;
 
-	ret = cgroup_bpf_inherit(root_cgrp);
-	WARN_ON_ONCE(ret);
+	if (root == &cgrp_dfl_root) {
+		ret = cgroup_bpf_inherit(root_cgrp);
+		if (ret)
+			goto destroy_root;
+	}
 
 	trace_cgroup_setup_root(root);
 
@@ -4919,8 +4923,6 @@ static void css_release_work_fn(struct work_struct *work)
 		if (cgrp->kn)
 			RCU_INIT_POINTER(*(void __rcu __force **)&cgrp->kn->priv,
 					 NULL);
-
-		cgroup_bpf_put(cgrp);
 	}
 
 	mutex_unlock(&cgroup_mutex);
@@ -5100,9 +5102,18 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	cgrp->self.parent = &parent->self;
 	cgrp->root = root;
 	cgrp->level = level;
-	ret = cgroup_bpf_inherit(cgrp);
-	if (ret)
-		goto out_idr_free;
+
+	/* Complete fallible allocations before publishing the child. */
+	if (cgroup_on_dfl(cgrp)) {
+		ret = psi_cgroup_alloc(cgrp);
+		if (ret)
+			goto out_idr_free;
+		ret = cgroup_bpf_inherit(cgrp);
+		if (ret) {
+			psi_cgroup_free(cgrp);
+			goto out_idr_free;
+		}
+	}
 
 	/* An empty child inherits both the request and the frozen state. */
 	cgrp->freezer.e_freeze = parent->freezer.e_freeze;
@@ -5154,12 +5165,6 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	 */
 	if (!cgroup_on_dfl(cgrp))
 		cgrp->subtree_control = cgroup_control(cgrp);
-
-	if (cgroup_on_dfl(cgrp)) {
-		ret = psi_cgroup_alloc(cgrp);
-		if (ret)
-			goto out_idr_free;
-	}
 
 	cgroup_propagate_control(cgrp);
 
@@ -5429,6 +5434,9 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	spin_unlock_irq(&css_set_lock);
 
 	cgroup1_check_for_release(parent);
+
+	if (cgroup_on_dfl(cgrp))
+		cgroup_bpf_offline(cgrp);
 
 	/* put the base reference */
 	percpu_ref_kill(&cgrp->self.refcnt);
@@ -6159,28 +6167,28 @@ void cgroup_sk_alloc_disable(void)
 
 void cgroup_sk_alloc(struct sock_cgroup_data *skcd)
 {
+	struct cgroup *cgrp;
+
 	if (cgroup_sk_alloc_disabled) {
 		skcd->no_refcnt = 1;
 		return;
 	}
 
-	/* Don't associate the sock with unrelated interrupted task's cgroup. */
-	if (in_interrupt())
-		return;
-
 	rcu_read_lock();
-
-	while (true) {
-		struct css_set *cset;
-
-		cset = task_css_set(current);
-		if (likely(cgroup_tryget(cset->dfl_cgrp))) {
-			skcd->val = (unsigned long)cset->dfl_cgrp;
-			break;
+	/* Interrupt sockets belong to the root, not the interrupted task. */
+	if (in_interrupt()) {
+		cgrp = &cgrp_dfl_root.cgrp;
+		cgroup_get(cgrp);
+	} else {
+		while (true) {
+			cgrp = task_dfl_cgroup(current);
+			if (likely(cgroup_tryget(cgrp)))
+				break;
+			cpu_relax();
 		}
-		cpu_relax();
 	}
-
+	skcd->val = (unsigned long)cgrp;
+	cgroup_bpf_get(cgrp);
 	rcu_read_unlock();
 }
 
@@ -6188,51 +6196,40 @@ void cgroup_sk_clone(struct sock_cgroup_data *skcd)
 {
 	/* Socket clone path */
 	if (skcd->val) {
-		if (skcd->no_refcnt)
+		struct cgroup *cgrp;
+
+		if (skcd->no_refcnt || skcd->is_data)
 			return;
 		/*
 		 * We might be cloning a socket which is left in an empty
 		 * cgroup and the cgroup might have already been rmdir'd.
 		 * Don't use cgroup_get_live().
 		 */
-		cgroup_get(sock_cgroup_ptr(skcd));
+		cgrp = sock_cgroup_ptr(skcd);
+		cgroup_get(cgrp);
+		cgroup_bpf_get(cgrp);
 	}
 }
 
 void cgroup_sk_free(struct sock_cgroup_data *skcd)
 {
-	if (skcd->no_refcnt)
+	struct cgroup *cgrp;
+
+	if (!skcd->val || skcd->no_refcnt || skcd->is_data)
 		return;
 
-	cgroup_put(sock_cgroup_ptr(skcd));
+	cgrp = sock_cgroup_ptr(skcd);
+	cgroup_bpf_put(cgrp);
+	cgroup_put(cgrp);
 }
 
 #endif	/* CONFIG_SOCK_CGROUP_DATA */
 
 #ifdef CONFIG_CGROUP_BPF
 int cgroup_bpf_attach(struct cgroup *cgrp, struct bpf_prog *prog,
+		      struct bpf_prog *replace_prog,
+		      struct bpf_cgroup_link *link,
 		      enum bpf_attach_type type, u32 flags)
-{
-	int ret;
-
-	mutex_lock(&cgroup_mutex);
-	ret = __cgroup_bpf_attach(cgrp, prog, type, flags);
-	mutex_unlock(&cgroup_mutex);
-	return ret;
-}
-int cgroup_bpf_detach(struct cgroup *cgrp, struct bpf_prog *prog,
-		      enum bpf_attach_type type, u32 flags)
-{
-	int ret;
-
-	mutex_lock(&cgroup_mutex);
-	ret = __cgroup_bpf_detach(cgrp, prog, type, flags);
-	mutex_unlock(&cgroup_mutex);
-	return ret;
-}
-
-int cgroup_bpf_query(struct cgroup *cgrp, const union bpf_attr *attr,
-		     struct cgroup_bpf_query *query)
 {
 	int ret;
 
@@ -6240,7 +6237,36 @@ int cgroup_bpf_query(struct cgroup *cgrp, const union bpf_attr *attr,
 	if (cgroup_is_dead(cgrp))
 		ret = -ENODEV;
 	else
-		ret = __cgroup_bpf_query(cgrp, attr, query);
+		ret = __cgroup_bpf_attach(cgrp, prog, replace_prog, link,
+					  type, flags);
+	mutex_unlock(&cgroup_mutex);
+	return ret;
+}
+
+int cgroup_bpf_detach(struct cgroup *cgrp, struct bpf_prog *prog,
+		      enum bpf_attach_type type)
+{
+	int ret;
+
+	mutex_lock(&cgroup_mutex);
+	if (cgroup_is_dead(cgrp))
+		ret = -ENODEV;
+	else
+		ret = __cgroup_bpf_detach(cgrp, prog, NULL, type);
+	mutex_unlock(&cgroup_mutex);
+	return ret;
+}
+
+int cgroup_bpf_query(struct cgroup *cgrp, const union bpf_attr *attr,
+		     union bpf_attr __user *uattr)
+{
+	int ret;
+
+	mutex_lock(&cgroup_mutex);
+	if (cgroup_is_dead(cgrp))
+		ret = -ENODEV;
+	else
+		ret = __cgroup_bpf_query(cgrp, attr, uattr);
 	mutex_unlock(&cgroup_mutex);
 	return ret;
 }

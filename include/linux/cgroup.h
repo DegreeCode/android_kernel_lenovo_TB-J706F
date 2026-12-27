@@ -309,6 +309,12 @@ void css_task_iter_end(struct css_task_iter *it);
  * Inline functions.
  */
 
+/* BPF keys use the full kernfs ID including the inode generation. */
+static inline u64 cgroup_id(struct cgroup *cgrp)
+{
+	return cgrp->kn->id.id;
+}
+
 /**
  * css_get - obtain a reference on the specified css
  * @css: target css
@@ -428,6 +434,22 @@ static inline void cgroup_put(struct cgroup *cgrp)
 {
 	css_put(&cgrp->self);
 }
+
+/* Socket and descendant references outlive removal from the hierarchy. */
+#ifdef CONFIG_CGROUP_BPF
+static inline void cgroup_bpf_get(struct cgroup *cgrp)
+{
+	percpu_ref_get(&cgrp->bpf.refcnt);
+}
+
+static inline void cgroup_bpf_put(struct cgroup *cgrp)
+{
+	percpu_ref_put(&cgrp->bpf.refcnt);
+}
+#else
+static inline void cgroup_bpf_get(struct cgroup *cgrp) { }
+static inline void cgroup_bpf_put(struct cgroup *cgrp) { }
+#endif
 
 /**
  * task_css_set_check - obtain a task's css_set with extra access conditions
@@ -554,6 +576,16 @@ static inline struct cgroup *cgroup_parent(struct cgroup *cgrp)
 	if (parent_css)
 		return container_of(parent_css, struct cgroup, self);
 	return NULL;
+}
+
+/* Ancestors remain pinned as long as the supplied cgroup is accessible. */
+static inline struct cgroup *cgroup_ancestor(struct cgroup *cgrp, int level)
+{
+	if (level < 0 || level > cgrp->level)
+		return NULL;
+	while (cgrp->level > level)
+		cgrp = cgroup_parent(cgrp);
+	return cgrp;
 }
 
 /**
@@ -685,6 +717,8 @@ void cgroup_path_from_kernfs_id(const union kernfs_node_id *id,
 struct cgroup_subsys_state;
 struct cgroup;
 
+static inline u64 cgroup_id(struct cgroup *cgrp) { return 1; }
+static inline void css_get(struct cgroup_subsys_state *css) {}
 static inline void css_put(struct cgroup_subsys_state *css) {}
 static inline int cgroup_attach_task_all(struct task_struct *from,
 					 struct task_struct *t) { return 0; }

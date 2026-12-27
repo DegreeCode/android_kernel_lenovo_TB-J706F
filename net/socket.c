@@ -101,6 +101,7 @@
 #include <net/cls_cgroup.h>
 
 #include <net/sock.h>
+#include <linux/bpf-cgroup.h>
 #include <linux/netfilter.h>
 
 #include <linux/if_tun.h>
@@ -1882,6 +1883,14 @@ SYSCALL_DEFINE5(setsockopt, int, fd, int, level, int, optname,
 		if (err)
 			goto out_put;
 
+		err = sock_setsockopt_hook(sock, &level, &optname, optval,
+					   optlen);
+		if (err) {
+			if (err > 0)
+				err = 0;
+			goto out_put;
+		}
+
 		if (level == SOL_SOCKET)
 			err =
 			    sock_setsockopt(sock, level, optname, optval,
@@ -1904,6 +1913,7 @@ out_put:
 SYSCALL_DEFINE5(getsockopt, int, fd, int, level, int, optname,
 		char __user *, optval, int __user *, optlen)
 {
+	int max_optlen;
 	int err, fput_needed;
 	struct socket *sock;
 
@@ -1913,6 +1923,7 @@ SYSCALL_DEFINE5(getsockopt, int, fd, int, level, int, optname,
 		if (err)
 			goto out_put;
 
+		max_optlen = BPF_CGROUP_GETSOCKOPT_MAX_OPTLEN(optlen);
 		if (level == SOL_SOCKET)
 			err =
 			    sock_getsockopt(sock, level, optname, optval,
@@ -1921,6 +1932,11 @@ SYSCALL_DEFINE5(getsockopt, int, fd, int, level, int, optname,
 			err =
 			    sock->ops->getsockopt(sock, level, optname, optval,
 						  optlen);
+		if (sock->sk)
+			err = BPF_CGROUP_RUN_PROG_GETSOCKOPT(sock->sk, level,
+							     optname, optval,
+							     optlen, max_optlen,
+							     err);
 out_put:
 		fput_light(sock->file, fput_needed);
 	}

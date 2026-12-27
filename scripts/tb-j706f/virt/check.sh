@@ -6,14 +6,30 @@ umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 : "${NDK:?Set NDK to the Android NDK r25c root}"
 image=$(realpath "${1:?Expected path to the verified ARM64 Image}")
-cc="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+cc="$(realpath "$NDK")/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
+    objects=$(realpath "$J706F_BPF_OBJECTS")
+fi
 tools=$(realpath "$here/../../..")
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 export LC_ALL=C
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -static)
-"$cc" "${flags[@]}" -o init "$here/init.c" "$here/netcheck.c" "$here/maptest.c"
+units=("$here/init.c" "$here/netcheck.c" "$here/maptest.c")
+if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
+    suite="$here/../lineage24"
+    python3 -B "$suite/platform/check_elf.py" "$objects/bpfRingbufProg.bpf" ringtest-object.h
+    python3 -B "$suite/objects/qa/check_elf.py" "$objects"
+    python3 -B "$suite/objects/runtime/generate.py" "$objects" object-fixture.h
+    mkdir -p include/linux
+    cp "$tools"/include/uapi/linux/{bpf.h,bpf_common.h,btf.h} include/linux/
+    flags+=(-DJ706F_ANDROID17_OBJECTS -I. -Iinclude)
+    units+=("$suite/btf/btftest.c" "$suite/socket/socktest.c"
+            "$suite/platform/ringtest.c" "$suite/objects/runtime/objecttest.c"
+            "$suite/objects/runtime/traffic.c")
+fi
+"$cc" "${flags[@]}" -o init "${units[@]}"
 # In the guest CMA comes from the command line instead of the Pearl DT.
 sed 's@/dev/dma_heap/linux,cma@/dev/dma_heap/reserved@g' "$here/../compat-probe.c" >probe.c
 "$cc" "${flags[@]}" -o probe probe.c
@@ -45,6 +61,14 @@ timeout 240 qemu-system-aarch64 -machine virt,gic-version=2,virtualization=on -c
     -kernel "$image" -initrd initrd.gz \
     -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M' | tee guest.log
 grep -q '^VIRT DONE failures=0 skips=0' guest.log
+if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
+    for test in ringtest btftest objecttest socktest; do
+        grep -q "^VIRT PASS $test " guest.log
+    done
+    grep -q '^VIRT PLATFORM skfilter_ringbuf_test records=257 wrap=ok' guest.log
+    grep -q '^VIRT CONNECTIVITY JIT=27' guest.log
+    grep -q '^VIRT CONNECTIVITY attached=14 detached=14' guest.log
+fi
 if grep -Eq 'BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|VIRT FAIL|VIRT SKIP' guest.log; then
     echo "Guest kernel or functional failure" >&2
     exit 1

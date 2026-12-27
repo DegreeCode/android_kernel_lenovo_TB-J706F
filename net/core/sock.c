@@ -120,6 +120,9 @@
 #include <linux/prefetch.h>
 
 #include <linux/uaccess.h>
+#include <linux/sockptr.h>
+#include <linux/compat.h>
+#include <linux/bpf-cgroup.h>
 
 #include <linux/netdevice.h>
 #include <net/protocol.h>
@@ -136,6 +139,7 @@
 
 #include <linux/filter.h>
 #include <net/sock_reuseport.h>
+#include <net/bpf_sk_storage.h>
 
 #include <trace/events/sock.h>
 
@@ -373,14 +377,29 @@ int __sk_backlog_rcv(struct sock *sk, struct sk_buff *skb)
 }
 EXPORT_SYMBOL(__sk_backlog_rcv);
 
-static int sock_set_timeout(long *timeo_p, char __user *optval, int optlen)
+static int sock_set_timeout(long *timeo_p, sockptr_t optval, int optlen)
 {
 	struct timeval tv;
 
-	if (optlen < sizeof(tv))
-		return -EINVAL;
-	if (copy_from_user(&tv, optval, sizeof(tv)))
-		return -EFAULT;
+#ifdef CONFIG_COMPAT
+	if (sockptr_is_kernel(optval) && in_compat_syscall() &&
+	    !COMPAT_USE_64BIT_TIME) {
+		struct compat_timeval tv32;
+
+		if (optlen < sizeof(tv32))
+			return -EINVAL;
+		if (copy_from_sockptr(&tv32, optval, sizeof(tv32)))
+			return -EFAULT;
+		tv.tv_sec = tv32.tv_sec;
+		tv.tv_usec = tv32.tv_usec;
+	} else
+#endif
+	{
+		if (optlen < sizeof(tv))
+			return -EINVAL;
+		if (copy_from_sockptr(&tv, optval, sizeof(tv)))
+			return -EFAULT;
+	}
 	if (tv.tv_usec < 0 || tv.tv_usec >= USEC_PER_SEC)
 		return -EDOM;
 
@@ -558,7 +577,49 @@ struct dst_entry *sk_dst_check(struct sock *sk, u32 cookie)
 }
 EXPORT_SYMBOL(sk_dst_check);
 
-static int sock_setbindtodevice(struct sock *sk, char __user *optval,
+static int sock_bindtoindex_locked(struct sock *sk, int ifindex)
+{
+	int ret = -ENOPROTOOPT;
+#ifdef CONFIG_NETDEVICES
+	struct net *net = sock_net(sk);
+
+	/* Sorry... */
+	ret = -EPERM;
+	if (!ns_capable(net->user_ns, CAP_NET_RAW))
+		goto out;
+
+	ret = -EINVAL;
+	if (ifindex < 0)
+		goto out;
+
+	sk->sk_bound_dev_if = ifindex;
+	if (sk->sk_prot->rehash)
+		sk->sk_prot->rehash(sk);
+	sk_dst_reset(sk);
+
+	ret = 0;
+
+out:
+#endif
+
+	return ret;
+}
+
+int sock_bindtoindex(struct sock *sk, int ifindex, bool lock_sk)
+{
+	int ret;
+
+	if (lock_sk)
+		lock_sock(sk);
+	ret = sock_bindtoindex_locked(sk, ifindex);
+	if (lock_sk)
+		release_sock(sk);
+
+	return ret;
+}
+EXPORT_SYMBOL(sock_bindtoindex);
+
+static int sock_setbindtodevice(struct sock *sk, sockptr_t optval,
 				int optlen)
 {
 	int ret = -ENOPROTOOPT;
@@ -586,7 +647,7 @@ static int sock_setbindtodevice(struct sock *sk, char __user *optval,
 	memset(devname, 0, sizeof(devname));
 
 	ret = -EFAULT;
-	if (copy_from_user(devname, optval, optlen))
+	if (copy_from_sockptr(devname, optval, optlen))
 		goto out;
 
 	index = 0;
@@ -656,14 +717,6 @@ out:
 	return ret;
 }
 
-static inline void sock_valbool_flag(struct sock *sk, int bit, int valbool)
-{
-	if (valbool)
-		sock_set_flag(sk, bit);
-	else
-		sock_reset_flag(sk, bit);
-}
-
 bool sk_mc_loop(struct sock *sk)
 {
 	if (dev_recursion_level())
@@ -684,13 +737,24 @@ bool sk_mc_loop(struct sock *sk)
 }
 EXPORT_SYMBOL(sk_mc_loop);
 
+static int sock_copy_fprog(struct sock_fprog *dst, sockptr_t src,
+			   unsigned int len)
+{
+	/* Unmodified compat options were translated by compat.c. */
+	if (sockptr_is_kernel(src))
+		return copy_bpf_fprog_from_user(dst, src, len);
+	if (len != sizeof(*dst))
+		return -EINVAL;
+	return copy_from_sockptr(dst, src, len) ? -EFAULT : 0;
+}
+
 /*
  *	This is meant for all protocols to use and covers goings on
  *	at the socket level. Everything here is generic.
  */
 
-int sock_setsockopt(struct socket *sock, int level, int optname,
-		    char __user *optval, unsigned int optlen)
+static int do_sock_setsockopt(struct socket *sock, int level, int optname,
+			      sockptr_t optval, unsigned int optlen)
 {
 	struct sock *sk = sock->sk;
 	int val;
@@ -708,7 +772,7 @@ int sock_setsockopt(struct socket *sock, int level, int optname,
 	if (optlen < sizeof(int))
 		return -EINVAL;
 
-	if (get_user(val, (int __user *)optval))
+	if (copy_from_sockptr(&val, optval, sizeof(val)))
 		return -EFAULT;
 
 	valbool = val ? 1 : 0;
@@ -823,7 +887,7 @@ set_rcvbuf:
 			ret = -EINVAL;	/* 1003.1g */
 			break;
 		}
-		if (copy_from_user(&ling, optval, sizeof(ling))) {
+		if (copy_from_sockptr(&ling, optval, sizeof(ling))) {
 			ret = -EFAULT;
 			break;
 		}
@@ -917,14 +981,12 @@ set_rcvbuf:
 		break;
 
 	case SO_ATTACH_FILTER:
-		ret = -EINVAL;
-		if (optlen == sizeof(struct sock_fprog)) {
+		{
 			struct sock_fprog fprog;
 
-			ret = -EFAULT;
-			if (copy_from_user(&fprog, optval, sizeof(fprog)))
+			ret = sock_copy_fprog(&fprog, optval, optlen);
+			if (ret)
 				break;
-
 			ret = sk_attach_filter(&fprog, sk);
 		}
 		break;
@@ -935,7 +997,7 @@ set_rcvbuf:
 			u32 ufd;
 
 			ret = -EFAULT;
-			if (copy_from_user(&ufd, optval, sizeof(ufd)))
+			if (copy_from_sockptr(&ufd, optval, sizeof(ufd)))
 				break;
 
 			ret = sk_attach_bpf(ufd, sk);
@@ -943,14 +1005,12 @@ set_rcvbuf:
 		break;
 
 	case SO_ATTACH_REUSEPORT_CBPF:
-		ret = -EINVAL;
-		if (optlen == sizeof(struct sock_fprog)) {
+		{
 			struct sock_fprog fprog;
 
-			ret = -EFAULT;
-			if (copy_from_user(&fprog, optval, sizeof(fprog)))
+			ret = sock_copy_fprog(&fprog, optval, optlen);
+			if (ret)
 				break;
-
 			ret = sk_reuseport_attach_filter(&fprog, sk);
 		}
 		break;
@@ -961,7 +1021,7 @@ set_rcvbuf:
 			u32 ufd;
 
 			ret = -EFAULT;
-			if (copy_from_user(&ufd, optval, sizeof(ufd)))
+			if (copy_from_sockptr(&ufd, optval, sizeof(ufd)))
 				break;
 
 			ret = sk_reuseport_attach_bpf(ufd, sk);
@@ -1068,7 +1128,58 @@ set_rcvbuf:
 	release_sock(sk);
 	return ret;
 }
+
+int sock_setsockopt(struct socket *sock, int level, int optname,
+		    char __user *optval, unsigned int optlen)
+{
+	return do_sock_setsockopt(sock, level, optname, USER_SOCKPTR(optval),
+				  optlen);
+}
 EXPORT_SYMBOL(sock_setsockopt);
+
+/* Called after the original socket permission check. A positive result
+ * means the hook consumed the option or its replacement was delivered.
+ * Zero leaves the original userspace buffer with the normal handler.
+ */
+int sock_setsockopt_hook(struct socket *sock, int *level, int *optname,
+			 char __user *optval, int optlen)
+{
+	int old_level = *level, old_name = *optname;
+	char *replacement = NULL;
+	int ret;
+
+	if (!sock->sk || !cgroup_bpf_enabled)
+		return 0;
+	if (optlen < 0)
+		return -EINVAL;
+
+	ret = BPF_CGROUP_RUN_PROG_SETSOCKOPT(sock->sk, level, optname,
+					      optval, &optlen, &replacement);
+	if (ret)
+		goto out;
+	if (*level != old_level || *optname != old_name) {
+		ret = security_socket_setsockopt(sock, *level, *optname);
+		if (ret)
+			goto out;
+	}
+
+	if (replacement) {
+		/* 4.14 protocol methods still take user pointers. Never
+		 * widen the address limit to deliver a kernel buffer.
+		 */
+		if (*level != SOL_SOCKET) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+		ret = do_sock_setsockopt(sock, *level, *optname,
+					 KERNEL_SOCKPTR(replacement), optlen);
+		if (!ret)
+			ret = 1;
+	}
+out:
+	kfree(replacement);
+	return ret;
+}
 
 static const struct cred *sk_get_peer_cred(struct sock *sk)
 {
@@ -1340,7 +1451,7 @@ int sock_getsockopt(struct socket *sock, int level, int optname,
 		return sock_getbindtodevice(sk, optval, optlen, len);
 
 	case SO_GET_FILTER:
-		len = sk_get_filter(sk, (struct sock_filter __user *)optval, len);
+		len = sk_get_filter(sk, USER_SOCKPTR(optval), len);
 		if (len < 0)
 			return len;
 
@@ -1462,6 +1573,10 @@ static void sock_copy(struct sock *nsk, const struct sock *osk)
 	memcpy(&nsk->sk_dontcopy_end, &osk->sk_dontcopy_end,
 	       osk->sk_prot->obj_size - offsetof(struct sock, sk_dontcopy_end));
 
+#ifdef CONFIG_BPF_SYSCALL
+	/* Failure before the clone hook must never release listener storage. */
+	RCU_INIT_POINTER(nsk->sk_bpf_storage, NULL);
+#endif
 #ifdef CONFIG_SECURITY_NETWORK
 	nsk->sk_security = sptr;
 	security_sk_clone(osk, nsk);
@@ -1582,6 +1697,8 @@ static void __sk_destruct(struct rcu_head *head)
 	}
 
 	sock_disable_timestamp(sk, SK_FLAGS_TIMESTAMP);
+
+	bpf_sk_storage_free(sk);
 
 	if (atomic_read(&sk->sk_omem_alloc))
 		pr_debug("%s: optmem leakage (%d bytes) detected\n",
@@ -1734,6 +1851,12 @@ struct sock *sk_clone_lock(const struct sock *sk, const gfp_t priority)
 		}
 		RCU_INIT_POINTER(newsk->sk_reuseport_cb, NULL);
 
+		if (bpf_sk_storage_clone(sk, newsk)) {
+			sk_free_unlock_clone(newsk);
+			newsk = NULL;
+			goto out;
+		}
+
 		newsk->sk_err	   = 0;
 		newsk->sk_err_soft = 0;
 		newsk->sk_priority = 0;
@@ -1761,6 +1884,7 @@ struct sock *sk_clone_lock(const struct sock *sk, const gfp_t priority)
 		sk_refcnt_debug_inc(newsk);
 		sk_set_socket(newsk, NULL);
 		sk_tx_queue_clear(newsk);
+		sk_rx_queue_clear(newsk);
 		newsk->sk_wq = NULL;
 
 		if (newsk->sk_prot->sockets_allocated)
@@ -2809,6 +2933,7 @@ void sock_init_data(struct socket *sock, struct sock *sk)
 	sk->sk_pacing_rate = ~0U;
 	sk->sk_pacing_shift = 10;
 	sk->sk_incoming_cpu = -1;
+	sk_rx_queue_clear(sk);
 	/*
 	 * Before updating sk_refcnt, we must commit prior changes to memory
 	 * (Documentation/RCU/rculist_nulls.txt for details)

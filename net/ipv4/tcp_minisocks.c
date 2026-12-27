@@ -541,6 +541,9 @@ struct sock *tcp_create_openreq_child(const struct sock *sk,
 		newtp->syn_data_acked = 0;
 		newtp->rack.mstamp = 0;
 		newtp->rack.advanced = 0;
+		newtp->dsack_dups = 0;
+		newtp->delivered_ce = 0;
+		bpf_skops_init_child(sk, newsk);
 
 		__TCP_INC_STATS(sock_net(sk), TCP_MIB_PASSIVEOPENS);
 	}

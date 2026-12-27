@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -358,6 +359,12 @@ static void devices(void)
 }
 
 extern int netcheck(void);
+#ifdef J706F_ANDROID17_OBJECTS
+extern int socktest(void);
+extern int objecttest(void);
+extern int btftest(void);
+extern int ringtest(void);
+#endif
 extern int maptest(void);
 
 static void reclaim_test(void)
@@ -412,9 +419,22 @@ int main(void)
         } else {
             reclaim_test();
             run_probe(1);
+#ifdef J706F_ANDROID17_OBJECTS
+            /* Program and map charges persist until deferred RCU cleanup.
+             * Use one bounded allowance for this disposable guest suite. */
+            const struct rlimit limit = {128U << 20, 128U << 20};
+            if (setrlimit(RLIMIT_MEMLOCK, &limit))
+                report("bpf_memlock", "FAIL", errno);
+#endif
             int map = maptest();
             report("array_mmap", map == 0 ? "PASS" : map == 4 ? "SKIP" : "FAIL", 0);
             report("sock_addr", netcheck() == 0 ? "PASS" : "FAIL", 0);
+#ifdef J706F_ANDROID17_OBJECTS
+            report("ringtest", ringtest() == 0 ? "PASS" : "FAIL", 0);
+            report("btftest", btftest() == 0 ? "PASS" : "FAIL", 0);
+            report("objecttest", objecttest() == 0 ? "PASS" : "FAIL", 0);
+            report("socktest", socktest() == 0 ? "PASS" : "FAIL", 0);
+#endif
             freeze_test();
             if (rmdir(PEER))
                 report("peer_cleanup", "FAIL", errno);

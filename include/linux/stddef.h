@@ -25,6 +25,8 @@ enum {
  * @TYPE: The type of the structure
  * @MEMBER: The member within the structure to get the end offset of
  */
+#define sizeof_field(TYPE, MEMBER) sizeof(((TYPE *)0)->MEMBER)
+
 #define offsetofend(TYPE, MEMBER) \
 	(offsetof(TYPE, MEMBER)	+ sizeof(((TYPE *)0)->MEMBER))
 

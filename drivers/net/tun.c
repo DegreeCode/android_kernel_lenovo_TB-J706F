@@ -1088,6 +1088,7 @@ static const struct net_device_ops tap_netdev_ops = {
 	.ndo_set_rx_headroom	= tun_set_headroom,
 	.ndo_get_stats64	= tun_net_get_stats64,
 	.ndo_xdp		= tun_xdp,
+	.xdp_rxq_info		= true,
 };
 
 static void tun_flow_init(struct tun_struct *tun)
@@ -1292,7 +1293,7 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
 	struct sk_buff *skb;
 	struct bpf_prog *xdp_prog;
 	int buflen = SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
-	unsigned int delta = 0;
+	unsigned int meta_len = 0;
 	char *buf;
 	size_t copied;
 	bool xdp_xmit = false;
@@ -1329,14 +1330,16 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
 	rcu_read_lock();
 	xdp_prog = rcu_dereference(tun->xdp_prog);
 	if (xdp_prog && !*skb_xdp) {
-		struct xdp_buff xdp;
-		void *orig_data;
+		struct xdp_buff xdp = {};
 		u32 act;
 
 		xdp.data_hard_start = buf;
 		xdp.data = buf + pad;
 		xdp.data_end = xdp.data + len;
-		orig_data = xdp.data;
+		xdp.frame_sz = buflen;
+		xdp.data_meta = xdp.data;
+		xdp.rxq = &__netif_get_rx_queue(tun->dev,
+						tfile->queue_index)->xdp_rxq;
 		act = bpf_prog_run_xdp(xdp_prog, &xdp);
 
 		switch (act) {
@@ -1354,7 +1357,9 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
 			xdp_xmit = true;
 			/* fall through */
 		case XDP_PASS:
-			delta = orig_data - xdp.data;
+			pad = xdp.data - xdp.data_hard_start;
+			len = xdp.data_end - xdp.data;
+			meta_len = xdp.data - xdp.data_meta;
 			break;
 		default:
 			bpf_warn_invalid_xdp_action(act);
@@ -1374,8 +1379,9 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
 		return ERR_PTR(-ENOMEM);
 	}
 
-	skb_reserve(skb, pad - delta);
-	skb_put(skb, len + delta);
+	skb_reserve(skb, pad);
+	skb_put(skb, len);
+	skb_metadata_set(skb, meta_len);
 	skb_set_owner_w(skb, tfile->socket.sk);
 	get_page(alloc_frag->page);
 	alloc_frag->offset += buflen;

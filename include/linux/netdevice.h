@@ -44,6 +44,7 @@
 #include <net/dcbnl.h>
 #endif
 #include <net/netprio_cgroup.h>
+#include <net/xdp.h>
 
 #include <linux/netdev_features.h>
 #include <linux/neighbour.h>
@@ -67,6 +68,8 @@ struct mpls_dev;
 struct udp_tunnel_info;
 struct bpf_prog;
 struct xdp_buff;
+struct xdp_dev_bulk_queue;
+struct bpf_offloaded_map;
 
 void netdev_set_default_ethtool_ops(struct net_device *dev,
 				    const struct ethtool_ops *ops);
@@ -700,6 +703,7 @@ struct netdev_rx_queue {
 #endif
 	struct kobject			kobj;
 	struct net_device		*dev;
+	struct xdp_rxq_info		xdp_rxq;
 } ____cacheline_aligned_in_smp;
 
 /*
@@ -812,6 +816,17 @@ enum xdp_netdev_command {
 };
 
 struct netlink_ext_ack;
+
+/* Map offload is separate from the legacy per-driver XDP callbacks. */
+enum bpf_netdev_command {
+	BPF_OFFLOAD_MAP_ALLOC,
+	BPF_OFFLOAD_MAP_FREE,
+};
+
+struct netdev_bpf {
+	enum bpf_netdev_command command;
+	struct bpf_offloaded_map *offmap;
+};
 
 struct netdev_xdp {
 	enum xdp_netdev_command command;
@@ -1169,6 +1184,12 @@ struct macsec_ops {
  * void (*ndo_xdp_flush)(struct net_device *dev);
  *	This function is used to inform the driver to flush a particular
  *	xdp tx queue. Must be called on same CPU as xdp_xmit.
+ * int (*ndo_bpf)(struct net_device *dev, struct netdev_bpf *bpf);
+ *	Handle BPF map offload operations if supported.
+ * int (*ndo_xdp_xmit_bulk)(struct net_device *dev, int n,
+ *			    struct xdp_frame **frames, u32 flags);
+ *	Submit a batch of XDP frames, returning the number sent. On error
+ *	the caller retains all frames.
  */
 struct net_device_ops {
 	int			(*ndo_init)(struct net_device *dev);
@@ -1355,6 +1376,14 @@ struct net_device_ops {
 	int			(*ndo_xdp_xmit)(struct net_device *dev,
 						struct xdp_buff *xdp);
 	void			(*ndo_xdp_flush)(struct net_device *dev);
+	int			(*ndo_bpf)(struct net_device *dev,
+					   struct netdev_bpf *bpf);
+	int			(*ndo_xdp_xmit_bulk)(struct net_device *dev,
+						     int n,
+						     struct xdp_frame **frames,
+						     u32 flags);
+	/* Native RX provides a queue, metadata bounds and frame size. */
+	bool			xdp_rxq_info;
 };
 
 /**
@@ -1825,12 +1854,10 @@ struct net_device {
 	/* Interface address info used in eth_type_trans() */
 	unsigned char		*dev_addr;
 
-#ifdef CONFIG_SYSFS
 	struct netdev_rx_queue	*_rx;
 
 	unsigned int		num_rx_queues;
 	unsigned int		real_num_rx_queues;
-#endif
 
 	struct bpf_prog __rcu	*xdp_prog;
 	unsigned long		gro_flush_timeout;
@@ -1949,6 +1976,7 @@ struct net_device {
 	struct lock_class_key	*qdisc_tx_busylock;
 	struct lock_class_key	*qdisc_running_key;
 	bool			proto_down;
+	struct xdp_dev_bulk_queue __percpu *xdp_bulkq;
 
 #if IS_ENABLED(CONFIG_MACSEC)
 	/* MACsec management functions */
@@ -2506,6 +2534,21 @@ DECLARE_PER_CPU(int, xmit_recursion);
 static inline int dev_recursion_level(void)
 {
 	return this_cpu_read(xmit_recursion);
+}
+
+static inline bool dev_xmit_recursion(void)
+{
+	return unlikely(dev_recursion_level() > XMIT_RECURSION_LIMIT);
+}
+
+static inline void dev_xmit_recursion_inc(void)
+{
+	__this_cpu_inc(xmit_recursion);
+}
+
+static inline void dev_xmit_recursion_dec(void)
+{
+	__this_cpu_dec(xmit_recursion);
 }
 
 struct net_device *dev_get_by_index(struct net *net, int ifindex);
@@ -3342,6 +3385,14 @@ static inline void dev_consume_skb_any(struct sk_buff *skb)
 
 void generic_xdp_tx(struct sk_buff *skb, struct bpf_prog *xdp_prog);
 int do_xdp_generic(struct bpf_prog *xdp_prog, struct sk_buff *skb);
+int netif_receive_skb_core(struct sk_buff *skb);
+
+static inline struct netdev_rx_queue *
+__netif_get_rx_queue(struct net_device *dev, unsigned int rxq)
+{
+	return &dev->_rx[rxq];
+}
+
 int netif_rx(struct sk_buff *skb);
 int netif_rx_ni(struct sk_buff *skb);
 int netif_receive_skb(struct sk_buff *skb);

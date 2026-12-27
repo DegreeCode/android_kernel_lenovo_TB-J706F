@@ -68,10 +68,10 @@ on a tablet.
 * BPF draws on [Linux cgroup queries](https://github.com/torvalds/linux/commit/468e2f64d220fe2dc11caa2bcb9b3a1e50fc7321)
   and the LineageOS 4.14 [address hooks](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/1f796f96ae7a90b1966f7a0878af4f258ada5cf0)
   and [program map permissions](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/9532589a64385e8af540ad31fdedad58684e0dd0).
-  The added program type covers IPv4 and IPv6 bind and TCP/UDP connect.
-  The implementation does not advertise intervening ABI numbers. Socket
-  storage, additional socket hooks, BTF and ring buffers
-  require further work before targeting Android 17 userdebug. Plain ARRAY
+  The [Android 17 BPF integration](lineage24/README.md) adds the
+  LineageOS 4.14 BPF core, BTF, ring buffers, socket storage, cgroup
+  hooks and the corresponding Connectivity source patches. Enable the
+  extended guest suite with `J706F_BPF_OBJECTS`. Plain ARRAY
   maps implement [mmapable values](https://github.com/LineageOS/android_kernel_google_msm-4.14/commit/b57b66b87a4341404c1f44463eba7c171610d748)
   with page-separated metadata and a shared file lifetime.
 * The cgroup v2 freezer follows [Linux](https://github.com/torvalds/linux/commit/76f969e8948d82e78e1bc4beb6b9465908e74873),

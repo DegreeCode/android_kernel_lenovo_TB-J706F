@@ -12,6 +12,11 @@
 
 static struct vfsmount *nsfs_mnt;
 
+bool ns_match(const struct ns_common *ns, dev_t dev, ino_t ino)
+{
+	return ns->inum == ino && nsfs_mnt->mnt_sb->s_dev == dev;
+}
+
 static long ns_ioctl(struct file *filp, unsigned int ioctl,
 			unsigned long arg);
 static const struct file_operations ns_file_operations = {
@@ -101,6 +106,21 @@ slow:
 		return ERR_PTR(-EAGAIN);
 	}
 	goto got_it;
+}
+
+void *ns_get_path_cb(struct path *path,
+		     struct ns_common *(*get)(void *data), void *data)
+{
+	struct ns_common *ns;
+	void *ret;
+
+	do {
+		ns = get(data);
+		if (!ns)
+			return ERR_PTR(-ENOENT);
+		ret = __ns_get_path(path, ns);
+	} while (ret == ERR_PTR(-EAGAIN));
+	return ret;
 }
 
 void *ns_get_path(struct path *path, struct task_struct *task,

@@ -251,4 +251,15 @@ extern int get_vfs_caps_from_disk(const struct dentry *dentry, struct cpu_vfs_ca
 
 extern int cap_convert_nscap(struct dentry *dentry, void **ivalue, size_t size);
 
+/* 4.14 has no split CAP_BPF or CAP_PERFMON. Keep its original authority. */
+static inline bool bpf_capable(void)
+{
+	return capable(CAP_SYS_ADMIN);
+}
+
+static inline bool perfmon_capable(void)
+{
+	return capable(CAP_SYS_ADMIN);
+}
+
 #endif /* !_LINUX_CAPABILITY_H */

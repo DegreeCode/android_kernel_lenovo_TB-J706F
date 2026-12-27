@@ -27,6 +27,7 @@
 
 #include <net/scm.h>
 #include <net/sock.h>
+#include <linux/bpf-cgroup.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
 #include <linux/uaccess.h>
@@ -398,6 +399,15 @@ COMPAT_SYSCALL_DEFINE5(setsockopt, int, fd, int, level, int, optname,
 			return err;
 		}
 
+		err = sock_setsockopt_hook(sock, &level, &optname, optval,
+					   optlen);
+		if (err) {
+			if (err > 0)
+				err = 0;
+			sockfd_put(sock);
+			return err;
+		}
+
 		if (level == SOL_SOCKET)
 			err = compat_sock_setsockopt(sock, level,
 					optname, optval, optlen);
@@ -512,6 +522,7 @@ EXPORT_SYMBOL(compat_sock_get_timestampns);
 COMPAT_SYSCALL_DEFINE5(getsockopt, int, fd, int, level, int, optname,
 		       char __user *, optval, int __user *, optlen)
 {
+	int max_optlen;
 	int err;
 	struct socket *sock = sockfd_lookup(fd, &err);
 
@@ -522,6 +533,7 @@ COMPAT_SYSCALL_DEFINE5(getsockopt, int, fd, int, level, int, optname,
 			return err;
 		}
 
+		max_optlen = BPF_CGROUP_GETSOCKOPT_MAX_OPTLEN(optlen);
 		if (level == SOL_SOCKET)
 			err = compat_sock_getsockopt(sock, level,
 					optname, optval, optlen);
@@ -531,6 +543,11 @@ COMPAT_SYSCALL_DEFINE5(getsockopt, int, fd, int, level, int, optname,
 		else
 			err = sock->ops->getsockopt(sock, level,
 					optname, optval, optlen);
+		if (sock->sk)
+			err = BPF_CGROUP_RUN_PROG_GETSOCKOPT(sock->sk, level,
+							     optname, optval,
+							     optlen, max_optlen,
+							     err);
 		sockfd_put(sock);
 	}
 	return err;

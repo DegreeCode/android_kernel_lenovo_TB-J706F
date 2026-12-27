@@ -1045,6 +1045,7 @@ static struct proto dccp_v6_prot = {
 	.unhash		   = inet_unhash,
 	.accept		   = inet_csk_accept,
 	.get_port	   = inet_csk_get_port,
+	.put_port	   = inet_put_port,
 	.shutdown	   = dccp_shutdown,
 	.destroy	   = dccp_destroy_sock,
 	.orphan_count	   = &dccp_orphan_count,

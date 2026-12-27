@@ -9,6 +9,10 @@ NET_CLS_MATCHALL NET_ACT_POLICE NET_SCH_TBF XFRM_MIGRATE NETFILTER_XT_MATCH_BPF
 NET_SYMBOLS = """
 cls_mall_init bpf_init_module police_init_module tbf_module_init
 __cgroup_bpf_query __cgroup_bpf_run_filter_sock_addr
+__cgroup_bpf_run_filter_getsockopt __cgroup_bpf_run_filter_setsockopt
+btf_new_fd btf_get_fd_by_id btf_get_info_by_fd bpf_prog_test_run_skb
+bpf_ringbuf_reserve bpf_ringbuf_submit bpf_ringbuf_discard bpf_ringbuf_output
+bpf_ringbuf_query bpf_sk_storage_clone bpf_sk_storage_free
 """.split()
 
 
