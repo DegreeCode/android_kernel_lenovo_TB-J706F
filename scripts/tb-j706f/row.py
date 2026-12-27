@@ -28,6 +28,23 @@ PEARL_BASE_HASHES = {
 }
 
 MODULE_ORDER_HASH = "38fd9feac108883be5dfc26c015342d38867be148b55d2d5e32c89addf6bf778"
+REVANTA_MODULES = {
+    "drivers/char/rdbg.ko",
+    "drivers/media/platform/msm/dvb/adapter/mpq-adapter.ko",
+    "drivers/media/platform/msm/dvb/demux/mpq-dmx-hw-plugin.ko",
+    "drivers/media/rc/msm-geni-ir.ko",
+    "drivers/media/usb/gspca/gspca_main.ko",
+    "drivers/mmc/core/mmc_test.ko",
+    "drivers/net/wireless/ath/wil6210/wil6210.ko",
+    "drivers/platform/msm/msm_11ad/msm_11ad_proxy.ko",
+    "drivers/soc/qcom/llcc_perfmon.ko",
+    "drivers/video/backlight/lcd.ko",
+    "net/bridge/br_netfilter.ko",
+}
+WLAN_MODULE = "drivers/staging/qcacld-3.0/wlan.ko"
+WLAN_VERSION = b"5.2.022.12B"
+WLAN_DEPS = ("CFG80211", "WLAN", "ICNSS", "ICNSS_QMI", "CLD_LL_CORE",
+             "CNSS_GENL", "WCNSS_MEM_PRE_ALLOC")
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
 BASES = """
@@ -78,7 +95,7 @@ def check_privacy(data, label):
         raise ValueError(f"Home directory in {label}")
 
 
-def check_revanta_config(data):
+def check_revanta_config(data, wlan="n"):
     check_privacy(data, ".config")
     values = set(data.splitlines())
     for option in ("CC_STACKPROTECTOR_STRONG", "HARDENED_USERCOPY", "RANDOMIZE_BASE",
@@ -90,6 +107,18 @@ def check_revanta_config(data):
     for option in ("DEVMEM", "PROC_KCORE", "TOUCHSCREEN_HIMAX_CHIPSET"):
         if f"CONFIG_{option}=y".encode() in values:
             raise ValueError(f"Unexpected CONFIG_{option}=y")
+    # The original Revanta config predates the QCA_CLD_WLAN symbol.
+    modes = [line for line in data.splitlines() if line.startswith(b"CONFIG_QCA_CLD_WLAN=")]
+    if modes != ([] if wlan == "n" else [f"CONFIG_QCA_CLD_WLAN={wlan}".encode()]):
+        raise ValueError(f"Expected CONFIG_QCA_CLD_WLAN={wlan}")
+    if (b"CONFIG_QCA_CLD_WLAN_AUTOSTART=y" in values) != (wlan == "y"):
+        raise ValueError("Unexpected CONFIG_QCA_CLD_WLAN_AUTOSTART setting")
+    if wlan != "n":
+        if b'CONFIG_QCA_CLD_WLAN_PROFILE="default"' not in values:
+            raise ValueError("Expected default WLAN profile")
+        for option in WLAN_DEPS:
+            if f"CONFIG_{option}=y".encode() not in values:
+                raise ValueError(f"WLAN requires CONFIG_{option}=y")
 
 
 def references(archive):
@@ -171,7 +200,27 @@ def trees(out, rebuild, reference, revanta=None):
             raise ValueError(f"Stale {name}")
 
 
-def kernel_image(out, config, revanta=None):
+def check_revanta_modules(out, modules, image, wlan):
+    expected = REVANTA_MODULES | ({WLAN_MODULE} if wlan == "m" else set())
+    actual = set(modules)
+    if len(modules) != len(actual):
+        raise ValueError("Duplicate module in modules.order")
+    if actual != expected:
+        raise ValueError(f"Missing modules {sorted(expected - actual)}, "
+                         f"unexpected modules {sorted(actual - expected)}")
+    if (WLAN_VERSION in image) != (wlan == "y"):
+        raise ValueError(f"Unexpected WLAN driver version or placement in Image for WLAN={wlan}")
+    if wlan == "y":
+        symbols = (out / "System.map").read_bytes()
+        # This profile uses non-LTO initcall names from include/linux/init.h.
+        calls = re.findall(rb"^\w+ \w __initcall_hdd_module_init(\w+)$", symbols, re.M)
+        if calls != [b"7"] or not re.search(rb"^\w+ [tT] hdd_module_init$", symbols, re.M):
+            raise ValueError("Expected one built-in WLAN late initcall symbol in System.map")
+    if wlan != "m" and (out / WLAN_MODULE).exists():
+        raise ValueError("Stale wlan.ko in non-module build")
+
+
+def kernel_image(out, config, revanta=None, wlan="n"):
     release = revanta if revanta is not None else RELEASE
     boot = out / "arch/arm64/boot"
     image = gzip.decompress((boot / "Image.gz").read_bytes())
@@ -189,17 +238,23 @@ def kernel_image(out, config, revanta=None):
     order = (out / "modules.order").read_bytes()
     if revanta is None:
         expect(order, MODULE_ORDER_HASH, "in-tree module list")
-    modules = order.decode("ascii").splitlines()
+    modules = [item.removeprefix("kernel/") for item in order.decode("ascii").splitlines()]
     if not modules or (revanta is None and not (out / "Module.symvers").stat().st_size):
         raise ValueError("Missing module build output")
+    if revanta is not None:
+        check_revanta_modules(out, modules, image, wlan)
     vermagic = b"vermagic=" + release.encode() + b" "
     for item in modules:
-        path = Path(item.removeprefix("kernel/"))
+        path = Path(item)
         if path.is_absolute() or ".." in path.parts or path.suffix != ".ko":
             raise ValueError(f"Invalid module path: {item}")
         path = out / path
-        if not path.is_file() or vermagic not in path.read_bytes():
+        data = path.read_bytes() if path.is_file() else b""
+        if vermagic not in data:
             raise ValueError(f"Missing or incompatible module: {item}")
+        if item == WLAN_MODULE:
+            if WLAN_VERSION not in data or b"\0name=wlan\0" not in data:
+                raise ValueError("Unexpected WLAN driver version or module name in wlan.ko")
     print(f"Verified ARM64 {release}, embedded config and {len(modules)} in-tree modules")
 
 
@@ -210,7 +265,12 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--stock", type=Path, help="S630601 ROW service ZIP")
     source.add_argument("--revanta", metavar="RELEASE", help="expected Revanta kernel release")
+    parser.add_argument("--wlan", choices=("y", "m", "n"),
+                        help="expected Revanta WLAN build mode (default n)")
     args = parser.parse_args()
+    if args.wlan is not None and args.revanta is None:
+        parser.error("--wlan requires --revanta")
+    wlan = args.wlan or "n"
     out = args.out.resolve()
     if out == ROOT or ROOT in out.parents:
         parser.error("Use an output directory outside the kernel checkout")
@@ -225,10 +285,10 @@ def main():
     if args.revanta is None:
         check_config(config)
     else:
-        check_revanta_config(config)
+        check_revanta_config(config, wlan)
     trees(out, args.action == "trees", reference, args.revanta)
     if args.action == "verify":
-        kernel_image(out, config, args.revanta)
+        kernel_image(out, config, args.revanta, wlan)
 
 
 if __name__ == "__main__":

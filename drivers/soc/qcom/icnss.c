@@ -78,6 +78,22 @@
 
 static struct icnss_priv *penv;
 
+#ifdef CONFIG_QCA_CLD_WLAN_AUTOSTART
+/* The built-in host's late initcall can precede a deferred platform probe. */
+static DEFINE_MUTEX(icnss_init_lock);
+static struct work_struct *icnss_pending_init;
+
+void __init icnss_schedule_wlan_init(struct work_struct *work)
+{
+	mutex_lock(&icnss_init_lock);
+	if (penv)
+		schedule_work(work);
+	else
+		icnss_pending_init = work;
+	mutex_unlock(&icnss_init_lock);
+}
+#endif
+
 unsigned long quirks = ICNSS_QUIRKS_DEFAULT;
 module_param(quirks, ulong, 0600);
 
@@ -3908,9 +3924,23 @@ static int icnss_probe(struct platform_device *pdev)
 
 	INIT_WORK(&priv->event_work, icnss_driver_event_work);
 	INIT_LIST_HEAD(&priv->event_list);
+	init_completion(&priv->unblock_shutdown);
 
+	/*
+	 * An already running WLFW service can respond during QMI lookup.
+	 * Its event path needs penv, but host registration must wait until
+	 * platform setup succeeds.
+	 */
+#ifdef CONFIG_QCA_CLD_WLAN_AUTOSTART
+	mutex_lock(&icnss_init_lock);
+#endif
+	penv = priv;
 	ret = icnss_register_fw_service(priv);
 	if (ret < 0) {
+		penv = NULL;
+#ifdef CONFIG_QCA_CLD_WLAN_AUTOSTART
+		mutex_unlock(&icnss_init_lock);
+#endif
 		icnss_pr_err("fw service registration failed: %d\n", ret);
 		goto out_destroy_wq;
 	}
@@ -3926,9 +3956,13 @@ static int icnss_probe(struct platform_device *pdev)
 		icnss_pr_err("Failed to init platform device wakeup source, err = %d\n",
 			     ret);
 
-	penv = priv;
-
-	init_completion(&priv->unblock_shutdown);
+#ifdef CONFIG_QCA_CLD_WLAN_AUTOSTART
+	if (icnss_pending_init) {
+		schedule_work(icnss_pending_init);
+		icnss_pending_init = NULL;
+	}
+	mutex_unlock(&icnss_init_lock);
+#endif
 
 	icnss_pr_info("Platform driver probed successfully\n");
 
@@ -4123,6 +4157,10 @@ static struct platform_driver icnss_driver = {
 	.remove = icnss_remove,
 	.driver = {
 		.name = "icnss",
+#ifdef CONFIG_QCA_CLD_WLAN_AUTOSTART
+		/* The built-in host and the SoC WLAN provider share a lifetime. */
+		.suppress_bind_attrs = true,
+#endif
 		.pm = &icnss_pm_ops,
 		.owner = THIS_MODULE,
 		.of_match_table = icnss_dt_match,

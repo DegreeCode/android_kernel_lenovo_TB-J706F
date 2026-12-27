@@ -67,9 +67,10 @@ for f in $dir_list;
 	do find "$f" -name "*.h";
 done | cpio --quiet -pd $cpio_dir >/dev/null 2>&1
 
-# Remove comments except SDPX lines
+# Slurp one file at a time, but amortize Perl startup across a batch.
+# Preserve SPDX comments.
 find $cpio_dir -type f -print0 |
-	xargs -0 -P8 -n1 perl -pi -e 'BEGIN {undef $/;}; s/\/\*((?!SPDX).)*?\*\///smg;'
+	xargs -0 -P8 -n256 perl -pi -e 'BEGIN {undef $/;}; s/\/\*((?!SPDX).)*?\*\///smg;'
 
 tar -Jcf $tarfile -C $cpio_dir/ . > /dev/null
 

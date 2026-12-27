@@ -6,6 +6,7 @@ export LC_ALL=C
 usage() {
     echo "Usage: $0 BUILD_DIR [dtbs|full|verify] [STOCK_ROW_ZIP]" >&2
     echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
+    echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
     exit 2
 }
 
@@ -32,6 +33,13 @@ case "$work" in
 esac
 
 if "$a17"; then
+    wlan=${WLAN_MODE:-y}
+    case "$wlan" in
+        y) wlan_action=--enable; out="$work/out-wlan-builtin" ;;
+        m) wlan_action=--module; out="$work/out-wlan-module" ;;
+        n) wlan_action=--disable ;;
+        *) echo "WLAN_MODE must be y, m or n" >&2; exit 2 ;;
+    esac
     case ${REVANTA_YEAR-} in
         [0-9][0-9][0-9][0-9]) ;;
         *) echo "REVANTA_YEAR must be four digits" >&2; exit 2 ;;
@@ -55,7 +63,7 @@ if "$a17"; then
     ' "$src/Makefile") || { echo "Invalid kernel version in Makefile" >&2; exit 1; }
     suffix=".revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
     EXPECTED_RELEASE="$version$suffix"
-    set -- --revanta "$EXPECTED_RELEASE" "$out"
+    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" "$out"
 elif [ "$#" -eq 3 ]; then
     set -- "$out" --stock "$3"
 else
@@ -97,7 +105,11 @@ if [ ! -f "$out/.config" ] ||
     kmake "$defconfig"
 fi
 if "$a17"; then
-    "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" --disable LOCALVERSION_AUTO
+    "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" \
+        --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN
+    if [ "$wlan" = y ]; then
+        "$src/scripts/config" --file "$out/.config" --enable QCA_CLD_WLAN_AUTOSTART
+    fi
 fi
 kmake olddefconfig
 if "$a17"; then

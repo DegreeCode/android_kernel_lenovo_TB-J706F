@@ -1274,6 +1274,8 @@ int icnss_register_fw_service(struct icnss_priv *priv)
 
 	ret = qmi_add_lookup(&priv->qmi, WLFW_SERVICE_ID_V01,
 			     WLFW_SERVICE_VERS_V01, 0);
+	if (ret < 0)
+		qmi_handle_release(&priv->qmi);
 	return ret;
 }
 
