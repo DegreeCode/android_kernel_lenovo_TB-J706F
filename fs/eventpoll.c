@@ -44,6 +44,7 @@
 #include <linux/compat.h>
 #include <linux/rculist.h>
 #include <net/busy_poll.h>
+#include <uapi/linux/time_types.h>
 
 /*
  * LOCKING:
@@ -1724,15 +1725,30 @@ static int ep_send_events(struct eventpoll *ep,
 	return ep_scan_ready_list(ep, ep_send_events_proc, &esed, 0, false);
 }
 
-static inline struct timespec64 ep_set_mstimeout(long ms)
+static struct timespec64 *ep_set_mstimeout(struct timespec64 *end_time, int ms)
 {
-	struct timespec64 now, ts = {
-		.tv_sec = ms / MSEC_PER_SEC,
-		.tv_nsec = NSEC_PER_MSEC * (ms % MSEC_PER_SEC),
-	};
+	if (ms < 0)
+		return NULL;
 
-	ktime_get_ts64(&now);
-	return timespec64_add_safe(now, ts);
+	poll_select_set_timeout(end_time, ms / MSEC_PER_SEC,
+				(ms % MSEC_PER_SEC) * NSEC_PER_MSEC);
+	return end_time;
+}
+
+static int ep_get_pwait2_timeout(struct timespec64 *end_time,
+				 const struct __kernel_timespec __user *timeout)
+{
+	struct __kernel_timespec ts;
+
+	if (!timeout)
+		return 0;
+	if (copy_from_user(&ts, timeout, sizeof(ts)))
+		return -EFAULT;
+
+	/* A 32-bit time64 libc may leave padding above the nanoseconds. */
+	if (in_compat_syscall())
+		ts.tv_nsec = (u32)ts.tv_nsec;
+	return poll_select_set_timeout(end_time, ts.tv_sec, ts.tv_nsec);
 }
 
 /**
@@ -1743,17 +1759,14 @@ static inline struct timespec64 ep_set_mstimeout(long ms)
  * @events: Pointer to the userspace buffer where the ready events should be
  *          stored.
  * @maxevents: Size (in terms of number of events) of the caller event buffer.
- * @timeout: Maximum timeout for the ready events fetch operation, in
- *           milliseconds. If the @timeout is zero, the function will not block,
- *           while if the @timeout is less than zero, the function will block
- *           until at least one event has been retrieved (or an error
- *           occurred).
+ * @timeout: Absolute monotonic deadline, zero for a nonblocking poll or
+ *           NULL to wait indefinitely.
  *
  * Returns: Returns the number of ready events which have been fetched, or an
  *          error code, in case of error.
  */
 static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
-		   int maxevents, long timeout)
+		   int maxevents, struct timespec64 *timeout)
 {
 	int res = 0, eavail, timed_out = 0;
 	unsigned long flags;
@@ -1761,13 +1774,11 @@ static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
 	wait_queue_entry_t wait;
 	ktime_t expires, *to = NULL;
 
-	if (timeout > 0) {
-		struct timespec64 end_time = ep_set_mstimeout(timeout);
-
-		slack = select_estimate_accuracy(&end_time);
+	if (timeout && (timeout->tv_sec || timeout->tv_nsec)) {
+		slack = select_estimate_accuracy(timeout);
 		to = &expires;
-		*to = timespec64_to_ktime(end_time);
-	} else if (timeout == 0) {
+		*to = timespec64_to_ktime(*timeout);
+	} else if (timeout) {
 		/*
 		 * Avoid the unnecessary trip to the wait queue loop, if the
 		 * caller specified a non blocking operation.
@@ -2159,8 +2170,8 @@ error_return:
  * Implement the event wait interface for the eventpoll file. It is the kernel
  * part of the user space epoll_wait(2).
  */
-SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
-		int, maxevents, int, timeout)
+static int do_epoll_wait(int epfd, struct epoll_event __user *events,
+			 int maxevents, struct timespec64 *timeout)
 {
 	int error;
 	struct fd f;
@@ -2201,93 +2212,122 @@ error_fput:
 	return error;
 }
 
-/*
- * Implement the event wait interface for the eventpoll file. It is the kernel
- * part of the user space epoll_pwait(2).
- */
-SYSCALL_DEFINE6(epoll_pwait, int, epfd, struct epoll_event __user *, events,
-		int, maxevents, int, timeout, const sigset_t __user *, sigmask,
-		size_t, sigsetsize)
+SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, int, timeout)
 {
+	struct timespec64 end_time;
+
+	return do_epoll_wait(epfd, events, maxevents,
+			     ep_set_mstimeout(&end_time, timeout));
+}
+
+static int ep_wait_with_mask(int epfd, struct epoll_event __user *events,
+			     int maxevents, struct timespec64 *timeout,
+			     sigset_t *mask)
+{
+	sigset_t saved = current->blocked;
 	int error;
-	sigset_t ksigmask, sigsaved;
 
-	/*
-	 * If the caller wants a certain signal mask to be set during the wait,
-	 * we apply it here.
-	 */
-	if (sigmask) {
-		if (sigsetsize != sizeof(sigset_t))
-			return -EINVAL;
-		if (copy_from_user(&ksigmask, sigmask, sizeof(ksigmask)))
-			return -EFAULT;
-		sigsaved = current->blocked;
-		set_current_blocked(&ksigmask);
-	}
+	set_current_blocked(mask);
+	error = do_epoll_wait(epfd, events, maxevents, timeout);
 
-	error = sys_epoll_wait(epfd, events, maxevents, timeout);
-
-	/*
-	 * If we changed the signal mask, we need to restore the original one.
-	 * In case we've got a signal while waiting, we do not restore the
-	 * signal mask yet, and we allow do_signal() to deliver the signal on
-	 * the way back to userspace, before the signal mask is restored.
-	 */
-	if (sigmask) {
-		if (error == -EINTR) {
-			memcpy(&current->saved_sigmask, &sigsaved,
-			       sizeof(sigsaved));
-			set_restore_sigmask();
-		} else
-			set_current_blocked(&sigsaved);
+	/* Deliver a pending signal under the temporary mask first. */
+	if (error == -EINTR) {
+		current->saved_sigmask = saved;
+		set_restore_sigmask();
+	} else {
+		set_current_blocked(&saved);
 	}
 
 	return error;
 }
 
-#ifdef CONFIG_COMPAT
-COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
-			struct epoll_event __user *, events,
-			int, maxevents, int, timeout,
-			const compat_sigset_t __user *, sigmask,
-			compat_size_t, sigsetsize)
+static int do_epoll_pwait(int epfd, struct epoll_event __user *events,
+			  int maxevents, struct timespec64 *timeout,
+			  const sigset_t __user *sigmask, size_t sigsetsize)
 {
-	long err;
-	compat_sigset_t csigmask;
-	sigset_t ksigmask, sigsaved;
+	sigset_t mask;
 
-	/*
-	 * If the caller wants a certain signal mask to be set during the wait,
-	 * we apply it here.
-	 */
-	if (sigmask) {
-		if (sigsetsize != sizeof(compat_sigset_t))
-			return -EINVAL;
-		if (copy_from_user(&csigmask, sigmask, sizeof(csigmask)))
-			return -EFAULT;
-		sigset_from_compat(&ksigmask, &csigmask);
-		sigsaved = current->blocked;
-		set_current_blocked(&ksigmask);
-	}
+	if (!sigmask)
+		return do_epoll_wait(epfd, events, maxevents, timeout);
+	if (sigsetsize != sizeof(mask))
+		return -EINVAL;
+	if (copy_from_user(&mask, sigmask, sizeof(mask)))
+		return -EFAULT;
 
-	err = sys_epoll_wait(epfd, events, maxevents, timeout);
+	return ep_wait_with_mask(epfd, events, maxevents, timeout, &mask);
+}
 
-	/*
-	 * If we changed the signal mask, we need to restore the original one.
-	 * In case we've got a signal while waiting, we do not restore the
-	 * signal mask yet, and we allow do_signal() to deliver the signal on
-	 * the way back to userspace, before the signal mask is restored.
-	 */
-	if (sigmask) {
-		if (err == -EINTR) {
-			memcpy(&current->saved_sigmask, &sigsaved,
-			       sizeof(sigsaved));
-			set_restore_sigmask();
-		} else
-			set_current_blocked(&sigsaved);
-	}
+SYSCALL_DEFINE6(epoll_pwait, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, int, timeout, const sigset_t __user *, sigmask,
+		size_t, sigsetsize)
+{
+	struct timespec64 end_time;
 
-	return err;
+	return do_epoll_pwait(epfd, events, maxevents,
+			      ep_set_mstimeout(&end_time, timeout),
+			      sigmask, sigsetsize);
+}
+
+SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, const struct __kernel_timespec __user *, timeout,
+		const sigset_t __user *, sigmask, size_t, sigsetsize)
+{
+	struct timespec64 end_time;
+	int error = ep_get_pwait2_timeout(&end_time, timeout);
+
+	if (error)
+		return error;
+	return do_epoll_pwait(epfd, events, maxevents,
+			      timeout ? &end_time : NULL, sigmask, sigsetsize);
+}
+
+#ifdef CONFIG_COMPAT
+static int do_compat_epoll_pwait(int epfd, struct epoll_event __user *events,
+				 int maxevents, struct timespec64 *timeout,
+				 const compat_sigset_t __user *sigmask,
+				 compat_size_t sigsetsize)
+{
+	compat_sigset_t compat_mask;
+	sigset_t mask;
+
+	if (!sigmask)
+		return do_epoll_wait(epfd, events, maxevents, timeout);
+	if (sigsetsize != sizeof(compat_mask))
+		return -EINVAL;
+	if (copy_from_user(&compat_mask, sigmask, sizeof(compat_mask)))
+		return -EFAULT;
+	sigset_from_compat(&mask, &compat_mask);
+	return ep_wait_with_mask(epfd, events, maxevents, timeout, &mask);
+}
+
+COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
+		       struct epoll_event __user *, events,
+		       int, maxevents, int, timeout,
+		       const compat_sigset_t __user *, sigmask,
+		       compat_size_t, sigsetsize)
+{
+	struct timespec64 end_time;
+
+	return do_compat_epoll_pwait(epfd, events, maxevents,
+				     ep_set_mstimeout(&end_time, timeout),
+				     sigmask, sigsetsize);
+}
+
+COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
+		       struct epoll_event __user *, events, int, maxevents,
+		       const struct __kernel_timespec __user *, timeout,
+		       const compat_sigset_t __user *, sigmask,
+		       compat_size_t, sigsetsize)
+{
+	struct timespec64 end_time;
+	int error = ep_get_pwait2_timeout(&end_time, timeout);
+
+	if (error)
+		return error;
+	return do_compat_epoll_pwait(epfd, events, maxevents,
+				     timeout ? &end_time : NULL,
+				     sigmask, sigsetsize);
 }
 #endif
 

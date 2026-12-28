@@ -80,6 +80,14 @@ static inline void dst_cache_reset(struct dst_cache *dst_cache)
 }
 
 /**
+ * dst_cache_reset_now - invalidate and release all cached routes
+ * @dst_cache: the cache
+ *
+ * The caller must exclude all concurrent cache users, including lookups.
+ */
+void dst_cache_reset_now(struct dst_cache *dst_cache);
+
+/**
  *	dst_cache_init - initialize the cache, allocating the required storage
  *	@dst_cache: the cache
  *	@gfp: allocation flags

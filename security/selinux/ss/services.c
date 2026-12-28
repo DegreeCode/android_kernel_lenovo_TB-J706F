@@ -71,13 +71,14 @@
 #include "audit.h"
 
 /* Policy capability names */
-const char *selinux_policycap_names[__POLICYDB_CAPABILITY_MAX] = {
+const char *selinux_policycap_names[POLICYDB_CAPABILITY_NAMES_MAX] = {
 	"network_peer_controls",
 	"open_perms",
 	"extended_socket_class",
 	"always_check_network",
 	"cgroup_seclabel",
-	"nnp_nosuid_transition"
+	"nnp_nosuid_transition",
+	[POLICYDB_CAPABILITY_MEMFD_CLASS] = "memfd_class",
 };
 
 static struct selinux_ss selinux_ss;
@@ -129,7 +130,10 @@ static int selinux_set_mapping(struct policydb *pol,
 		struct selinux_mapping *p_out = out_map->mapping + j;
 
 		/* An empty class string skips ahead */
-		if (!strcmp(p_in->name, "")) {
+		if (!strcmp(p_in->name, "") ||
+		    (j == SECCLASS_MEMFD_FILE &&
+		     !ebitmap_get_bit(&pol->policycaps,
+				      POLICYDB_CAPABILITY_MEMFD_CLASS))) {
 			p_out->num_perms = 0;
 			continue;
 		}
@@ -141,6 +145,13 @@ static int selinux_set_mapping(struct policydb *pol,
 		    !p_out->value)
 			goto err;
 #endif
+		/*
+		 * Do not silently allow a policy that claims memfd_class while
+		 * omitting the class or its permissions.  Older policies leave
+		 * the capability clear and keep using the legacy memfd path.
+		 */
+		if (j == SECCLASS_MEMFD_FILE && !p_out->value)
+			goto err;
 		if (!p_out->value) {
 			pr_info("SELinux:  Class %s not defined in policy.\n",
 			       p_in->name);
@@ -165,6 +176,8 @@ static int selinux_set_mapping(struct policydb *pol,
 			    !p_out->perms[k])
 				goto err;
 #endif
+			if (j == SECCLASS_MEMFD_FILE && !p_out->perms[k])
+				goto err;
 			if (!p_out->perms[k]) {
 				pr_info("SELinux:  Permission %s in class %s not defined in policy.\n",
 				       p_in->perms[k], p_in->name);
@@ -2110,14 +2123,21 @@ static void security_load_policycaps(struct selinux_state *state)
 
 	for (i = 0; i < ARRAY_SIZE(state->policycap); i++)
 		state->policycap[i] = ebitmap_get_bit(&p->policycaps, i);
+	selinux_memfd_class_policycap =
+		ebitmap_get_bit(&p->policycaps,
+				POLICYDB_CAPABILITY_MEMFD_CLASS);
 
-	for (i = 0; i < ARRAY_SIZE(selinux_policycap_names); i++)
+	for (i = 0; i < ARRAY_SIZE(selinux_policycap_names); i++) {
+		if (!selinux_policycap_names[i])
+			continue;
 		pr_info("SELinux:  policy capability %s=%d\n",
 			selinux_policycap_names[i],
 			ebitmap_get_bit(&p->policycaps, i));
+	}
 
 	ebitmap_for_each_positive_bit(&p->policycaps, node, i) {
-		if (i >= ARRAY_SIZE(selinux_policycap_names))
+		if (i >= ARRAY_SIZE(selinux_policycap_names) ||
+		    !selinux_policycap_names[i])
 			pr_info("SELinux:  unknown policy capability %u\n",
 				i);
 	}

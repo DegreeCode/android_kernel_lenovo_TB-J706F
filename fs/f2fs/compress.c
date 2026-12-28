@@ -13,6 +13,7 @@
 #include <linux/lz4.h>
 #include <linux/zstd.h>
 #include <linux/moduleparam.h>
+#include <linux/sched/mm.h>
 
 #include "f2fs.h"
 #include "node.h"
@@ -131,7 +132,7 @@ int f2fs_init_compress_ctx(struct compress_ctx *cc)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(cc->inode);
 
-	if (cc->nr_rpages)
+	if (cc->rpages)
 		return 0;
 
 	cc->rpages = f2fs_kzalloc(sbi, sizeof(struct page *) <<
@@ -161,11 +162,21 @@ void f2fs_compress_ctx_add_page(struct compress_ctx *cc, struct page *page)
 	cc->cluster_idx = cluster_idx(cc, page->index);
 }
 
+static void *f2fs_alloc_compress_workspace(struct inode *inode, size_t size)
+{
+	/* On 4.14, kvmalloc needs GFP_KERNEL for its vmalloc fallback. */
+	unsigned int nofs = memalloc_nofs_save();
+	void *buf = f2fs_kvmalloc(F2FS_I_SB(inode), size, GFP_KERNEL);
+
+	memalloc_nofs_restore(nofs);
+	return buf;
+}
+
 #ifdef CONFIG_F2FS_FS_LZO
 static int lzo_init_compress_ctx(struct compress_ctx *cc)
 {
-	cc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),
-				LZO1X_MEM_COMPRESS, GFP_NOFS);
+	cc->private = f2fs_alloc_compress_workspace(cc->inode,
+						    LZO1X_MEM_COMPRESS);
 	if (!cc->private)
 		return -ENOMEM;
 
@@ -227,8 +238,8 @@ static const struct f2fs_compress_ops f2fs_lzo_ops = {
 #ifdef CONFIG_F2FS_FS_LZ4
 static int lz4_init_compress_ctx(struct compress_ctx *cc)
 {
-	cc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),
-				LZ4_MEM_COMPRESS, GFP_NOFS);
+	cc->private = f2fs_alloc_compress_workspace(cc->inode,
+						    LZ4_MEM_COMPRESS);
 	if (!cc->private)
 		return -ENOMEM;
 
@@ -304,8 +315,7 @@ static int zstd_init_compress_ctx(struct compress_ctx *cc)
 	params = ZSTD_getParams(F2FS_ZSTD_DEFAULT_CLEVEL, cc->rlen, 0);
 	workspace_size = ZSTD_CStreamWorkspaceBound(params.cParams);
 
-	workspace = f2fs_kvmalloc(F2FS_I_SB(cc->inode),
-					workspace_size, GFP_NOFS);
+	workspace = f2fs_alloc_compress_workspace(cc->inode, workspace_size);
 	if (!workspace)
 		return -ENOMEM;
 
@@ -356,6 +366,8 @@ static int zstd_compress_pages(struct compress_ctx *cc)
 				__func__, ZSTD_getErrorCode(ret));
 		return -EIO;
 	}
+	if (inbuf.pos != inbuf.size)
+		return -EAGAIN;
 
 	ret = ZSTD_endStream(stream, &outbuf);
 	if (ZSTD_isError(ret)) {
@@ -384,8 +396,7 @@ static int zstd_init_decompress_ctx(struct decompress_io_ctx *dic)
 
 	workspace_size = ZSTD_DStreamWorkspaceBound(MAX_COMPRESS_WINDOW_SIZE);
 
-	workspace = f2fs_kvmalloc(F2FS_I_SB(dic->inode),
-					workspace_size, GFP_NOFS);
+	workspace = f2fs_alloc_compress_workspace(dic->inode, workspace_size);
 	if (!workspace)
 		return -ENOMEM;
 
@@ -429,11 +440,13 @@ static int zstd_decompress_pages(struct decompress_io_ctx *dic)
 
 	ret = ZSTD_decompressStream(stream, &outbuf, &inbuf);
 	if (ZSTD_isError(ret)) {
-		printk_ratelimited("%sF2FS-fs (%s): %s ZSTD_compressStream failed, ret: %d\n",
+		printk_ratelimited("%sF2FS-fs (%s): %s ZSTD_decompressStream failed, ret: %d\n",
 				KERN_ERR, F2FS_I_SB(dic->inode)->sb->s_id,
 				__func__, ZSTD_getErrorCode(ret));
 		return -EIO;
 	}
+	if (ret || inbuf.pos != inbuf.size)
+		return -EIO;
 
 	if (dic->rlen != outbuf.pos) {
 		printk_ratelimited("%sF2FS-fs (%s): %s ZSTD invalid rlen:%zu, "
@@ -521,6 +534,18 @@ static void f2fs_compress_free_page(struct page *page)
 	page->mapping = NULL;
 	unlock_page(page);
 	mempool_free(page, compress_page_pool);
+}
+
+static void f2fs_release_cpages(struct compress_ctx *cc)
+{
+	unsigned int i;
+
+	/* Submitted pages are owned by end_io and have NULL slots. */
+	for (i = 0; i < cc->nr_cpages; i++)
+		f2fs_compress_free_page(cc->cpages[i]);
+	kfree(cc->cpages);
+	cc->cpages = NULL;
+	cc->nr_cpages = 0;
 }
 
 static int f2fs_compress_pages(struct compress_ctx *cc)
@@ -615,12 +640,7 @@ out_vunmap_cbuf:
 out_vunmap_rbuf:
 	vunmap(cc->rbuf);
 out_free_cpages:
-	for (i = 0; i < cc->nr_cpages; i++) {
-		if (cc->cpages[i])
-			f2fs_compress_free_page(cc->cpages[i]);
-	}
-	kfree(cc->cpages);
-	cc->cpages = NULL;
+	f2fs_release_cpages(cc);
 destroy_compress_ctx:
 	if (cops->destroy_compress_ctx)
 		cops->destroy_compress_ctx(cc);
@@ -1197,11 +1217,6 @@ out_destroy_crypt:
 
 	for (--i; i >= 0; i--)
 		fscrypt_finalize_bounce_page(&cc->cpages[i]);
-	for (i = 0; i < cc->nr_cpages; i++) {
-		if (!cc->cpages[i])
-			continue;
-		f2fs_put_page(cc->cpages[i], 1);
-	}
 out_put_cic:
 	kfree(cic);
 out_put_dnode:
@@ -1312,9 +1327,6 @@ int f2fs_write_multi_pages(struct compress_ctx *cc,
 					struct writeback_control *wbc,
 					enum iostat_type io_type)
 {
-	struct f2fs_inode_info *fi = F2FS_I(cc->inode);
-	const struct f2fs_compress_ops *cops =
-			f2fs_cops[fi->i_compress_algorithm];
 	int err;
 
 	*submitted = 0;
@@ -1329,7 +1341,7 @@ int f2fs_write_multi_pages(struct compress_ctx *cc,
 
 		err = f2fs_write_compressed_pages(cc, submitted,
 							wbc, io_type);
-		cops->destroy_compress_ctx(cc);
+		f2fs_release_cpages(cc);
 		if (!err)
 			return 0;
 		f2fs_bug_on(F2FS_I_SB(cc->inode), err != -EAGAIN);

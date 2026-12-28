@@ -67,6 +67,10 @@ struct z_erofs_pcluster {
 	/* I: physical cluster size in pages */
 	unsigned short pclusterpages;
 
+	/* I: exact compressed size and starting offset in first page */
+	unsigned int pclustersize;
+	unsigned short pageofs_in;
+
 	/* I: compression algorithm format */
 	unsigned char algorithmformat;
 
@@ -75,6 +79,11 @@ struct z_erofs_pcluster {
 };
 
 #define z_erofs_primarycollection(pcluster) (&(pcluster)->primary_collection)
+
+static inline bool z_erofs_is_inline_pcluster(const struct z_erofs_pcluster *pcl)
+{
+	return !pcl->obj.index;
+}
 
 /* let's avoid the valid 32-bit kernel addresses */
 

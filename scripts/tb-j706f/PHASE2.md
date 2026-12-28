@@ -20,8 +20,8 @@ it. Build the module profile separately. Use only matching modules.
 |---|---|
 | row | Existing WLAN, audio and amplifier checks only |
 | net | Traffic control and XFRM migration with BPF query and address hooks |
-| core | net plus cgroup, PSI, DMA heaps, ION, BinderFS, SELinux, EROFS, FBE and verity |
-| [fcm7](fcm7/README.md) | core plus LLVM, CFI, shadow call stacks, page-table moves, KFENCE, userfaultfd and userspace LMK |
+| core | net plus cgroup, PSI, DMA heaps, ION, BinderFS, SELinux, EROFS, F2FS compression, Unicode casefold, FBE and verity |
+| [fcm7](fcm7/README.md) | core plus LLVM, CFI, shadow call stacks, page-table moves, KFENCE, userfaultfd, FUSE passthrough, WireGuard, module signature enforcement and userspace LMK |
 
 The stage controls Kconfig selection and minimum verification. Shared
 kernel sources, including cgroup and policy parsing, change across
@@ -95,8 +95,17 @@ on a tablet.
 * Read-only EROFS combines [SM6150](https://github.com/LineageOS/android_kernel_xiaomi_sm6150/tree/e03e5ba22586be70673afb5d3c3f70510524e658/fs/erofs),
   [Android common](https://android.googlesource.com/kernel/common/+/1a83dacb829f807df81b2883709da2005a4d72e5/fs/erofs/)
   and [Linux LZ4](https://github.com/torvalds/linux/blob/830b3c68c1fb1e9176028d02ef86f3cf76aa2476/lib/lz4/lz4_decompress.c).
-  Use 4 KiB blocks and LZ4. The Zstd crypto option does not enable EROFS
-  Zstd, fragments or chunk-based images. Keep ROW F2FS and ext4 intact.
+  The [Zstd decoder](../../fs/erofs/decompressor_zstd.c) reads format 0
+  frames with a window of up to 1 MiB. Use 4 KiB blocks, LZ4 or Zstd,
+  and a single block device. The reader supports packed fragments,
+  inline compressed tails and chunked files.
+* Incremental FS v2 supports per-UID read timeouts, mapped files, block
+  counts and Zstd data blocks. Run [the filesystem suite](virt/check-fs22.sh)
+  on an ARM64 guest with disposable images and a writable F2FS volume.
+* F2FS supports LZO, LZ4 and Zstd on volumes with the compression feature.
+  UTF-8 case folding requires the casefold superblock feature and the
+  directory flag. Enabling the kernel options preserves existing ROW
+  volume formats and directory settings.
 
 
 The core profile also enables the existing HID drivers required by the

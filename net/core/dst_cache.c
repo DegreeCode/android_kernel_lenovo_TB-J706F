@@ -153,6 +153,20 @@ int dst_cache_init(struct dst_cache *dst_cache, gfp_t gfp)
 }
 EXPORT_SYMBOL_GPL(dst_cache_init);
 
+void dst_cache_reset_now(struct dst_cache *dst_cache)
+{
+	int cpu;
+
+	if (!dst_cache->cache)
+		return;
+
+	dst_cache_reset(dst_cache);
+	for_each_possible_cpu(cpu)
+		dst_cache_per_cpu_dst_set(per_cpu_ptr(dst_cache->cache, cpu),
+					  NULL, 0);
+}
+EXPORT_SYMBOL_GPL(dst_cache_reset_now);
+
 void dst_cache_destroy(struct dst_cache *dst_cache)
 {
 	int i;

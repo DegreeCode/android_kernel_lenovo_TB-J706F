@@ -2288,6 +2288,18 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 {
 	int err = -ENOTTY;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	if (cmd == FUSE_DEV_IOC_PASSTHROUGH_OPEN) {
+		struct fuse_dev *fud = fuse_get_dev(file);
+		u32 fd;
+
+		if (!fud || file->f_op != &fuse_dev_operations)
+			return -EINVAL;
+		if (get_user(fd, (__u32 __user *)arg))
+			return -EFAULT;
+		return fuse_passthrough_open(fud->fc, fd);
+	}
+#endif
 	if (cmd == FUSE_DEV_IOC_CLONE) {
 		int oldfd;
 

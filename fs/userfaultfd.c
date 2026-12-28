@@ -205,6 +205,8 @@ static inline struct uffd_msg userfault_msg(unsigned long address,
 		 * write protect fault.
 		 */
 		msg.arg.pagefault.flags |= UFFD_PAGEFAULT_FLAG_WP;
+	if (reason & VM_UFFD_MINOR)
+		msg.arg.pagefault.flags |= UFFD_PAGEFAULT_FLAG_MINOR;
 	if (features & UFFD_FEATURE_THREAD_ID)
 		msg.arg.pagefault.feat.ptid = task_pid_vnr(current);
 	return msg;
@@ -374,8 +376,8 @@ int handle_userfault(struct vm_fault *vmf, unsigned long reason)
 
 	BUG_ON(ctx->mm != mm);
 
-	VM_BUG_ON(reason & ~(VM_UFFD_MISSING|VM_UFFD_WP));
-	VM_BUG_ON(!(reason & VM_UFFD_MISSING) ^ !!(reason & VM_UFFD_WP));
+	VM_BUG_ON(reason & ~__VM_UFFD_FLAGS);
+	VM_BUG_ON(!is_power_of_2(reason));
 
 	if (ctx->features & UFFD_FEATURE_SIGBUS)
 		goto out;
@@ -637,7 +639,7 @@ static void userfaultfd_event_wait_completion(struct userfaultfd_ctx *ctx,
 		for (vma = mm->mmap; vma; vma = vma->vm_next)
 			if (vma->vm_userfaultfd_ctx.ctx == release_new_ctx) {
 				vma->vm_userfaultfd_ctx = NULL_VM_UFFD_CTX;
-				vma->vm_flags &= ~(VM_UFFD_WP | VM_UFFD_MISSING);
+				vma->vm_flags &= ~__VM_UFFD_FLAGS;
 			}
 		up_write(&mm->mmap_sem);
 
@@ -669,8 +671,7 @@ int dup_userfaultfd(struct vm_area_struct *vma, struct list_head *fcs)
 	if (!octx || !(octx->features & UFFD_FEATURE_EVENT_FORK)) {
 		vm_write_begin(vma);
 		vma->vm_userfaultfd_ctx = NULL_VM_UFFD_CTX;
-		WRITE_ONCE(vma->vm_flags,
-			   vma->vm_flags & ~(VM_UFFD_WP | VM_UFFD_MISSING));
+		WRITE_ONCE(vma->vm_flags, vma->vm_flags & ~__VM_UFFD_FLAGS);
 		vm_write_end(vma);
 		return 0;
 	}
@@ -735,7 +736,7 @@ void dup_userfaultfd_complete(struct list_head *fcs)
 }
 
 void mremap_userfaultfd_prep(struct vm_area_struct *vma,
-			     struct vm_userfaultfd_ctx *vm_ctx)
+			     struct vm_userfaultfd_ctx *vm_ctx, bool keep_source)
 {
 	struct userfaultfd_ctx *ctx;
 
@@ -743,6 +744,10 @@ void mremap_userfaultfd_prep(struct vm_area_struct *vma,
 	if (ctx && (ctx->features & UFFD_FEATURE_EVENT_REMAP)) {
 		vm_ctx->ctx = ctx;
 		userfaultfd_ctx_get(ctx);
+	} else if (ctx && keep_source) {
+		/* Without remap events the manager tracks the old range only. */
+		vma->vm_userfaultfd_ctx = NULL_VM_UFFD_CTX;
+		WRITE_ONCE(vma->vm_flags, vma->vm_flags & ~__VM_UFFD_FLAGS);
 	}
 }
 
@@ -882,13 +887,12 @@ static int userfaultfd_release(struct inode *inode, struct file *file)
 	prev = NULL;
 	for (vma = mm->mmap; vma; vma = vma->vm_next) {
 		cond_resched();
-		BUG_ON(!!vma->vm_userfaultfd_ctx.ctx ^
-		       !!(vma->vm_flags & (VM_UFFD_MISSING | VM_UFFD_WP)));
+		BUG_ON(!!vma->vm_userfaultfd_ctx.ctx != userfaultfd_armed(vma));
 		if (vma->vm_userfaultfd_ctx.ctx != ctx) {
 			prev = vma;
 			continue;
 		}
-		new_flags = vma->vm_flags & ~(VM_UFFD_MISSING | VM_UFFD_WP);
+		new_flags = vma->vm_flags & ~__VM_UFFD_FLAGS;
 		if (still_valid) {
 			prev = vma_merge(mm, prev, vma->vm_start, vma->vm_end,
 					 new_flags, vma->anon_vma,
@@ -1306,7 +1310,7 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 	struct uffdio_register __user *user_uffdio_register;
 	unsigned long vm_flags, new_flags;
 	bool found;
-	bool basic_ioctls;
+	__u64 ioctls = UFFD_API_RANGE_IOCTLS;
 	unsigned long start, end, vma_end;
 
 	user_uffdio_register = (struct uffdio_register __user *) arg;
@@ -1319,21 +1323,18 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 	ret = -EINVAL;
 	if (!uffdio_register.mode)
 		goto out;
-	if (uffdio_register.mode & ~(UFFDIO_REGISTER_MODE_MISSING|
-				     UFFDIO_REGISTER_MODE_WP))
+	if (uffdio_register.mode & ~(UFFDIO_REGISTER_MODE_MISSING |
+				     UFFDIO_REGISTER_MODE_MINOR))
 		goto out;
 	vm_flags = 0;
 	if (uffdio_register.mode & UFFDIO_REGISTER_MODE_MISSING)
 		vm_flags |= VM_UFFD_MISSING;
-	if (uffdio_register.mode & UFFDIO_REGISTER_MODE_WP) {
-		vm_flags |= VM_UFFD_WP;
-		/*
-		 * FIXME: remove the below error constraint by
-		 * implementing the wprotect tracking mode.
-		 */
-		ret = -EINVAL;
-		goto out;
-	}
+	if (uffdio_register.mode & UFFDIO_REGISTER_MODE_MINOR) {
+		if (!VM_UFFD_MINOR)
+			goto out;
+		vm_flags |= VM_UFFD_MINOR;
+	} else
+		ioctls &= ~((__u64)1 << _UFFDIO_CONTINUE);
 
 	ret = validate_range(mm, &uffdio_register.range.start,
 			     uffdio_register.range.len);
@@ -1374,16 +1375,15 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 	 * Search for not compatible vmas.
 	 */
 	found = false;
-	basic_ioctls = false;
 	for (cur = vma; cur && cur->vm_start < end; cur = cur->vm_next) {
 		cond_resched();
 
-		BUG_ON(!!cur->vm_userfaultfd_ctx.ctx ^
-		       !!(cur->vm_flags & (VM_UFFD_MISSING | VM_UFFD_WP)));
+		BUG_ON(!!cur->vm_userfaultfd_ctx.ctx != userfaultfd_armed(cur));
 
 		/* check not compatible vmas */
 		ret = -EINVAL;
-		if (!vma_can_userfault(cur))
+		if (!vma_can_userfault(cur) ||
+		    ((vm_flags & VM_UFFD_MINOR) && !vma_is_shmem(cur)))
 			goto out_unlock;
 
 		/*
@@ -1423,11 +1423,11 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 		    cur->vm_userfaultfd_ctx.ctx != ctx)
 			goto out_unlock;
 
-		/*
-		 * Note vmas containing huge pages
-		 */
+		/* Report only operations supported throughout this range. */
 		if (is_vm_hugetlb_page(cur))
-			basic_ioctls = true;
+			ioctls &= UFFD_API_RANGE_IOCTLS_BASIC;
+		if (!IS_ENABLED(CONFIG_USERFAULTFD_MOVE) || !vma_is_anonymous(cur))
+			ioctls &= ~((__u64)1 << _UFFDIO_MOVE);
 
 		found = true;
 	}
@@ -1450,16 +1450,17 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 		 * userfaultfd and with the right tracking mode too.
 		 */
 		if (vma->vm_userfaultfd_ctx.ctx == ctx &&
-		    (vma->vm_flags & vm_flags) == vm_flags)
+		    (vma->vm_flags & __VM_UFFD_FLAGS) == vm_flags)
 			goto skip;
 
 		if (vma->vm_start > start)
 			start = vma->vm_start;
 		vma_end = min(end, vma->vm_end);
 
-		new_flags = (vma->vm_flags & ~vm_flags) | vm_flags;
+		new_flags = (vma->vm_flags & ~__VM_UFFD_FLAGS) | vm_flags;
 		prev = vma_merge(mm, prev, start, vma_end, new_flags,
-				 vma->anon_vma, vma->vm_file, vma->vm_pgoff,
+				 vma->anon_vma, vma->vm_file,
+				 vma->vm_pgoff + ((start - vma->vm_start) >> PAGE_SHIFT),
 				 vma_policy(vma),
 				 ((struct vm_userfaultfd_ctx){ ctx }),
 				 vma_get_anon_name(vma));
@@ -1502,9 +1503,7 @@ out_unlock:
 		 * userland which ioctls methods are guaranteed to
 		 * succeed on this range.
 		 */
-		if (put_user(basic_ioctls ? UFFD_API_RANGE_IOCTLS_BASIC :
-			     UFFD_API_RANGE_IOCTLS,
-			     &user_uffdio_register->ioctls))
+		if (put_user(ioctls, &user_uffdio_register->ioctls))
 			ret = -EFAULT;
 	}
 out:
@@ -1570,8 +1569,7 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
 	for (cur = vma; cur && cur->vm_start < end; cur = cur->vm_next) {
 		cond_resched();
 
-		BUG_ON(!!cur->vm_userfaultfd_ctx.ctx ^
-		       !!(cur->vm_flags & (VM_UFFD_MISSING | VM_UFFD_WP)));
+		BUG_ON(!!cur->vm_userfaultfd_ctx.ctx != userfaultfd_armed(cur));
 
 		/*
 		 * Check not compatible vmas, not strictly required
@@ -1581,6 +1579,9 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
 		 * unregistration errors.
 		 */
 		if (!vma_can_userfault(cur))
+			goto out_unlock;
+		if (cur->vm_userfaultfd_ctx.ctx &&
+		    cur->vm_userfaultfd_ctx.ctx != ctx)
 			goto out_unlock;
 
 		found = true;
@@ -1609,7 +1610,7 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
 			start = vma->vm_start;
 		vma_end = min(end, vma->vm_end);
 
-		if (userfaultfd_missing(vma)) {
+		if (userfaultfd_missing(vma) || userfaultfd_minor(vma)) {
 			/*
 			 * Wake any concurrent pending userfault while
 			 * we unregister, so they will not hang
@@ -1622,9 +1623,10 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
 			wake_userfault(vma->vm_userfaultfd_ctx.ctx, &range);
 		}
 
-		new_flags = vma->vm_flags & ~(VM_UFFD_MISSING | VM_UFFD_WP);
+		new_flags = vma->vm_flags & ~__VM_UFFD_FLAGS;
 		prev = vma_merge(mm, prev, start, vma_end, new_flags,
-				 vma->anon_vma, vma->vm_file, vma->vm_pgoff,
+				 vma->anon_vma, vma->vm_file,
+				 vma->vm_pgoff + ((start - vma->vm_start) >> PAGE_SHIFT),
 				 vma_policy(vma),
 				 NULL_VM_UFFD_CTX,
 				 vma_get_anon_name(vma));
@@ -1731,7 +1733,7 @@ static int userfaultfd_copy(struct userfaultfd_ctx *ctx,
 	if (uffdio_copy.mode & ~UFFDIO_COPY_MODE_DONTWAKE)
 		goto out;
 	if (mmget_not_zero(ctx->mm)) {
-		ret = mcopy_atomic(ctx->mm, uffdio_copy.dst, uffdio_copy.src,
+		ret = mcopy_atomic(ctx->mm, ctx, uffdio_copy.dst, uffdio_copy.src,
 				   uffdio_copy.len);
 		mmput(ctx->mm);
 	} else {
@@ -1778,7 +1780,7 @@ static int userfaultfd_zeropage(struct userfaultfd_ctx *ctx,
 		goto out;
 
 	if (mmget_not_zero(ctx->mm)) {
-		ret = mfill_zeropage(ctx->mm, uffdio_zeropage.range.start,
+		ret = mfill_zeropage(ctx->mm, ctx, uffdio_zeropage.range.start,
 				     uffdio_zeropage.range.len);
 		mmput(ctx->mm);
 	} else {
@@ -1800,6 +1802,76 @@ out:
 	return ret;
 }
 
+/*
+ * UFFDIO_CONTINUE and UFFDIO_MOVE both return the completed prefix and
+ * optionally wake faults on the destination range. A zero-length wake
+ * would instead resume every fault on this descriptor.
+ */
+static int userfaultfd_finish_range(struct userfaultfd_ctx *ctx,
+				    __s64 __user *result, ssize_t done,
+				    unsigned long start, unsigned long len,
+				    bool dontwake)
+{
+	struct userfaultfd_wake_range range;
+
+	if (put_user((__s64)done, result))
+		return -EFAULT;
+	if (done < 0)
+		return done;
+	if (done && !dontwake) {
+		range.start = start;
+		range.len = done;
+		wake_userfault(ctx, &range);
+	}
+	return done == len ? 0 : -EAGAIN;
+}
+
+static int userfaultfd_continue(struct userfaultfd_ctx *ctx, unsigned long arg)
+{
+	struct uffdio_continue __user *user = (void __user *)arg;
+	struct uffdio_continue req;
+	ssize_t done;
+
+	if (copy_from_user(&req, user, offsetof(struct uffdio_continue, mapped)))
+		return -EFAULT;
+	if (validate_range(ctx->mm, &req.range.start, req.range.len) ||
+	    req.mode & ~UFFDIO_CONTINUE_MODE_DONTWAKE)
+		return -EINVAL;
+	if (!mmget_not_zero(ctx->mm))
+		return -ESRCH;
+	done = mfill_continue(ctx->mm, ctx, req.range.start, req.range.len);
+	mmput(ctx->mm);
+	return userfaultfd_finish_range(ctx, &user->mapped, done,
+					req.range.start, req.range.len,
+					req.mode & UFFDIO_CONTINUE_MODE_DONTWAKE);
+}
+
+#ifdef CONFIG_USERFAULTFD_MOVE
+static int userfaultfd_move(struct userfaultfd_ctx *ctx, unsigned long arg)
+{
+	struct uffdio_move __user *user = (void __user *)arg;
+	struct uffdio_move req;
+	struct mm_struct *mm = ctx->mm;
+	ssize_t done;
+
+	if (copy_from_user(&req, user, offsetof(struct uffdio_move, move)))
+		return -EFAULT;
+	if (mm != current->mm ||
+	    validate_range(mm, &req.dst, req.len) ||
+	    validate_range(mm, &req.src, req.len) ||
+	    (req.src < req.dst + req.len && req.dst < req.src + req.len) ||
+	    req.mode & ~(UFFDIO_MOVE_MODE_DONTWAKE |
+			 UFFDIO_MOVE_MODE_ALLOW_SRC_HOLES))
+		return -EINVAL;
+	if (!mmget_not_zero(mm))
+		return -ESRCH;
+	done = move_pages_uffd(mm, ctx, req.dst, req.src, req.len, req.mode);
+	mmput(mm);
+	return userfaultfd_finish_range(ctx, &user->move, done, req.dst, req.len,
+					req.mode & UFFDIO_MOVE_MODE_DONTWAKE);
+}
+#endif
+
 static inline unsigned int uffd_ctx_features(__u64 user_features)
 {
 	/*
@@ -1820,6 +1892,7 @@ static int userfaultfd_api(struct userfaultfd_ctx *ctx,
 	void __user *buf = (void __user *)arg;
 	int ret;
 	__u64 features;
+	__u64 available = UFFD_API_FEATURES;
 
 	ret = -EINVAL;
 	if (ctx->state != UFFD_STATE_WAIT_API)
@@ -1828,14 +1901,18 @@ static int userfaultfd_api(struct userfaultfd_ctx *ctx,
 	if (copy_from_user(&uffdio_api, buf, sizeof(uffdio_api)))
 		goto out;
 	features = uffdio_api.features;
+	if (!VM_UFFD_MINOR)
+		available &= ~UFFD_FEATURE_MINOR_SHMEM;
+	if (!IS_ENABLED(CONFIG_USERFAULTFD_MOVE))
+		available &= ~UFFD_FEATURE_MOVE;
 	ret = -EINVAL;
-	if (uffdio_api.api != UFFD_API || (features & ~UFFD_API_FEATURES))
+	if (uffdio_api.api != UFFD_API || (features & ~available))
 		goto err_out;
 	ret = -EPERM;
 	if ((features & UFFD_FEATURE_EVENT_FORK) && !capable(CAP_SYS_PTRACE))
 		goto err_out;
 	/* report all available features and ioctls to userland */
-	uffdio_api.features = UFFD_API_FEATURES;
+	uffdio_api.features = available;
 	uffdio_api.ioctls = UFFD_API_IOCTLS;
 	ret = -EFAULT;
 	if (copy_to_user(buf, &uffdio_api, sizeof(uffdio_api)))
@@ -1881,6 +1958,14 @@ static long userfaultfd_ioctl(struct file *file, unsigned cmd,
 	case UFFDIO_ZEROPAGE:
 		ret = userfaultfd_zeropage(ctx, arg);
 		break;
+	case UFFDIO_CONTINUE:
+		ret = userfaultfd_continue(ctx, arg);
+		break;
+#ifdef CONFIG_USERFAULTFD_MOVE
+	case UFFDIO_MOVE:
+		ret = userfaultfd_move(ctx, arg);
+		break;
+#endif
 	}
 	return ret;
 }
@@ -1889,6 +1974,7 @@ static long userfaultfd_ioctl(struct file *file, unsigned cmd,
 static void userfaultfd_show_fdinfo(struct seq_file *m, struct file *f)
 {
 	struct userfaultfd_ctx *ctx = f->private_data;
+	__u64 ioctls = UFFD_API_IOCTLS | UFFD_API_RANGE_IOCTLS;
 	wait_queue_entry_t *wq;
 	struct userfaultfd_wait_queue *uwq;
 	unsigned long pending = 0, total = 0;
@@ -1910,9 +1996,12 @@ static void userfaultfd_show_fdinfo(struct seq_file *m, struct file *f)
 	 * separated by a space. Like this:
 	 *	protocols: aa:... bb:...
 	 */
+	if (!VM_UFFD_MINOR)
+		ioctls &= ~((__u64)1 << _UFFDIO_CONTINUE);
+	if (!IS_ENABLED(CONFIG_USERFAULTFD_MOVE))
+		ioctls &= ~((__u64)1 << _UFFDIO_MOVE);
 	seq_printf(m, "pending:\t%lu\ntotal:\t%lu\nAPI:\t%Lx:%x:%Lx\n",
-		   pending, total, UFFD_API, ctx->features,
-		   UFFD_API_IOCTLS|UFFD_API_RANGE_IOCTLS);
+		   pending, total, UFFD_API, ctx->features, ioctls);
 }
 #endif
 

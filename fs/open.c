@@ -1077,14 +1077,11 @@ struct file *filp_clone_open(struct file *oldfile)
 }
 EXPORT_SYMBOL(filp_clone_open);
 
-long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
+static long do_openat(int dfd, const char __user *filename, int flags,
+		      const struct open_flags *op)
 {
-	struct open_flags op;
-	int fd = build_open_flags(flags, mode, &op);
 	struct filename *tmp;
-
-	if (fd)
-		return fd;
+	int fd;
 
 	tmp = getname(filename);
 	if (IS_ERR(tmp))
@@ -1092,7 +1089,7 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 
 	fd = get_unused_fd_flags(flags);
 	if (fd >= 0) {
-		struct file *f = do_filp_open(dfd, tmp, &op);
+		struct file *f = do_filp_open(dfd, tmp, op);
 		if (IS_ERR(f)) {
 			put_unused_fd(fd);
 			fd = PTR_ERR(f);
@@ -1103,6 +1100,16 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 	}
 	putname(tmp);
 	return fd;
+}
+
+long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
+{
+	struct open_flags op;
+	int err = build_open_flags(flags, mode, &op);
+
+	if (err)
+		return err;
+	return do_openat(dfd, filename, flags, &op);
 }
 
 SYSCALL_DEFINE3(open, const char __user *, filename, int, flags, umode_t, mode)
@@ -1120,6 +1127,97 @@ SYSCALL_DEFINE4(openat, int, dfd, const char __user *, filename, int, flags,
 		flags |= O_LARGEFILE;
 
 	return do_sys_open(dfd, filename, flags, mode);
+}
+
+static int copy_open_how(struct open_how *how, const struct open_how __user *src,
+			 size_t size)
+{
+	const unsigned char __user *bytes = (const unsigned char __user *)src;
+	size_t offset = sizeof(*how);
+
+	BUILD_BUG_ON(sizeof(*how) != OPEN_HOW_SIZE_VER0);
+	if (size < OPEN_HOW_SIZE_VER0)
+		return -EINVAL;
+	if (size > PAGE_SIZE)
+		return -E2BIG;
+	if (copy_from_user(how, src, sizeof(*how)))
+		return -EFAULT;
+
+	/* Larger versions of open_how are compatible if their tail is zero. */
+	while (offset < size) {
+		unsigned char tail[64];
+		size_t count = min(sizeof(tail), size - offset);
+
+		if (copy_from_user(tail, bytes + offset, count))
+			return -EFAULT;
+		if (memchr_inv(tail, 0, count))
+			return -E2BIG;
+		offset += count;
+	}
+	return 0;
+}
+
+static int build_openat2_flags(const struct open_how *how, struct open_flags *op)
+{
+	u64 flags = how->flags;
+	u64 resolve = how->resolve;
+	int err;
+
+	/* Check the full ABI values before the legacy helper masks them. */
+	if ((flags & ~(u64)VALID_OPEN_FLAGS) ||
+	    (resolve & ~(u64)VALID_RESOLVE_FLAGS))
+		return -EINVAL;
+	if ((resolve & RESOLVE_BENEATH) && (resolve & RESOLVE_IN_ROOT))
+		return -EINVAL;
+	if ((flags & O_PATH) &&
+	    (flags & ~(u64)(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)))
+		return -EINVAL;
+	if ((flags & O_CREAT) && (flags & O_DIRECTORY))
+		return -EINVAL;
+	if (how->mode & ~(u64)S_IALLUGO)
+		return -EINVAL;
+	if (how->mode && !(flags & (O_CREAT | __O_TMPFILE)))
+		return -EINVAL;
+
+	if (!(flags & O_PATH) && force_o_largefile())
+		flags |= O_LARGEFILE;
+	err = build_open_flags(flags, how->mode, op);
+	if (err)
+		return err;
+	if (op->intent & LOOKUP_EXCL)
+		op->lookup_flags &= ~LOOKUP_FOLLOW;
+	if (resolve & RESOLVE_NO_XDEV)
+		op->lookup_flags |= LOOKUP_NO_XDEV;
+	if (resolve & RESOLVE_NO_MAGICLINKS)
+		op->lookup_flags |= LOOKUP_NO_MAGICLINKS;
+	if (resolve & RESOLVE_NO_SYMLINKS)
+		op->lookup_flags |= LOOKUP_NO_SYMLINKS;
+	if (resolve & RESOLVE_BENEATH)
+		op->lookup_flags |= LOOKUP_BENEATH;
+	if (resolve & RESOLVE_IN_ROOT)
+		op->lookup_flags |= LOOKUP_IN_ROOT;
+	if (resolve & RESOLVE_CACHED) {
+		if (flags & (O_CREAT | O_TRUNC | __O_TMPFILE))
+			return -EAGAIN;
+		op->lookup_flags |= LOOKUP_CACHED;
+	}
+	return 0;
+}
+
+SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,
+		struct open_how __user *, how, size_t, size)
+{
+	struct open_how args;
+	struct open_flags op;
+	int err;
+
+	err = copy_open_how(&args, how, size);
+	if (err)
+		return err;
+	err = build_openat2_flags(&args, &op);
+	if (err)
+		return err;
+	return do_openat(dfd, filename, args.flags, &op);
 }
 
 #ifdef CONFIG_COMPAT

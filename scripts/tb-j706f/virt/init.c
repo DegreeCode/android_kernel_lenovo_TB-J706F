@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -375,6 +376,7 @@ extern int kfence_test(void);
 extern int mmtest(void);
 extern int uffdtest(void);
 extern int unix_dgram_test(void);
+extern int phase22test(bool after_policy);
 #endif
 
 static void reclaim_test(void)
@@ -460,10 +462,12 @@ int main(void)
     }
     erofs_test();
 #ifdef J706F_FCM7
+    report("phase22", phase22test(false) == 0 ? "PASS" : "FAIL", 0);
     /* The private policy is deliberately last and only exists in this VM. */
     int policy_ready = uffdtest() == 0;
     report("uffd", policy_ready ? "PASS" : "FAIL", 0);
     if (policy_ready) {
+        report("phase22_uffd", phase22test(true) == 0 ? "PASS" : "FAIL", 0);
         int error = unix_dgram_test();
         report("unix_dgram", error ? "FAIL" : "PASS", error);
     }

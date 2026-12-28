@@ -1567,6 +1567,16 @@ config USERFAULTFD
 	  Enable the userfaultfd() system call that allows to intercept and
 	  handle page faults in userland.
 
+config USERFAULTFD_MOVE
+	bool "Enable userfaultfd page moves"
+	depends on USERFAULTFD && 64BIT
+	help
+	  Support UFFDIO_MOVE for private anonymous mappings in the same
+	  address space. Enable only with a userspace that accepts this
+	  interface on a 4.14 kernel. Android 17 ART checks for Linux 6.x
+	  when it sees UFFD_FEATURE_MOVE and the MOVE collector flag is on.
+	  Leaving this disabled selects the compatible UFFDIO_COPY path.
+
 config PCI_QUIRKS
 	default y
 	bool "Enable PCI quirk workarounds" if EXPERT

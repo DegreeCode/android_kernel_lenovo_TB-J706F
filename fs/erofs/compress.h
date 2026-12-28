@@ -11,6 +11,7 @@
 
 enum {
 	Z_EROFS_COMPRESSION_SHIFTED = Z_EROFS_COMPRESSION_MAX,
+	Z_EROFS_COMPRESSION_INTERLACED,
 	Z_EROFS_COMPRESSION_RUNTIME_MAX
 };
 
@@ -18,7 +19,7 @@ struct z_erofs_decompress_req {
 	struct super_block *sb;
 	struct page **in, **out;
 
-	unsigned short pageofs_out;
+	unsigned short pageofs_in, pageofs_out;
 	unsigned int inputsize, outputsize;
 
 	/* indicate the algorithm will be used for decompression */
@@ -83,5 +84,8 @@ static inline bool z_erofs_put_shortlivedpage(struct list_head *pagepool,
 
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool);
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
+int z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq);
+#endif
 
 #endif

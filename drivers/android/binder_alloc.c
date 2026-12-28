@@ -343,6 +343,38 @@ static inline struct vm_area_struct *binder_alloc_get_vma(
 	return vma;
 }
 
+/*
+ * Scan only under pressure, rather than accounting every sender separately.
+ * The async quota is half the mapping. Report once when less than a fifth
+ * of that quota remains and this sender owns over 50 buffers or half the
+ * quota. The new buffer is already in allocated_buffers.
+ */
+static bool binder_detect_oneway_spam_locked(struct binder_alloc *alloc,
+					     int pid)
+{
+	size_t bytes = 0;
+	unsigned int count = 0;
+	struct rb_node *n;
+
+	if (alloc->free_async_space >= alloc->buffer_size / 10 ||
+	    alloc->oneway_spam_detected)
+		return false;
+
+	for (n = rb_first(&alloc->allocated_buffers); n; n = rb_next(n)) {
+		struct binder_buffer *buffer;
+
+		buffer = rb_entry(n, struct binder_buffer, rb_node);
+		if (!buffer->async_transaction || buffer->pid != pid)
+			continue;
+		bytes += binder_alloc_buffer_size(alloc, buffer);
+		if (++count > 50 || bytes > alloc->buffer_size / 4) {
+			alloc->oneway_spam_detected = true;
+			return true;
+		}
+	}
+	return false;
+}
+
 static struct binder_buffer *binder_alloc_new_buf_locked(
 				struct binder_alloc *alloc,
 				size_t data_size,
@@ -485,10 +517,14 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 		      alloc->pid, size, buffer);
 	buffer->data_size = data_size;
 	buffer->offsets_size = offsets_size;
+	buffer->pid = current->tgid;
 	buffer->async_transaction = is_async;
+	buffer->oneway_spam_suspect = false;
 	buffer->extra_buffers_size = extra_buffers_size;
 	if (is_async) {
 		alloc->free_async_space -= size;
+		buffer->oneway_spam_suspect =
+			binder_detect_oneway_spam_locked(alloc, buffer->pid);
 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC_ASYNC,
 			     "%d: binder_alloc_buf size %zd async free %zd\n",
 			      alloc->pid, size, alloc->free_async_space);
@@ -591,6 +627,9 @@ static void binder_delete_free_buffer(struct binder_alloc *alloc,
 	kfree(buffer);
 }
 
+static void binder_alloc_clear_buf(struct binder_alloc *alloc,
+				   struct binder_buffer *buffer, size_t bytes);
+
 static void binder_free_buf_locked(struct binder_alloc *alloc,
 				   struct binder_buffer *buffer)
 {
@@ -612,8 +651,15 @@ static void binder_free_buf_locked(struct binder_alloc *alloc,
 	BUG_ON(buffer->user_data < alloc->buffer);
 	BUG_ON(buffer->user_data > alloc->buffer + alloc->buffer_size);
 
+	/* Both normal frees and deferred process teardown come through here. */
+	if (buffer->clear_on_free) {
+		binder_alloc_clear_buf(alloc, buffer, buffer_size);
+		buffer->clear_on_free = false;
+	}
 	if (buffer->async_transaction) {
 		alloc->free_async_space += buffer_size;
+		if (alloc->free_async_space >= alloc->buffer_size / 10)
+			alloc->oneway_spam_detected = false;
 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC_ASYNC,
 			     "%d: binder_free_buf size %zd async free %zd\n",
 			      alloc->pid, size, alloc->free_async_space);
@@ -1078,6 +1124,25 @@ static struct page *binder_alloc_get_page(struct binder_alloc *alloc,
 	lru_page = &alloc->pages[index];
 	*pgoffp = pgoff;
 	return lru_page->page_ptr;
+}
+
+/* Adjacent buffers can share the first and last page. */
+static void binder_alloc_clear_buf(struct binder_alloc *alloc,
+				   struct binder_buffer *buffer, size_t bytes)
+{
+	binder_size_t offset = 0;
+
+	while (bytes) {
+		struct page *page;
+		pgoff_t pgoff;
+		size_t chunk;
+
+		page = binder_alloc_get_page(alloc, buffer, offset, &pgoff);
+		chunk = min_t(size_t, bytes, PAGE_SIZE - pgoff);
+		zero_user(page, pgoff, chunk);
+		offset += chunk;
+		bytes -= chunk;
+	}
 }
 
 /**

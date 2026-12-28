@@ -1484,7 +1484,7 @@ union security_list_options {
 					const struct qstr *qstr,
 					const char **name, void **value,
 					size_t *len);
-#ifdef CONFIG_USERFAULTFD
+#if defined(CONFIG_USERFAULTFD) || defined(CONFIG_TMPFS)
 	int (*inode_init_security_anon)(struct inode *inode,
 					const struct qstr *name,
 					const struct inode *context_inode);
@@ -1805,7 +1805,7 @@ struct security_hook_heads {
 	struct list_head inode_alloc_security;
 	struct list_head inode_free_security;
 	struct list_head inode_init_security;
-#ifdef CONFIG_USERFAULTFD
+#if defined(CONFIG_USERFAULTFD) || defined(CONFIG_TMPFS)
 	struct list_head inode_init_security_anon;
 #endif
 	struct list_head inode_create;

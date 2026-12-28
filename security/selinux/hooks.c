@@ -85,6 +85,7 @@
 #include <linux/export.h>
 #include <linux/msg.h>
 #include <linux/shm.h>
+#include <linux/memfd.h>
 #include <linux/bpf.h>
 
 #include "avc.h"
@@ -99,6 +100,8 @@
 #include "avc_ss.h"
 
 struct selinux_state selinux_state __rticdata;
+
+bool selinux_memfd_class_policycap;
 
 /* SECMARK reference count */
 static atomic_t selinux_secmark_refcount = ATOMIC_INIT(0);
@@ -2540,7 +2543,7 @@ static int selinux_bprm_set_creds(struct linux_binprm *bprm)
 	if (new_tsec->sid == old_tsec->sid) {
 		rc = avc_has_perm(&selinux_state,
 				  old_tsec->sid, isec->sid,
-				  SECCLASS_FILE, FILE__EXECUTE_NO_TRANS, &ad);
+				  isec->sclass, FILE__EXECUTE_NO_TRANS, &ad);
 		if (rc)
 			return rc;
 	} else {
@@ -2553,7 +2556,7 @@ static int selinux_bprm_set_creds(struct linux_binprm *bprm)
 
 		rc = avc_has_perm(&selinux_state,
 				  new_tsec->sid, isec->sid,
-				  SECCLASS_FILE, FILE__ENTRYPOINT, &ad);
+				  isec->sclass, FILE__ENTRYPOINT, &ad);
 		if (rc)
 			return rc;
 
@@ -3087,7 +3090,7 @@ static int selinux_inode_init_security(struct inode *inode, struct inode *dir,
 	return 0;
 }
 
-#ifdef CONFIG_USERFAULTFD
+#if defined(CONFIG_USERFAULTFD) || defined(CONFIG_TMPFS)
 static int selinux_inode_init_security_anon(struct inode *inode,
 					    const struct qstr *name,
 					    const struct inode *context_inode)
@@ -3095,12 +3098,27 @@ static int selinux_inode_init_security_anon(struct inode *inode,
 	struct common_audit_data ad = { .type = LSM_AUDIT_DATA_INODE };
 	struct inode_security_struct *isec = inode->i_security;
 	u32 sid = current_sid();
+	u32 av;
 	int rc;
+	bool is_memfd = false;
+
+	if (name && name->name && !strcmp(name->name, MEMFD_ANON_NAME)) {
+		/*
+		 * Old policies do not define memfd_file or the memfd_class
+		 * policycap.  Keep the previous unlabeled memfd behavior until
+		 * policy opts in, including before the initial policy load.
+		 */
+		if (unlikely(!selinux_state.initialized) ||
+		    !selinux_policycap_memfd_class())
+			return 0;
+		is_memfd = true;
+	}
 
 	/* A new descriptor must never inherit an unlabeled initial state. */
 	if (unlikely(!selinux_state.initialized))
 		return -EACCES;
 
+#ifdef CONFIG_USERFAULTFD
 	if (context_inode) {
 		const struct inode_security_struct *parent;
 
@@ -3109,19 +3127,34 @@ static int selinux_inode_init_security_anon(struct inode *inode,
 		    parent->sclass != SECCLASS_ANON_INODE)
 			return -EACCES;
 		isec->sid = parent->sid;
-	} else {
+		isec->sclass = SECCLASS_ANON_INODE;
+		av = ANON_INODE__CREATE;
+	} else
+#endif
+	if (is_memfd) {
+		isec->sclass = SECCLASS_MEMFD_FILE;
 		rc = security_transition_sid(&selinux_state, sid, sid,
-					     SECCLASS_ANON_INODE, name,
-					     &isec->sid);
+					     isec->sclass, name, &isec->sid);
 		if (rc)
 			return rc;
+		av = MEMFD_FILE__CREATE;
+	} else {
+#ifdef CONFIG_USERFAULTFD
+		isec->sclass = SECCLASS_ANON_INODE;
+		rc = security_transition_sid(&selinux_state, sid, sid,
+					     isec->sclass, name, &isec->sid);
+		if (rc)
+			return rc;
+		av = ANON_INODE__CREATE;
+#else
+		return 0;
+#endif
 	}
 
-	isec->sclass = SECCLASS_ANON_INODE;
 	isec->initialized = LABEL_INITIALIZED;
 	ad.u.inode = inode;
 	return avc_has_perm(&selinux_state, sid, isec->sid, isec->sclass,
-			    ANON_INODE__CREATE, &ad);
+			    av, &ad);
 }
 #endif
 
@@ -6813,7 +6846,7 @@ static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {
 	LSM_HOOK_INIT(inode_alloc_security, selinux_inode_alloc_security),
 	LSM_HOOK_INIT(inode_free_security, selinux_inode_free_security),
 	LSM_HOOK_INIT(inode_init_security, selinux_inode_init_security),
-#ifdef CONFIG_USERFAULTFD
+#if defined(CONFIG_USERFAULTFD) || defined(CONFIG_TMPFS)
 	LSM_HOOK_INIT(inode_init_security_anon,
 		      selinux_inode_init_security_anon),
 #endif

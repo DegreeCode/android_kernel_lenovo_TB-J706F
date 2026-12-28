@@ -26,6 +26,9 @@
 #include <linux/xattr.h>
 #include <linux/pid_namespace.h>
 #include <linux/refcount.h>
+#include <linux/idr.h>
+
+#define FUSE_SUPER_MAGIC 0x65735546
 
 /** Max number of pages that can be used in a single read request */
 #define FUSE_MAX_PAGES_PER_REQ 32
@@ -145,6 +148,11 @@ struct fuse_file {
 
 	/** FOPEN_* flags returned by open */
 	u32 open_flags;
+
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	/** Consumed once from the OPEN or CREATE reply. */
+	struct fuse_passthrough *passthrough;
+#endif
 
 	/** Entry on inode's write_files list */
 	struct list_head write_entry;
@@ -672,6 +680,12 @@ struct fuse_conn {
 
 	/** List of device instances belonging to this connection */
 	struct list_head devices;
+
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	/** Single-use handles shared by all cloned devices, under fc->lock. */
+	struct idr passthrough_files;
+	bool passthrough;
+#endif
 };
 
 static inline struct fuse_conn *get_fuse_conn_super(struct super_block *sb)
@@ -752,6 +766,23 @@ void fuse_file_free(struct fuse_file *ff);
 void fuse_finish_open(struct inode *inode, struct file *file);
 
 void fuse_sync_release(struct fuse_file *ff, int flags);
+
+#ifdef CONFIG_FUSE_PASSTHROUGH
+static inline struct fuse_passthrough *fuse_file_passthrough(struct file *file)
+{
+	struct fuse_file *ff = file->private_data;
+
+	return ff->passthrough;
+}
+
+int fuse_passthrough_open(struct fuse_conn *fc, u32 fd);
+void fuse_passthrough_setup(struct fuse_file *ff, u32 id, int flags);
+void fuse_passthrough_file_setup(struct fuse_file *ff, struct file *file);
+void fuse_passthrough_release(struct fuse_passthrough *pt);
+void fuse_passthrough_destroy(struct fuse_conn *fc);
+ssize_t fuse_passthrough_rw(struct kiocb *iocb, struct iov_iter *iter);
+int fuse_passthrough_mmap(struct file *file, struct vm_area_struct *vma);
+#endif
 
 /**
  * Send RELEASE or RELEASEDIR request

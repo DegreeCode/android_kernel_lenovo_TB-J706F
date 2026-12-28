@@ -76,6 +76,14 @@ config EROFS_FS_ZIP
 
 	  If you don't want to enable compression feature, say N.
 
+config EROFS_FS_ZIP_ZSTD
+	bool "EROFS Zstandard compression support"
+	depends on EROFS_FS_ZIP
+	select ZSTD_DECOMPRESS
+	help
+	  Read EROFS images with Zstandard-compressed files. The decoder
+	  workspace is allocated only on mounts that advertise Zstandard.
+
 config EROFS_FS_PCPU_KTHREAD
 	bool "EROFS per-cpu decompression kthread workers"
 	depends on EROFS_FS_ZIP && SMP

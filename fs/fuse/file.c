@@ -72,6 +72,9 @@ struct fuse_file *fuse_file_alloc(struct fuse_conn *fc)
 
 void fuse_file_free(struct fuse_file *ff)
 {
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	fuse_passthrough_release(ff->passthrough);
+#endif
 	fuse_request_free(ff->reserved_req);
 	kfree(ff);
 }
@@ -92,6 +95,9 @@ static void fuse_file_put(struct fuse_file *ff, bool sync, bool isdir)
 	if (refcount_dec_and_test(&ff->count)) {
 		struct fuse_req *req = ff->reserved_req;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH
+		fuse_passthrough_release(ff->passthrough);
+#endif
 		if (ff->fc->no_open && !isdir) {
 			/*
 			 * Drop the release request when client does not
@@ -135,7 +141,11 @@ int fuse_do_open(struct fuse_conn *fc, u64 nodeid, struct file *file,
 		if (!err) {
 			ff->fh = outarg.fh;
 			ff->open_flags = outarg.open_flags;
-
+#ifdef CONFIG_FUSE_PASSTHROUGH
+			if (!isdir)
+				fuse_passthrough_setup(ff, outarg.passthrough_fh,
+						       file->f_flags);
+#endif
 		} else if (err != -ENOSYS || isdir) {
 			fuse_file_free(ff);
 			return err;
@@ -177,6 +187,9 @@ void fuse_finish_open(struct inode *inode, struct file *file)
 
 	if (ff->open_flags & FOPEN_DIRECT_IO)
 		file->f_op = &fuse_direct_io_file_operations;
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	fuse_passthrough_file_setup(ff, file);
+#endif
 	if (!(ff->open_flags & FOPEN_KEEP_CACHE))
 		invalidate_inode_pages2(inode->i_mapping);
 	if (ff->open_flags & FOPEN_STREAM)
@@ -933,6 +946,11 @@ static ssize_t fuse_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (fuse_is_bad(inode))
 		return -EIO;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	if (fuse_file_passthrough(iocb->ki_filp))
+		return fuse_passthrough_rw(iocb, to);
+#endif
+
 	/*
 	 * In auto invalidate mode, always update attributes on read.
 	 * Otherwise, only update if we attempt to read past EOF (to ensure
@@ -1192,6 +1210,11 @@ static ssize_t fuse_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (fuse_is_bad(inode))
 		return -EIO;
+
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	if (fuse_file_passthrough(file))
+		return fuse_passthrough_rw(iocb, from);
+#endif
 
 	if (get_fuse_conn(inode)->writeback_cache) {
 		/* Update size (EOF optimization) and mode (SUID clearing) */
@@ -2093,6 +2116,11 @@ static const struct vm_operations_struct fuse_file_vm_ops = {
 
 static int fuse_file_mmap(struct file *file, struct vm_area_struct *vma)
 {
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	if (fuse_file_passthrough(file))
+		return fuse_passthrough_mmap(file, vma);
+#endif
+
 	if ((vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE))
 		fuse_link_write_file(file);
 

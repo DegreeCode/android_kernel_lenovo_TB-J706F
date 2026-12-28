@@ -17,6 +17,16 @@ config FUSE_FS
 	  If you want to develop a userspace FS, or if you want to use
 	  a filesystem based on FUSE, answer Y or M.
 
+config FUSE_PASSTHROUGH
+	bool "Android FUSE passthrough"
+	depends on FUSE_FS=y && MMU
+	help
+	  Allow a FUSE server to delegate individual file handles to an
+	  already open regular file on the lower filesystem. The Android
+	  MediaProvider daemon negotiates this during FUSE_INIT and chooses
+	  which opens are eligible. Files requiring userspace processing
+	  continue to use the ordinary FUSE protocol.
+
 config CUSE
 	tristate "Character device in Userspace support"
 	depends on FUSE_FS

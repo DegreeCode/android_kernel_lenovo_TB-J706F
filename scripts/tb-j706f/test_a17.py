@@ -58,7 +58,7 @@ class ProfileTest(unittest.TestCase):
     def test_fcm7_features(self):
         active = {f'CONFIG_{key}=y' for key in a17.NETWORK + a17.CORE + a17.FCM7}
         active.update(('CONFIG_KFENCE_SAMPLE_INTERVAL=100', 'CONFIG_KFENCE_NUM_OBJECTS=255',
-                       'CONFIG_CC_OPTIMIZE_FOR_SIZE=y'))
+                       'CONFIG_CC_OPTIMIZE_FOR_SIZE=y', '# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set'))
         data = '\n'.join(active).encode()
         a17.verify(None, data, 'fcm7', False)
         modular = data.replace(b'CC_OPTIMIZE_FOR_SIZE', b'CC_OPTIMIZE_FOR_PERFORMANCE')
@@ -66,14 +66,12 @@ class ProfileTest(unittest.TestCase):
         a17.verify(None, modular, 'fcm7', False)
         audit = b'\nCONFIG_TB_J706F_RAM_AUDIT=y'
         builtin = data + b'\nCONFIG_QCA_CLD_WLAN=y'
-        unpriv = b'CONFIG_BPF_UNPRIV_DEFAULT_OFF=y'
-        row = builtin.replace(unpriv, b'# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set')
-        a17.verify(None, row + audit, 'fcm7', False)
-        a17.verify(None, modular + audit, 'fcm7', False)
-        for bad in (builtin + audit, row, modular.replace(unpriv, b'') + audit,
-                    builtin.replace(unpriv, b'') + audit):
-            with self.assertRaisesRegex(ValueError, 'BPF_UNPRIV_DEFAULT_OFF'):
-                a17.verify(None, bad, 'fcm7', False)
+        default = b'# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set'
+        for profile in (builtin, modular, builtin + audit, modular + audit):
+            a17.verify(None, profile, 'fcm7', False)
+            for value in (b'', b'CONFIG_BPF_UNPRIV_DEFAULT_OFF=y'):
+                with self.assertRaisesRegex(ValueError, 'BPF_UNPRIV_DEFAULT_OFF'):
+                    a17.verify(None, profile.replace(default, value), 'fcm7', False)
         for bad in (data + b'\nCONFIG_QCA_CLD_WLAN=m', modular + b'\nCONFIG_CC_OPTIMIZE_FOR_SIZE=y'):
             with self.assertRaisesRegex(ValueError, 'CC_OPTIMIZE'):
                 a17.verify(None, bad, 'fcm7', False)
@@ -180,7 +178,7 @@ esac
             for entry in fragment.read_text().splitlines():
                 self.assertEqual(values.count(entry), 1, entry)
         log = self.build(A17_STAGE='fcm7', AMP_MODE='n')
-        self.assertIn('CONFIG_BPF_UNPRIV_DEFAULT_OFF=y', config.read_text().splitlines())
+        self.assertIn('# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set', config.read_text().splitlines())
         self.assertNotIn('--cfi-permissive', log)
         self.assertIn('LOCALVERSION=.revanta.2026.12.18', log)
         for key in ('TB_J706F_RAM_AUDIT', 'CFI_PERMISSIVE', 'SND_SOC_CS35L41'):
@@ -191,12 +189,13 @@ esac
         self.assertEqual(values, base.read_text().splitlines())
         for key in ('QCA_CLD_WLAN', 'TB_J706F_AUDIO', 'SND_SOC_CS35L41'):
             self.assertIn(f'CONFIG_{key}=m', values)
-        for key in ('CC_OPTIMIZE_FOR_PERFORMANCE', 'BPF_UNPRIV_DEFAULT_OFF', 'CFI_CLANG',
+        self.assertIn('# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set', values)
+        for key in ('CC_OPTIMIZE_FOR_PERFORMANCE', 'USERFAULTFD_MOVE', 'CFI_CLANG',
                     'SHADOW_CALL_STACK', 'KFENCE', 'USERFAULTFD', 'MODULE_SIG_ALL'):
             self.assertIn(f'CONFIG_{key}=y', values)
         self.assertIn('# CONFIG_ANDROID_LOW_MEMORY_KILLER is not set', values)
         self.build('dtbs', A17_STAGE='fcm7', WLAN_MODE='m', BOOT_AUDIT='y')
-        self.assertIn('CONFIG_BPF_UNPRIV_DEFAULT_OFF=y',
+        self.assertIn('# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set',
                       (self.work / 'out-wlan-module/.config').read_text().splitlines())
 
     def test_legacy_stages_and_compiler_overrides(self):

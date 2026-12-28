@@ -21,8 +21,10 @@ CGROUPS CGROUP_FREEZER MEMCG BLK_CGROUP CGROUP_SCHED PSI
 DMA_SHARED_BUFFER CMA DMA_CMA ION DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA
 SECURITY_SELINUX ANDROID_BINDER_IPC ANDROID_BINDERFS
 F2FS_FS F2FS_FS_ENCRYPTION FS_ENCRYPTION_INLINE_CRYPT BLK_INLINE_ENCRYPTION
+F2FS_FS_COMPRESSION F2FS_FS_LZO F2FS_FS_LZ4 F2FS_FS_ZSTD UNICODE
 FS_VERITY FS_VERITY_BUILTIN_SIGNATURES INCREMENTAL_FS
 EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP
+EROFS_FS_ZIP_ZSTD ZSTD_COMPRESS ZSTD_DECOMPRESS
 EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI LIBCRC32C LZ4_DECOMPRESS
 CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4
 HIDRAW HID_PLAYSTATION PLAYSTATION_FF HID_SONY SONY_FF TB_J706F_GPU_MEM TRACE_GPU_MEM
@@ -37,11 +39,12 @@ erofs_module_init policydb_read kgsl_trace_gpu_mem_global memory_reclaim_write
 FCM7 = """
 CC_IS_CLANG AS_IS_LLVM LD_IS_LLD CFI_CLANG CFI CFI_CLANG_SHADOW LTO_CLANG
 THINLTO SHADOW_CALL_STACK HAVE_MOVE_PMD HAVE_MOVE_PUD KFENCE USERFAULTFD
-MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG MODULE_SIG_ALL VMAP_STACK BPF_UNPRIV_DEFAULT_OFF
+MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG MODULE_SIG_ALL VMAP_STACK USERFAULTFD_MOVE
+MODULE_SIG_FORCE MODULE_SIG_SHA512 FUSE_FS FUSE_PASSTHROUGH WIREGUARD
 """.split()
 FCM7_SYMBOLS = """
 __cfi_check __cfi_slowpath __kfence_alloc kfence_init kfence_handle_page_fault
-SyS_close_range SyS_pidfd_getfd
+SyS_close_range SyS_pidfd_getfd SyS_openat2 SyS_epoll_pwait2
 """.split()
 
 
@@ -67,13 +70,10 @@ def verify(out, config, stage, linked, cfi_permissive=False):
         symbols.update(FCM7_SYMBOLS)
         modular = b"CONFIG_QCA_CLD_WLAN=m" in values
         required.add("CC_OPTIMIZE_FOR_PERFORMANCE" if modular else "CC_OPTIMIZE_FOR_SIZE")
-        disabled = {"ANDROID_LOW_MEMORY_KILLER",
+        disabled = {"ANDROID_LOW_MEMORY_KILLER", "BPF_UNPRIV_DEFAULT_OFF",
                     "CC_OPTIMIZE_FOR_SIZE" if modular else "CC_OPTIMIZE_FOR_PERFORMANCE"}
-        if {b"CONFIG_QCA_CLD_WLAN=y", b"CONFIG_TB_J706F_RAM_AUDIT=y"} <= values:
-            required.remove("BPF_UNPRIV_DEFAULT_OFF")
-            disabled.add("BPF_UNPRIV_DEFAULT_OFF")
-            if b"# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set" not in values:
-                raise ValueError("ROW RAM boot requires CONFIG_BPF_UNPRIV_DEFAULT_OFF disabled")
+        if b"# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set" not in values:
+            raise ValueError("Android netd requires CONFIG_BPF_UNPRIV_DEFAULT_OFF disabled")
         if cfi_permissive:
             required.add("CFI_PERMISSIVE")
         for key in sorted(disabled):
@@ -95,7 +95,7 @@ def verify(out, config, stage, linked, cfi_permissive=False):
         if stage == "fcm7":
             # SYSCALL_DEFINE3 emits sys_* aliases for the SyS_* bodies.
             # ThinLTO can retain just the alias used by the syscall table.
-            for name in ("close_range", "pidfd_getfd"):
+            for name in ("close_range", "pidfd_getfd", "openat2", "epoll_pwait2"):
                 if "sys_" + name in found:
                     found.add("SyS_" + name)
             # __read_mostly data survives even if the static handlers inline.

@@ -31,11 +31,20 @@
 extern int sysctl_unprivileged_userfaultfd;
 extern int handle_userfault(struct vm_fault *vmf, unsigned long reason);
 
-extern ssize_t mcopy_atomic(struct mm_struct *dst_mm, unsigned long dst_start,
+extern ssize_t mcopy_atomic(struct mm_struct *dst_mm, struct userfaultfd_ctx *ctx,
+			    unsigned long dst_start,
 			    unsigned long src_start, unsigned long len);
 extern ssize_t mfill_zeropage(struct mm_struct *dst_mm,
+			      struct userfaultfd_ctx *ctx,
 			      unsigned long dst_start,
 			      unsigned long len);
+extern ssize_t mfill_continue(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
+			      unsigned long start, unsigned long len);
+#ifdef CONFIG_USERFAULTFD_MOVE
+extern ssize_t move_pages_uffd(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
+			       unsigned long dst, unsigned long src,
+			       unsigned long len, __u64 mode);
+#endif
 
 /* mm helpers */
 static inline bool is_mergeable_vm_userfaultfd_ctx(struct vm_area_struct *vma,
@@ -51,14 +60,19 @@ static inline bool userfaultfd_missing(struct vm_area_struct *vma)
 
 static inline bool userfaultfd_armed(struct vm_area_struct *vma)
 {
-	return vma->vm_flags & (VM_UFFD_MISSING | VM_UFFD_WP);
+	return vma->vm_flags & __VM_UFFD_FLAGS;
+}
+
+static inline bool userfaultfd_minor(struct vm_area_struct *vma)
+{
+	return vma->vm_flags & VM_UFFD_MINOR;
 }
 
 extern int dup_userfaultfd(struct vm_area_struct *, struct list_head *);
 extern void dup_userfaultfd_complete(struct list_head *);
 
 extern void mremap_userfaultfd_prep(struct vm_area_struct *,
-				    struct vm_userfaultfd_ctx *);
+				    struct vm_userfaultfd_ctx *, bool keep_source);
 extern void mremap_userfaultfd_complete(struct vm_userfaultfd_ctx *,
 					unsigned long from, unsigned long to,
 					unsigned long len);
@@ -92,6 +106,11 @@ static inline bool userfaultfd_missing(struct vm_area_struct *vma)
 	return false;
 }
 
+static inline bool userfaultfd_minor(struct vm_area_struct *vma)
+{
+	return false;
+}
+
 static inline bool userfaultfd_armed(struct vm_area_struct *vma)
 {
 	return false;
@@ -108,7 +127,8 @@ static inline void dup_userfaultfd_complete(struct list_head *l)
 }
 
 static inline void mremap_userfaultfd_prep(struct vm_area_struct *vma,
-					   struct vm_userfaultfd_ctx *ctx)
+					  struct vm_userfaultfd_ctx *ctx,
+					  bool keep_source)
 {
 }
 

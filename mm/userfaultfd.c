@@ -16,10 +16,16 @@
 #include <linux/userfaultfd_k.h>
 #include <linux/mmu_notifier.h>
 #include <linux/hugetlb.h>
-#include <linux/pagemap.h>
 #include <linux/shmem_fs.h>
+#include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
 #include "internal.h"
+
+enum mfill_mode {
+	MFILL_COPY,
+	MFILL_ZEROPAGE,
+	MFILL_CONTINUE,
+};
 
 static int mcopy_atomic_pte(struct mm_struct *dst_mm,
 			    pmd_t *dst_pmd,
@@ -149,7 +155,65 @@ out_unlock:
 	return ret;
 }
 
-static pmd_t *mm_alloc_pmd(struct mm_struct *mm, unsigned long address)
+/*
+ * UFFDIO_CONTINUE maps the current shmem block. Unlike UFFDIO_COPY it
+ * must neither allocate a hole nor create a private anonymous page.
+ */
+static int mfill_continue_pte(pmd_t *pmd, struct vm_area_struct *vma,
+			      unsigned long addr)
+{
+#ifdef CONFIG_SHMEM
+	struct mm_struct *mm = vma->vm_mm;
+	struct inode *inode = file_inode(vma->vm_file);
+	pgoff_t index = linear_page_index(vma, addr);
+	struct page *page;
+	spinlock_t *ptl;
+	pte_t entry, *pte;
+	int ret;
+
+	ret = shmem_getpage(inode, index, &page, SGP_NOALLOC);
+	if (ret)
+		return ret == -ENOENT || ret == -EINVAL ? -EFAULT : ret;
+
+	ret = -EIO;
+	if (PageHWPoison(page))
+		goto release;
+
+	/* Private writable mappings must still fault for copy-on-write. */
+	flush_icache_page(vma, page);
+	entry = mk_pte(page, vma->vm_page_prot);
+	if (vma->vm_flags & VM_SHARED)
+		entry = maybe_mkwrite(pte_mkdirty(entry), vma->vm_flags);
+	else
+		entry = pte_wrprotect(entry);
+
+	pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+	ret = -EFAULT;
+	if (index >= DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE))
+		goto unlock;
+	ret = -EEXIST;
+	if (!pte_none(*pte))
+		goto unlock;
+
+	page_add_file_rmap(page, false);
+	inc_mm_counter(mm, mm_counter_file(page));
+	set_pte_at(mm, addr, pte, entry);
+	update_mmu_cache(vma, addr, pte);
+	ret = 0;
+unlock:
+	pte_unmap_unlock(pte, ptl);
+release:
+	unlock_page(page);
+	/* On success the installed PTE owns our page-cache reference. */
+	if (ret)
+		put_page(page);
+	return ret;
+#else
+	return -EINVAL;
+#endif
+}
+
+pmd_t *mm_alloc_pmd(struct mm_struct *mm, unsigned long address)
 {
 	pgd_t *pgd;
 	p4d_t *p4d;
@@ -176,6 +240,7 @@ static pmd_t *mm_alloc_pmd(struct mm_struct *mm, unsigned long address)
  * called with mmap_sem held, it will release mmap_sem before returning.
  */
 static __always_inline ssize_t __mcopy_atomic_hugetlb(struct mm_struct *dst_mm,
+					      struct userfaultfd_ctx *ctx,
 					      struct vm_area_struct *dst_vma,
 					      unsigned long dst_start,
 					      unsigned long src_start,
@@ -234,7 +299,7 @@ retry:
 		 * required to enforce the VM_MAYWRITE check done at
 		 * uffd registration time.
 		 */
-		if (!dst_vma->vm_userfaultfd_ctx.ctx)
+		if (dst_vma->vm_userfaultfd_ctx.ctx != ctx)
 			goto out_unlock;
 
 		if (dst_start < dst_vma->vm_start ||
@@ -388,6 +453,7 @@ out:
 #else /* !CONFIG_HUGETLB_PAGE */
 /* fail at build time if gcc attempts to use this */
 extern ssize_t __mcopy_atomic_hugetlb(struct mm_struct *dst_mm,
+				      struct userfaultfd_ctx *ctx,
 				      struct vm_area_struct *dst_vma,
 				      unsigned long dst_start,
 				      unsigned long src_start,
@@ -401,9 +467,12 @@ static __always_inline ssize_t mfill_atomic_pte(struct mm_struct *dst_mm,
 						unsigned long dst_addr,
 						unsigned long src_addr,
 						struct page **page,
-						bool zeropage)
+						enum mfill_mode mode)
 {
 	ssize_t err;
+
+	if (mode == MFILL_CONTINUE)
+		return mfill_continue_pte(dst_pmd, dst_vma, dst_addr);
 
 	/*
 	 * The normal page fault path for a shmem will invoke the
@@ -416,14 +485,14 @@ static __always_inline ssize_t mfill_atomic_pte(struct mm_struct *dst_mm,
 	 * and not in the radix tree.
 	 */
 	if (!(dst_vma->vm_flags & VM_SHARED)) {
-		if (!zeropage)
+		if (mode == MFILL_COPY)
 			err = mcopy_atomic_pte(dst_mm, dst_pmd, dst_vma,
 					       dst_addr, src_addr, page);
 		else
 			err = mfill_zeropage_pte(dst_mm, dst_pmd,
 						 dst_vma, dst_addr);
 	} else {
-		if (!zeropage)
+		if (mode == MFILL_COPY)
 			err = shmem_mcopy_atomic_pte(dst_mm, dst_pmd,
 						     dst_vma, dst_addr,
 						     src_addr, page);
@@ -436,10 +505,11 @@ static __always_inline ssize_t mfill_atomic_pte(struct mm_struct *dst_mm,
 }
 
 static __always_inline ssize_t __mcopy_atomic(struct mm_struct *dst_mm,
+					      struct userfaultfd_ctx *ctx,
 					      unsigned long dst_start,
 					      unsigned long src_start,
 					      unsigned long len,
-					      bool zeropage)
+					      enum mfill_mode mode)
 {
 	struct vm_area_struct *dst_vma;
 	ssize_t err;
@@ -478,7 +548,7 @@ retry:
 	 * enforce the VM_MAYWRITE check done at uffd registration
 	 * time.
 	 */
-	if (!dst_vma->vm_userfaultfd_ctx.ctx)
+	if (dst_vma->vm_userfaultfd_ctx.ctx != ctx)
 		goto out_unlock;
 
 	if (dst_start < dst_vma->vm_start ||
@@ -497,9 +567,12 @@ retry:
 	/*
 	 * If this is a HUGETLB vma, pass off to appropriate routine
 	 */
+	if (mode == MFILL_CONTINUE &&
+	    (!userfaultfd_minor(dst_vma) || !vma_is_shmem(dst_vma)))
+		goto out_unlock;
 	if (is_vm_hugetlb_page(dst_vma))
-		return  __mcopy_atomic_hugetlb(dst_mm, dst_vma, dst_start,
-						src_start, len, zeropage);
+		return __mcopy_atomic_hugetlb(dst_mm, ctx, dst_vma, dst_start,
+					       src_start, len, mode == MFILL_ZEROPAGE);
 
 	if (!vma_is_anonymous(dst_vma) && !vma_is_shmem(dst_vma))
 		goto out_unlock;
@@ -549,7 +622,7 @@ retry:
 		BUG_ON(pmd_trans_huge(*dst_pmd));
 
 		err = mfill_atomic_pte(dst_mm, dst_pmd, dst_vma, dst_addr,
-				       src_addr, &page, zeropage);
+				       src_addr, &page, mode);
 		cond_resched();
 
 		if (unlikely(err == -ENOENT)) {
@@ -595,14 +668,23 @@ out:
 	return copied ? copied : err;
 }
 
-ssize_t mcopy_atomic(struct mm_struct *dst_mm, unsigned long dst_start,
+ssize_t mcopy_atomic(struct mm_struct *dst_mm, struct userfaultfd_ctx *ctx,
+		     unsigned long dst_start,
 		     unsigned long src_start, unsigned long len)
 {
-	return __mcopy_atomic(dst_mm, dst_start, src_start, len, false);
+	return __mcopy_atomic(dst_mm, ctx, dst_start, src_start, len, MFILL_COPY);
 }
 
-ssize_t mfill_zeropage(struct mm_struct *dst_mm, unsigned long start,
-		       unsigned long len)
+ssize_t mfill_zeropage(struct mm_struct *dst_mm, struct userfaultfd_ctx *ctx,
+		       unsigned long start, unsigned long len)
 {
-	return __mcopy_atomic(dst_mm, start, 0, len, true);
+	return __mcopy_atomic(dst_mm, ctx, start, 0, len, MFILL_ZEROPAGE);
+}
+
+ssize_t mfill_continue(struct mm_struct *mm, struct userfaultfd_ctx *ctx,
+		       unsigned long start, unsigned long len)
+{
+	/* Publish writes made via the manager's mapping before the new PTE. */
+	smp_wmb();
+	return __mcopy_atomic(mm, ctx, start, 0, len, MFILL_CONTINUE);
 }

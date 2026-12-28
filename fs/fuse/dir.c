@@ -506,6 +506,10 @@ static int fuse_create_open(struct inode *dir, struct dentry *entry,
 	if (err)
 		goto out_free_ff;
 
+	ff->open_flags = outopen.open_flags;
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	fuse_passthrough_setup(ff, outopen.passthrough_fh, flags);
+#endif
 	err = -EIO;
 	if (!S_ISREG(outentry.attr.mode) || invalid_nodeid(outentry.nodeid) ||
 	    fuse_invalid_attr(&outentry.attr))
@@ -513,7 +517,6 @@ static int fuse_create_open(struct inode *dir, struct dentry *entry,
 
 	ff->fh = outopen.fh;
 	ff->nodeid = outentry.nodeid;
-	ff->open_flags = outopen.open_flags;
 	inode = fuse_iget(dir->i_sb, outentry.nodeid, outentry.generation,
 			  &outentry.attr, entry_attr_timeout(&outentry), 0);
 	if (!inode) {

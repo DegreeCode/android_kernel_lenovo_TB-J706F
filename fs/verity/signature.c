@@ -44,6 +44,23 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
 	const struct inode *inode = vi->inode;
 	const struct fsverity_hash_alg *hash_alg = vi->tree_params.hash_alg;
 	const u32 sig_size = le32_to_cpu(desc->sig_size);
+
+	if (desc_size < sizeof(*desc) || sig_size > desc_size - sizeof(*desc)) {
+		fsverity_err(inode, "Signature overflows verity descriptor");
+		return -EBADMSG;
+	}
+
+	return fsverity_verify_digest_signature(inode, desc->signature, sig_size,
+						vi->measurement,
+						hash_alg - fsverity_hash_algs);
+}
+
+/* IncFS constructs its own descriptor and uses the same keyring and policy. */
+int fsverity_verify_digest_signature(const struct inode *inode,
+				     const u8 *signature, size_t sig_size,
+				     const u8 *digest, unsigned int alg)
+{
+	const struct fsverity_hash_alg *hash_alg;
 	struct fsverity_signed_digest *d;
 	int err;
 
@@ -56,10 +73,9 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
 		return 0;
 	}
 
-	if (sig_size > desc_size - sizeof(*desc)) {
-		fsverity_err(inode, "Signature overflows verity descriptor");
-		return -EBADMSG;
-	}
+	hash_alg = fsverity_get_hash_alg(inode, alg);
+	if (IS_ERR(hash_alg))
+		return PTR_ERR(hash_alg);
 
 	if (fsverity_keyring->keys.nr_leaves_on_tree == 0) {
 		/*
@@ -83,10 +99,10 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
 	memcpy(d->magic, "FSVerity", 8);
 	d->digest_algorithm = cpu_to_le16(hash_alg - fsverity_hash_algs);
 	d->digest_size = cpu_to_le16(hash_alg->digest_size);
-	memcpy(d->digest, vi->measurement, hash_alg->digest_size);
+	memcpy(d->digest, digest, hash_alg->digest_size);
 
 	err = verify_pkcs7_signature(d, sizeof(*d) + hash_alg->digest_size,
-				     desc->signature, sig_size,
+				     signature, sig_size,
 				     fsverity_keyring,
 				     VERIFYING_UNSPECIFIED_SIGNATURE,
 				     NULL, NULL);
@@ -107,9 +123,11 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
 	}
 
 	pr_debug("Valid signature for file measurement %s:%*phN\n",
-		 hash_alg->name, hash_alg->digest_size, vi->measurement);
+		 hash_alg->name, hash_alg->digest_size, digest);
 	return 0;
 }
+
+EXPORT_SYMBOL_GPL(fsverity_verify_digest_signature);
 
 #ifdef CONFIG_SYSCTL
 static struct ctl_table_header *fsverity_sysctl_header;

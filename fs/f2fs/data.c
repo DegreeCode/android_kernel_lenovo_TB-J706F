@@ -2254,7 +2254,7 @@ int f2fs_read_multi_pages(struct compress_ctx *cc, struct bio **bio_ret,
 
 	/* cluster was overwritten as normal cluster */
 	if (dn.data_blkaddr != COMPRESS_ADDR)
-		goto out;
+		goto out_put_dnode;
 
 	for (i = 1; i < cc->cluster_size; i++) {
 		block_t blkaddr;
@@ -3153,6 +3153,9 @@ next:
 			retry = 0;
 		}
 	}
+	/* Writeback may skip every page after allocating an empty cluster. */
+	if (cc.rpages)
+		f2fs_destroy_compress_ctx(&cc);
 #endif
 	if (retry) {
 		index = 0;

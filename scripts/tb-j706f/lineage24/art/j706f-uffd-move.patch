@@ -1,0 +1,25 @@
+diff --git a/runtime/gc/collector/mark_compact.cc b/runtime/gc/collector/mark_compact.cc
+--- a/runtime/gc/collector/mark_compact.cc
++++ b/runtime/gc/collector/mark_compact.cc
+@@ -1125,5 +1125,20 @@
+   if ((gUffdFeatures & UFFD_FEATURE_MOVE) != 0 && gMoveIoctlRequested) {
+-    // MOVE ioctl isn't available before 6.1 even on target devices.
++    // The J706F 4.14 backport implements MOVE for private anonymous pages.
++    // Probe an actual registered range in this process, including the app
++    // seccomp filter. A failed probe leaves the collector on COPY.
++    if (kIsTargetAndroid && !IsKernelVersionAtLeast(6, 1)) {
++      struct utsname uts;
++      if (uname(&uts) != 0) {
++        return false;
++      }
++      constexpr char kRam[] = "4.14.357.revanta.";
++      constexpr char kRom[] = "4.14.357-revanta.";
++      if (strncmp(uts.release, kRam, sizeof(kRam) - 1) != 0 &&
++          strncmp(uts.release, kRom, sizeof(kRom) - 1) != 0) {
++        return false;
++      }
++      return move_ioctl(0);
++    }
+     DCHECK(IsKernelVersionAtLeast(6, 1));
+     static bool safe_to_use_move = [&]() {
+       // Handle the case of no lts in the release by initializing to 0.

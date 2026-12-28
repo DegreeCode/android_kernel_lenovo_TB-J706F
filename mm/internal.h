@@ -124,6 +124,10 @@ unsigned long mem_cgroup_proactive_reclaim(struct mem_cgroup *memcg,
  */
 extern pmd_t *mm_find_pmd(struct mm_struct *mm, unsigned long address);
 
+#ifdef CONFIG_USERFAULTFD
+pmd_t *mm_alloc_pmd(struct mm_struct *mm, unsigned long address);
+#endif
+
 /*
  * in mm/page_alloc.c
  */

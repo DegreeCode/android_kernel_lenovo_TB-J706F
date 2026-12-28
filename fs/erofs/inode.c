@@ -26,6 +26,7 @@ static struct page *erofs_read_inode(struct inode *inode,
 	struct page *page;
 	struct erofs_inode_compact *dic;
 	struct erofs_inode_extended *die, *copied = NULL;
+	union erofs_inode_i_u iu;
 	unsigned int ifmt;
 	int err;
 
@@ -120,11 +121,7 @@ static struct page *erofs_read_inode(struct inode *inode,
 		inode->i_ctime.tv_nsec = le32_to_cpu(die->i_ctime_nsec);
 
 		inode->i_size = le64_to_cpu(die->i_size);
-
-		/* total blocks for compressed files */
-		if (erofs_inode_is_data_compressed(vi->datalayout))
-			nblks = le32_to_cpu(die->i_u.compressed_blocks);
-
+		iu = die->i_u;
 		kfree(copied);
 		break;
 	case EROFS_INODE_LAYOUT_COMPACT:
@@ -160,8 +157,7 @@ static struct page *erofs_read_inode(struct inode *inode,
 		inode->i_ctime.tv_nsec = sbi->build_time_nsec;
 
 		inode->i_size = le32_to_cpu(dic->i_size);
-		if (erofs_inode_is_data_compressed(vi->datalayout))
-			nblks = le32_to_cpu(dic->i_u.compressed_blocks);
+		iu = dic->i_u;
 		break;
 	default:
 		erofs_err(inode->i_sb,
@@ -169,6 +165,35 @@ static struct page *erofs_read_inode(struct inode *inode,
 			  erofs_inode_version(ifmt), vi->nid);
 		err = -EOPNOTSUPP;
 		goto err_out;
+	}
+
+	if (inode->i_size < 0) {
+		erofs_err(inode->i_sb, "negative i_size @ nid %llu", vi->nid);
+		err = -EFSCORRUPTED;
+		goto err_out;
+	}
+
+	/* total blocks for compressed files */
+	if (erofs_inode_is_data_compressed(vi->datalayout)) {
+		nblks = le32_to_cpu(iu.compressed_blocks);
+	} else if (vi->datalayout == EROFS_INODE_CHUNK_BASED) {
+		vi->chunkformat = le16_to_cpu(iu.c.format);
+		if (vi->chunkformat & ~EROFS_CHUNK_FORMAT_ALL) {
+			erofs_err(inode->i_sb,
+				  "unsupported chunk format %x of nid %llu",
+				  vi->chunkformat, vi->nid);
+			err = -EOPNOTSUPP;
+			goto err_out;
+		}
+		vi->chunkbits = sb->s_blocksize_bits +
+			(vi->chunkformat & EROFS_CHUNK_FORMAT_BLKBITS_MASK);
+		if (vi->chunkbits >= 32) {
+			erofs_err(inode->i_sb,
+				  "unsupported chunk bits %u of nid %llu",
+				  vi->chunkbits, vi->nid);
+			err = -EOPNOTSUPP;
+			goto err_out;
+		}
 	}
 
 	inode->i_mtime.tv_sec = inode->i_ctime.tv_sec;

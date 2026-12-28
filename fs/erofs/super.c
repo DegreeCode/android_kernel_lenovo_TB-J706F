@@ -229,6 +229,11 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 		case Z_EROFS_COMPRESSION_LZ4:
 			ret = z_erofs_load_lz4_config(sb, dsb, data, size);
 			break;
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
+		case Z_EROFS_COMPRESSION_ZSTD:
+			ret = z_erofs_load_zstd_config(sb, data, size);
+			break;
+#endif
 		default:
 			DBG_BUGON(1);
 			ret = -EFAULT;
@@ -297,6 +302,11 @@ static int erofs_read_superblock(struct super_block *sb)
 			  blkszbits);
 		goto out;
 	}
+	if (dsb->dirblkbits) {
+		erofs_err(sb, "unsupported dirblkbits %u", dsb->dirblkbits);
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
 
 	if (!check_layout_compatibility(sb, dsb))
 		goto out;
@@ -309,6 +319,17 @@ static int erofs_read_superblock(struct super_block *sb)
 	}
 	sbi->blocks = le32_to_cpu(dsb->blocks);
 	sbi->meta_blkaddr = le32_to_cpu(dsb->meta_blkaddr);
+	sbi->packed_nid = le64_to_cpu(dsb->packed_nid);
+	/* The device table shares its incompat bit with HEAD2.  We support
+	 * single-device images only; reject any real extra devices explicitly.
+	 */
+	if (le16_to_cpu(dsb->extra_devices)) {
+		erofs_err(sb, "multi-device images are not supported (%u extra devices)",
+			  le16_to_cpu(dsb->extra_devices));
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	sbi->device_id_mask = 0;
 #ifdef CONFIG_EROFS_FS_XATTR
 	sbi->xattr_blkaddr = le32_to_cpu(dsb->xattr_blkaddr);
 #endif
@@ -598,6 +619,15 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	if (err)
 		return err;
 
+	if (erofs_sb_has_fragments(sbi) && sbi->packed_nid) {
+		struct inode *packed;
+
+		packed = erofs_iget(sb, sbi->packed_nid, false);
+		if (IS_ERR(packed))
+			return PTR_ERR(packed);
+		sbi->packed_inode = packed;
+	}
+
 	erofs_info(sb, "mounted with opts: %s, root inode @ nid %llu.",
 		   (char *)data, ROOT_NID(sbi));
 	return 0;
@@ -625,6 +655,9 @@ static void erofs_kill_sb(struct super_block *sb)
 	sbi = EROFS_SB(sb);
 	if (!sbi)
 		return;
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
+	kvfree(sbi->zstd);
+#endif
 	kfree(sbi);
 	sb->s_fs_info = NULL;
 }
@@ -641,6 +674,8 @@ static void erofs_put_super(struct super_block *sb)
 	iput(sbi->managed_cache);
 	sbi->managed_cache = NULL;
 #endif
+	iput(sbi->packed_inode);
+	sbi->packed_inode = NULL;
 }
 
 static struct file_system_type erofs_fs_type = {

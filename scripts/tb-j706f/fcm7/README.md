@@ -44,6 +44,21 @@ address with a jump-table entry are omitted from embedded kallsyms.
 The full ELF and System.map retain those labels. Other
 profiles retain the legacy assembler, linker and kernel LMK defaults.
 
+Both fcm7 driver profiles require SHA-512 module signatures. Package the
+modules from the same build as the kernel. The FUSE daemon negotiates
+passthrough during INIT and assigns a backing file per OPEN or CREATE.
+Asynchronous requests keep a reference to the lower file through completion.
+NOWAIT requires support from the lower filesystem.
+The profile also builds the WireGuard driver into the kernel.
+
+The arm64 and compat syscall tables expose `openat2` and `epoll_pwait2`.
+`statx` reports the mount ID and mount-root attribute. Binder adds freeze
+notifications, extended errors and one-way spam reporting. Binder defers
+descriptor installation until delivery so a frozen receiver can coalesce
+matching one-way updates containing individual descriptors and arrays.
+SELinux policies that opt into the `memfd_class` capability can distinguish
+`memfd_file` objects. Legacy policies retain their existing file labels.
+
 ## Instrumentation and guest checks
 
 Use the [extended BPF setup](../lineage24/README.md) first. Install secilc
@@ -54,7 +69,14 @@ minimal, enforcing test policy. Never deploy either to the tablet.
 ```sh
 export J706F_FCM7=y J706F_BPF_OBJECTS="$BPF_BUILD/objects"
 bash "$kit/virt/check.sh" "$out/arch/arm64/boot/Image"
+bash "$kit/virt/check-fs22.sh" "$out/arch/arm64/boot/Image"
 ```
+
+The core guest loads a version 33 policy and checks the named memfd and
+userfaultfd transitions. The filesystem guest needs erofs-utils 1.8 or
+newer with LZ4 and Zstd, and f2fs-tools with compression and casefold
+support. It uses a disposable F2FS image for IncFS v2, fs-verity and
+FUSE passthrough AIO and NOWAIT tests.
 
 For the signed module test use an external job directory containing
 `Image` (byte-identical to the output above), `passed` (the kernel release)
@@ -80,8 +102,12 @@ unloads the matching signed header module twice.
   retains SELinux checks and defaults to restricting full-fault handling.
   Unprivileged callers with an appropriate policy can request
   UFFD_USER_MODE_ONLY. The guest tests anonymous missing pages, copy and
-  zero page operations. It grants no permission on ROW. Android ART and
-  additional UFFD features need separate qualification.
+  zero page operations. Shared-memory minor faults use `UFFDIO_CONTINUE`.
+  `MREMAP_DONTUNMAP` preserves the source mapping for subsequent faults.
+  The profile enables `CONFIG_USERFAULTFD_MOVE` for anonymous base pages.
+  Pair this kernel with the [Revanta ART probe](../lineage24/art/j706f-uffd-move.patch)
+  on Android 17. The upstream collector assumes a Linux 6.x kernel
+  when the MOVE flag is active.
 * The fcm7 profile uses userspace
   [lmkd](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-11.0.0_r1/lmkd.cpp)
   with PSI and memory cgroups available. The pressure test runs only in a

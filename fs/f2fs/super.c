@@ -3892,6 +3892,9 @@ free_bio_info:
 
 #ifdef CONFIG_UNICODE
 	utf8_unload(sb->s_encoding);
+	/* A recovery retry reuses this superblock. */
+	sb->s_encoding = NULL;
+	sb->s_encoding_flags = 0;
 #endif
 free_options:
 #ifdef CONFIG_QUOTA

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0
+config WIREGUARD
+	tristate "WireGuard secure network tunnel"
+	depends on INET
+	depends on IPV6 || !IPV6
+	select NET_UDP_TUNNEL
+	select DST_CACHE
+	select CRYPTO
+	select CRYPTO_ALGAPI
+	help
+	  Provide a WireGuard network interface controlled through generic
+	  netlink. The module is called wireguard. See www.wireguard.com
+	  for configuration details.
+
+config WIREGUARD_DEBUG
+	bool "WireGuard debugging checks and verbose messages"
+	depends on WIREGUARD
+	help
+	  Enable the driver's built-in self-tests and extra logging for
+	  handshake and packet processing. Leave this disabled for normal use.

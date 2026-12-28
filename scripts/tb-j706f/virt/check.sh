@@ -33,10 +33,28 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
 fi
 if [[ ${J706F_FCM7:-n} == y ]]; then
     memory="$here/../fcm7/guest"
-    cp "$tools/include/uapi/linux/userfaultfd.h" include/linux/
+    mkdir -p include/linux/android
+    cp "$tools"/include/uapi/linux/{openat2,time_types,stat,userfaultfd,wireguard}.h include/linux/
+    cp "$tools"/include/uapi/linux/android/{binder,binderfs}.h include/linux/android/
+    units+=("$here/phase22test.c")
     flags+=(-DJ706F_FCM7)
     units+=("$memory"/{movetest,sampling,mmtest,uffdtest,unix_dgram}.c)
-    secilc -c 30 -U deny -o guest.policy -f /dev/null "$memory/guest.cil"
+    secilc -c 33 -U deny -o guest.policy -f /dev/null "$memory/guest.cil"
+    # Older host secilc lacks the name of Android's memfd_class bit.
+    # Set it only in this disposable fixture, after checking the entire
+    # policy header and its one-word open_perms capability bitmap.
+    python3 - <<'GUEST'
+from pathlib import Path
+import struct
+p = Path("guest.policy")
+policy = bytearray(p.read_bytes())
+header = struct.pack("<II8s8IQ", 0xf97cff8c, 8, b"SE Linux", 33, 0, 8, 9,
+                     64, 64, 1, 0, 1 << 1)
+if not policy.startswith(header):
+    raise SystemExit("Unexpected SELinux fixture header or capabilities")
+struct.pack_into("<Q", policy, len(header) - 8, (1 << 1) | (1 << 13))
+p.write_bytes(policy)
+GUEST
 fi
 "$cc" "${flags[@]}" -o init "${units[@]}"
 # In the guest CMA comes from the command line instead of the Pearl DT.
@@ -83,9 +101,11 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     grep -q '^VIRT CONNECTIVITY attached=14 detached=14' guest.log
 fi
 if [[ ${J706F_FCM7:-n} == y ]]; then
-    for test in memory_pressure move_tables kfence uffd unix_dgram; do
+    for test in memory_pressure move_tables kfence uffd unix_dgram phase22 phase22_uffd; do
         grep -q "^VIRT PASS $test " guest.log
     done
+    grep -q '^VIRT PHASE22 policy=33 memfd_class=13 write=ok read=denied' guest.log
+    grep -q '^VIRT PHASE22 uffd_move=tested' guest.log
 fi
 if grep -Eq 'BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|VIRT FAIL|VIRT SKIP|CFI failure' guest.log; then
     echo "Guest kernel or functional failure" >&2

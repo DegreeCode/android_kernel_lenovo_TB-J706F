@@ -80,9 +80,19 @@ enum {
 	POLICYDB_CAPABILITY_NNP_NOSUID_TRANSITION,
 	__POLICYDB_CAPABILITY_MAX
 };
-#define POLICYDB_CAPABILITY_MAX (__POLICYDB_CAPABILITY_MAX - 1)
 
-extern const char *selinux_policycap_names[__POLICYDB_CAPABILITY_MAX];
+/* ACK android16-6.12 assigns bit 13. Keep older capability numbers. */
+#define POLICYDB_CAPABILITY_MEMFD_CLASS 13
+#define POLICYDB_CAPABILITY_NAMES_MAX (POLICYDB_CAPABILITY_MEMFD_CLASS + 1)
+#define POLICYDB_CAPABILITY_MAX POLICYDB_CAPABILITY_MEMFD_CLASS
+
+extern const char *selinux_policycap_names[POLICYDB_CAPABILITY_NAMES_MAX];
+
+/*
+ * ANDROID: selinux_state is part of the KMI, so keep backported policy
+ * capabilities outside of its policycap array.
+ */
+extern bool selinux_memfd_class_policycap;
 
 /*
  * type_datum properties
@@ -178,6 +188,11 @@ static inline bool selinux_policycap_nnp_nosuid_transition(void)
 	struct selinux_state *state = &selinux_state;
 
 	return state->policycap[POLICYDB_CAPABILITY_NNP_NOSUID_TRANSITION];
+}
+
+static inline bool selinux_policycap_memfd_class(void)
+{
+	return selinux_memfd_class_policycap;
 }
 
 static inline bool selinux_android_nlroute_getlink(void)

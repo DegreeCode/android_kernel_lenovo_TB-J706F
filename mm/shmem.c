@@ -73,6 +73,7 @@ static struct vfsmount *shm_mnt;
 #include <linux/magic.h>
 #include <linux/syscalls.h>
 #include <linux/fcntl.h>
+#include <linux/memfd.h>
 #include <uapi/linux/memfd.h>
 #include <linux/userfaultfd_k.h>
 #include <linux/rmap.h>
@@ -1655,6 +1656,19 @@ repeat:
 		goto unlock;
 	}
 
+	/* A cached or swapped-out block exists, but the PTE is absent.
+	 * Release the page before the fault handler drops mmap_sem and
+	 * waits for the manager to lock this same page in UFFDIO_CONTINUE.
+	 */
+	if ((page || swap.val) && vma && userfaultfd_minor(vma)) {
+		if (page) {
+			unlock_page(page);
+			put_page(page);
+		}
+		*fault_type = handle_userfault(vmf, VM_UFFD_MINOR);
+		return 0;
+	}
+
 	if (page && sgp == SGP_WRITE)
 		mark_page_accessed(page);
 
@@ -1670,6 +1684,8 @@ repeat:
 		*pagep = page;
 		return 0;
 	}
+	if (sgp == SGP_NOALLOC && !swap.val)
+		return -ENOENT;
 
 	/*
 	 * Fast cache lookup did not find it:
@@ -2018,7 +2034,7 @@ static int shmem_fault(struct vm_fault *vmf)
 
 	sgp = SGP_CACHE;
 
-	if ((vma->vm_flags & VM_NOHUGEPAGE) ||
+	if (userfaultfd_minor(vma) || (vma->vm_flags & VM_NOHUGEPAGE) ||
 	    test_bit(MMF_DISABLE_THP, &vma->vm_mm->flags))
 		sgp = SGP_NOHUGE;
 	else if (vma->vm_flags & VM_HUGEPAGE)
@@ -3779,6 +3795,8 @@ SYSCALL_DEFINE2(memfd_create,
 	int fd, error;
 	char *name;
 	long len;
+	const struct qstr qname = QSTR_INIT(MEMFD_ANON_NAME,
+					    sizeof(MEMFD_ANON_NAME) - 1);
 
 	if ((flags & MFD_NOEXEC_SEAL) && (flags & MFD_EXEC))
 		return -EINVAL;
@@ -3843,6 +3861,12 @@ SYSCALL_DEFINE2(memfd_create,
 		error = PTR_ERR(file);
 		goto err_fd;
 	}
+
+	error = security_inode_init_security_anon(file_inode(file),
+						  &qname, NULL);
+	if (error)
+		goto err_file;
+
 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
 	file->f_flags |= O_RDWR | O_LARGEFILE;
 
@@ -3863,6 +3887,8 @@ SYSCALL_DEFINE2(memfd_create,
 	kfree(name);
 	return fd;
 
+err_file:
+	fput(file);
 err_fd:
 	put_unused_fd(fd);
 err_name:

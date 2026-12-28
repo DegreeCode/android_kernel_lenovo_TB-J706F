@@ -37,6 +37,8 @@ config NET_CORE
 
 if NET_CORE
 
+source "drivers/net/wireguard/Kconfig"
+
 config BONDING
 	tristate "Bonding driver support"
 	depends on INET

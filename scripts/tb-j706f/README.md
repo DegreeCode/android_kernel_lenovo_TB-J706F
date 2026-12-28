@@ -43,10 +43,16 @@ selects `audit.fragment`. For fcm7 bringup only, `CFI_PERMISSIVE=y` selects
 to direct `row.py` and `ramboot.py` checks for this diagnostic profile.
 The default and the separate CFI ELF qualification check require enforcement.
 
-For private S630601 RAM boots, `A17_STAGE=fcm7 WLAN_MODE=y BOOT_AUDIT=y`
-uses the ROW default for `CONFIG_BPF_UNPRIV_DEFAULT_OFF` (disabled). The
-Android 11 network statistics service needs access to pinned BPF maps during
-startup. Other fcm7 builds take the setting from the A17 defconfig.
+Both fcm7 driver profiles disable `CONFIG_BPF_UNPRIV_DEFAULT_OFF`. ROW
+network statistics need access to pinned maps during startup, and the
+Android 17 netd kernel test expects this default. The kernel applies the
+existing capability, object permissions and SELinux checks.
+
+Before building the Android 17 ART APEX for this kernel, apply the
+[J706F collector patch](lineage24/art/j706f-uffd-move.patch) from the
+kernel root with `bash scripts/tb-j706f/lineage24/art/integrate.sh "$ANDROID_BUILD_TOP/art" --apply`.
+The input is the Android 17 r1 / LineageOS 24 collector. The patch lets
+ART probe MOVE on Revanta 4.14 and keep COPY when the probe fails.
 
 `dtbs` checks the hardened config and ROW trees. `full` (default) also builds
 and verifies the ARM64 image, embedded config and each module in

@@ -589,6 +589,36 @@ out:
 	return dentry;
 }
 
+static int binder_features_show(struct seq_file *m, void *unused)
+{
+	seq_puts(m, "1\n");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(binder_features);
+
+static int init_binder_features(struct super_block *sb)
+{
+	static const char * const features[] = {
+		"oneway_spam_detection",
+		"extended_error",
+		"freeze_notification",
+	};
+	struct dentry *dir, *entry;
+	size_t i;
+
+	dir = binderfs_create_dir(sb->s_root, "features");
+	if (IS_ERR(dir))
+		return PTR_ERR(dir);
+
+	for (i = 0; i < ARRAY_SIZE(features); i++) {
+		entry = binderfs_create_file(dir, features[i],
+					     &binder_features_fops, NULL);
+		if (IS_ERR(entry))
+			return PTR_ERR(entry);
+	}
+	return 0;
+}
+
 static int init_binder_logs(struct super_block *sb)
 {
 	struct dentry *binder_logs_root_dir, *dentry, *proc_log_dir;
@@ -729,6 +759,10 @@ static int binderfs_fill_super(struct super_block *sb, void *data, int silent)
 		if (*name == ',')
 			name++;
 	}
+
+	ret = init_binder_features(sb);
+	if (ret)
+		return ret;
 
 	if (info->mount_opts.stats_mode == STATS_GLOBAL)
 		return init_binder_logs(sb);

@@ -140,7 +140,7 @@ struct mtree *incfs_alloc_mtree(struct mem_range signature,
 	int blocks_in_level[INCFS_MAX_MTREE_LEVELS];
 	int blocks = data_block_count;
 
-	if (data_block_count <= 0)
+	if (data_block_count < 0)
 		return ERR_PTR(-EINVAL);
 
 	error = incfs_parse_signature(signature, &si);
@@ -233,3 +233,55 @@ int incfs_calc_digest(struct incfs_hash_alg *alg, struct mem_range data,
 	return crypto_shash_digest(desc, data.data, data.len, digest.data);
 }
 
+
+static int incfs_mtree_geometry(enum incfs_hash_tree_algorithm alg, loff_t size,
+				size_t *depth_out, size_t *hash_blocks_out)
+{
+	int hash_per_block;
+	size_t blocks;
+	size_t depth = 0;
+	size_t total_blocks = 0;
+
+	if (alg != INCFS_HASH_TREE_SHA256)
+		return -ENOTSUPP;
+
+	hash_per_block = INCFS_DATA_FILE_BLOCK_SIZE / SHA256_DIGEST_SIZE;
+	if (size <= 0)
+		blocks = 0;
+	else
+		blocks = (size + INCFS_DATA_FILE_BLOCK_SIZE - 1) /
+			 INCFS_DATA_FILE_BLOCK_SIZE;
+
+	while (blocks > 1) {
+		if (depth >= INCFS_MAX_MTREE_LEVELS)
+			return -E2BIG;
+
+		blocks = (blocks + hash_per_block - 1) / hash_per_block;
+		total_blocks += blocks;
+		depth++;
+	}
+
+	if (depth_out)
+		*depth_out = depth;
+	if (hash_blocks_out)
+		*hash_blocks_out = total_blocks;
+	return 0;
+}
+
+size_t incfs_get_mtree_depth(enum incfs_hash_tree_algorithm alg, loff_t size)
+{
+	size_t depth = 0;
+
+	if (incfs_mtree_geometry(alg, size, &depth, NULL))
+		return 0;
+	return depth;
+}
+
+size_t incfs_get_mtree_hash_count(enum incfs_hash_tree_algorithm alg, loff_t size)
+{
+	size_t blocks = 0;
+
+	if (incfs_mtree_geometry(alg, size, NULL, &blocks))
+		return 0;
+	return blocks;
+}

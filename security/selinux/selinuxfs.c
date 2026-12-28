@@ -1895,11 +1895,10 @@ static int sel_make_policycap(struct selinux_fs_info *fsi)
 	sel_remove_entries(fsi->policycap_dir);
 
 	for (iter = 0; iter <= POLICYDB_CAPABILITY_MAX; iter++) {
-		if (iter < ARRAY_SIZE(selinux_policycap_names))
-			dentry = d_alloc_name(fsi->policycap_dir,
-					      selinux_policycap_names[iter]);
-		else
-			dentry = d_alloc_name(fsi->policycap_dir, "unknown");
+		if (!selinux_policycap_names[iter])
+			continue;
+		dentry = d_alloc_name(fsi->policycap_dir,
+				      selinux_policycap_names[iter]);
 
 		if (dentry == NULL)
 			return -ENOMEM;

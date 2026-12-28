@@ -109,10 +109,95 @@ err_out:
 	return err;
 }
 
+static int erofs_map_blocks_chunk(struct inode *inode,
+				  struct erofs_map_blocks *map)
+{
+	struct erofs_inode *const vi = EROFS_I(inode);
+	struct super_block *sb = inode->i_sb;
+	unsigned int unit;
+	u64 chunknr;
+	erofs_off_t pos;
+	struct page *page;
+	void *kaddr;
+	int err = 0;
+
+	if (vi->chunkformat & EROFS_CHUNK_FORMAT_INDEXES)
+		unit = sizeof(struct erofs_inode_chunk_index);
+	else
+		unit = EROFS_BLOCK_MAP_ENTRY_SIZE;
+
+	chunknr = map->m_la >> vi->chunkbits;
+	pos = ALIGN(iloc(EROFS_SB(sb), vi->nid) + vi->inode_isize +
+		    vi->xattr_isize, unit) + (erofs_off_t)unit * chunknr;
+	if (pos >= blknr_to_addr(EROFS_SB(sb)->blocks)) {
+		erofs_err(sb, "chunk index out of range @ nid %llu", vi->nid);
+		return -EFSCORRUPTED;
+	}
+
+	page = erofs_get_meta_page(sb, erofs_blknr(pos));
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	kaddr = kmap_atomic(page);
+	map->m_la = chunknr << vi->chunkbits;
+	map->m_plen = min_t(erofs_off_t, 1ULL << vi->chunkbits,
+			    round_up(inode->i_size - map->m_la, EROFS_BLKSIZ));
+
+	if (!(vi->chunkformat & EROFS_CHUNK_FORMAT_INDEXES)) {
+		__le32 blkaddr;
+
+		memcpy(&blkaddr, kaddr + erofs_blkoff(pos), sizeof(blkaddr));
+		if (le32_to_cpu(blkaddr) == (u32)EROFS_NULL_ADDR) {
+			map->m_flags = 0;
+		} else {
+			map->m_pa = blknr_to_addr(le32_to_cpu(blkaddr));
+			map->m_flags = EROFS_MAP_MAPPED;
+		}
+	} else {
+		struct erofs_inode_chunk_index idx;
+
+		memcpy(&idx, kaddr + erofs_blkoff(pos), sizeof(idx));
+		if (le16_to_cpu(idx.device_id)) {
+			erofs_err(sb, "unsupported multi-device chunk index @ nid %llu",
+				  vi->nid);
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		if (le32_to_cpu(idx.blkaddr) == (u32)EROFS_NULL_ADDR) {
+			map->m_flags = 0;
+		} else {
+			map->m_pa = blknr_to_addr(le32_to_cpu(idx.blkaddr));
+			map->m_flags = EROFS_MAP_MAPPED;
+		}
+	}
+out:
+	kunmap_atomic(kaddr);
+	unlock_page(page);
+	put_page(page);
+	if (!err)
+		map->m_llen = map->m_plen;
+	return err;
+}
+
+static int erofs_map_blocks(struct inode *inode, struct erofs_map_blocks *map,
+			    int flags)
+{
+	if (EROFS_I(inode)->datalayout != EROFS_INODE_CHUNK_BASED)
+		return erofs_map_blocks_flatmode(inode, map, flags);
+
+	if (map->m_la >= inode->i_size) {
+		map->m_flags = 0;
+		map->m_plen = 0;
+		map->m_llen = 0;
+		return 0;
+	}
+	return erofs_map_blocks_chunk(inode, map);
+}
+
 static inline struct bio *erofs_read_raw_page(struct bio *bio,
 					      struct address_space *mapping,
 					      struct page *page,
 					      erofs_off_t *last_block,
+					      unsigned int *remaining,
 					      unsigned int nblocks,
 					      bool ra)
 {
@@ -144,7 +229,7 @@ submit_bio_retry:
 		erofs_blk_t blknr;
 		unsigned int blkoff;
 
-		err = erofs_map_blocks_flatmode(inode, &map, EROFS_GET_BLOCKS_RAW);
+		err = erofs_map_blocks(inode, &map, EROFS_GET_BLOCKS_RAW);
 		if (err)
 			goto err_out;
 
@@ -159,6 +244,19 @@ submit_bio_retry:
 
 		/* for RAW access mode, m_plen must be equal to m_llen */
 		DBG_BUGON(map.m_plen != map.m_llen);
+		if (map.m_la != blknr_to_addr(current_block)) {
+			erofs_off_t delto = blknr_to_addr(current_block) - map.m_la;
+
+			if (delto < 0 || delto >= map.m_plen) {
+				erofs_err(sb, "invalid chunk mapping @ nid %llu",
+					  EROFS_I(inode)->nid);
+				err = -EFSCORRUPTED;
+				goto err_out;
+			}
+			map.m_pa += delto;
+			map.m_plen -= delto;
+			map.m_llen = map.m_plen;
+		}
 
 		blknr = erofs_blknr(map.m_pa);
 		blkoff = erofs_blkoff(map.m_pa);
@@ -203,6 +301,11 @@ submit_bio_retry:
 		if (nblocks > BIO_MAX_PAGES)
 			nblocks = BIO_MAX_PAGES;
 
+		/*
+		 * The bio vector capacity can be rounded up by the allocator.
+		 * Never extend readahead across the logical mapping boundary.
+		 */
+		*remaining = nblocks;
 		bio = bio_alloc(GFP_NOIO, nblocks);
 
 		bio->bi_end_io = erofs_readendio;
@@ -220,7 +323,7 @@ submit_bio_retry:
 	*last_block = current_block;
 
 	/* shift in advance in case of it followed by too many gaps */
-	if (bio->bi_iter.bi_size >= bio->bi_max_vecs * PAGE_SIZE) {
+	if (!--*remaining) {
 		/* err should reassign to 0 after submitting */
 		err = 0;
 		goto submit_bio_out;
@@ -251,12 +354,13 @@ submit_bio_out:
 static int erofs_raw_access_readpage(struct file *file, struct page *page)
 {
 	erofs_off_t last_block;
+	unsigned int remaining = 0;
 	struct bio *bio;
 
 	trace_erofs_readpage(page, true);
 
 	bio = erofs_read_raw_page(NULL, page->mapping,
-				  page, &last_block, 1, false);
+				  page, &last_block, &remaining, 1, false);
 
 	if (IS_ERR(bio))
 		return PTR_ERR(bio);
@@ -271,6 +375,7 @@ static int erofs_raw_access_readpages(struct file *filp,
 				      unsigned int nr_pages)
 {
 	erofs_off_t last_block;
+	unsigned int remaining = 0;
 	struct bio *bio = NULL;
 	gfp_t gfp = readahead_gfp_mask(mapping);
 	struct page *page = list_last_entry(pages, struct page, lru);
@@ -285,7 +390,8 @@ static int erofs_raw_access_readpages(struct file *filp,
 
 		if (!add_to_page_cache_lru(page, mapping, page->index, gfp)) {
 			bio = erofs_read_raw_page(bio, mapping, page,
-						  &last_block, nr_pages, true);
+						  &last_block, &remaining,
+						  nr_pages, true);
 
 			/* all the page errors are ignored when readahead */
 			if (IS_ERR(bio)) {
@@ -322,9 +428,18 @@ static sector_t erofs_bmap(struct address_space *mapping, sector_t block)
 			return 0;
 	}
 
-	if (!erofs_map_blocks_flatmode(inode, &map, EROFS_GET_BLOCKS_RAW))
-		return erofs_blknr(map.m_pa);
+	if (!erofs_map_blocks(inode, &map, EROFS_GET_BLOCKS_RAW)) {
+		if (!(map.m_flags & EROFS_MAP_MAPPED))
+			return 0;
+		if (map.m_la != blknr_to_addr(block)) {
+			erofs_off_t delto = blknr_to_addr(block) - map.m_la;
 
+			if (delto < 0 || delto >= map.m_plen)
+				return 0;
+			map.m_pa += delto;
+		}
+		return erofs_blknr(map.m_pa);
+	}
 	return 0;
 }
 

@@ -198,7 +198,8 @@ configure_a17() {
         fi
         if [ "$stage" = core ]; then
             for cfg in DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA \
-                EROFS_FS EROFS_FS_ZIP EROFS_FS_XATTR EROFS_FS_SECURITY \
+                F2FS_FS_COMPRESSION F2FS_FS_LZO F2FS_FS_LZ4 F2FS_FS_ZSTD UNICODE \
+                EROFS_FS EROFS_FS_ZIP EROFS_FS_ZIP_ZSTD EROFS_FS_XATTR EROFS_FS_SECURITY \
                 EROFS_FS_POSIX_ACL EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI \
                 CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4 \
                 HIDRAW HID_PLAYSTATION PLAYSTATION_FF SONY_FF TB_J706F_GPU_MEM; do
@@ -209,10 +210,6 @@ configure_a17() {
     if [ "$audit" = y ]; then set -- "$@" "$fragments/audit.fragment"; fi
     if [ "$#" -gt 0 ]; then
         (cd "$out" && KCONFIG_CONFIG=.config "$src/scripts/kconfig/merge_config.sh" -m .config "$@")
-    fi
-    # The S630601 netd needs map access during the Android 11 RAM boot.
-    if [ "$stage:$wlan:$audit" = fcm7:y:y ]; then
-        "$src/scripts/config" --file "$out/.config" --disable BPF_UNPRIV_DEFAULT_OFF
     fi
     # Preserve WLAN-only, no-amplifier and baseline combinations.
     "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" \

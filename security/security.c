@@ -498,7 +498,7 @@ out:
 }
 EXPORT_SYMBOL(security_inode_init_security);
 
-#ifdef CONFIG_USERFAULTFD
+#if defined(CONFIG_USERFAULTFD) || defined(CONFIG_TMPFS)
 int security_inode_init_security_anon(struct inode *inode,
 				      const struct qstr *name,
 				      const struct inode *context_inode)

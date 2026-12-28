@@ -21,6 +21,8 @@
 #include <linux/uaccess.h>
 #include <asm/unistd.h>
 
+#include "mount.h"
+
 /**
  * generic_fillattr - Fill in the basic attributes from the inode struct
  * @inode: Inode to use as the source
@@ -117,6 +119,24 @@ int vfs_getattr(const struct path *path, struct kstat *stat,
 }
 EXPORT_SYMBOL(vfs_getattr);
 
+/* Use the caller's mount even if getattr traverses a stacked filesystem. */
+static int statx_getattr(const struct path *path, struct kstat *stat,
+			 u32 request_mask, unsigned int flags)
+{
+	int error = vfs_getattr(path, stat, request_mask, flags);
+
+	if (error)
+		return error;
+	stat->mnt_id = real_mount(path->mnt)->mnt_id;
+	stat->result_mask |= STATX_MNT_ID;
+	if (path->dentry == path->mnt->mnt_root)
+		stat->attributes |= STATX_ATTR_MOUNT_ROOT;
+	else
+		stat->attributes &= ~STATX_ATTR_MOUNT_ROOT;
+	stat->attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+	return 0;
+}
+
 /**
  * vfs_statx_fd - Get the enhanced basic attributes by file descriptor
  * @fd: The file descriptor referring to the file of interest
@@ -140,8 +160,8 @@ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
 
 	f = fdget_raw(fd);
 	if (f.file) {
-		error = vfs_getattr(&f.file->f_path, stat,
-				    request_mask, query_flags);
+		error = statx_getattr(&f.file->f_path, stat,
+				      request_mask, query_flags);
 		fdput(f);
 	}
 	return error;
@@ -186,7 +206,7 @@ retry:
 	if (error)
 		goto out;
 
-	error = vfs_getattr(&path, stat, request_mask, flags);
+	error = statx_getattr(&path, stat, request_mask, flags);
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
@@ -541,6 +561,7 @@ cp_statx(const struct kstat *stat, struct statx __user *buffer)
 	tmp.stx_rdev_minor = MINOR(stat->rdev);
 	tmp.stx_dev_major = MAJOR(stat->dev);
 	tmp.stx_dev_minor = MINOR(stat->dev);
+	tmp.stx_mnt_id = stat->mnt_id;
 
 	return copy_to_user(buffer, &tmp, sizeof(tmp)) ? -EFAULT : 0;
 }
