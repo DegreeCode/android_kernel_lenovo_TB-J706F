@@ -9,6 +9,7 @@ usage() {
     echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
     echo "       A17_STAGE=row (default), net, core or fcm7, BOOT_AUDIT=y for private RAM tests" >&2
     echo "       DT_PROFILE=row (default) or zui12 (separate FCM 7 output and release)" >&2
+    echo "       LOCKDEP_TEST=y for a separate built-in fcm7 QEMU build" >&2
     echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     echo "       AMP_MODE follows AUDIO_MODE, or set it to n for no CS35L41" >&2
     echo "       AUDIO_DIAG=y enables --solo speaker diagnostics (default n)" >&2
@@ -119,6 +120,12 @@ if "$a17"; then
             suffix="$suffix-zui12" ;;
         *) echo "Unknown DT_PROFILE" >&2; exit 2 ;;
     esac
+    lockdep=${LOCKDEP_TEST:-n}
+    case "$lockdep:$profile:$stage:$wlan:$audio:$amps:$audit:$audio_diag:$cfi_permissive" in
+        n:*) ;;
+        y:row:fcm7:y:y:y:y:n:n) out="$work/out-lockdep" ;;
+        *) echo "LOCKDEP_TEST requires the ROW built-in FCM 7 audit profile" >&2; exit 2 ;;
+    esac
     EXPECTED_RELEASE="$version$suffix"
     set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" --amps "$amps" --stage "$stage" --dt-profile "$profile" "$out"
     if [ "$cfi_permissive" = y ]; then set -- "$@" --cfi-permissive; fi
@@ -132,6 +139,11 @@ if ! "$a17" && [ "$profile" != row ]; then
     exit 2
 fi
 check_audio_diag() {
+    if [ "$lockdep" = y ]; then
+        for symbol in PROVE_LOCKING LOCKDEP DEBUG_LOCK_ALLOC TRACE_IRQFLAGS DEBUG_ATOMIC_SLEEP; do
+            grep -qx "CONFIG_$symbol=y" "$out/.config" || { echo "Missing $symbol" >&2; exit 1; }
+        done
+    fi
     actual=n
     if grep -qx 'CONFIG_TB_J706F_AUDIO_DIAG=y' "$out/.config"; then actual=y; fi
     [ "$actual" = "$audio_diag" ] || { echo "Unexpected AUDIO_DIAG setting" >&2; exit 1; }
@@ -241,6 +253,7 @@ configure_a17() {
             done
         fi
     fi
+    if [ "$lockdep" = y ]; then set -- "$@" "$fragments/lockdep.fragment"; fi
     if [ "$audit" = y ]; then set -- "$@" "$fragments/audit.fragment"; fi
     if [ "$#" -gt 0 ]; then
         (cd "$out" && KCONFIG_CONFIG=.config "$src/scripts/kconfig/merge_config.sh" -m .config "$@")

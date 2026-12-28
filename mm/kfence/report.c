@@ -110,7 +110,7 @@ static void kfence_print_stack(struct seq_file *seq, const struct kfence_metadat
 	}
 }
 
-void kfence_print_object(struct seq_file *seq, const struct kfence_metadata *meta)
+void kfence_print_object(struct seq_file *seq, struct kfence_metadata *meta)
 {
 	const size_t size = meta->size;
 	const unsigned long start = meta->addr;
@@ -141,7 +141,7 @@ static const char *get_access_type(bool is_write)
 }
 
 void kfence_report_error(unsigned long address, bool is_write, struct pt_regs *regs,
-			 const struct kfence_metadata *meta, enum kfence_error_type type)
+			 struct kfence_metadata *meta, enum kfence_error_type type)
 {
 	unsigned long stack_entries[KFENCE_STACK_DEPTH] = { 0 };
 	const ptrdiff_t object_index = meta ? meta - kfence_metadata : -1;

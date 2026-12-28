@@ -193,7 +193,6 @@ static void group_init(struct psi_group *group)
 	INIT_DELAYED_WORK(&group->avgs_work, psi_avgs_work);
 	mutex_init(&group->avgs_lock);
 	/* Init trigger-related members */
-	atomic_set(&group->poll_scheduled, 0);
 	mutex_init(&group->trigger_lock);
 	INIT_LIST_HEAD(&group->triggers);
 	memset(group->nr_triggers, 0, sizeof(group->nr_triggers));
@@ -202,7 +201,7 @@ static void group_init(struct psi_group *group)
 	memset(group->polling_total, 0, sizeof(group->polling_total));
 	group->polling_next_update = ULLONG_MAX;
 	group->polling_until = 0;
-	rcu_assign_pointer(group->poll_kworker, NULL);
+	rcu_assign_pointer(group->monitor, NULL);
 }
 
 void __init psi_init(void)
@@ -572,47 +571,51 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 }
 
 /*
- * Schedule polling if it's not already scheduled. It's safe to call even from
- * hotpath because even though kthread_queue_delayed_work takes worker->lock
- * spinlock that spinlock is never contended due to poll_scheduled atomic
- * preventing such competition.
+ * A monitor belongs to one generation of triggers. Last close may still
+ * be draining callbacks while the next opener installs a new monitor.
  */
+struct psi_monitor {
+	struct psi_group *group;
+	struct kthread_worker *worker;
+	struct kthread_work work;
+	struct timer_list timer;
+	atomic_t scheduled;
+};
+
+static void psi_poll_timer(struct timer_list *timer)
+{
+	struct psi_monitor *monitor = from_timer(monitor, timer, timer);
+
+	kthread_queue_work(monitor->worker, &monitor->work);
+}
+
 static void psi_schedule_poll_work(struct psi_group *group, unsigned long delay)
 {
-	struct kthread_worker *kworker;
+	struct psi_monitor *monitor;
 
-	/* Do not reschedule if already scheduled */
-	if (atomic_cmpxchg(&group->poll_scheduled, 0, 1) != 0)
-		return;
-
-	rcu_read_lock();
-
-	kworker = rcu_dereference(group->poll_kworker);
 	/*
-	 * kworker might be NULL in case psi_trigger_destroy races with
-	 * psi_task_change (hotpath) which can't use locks
+	 * The scheduler may hold rq->lock here. Queueing kthread work
+	 * takes the worker lock, which can nest a wakeup and hence rq->lock.
+	 * Only arm the timer here and queue work from its callback.
 	 */
-	if (likely(kworker))
-		kthread_queue_delayed_work(kworker, &group->poll_work, delay);
-	else
-		atomic_set(&group->poll_scheduled, 0);
-
+	rcu_read_lock();
+	monitor = rcu_dereference(group->monitor);
+	if (monitor && !atomic_cmpxchg(&monitor->scheduled, 0, 1))
+		mod_timer(&monitor->timer, jiffies + delay);
 	rcu_read_unlock();
 }
 
 static void psi_poll_work(struct kthread_work *work)
 {
-	struct kthread_delayed_work *dwork;
-	struct psi_group *group;
+	struct psi_monitor *monitor = container_of(work, struct psi_monitor, work);
+	struct psi_group *group = monitor->group;
 	u32 changed_states;
 	u64 now;
 
-	dwork = container_of(work, struct kthread_delayed_work, work);
-	group = container_of(dwork, struct psi_group, poll_work);
-
-	atomic_set(&group->poll_scheduled, 0);
-
 	mutex_lock(&group->trigger_lock);
+	if (monitor != rcu_access_pointer(group->monitor))
+		goto out;
+	atomic_set(&monitor->scheduled, 0);
 
 	now = sched_clock();
 
@@ -805,7 +808,7 @@ void psi_task_change(struct task_struct *task, int clear, int set)
 	while ((group = iterate_groups(task, &iter))) {
 		u32 state_mask = psi_group_change(group, cpu, clear, set);
 
-		if (state_mask & group->poll_states)
+		if (state_mask & smp_load_acquire(&group->poll_states))
 			psi_schedule_poll_work(group, 1);
 
 		if (wake_clock && !delayed_work_pending(&group->avgs_work))
@@ -1080,29 +1083,39 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 
 	mutex_lock(&group->trigger_lock);
 
-	if (!rcu_access_pointer(group->poll_kworker)) {
+	if (!rcu_access_pointer(group->monitor)) {
 		struct sched_param param = {
 			.sched_priority = 1,
 		};
-		struct kthread_worker *kworker;
+		struct psi_monitor *monitor = kzalloc(sizeof(*monitor), GFP_KERNEL);
 
-		kworker = kthread_create_worker(0, "psimon");
-		if (IS_ERR(kworker)) {
-			kfree(t);
+		if (!monitor) {
 			mutex_unlock(&group->trigger_lock);
-			return ERR_CAST(kworker);
+			kfree(t);
+			return ERR_PTR(-ENOMEM);
 		}
-		sched_setscheduler_nocheck(kworker->task, SCHED_FIFO, &param);
-		kthread_init_delayed_work(&group->poll_work,
-				psi_poll_work);
-		rcu_assign_pointer(group->poll_kworker, kworker);
+		monitor->group = group;
+		monitor->worker = kthread_create_worker(0, "psimon");
+		if (IS_ERR(monitor->worker)) {
+			struct psi_trigger *err = ERR_CAST(monitor->worker);
+
+			kfree(monitor);
+			mutex_unlock(&group->trigger_lock);
+			kfree(t);
+			return err;
+		}
+		sched_setscheduler_nocheck(monitor->worker->task, SCHED_FIFO, &param);
+		kthread_init_work(&monitor->work, psi_poll_work);
+		timer_setup(&monitor->timer, psi_poll_timer, 0);
+		rcu_assign_pointer(group->monitor, monitor);
 	}
 
 	list_add(&t->node, &group->triggers);
 	group->poll_min_period = min(group->poll_min_period,
 		div_u64(t->win.size, UPDATES_PER_WINDOW));
 	group->nr_triggers[t->state]++;
-	group->poll_states |= (1 << t->state);
+	/* Publish the new monitor before the scheduler sees a new trigger. */
+	smp_store_release(&group->poll_states, group->poll_states | BIT(t->state));
 
 	mutex_unlock(&group->trigger_lock);
 
@@ -1112,7 +1125,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 void psi_trigger_destroy(struct psi_trigger *t)
 {
 	struct psi_group *group;
-	struct kthread_worker *kworker_to_destroy = NULL;
+	struct psi_monitor *monitor = NULL;
 
 	/*
 	 * We do not check psi_disabled since it might have been disabled after
@@ -1137,45 +1150,34 @@ void psi_trigger_destroy(struct psi_trigger *t)
 		list_del(&t->node);
 		group->nr_triggers[t->state]--;
 		if (!group->nr_triggers[t->state])
-			group->poll_states &= ~(1 << t->state);
+			WRITE_ONCE(group->poll_states,
+				   group->poll_states & ~BIT(t->state));
 		/* reset min update period for the remaining triggers */
 		list_for_each_entry(tmp, &group->triggers, node)
 			period = min(period, div_u64(tmp->win.size,
 					UPDATES_PER_WINDOW));
 		group->poll_min_period = period;
-		/* Destroy poll_kworker when the last trigger is destroyed */
+		/* Detach the monitor before dropping the last trigger. */
 		if (group->poll_states == 0) {
 			group->polling_until = 0;
-			kworker_to_destroy = rcu_dereference_protected(
-					group->poll_kworker,
+			monitor = rcu_dereference_protected(
+					group->monitor,
 					lockdep_is_held(&group->trigger_lock));
-			rcu_assign_pointer(group->poll_kworker, NULL);
+			rcu_assign_pointer(group->monitor, NULL);
 		}
 	}
 
 	mutex_unlock(&group->trigger_lock);
 
 	/*
-	 * Wait for psi_schedule_poll_work RCU to complete its read-side
-	 * critical section before destroying the trigger and optionally the
-	 * poll_task.
+	 * No new timer arms after the grace period. Stop the timer before
+	 * flushing the worker, without holding the lock needed by poll_work.
 	 */
 	synchronize_rcu();
-	/*
-	 * Destroy the kworker after releasing trigger_lock to prevent a
-	 * deadlock while waiting for psi_poll_work to acquire trigger_lock
-	 */
-	if (kworker_to_destroy) {
-		/*
-		 * After the RCU grace period has expired, the worker
-		 * can no longer be found through group->poll_kworker.
-		 * But it might have been already scheduled before
-		 * that - deschedule it cleanly before destroying it.
-		 */
-		kthread_cancel_delayed_work_sync(&group->poll_work);
-		atomic_set(&group->poll_scheduled, 0);
-
-		kthread_destroy_worker(kworker_to_destroy);
+	if (monitor) {
+		del_timer_sync(&monitor->timer);
+		kthread_destroy_worker(monitor->worker);
+		kfree(monitor);
 	}
 	kfree(t);
 }

@@ -120,8 +120,8 @@ enum kfence_error_type {
 };
 
 void kfence_report_error(unsigned long address, bool is_write, struct pt_regs *regs,
-			 const struct kfence_metadata *meta, enum kfence_error_type type);
+			 struct kfence_metadata *meta, enum kfence_error_type type);
 
-void kfence_print_object(struct seq_file *seq, const struct kfence_metadata *meta);
+void kfence_print_object(struct seq_file *seq, struct kfence_metadata *meta);
 
 #endif /* MM_KFENCE_KFENCE_H */

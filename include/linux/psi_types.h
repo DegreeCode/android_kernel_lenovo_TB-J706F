@@ -142,9 +142,7 @@ struct psi_group {
 	unsigned long avg[NR_PSI_STATES - 1][3];
 
 	/* Monitor work control */
-	atomic_t poll_scheduled;
-	struct kthread_worker __rcu *poll_kworker;
-	struct kthread_delayed_work poll_work;
+	struct psi_monitor __rcu *monitor;
 
 	/* Protects data used by the monitor */
 	struct mutex trigger_lock;

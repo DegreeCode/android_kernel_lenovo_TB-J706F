@@ -265,7 +265,7 @@ static inline bool check_canary_byte(u8 *addr)
 }
 
 /* __always_inline this to ensure we won't do an indirect call to fn. */
-static __always_inline void for_each_canary(const struct kfence_metadata *meta,
+static __always_inline void for_each_canary(struct kfence_metadata *meta,
 					    bool (*fn)(u8 *))
 {
 	const unsigned long pageaddr = ALIGN_DOWN(meta->addr, PAGE_SIZE);
