@@ -27,6 +27,10 @@ Here `build` is an absolute directory outside the checkout. Set `base` to
 the pinned `t/android-4.14` directory. Use `verify` instead of `full` to
 repeat all checks without changing the package. For a checkvintf build
 select `RELEASE_SEP=-` before compiling and use that value throughout.
+This changes the version separator only. The standalone defconfig leaves
+XZ ramdisk support off. For a ROM, also apply the device tree's
+`configs/kernel/revanta.config` through the Lineage kernel task. Check
+`CONFIG_RD_XZ=y` in the resulting kernel and use that build's modules.
 Changing the kernel release requires rebuilding and signing every module.
 
 The wrapper selects FCM 7, all three driver groups as modules, -O2, LLVM,
@@ -73,9 +77,12 @@ QEMU's virtual hardware does not provide Qualcomm peripherals. Guest
 module initialization failures are reported separately from the static
 checks. Before loading the ordered set, the guest must reject an unsigned
 Kbuild object with ENOKEY. Success requires 44 zero return codes and 44
-live modules. Exit 3 means the ordered attempts completed but the emulated
-machine lacked the ICNSS or 11ad backend. This requires both an initcall
-trace and the specific driver diagnostic. Other failures are fatal.
+live modules. Exit 3 means the complete sequence ran with one or more
+failed initializations matching known WLAN or 11ad diagnostics. The
+checker requires the matching initcall and message during that request.
+The message identifies the failed step. EINVAL alone cannot establish
+whether the hardware is absent. A 42/44 result remains incomplete.
+Other failures are fatal.
 Never deploy this test initramfs to a tablet.
 
 ## Android 12 ZUI comparison
@@ -131,6 +138,14 @@ modprobe. The 32 audio entries include the Cirrus library and codec,
 APR, the ADSP loader and the machine driver. Wi-Fi stays outside
 `modules.load`. The `fs` and `late-fs` actions precede the single
 `early-boot` request to `/sys/kernel/boot_adsp/boot`.
+
+The init check reads the supplied platform init.rc and vendor/etc/init
+RC files. Vendor imports must resolve inside that scanned set. Separate
+system and root imports, executable internals and property evaluation
+are outside its scope. It compares mount actions by trigger, checks
+slot selection and requires the three DSP core services to be enabled.
+The JSON field `signature_trailer_count` counts structural checks.
+Only a successful CMS verification supplies `signed_count`.
 
 The init check covers the declared ROW actions. A successful sysfs
 write queues asynchronous work. Firmware availability, DSP service

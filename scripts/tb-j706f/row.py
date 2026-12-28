@@ -51,12 +51,14 @@ WLAN_VERSION = b"5.2.022.12B"
 WLAN_DEPS = ("CFG80211", "WLAN", "ICNSS", "ICNSS_QMI", "CLD_LL_CORE",
              "CNSS_GENL", "WCNSS_MEM_PRE_ALLOC")
 KHEADERS_MODULE = "kernel/kheaders.ko"
-AUDIO_MODULES = {f"techpack/audio/{name}_dlkm.ko" for name in """
+# Composite objects in techpack/audio/Kbuild initialization order.
+AUDIO_ORDER = tuple(f"techpack/audio/{name}_dlkm.ko" for name in """
 wglink q6_pdr q6_notifier snd_event apr adsp_loader q6 usf pinctrl_wcd
 pinctrl_lpi swr swr_ctrl platform native hdmi wcd_spi stub wcd_core
 wcd9xxx wsa881x mbhc wcd934x bolero_cdc wsa_macro va_macro rx_macro
 tx_macro wcd937x wcd937x_slave machine
-""".split()}
+""".split())
+AUDIO_MODULES = frozenset(AUDIO_ORDER)
 AUDIO_DEPS = ("ARCH_SM6150", "ARCH_SDMMAGPIE", "SND_SOC", "SLIMBUS", "ION",
               "MSM_ADSPRPC", "MSM_PIL",
               "MSM_PIL_SSR_GENERIC", "MSM_SUBSYSTEM_RESTART", "MSM_SERVICE_LOCATOR",
@@ -67,8 +69,10 @@ AUDIO_DEPS = ("ARCH_SM6150", "ARCH_SDMMAGPIE", "SND_SOC", "SLIMBUS", "ION",
 AUDIO_INIT = (("audio_pdr_subsys_init", 4), ("audio_notifier_init", 6),
               ("apr_driver_init", 6), ("adsp_loader_init", 6), ("audio_q6_init", 6),
               ("sm6150_asoc_machine_driver_init", 6), ("audio_pdr_late_init", 7))
-AMP_MODULES = {"sound/soc/codecs/cs35l41/cirrus_wm_adsp.ko",
-               "sound/soc/codecs/cs35l41/cirrus_cs35l41.ko"}
+AMP_ORDER = ("sound/soc/codecs/cs35l41/cirrus_wm_adsp.ko",
+             "sound/soc/codecs/cs35l41/cirrus_cs35l41.ko")
+AMP_MODULES = frozenset(AMP_ORDER)
+MODULAR_MODULES = frozenset(REVANTA_MODULES) | AUDIO_MODULES | AMP_MODULES | {WLAN_MODULE}
 
 # Preserve the exact entry order of the shipping boot and DTBO containers.
 BASES = """

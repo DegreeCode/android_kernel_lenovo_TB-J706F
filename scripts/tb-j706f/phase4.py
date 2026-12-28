@@ -18,7 +18,8 @@ else:
     import row
 
 
-MODULES = row.REVANTA_MODULES | row.AUDIO_MODULES | row.AMP_MODULES | {row.WLAN_MODULE}
+MODULES = row.MODULAR_MODULES
+RELEASE_RE = re.compile(r"4\.14\.357[.-]revanta\.\d{4}\.\d{1,2}\.\d{1,9}(?:-zui12)?")
 VENDOR = Path("vendor/lib/modules")
 PRIVACY = re.compile(
     rb"/(?:home|Users)/|j706f-rtc|-----BEGIN [A-Z0-9 ]*PRIVATE KEY|"
@@ -47,11 +48,9 @@ def scan(data, name):
     require(not PRIVACY.search(data), f"Private or diagnostic content in {name}")
 
 
-def read_config(out, release, profile):
-    config = (out / ".config").read_bytes()
+def check_production_config(config, release, profile):
     row.check_profile(config, profile, release)
     row.check_revanta_config(config, "m", "m", "m")
-    row.a17.verify(out, config, "fcm7", True)
     lines = set(config.splitlines())
     for key in ("TB_J706F_AUDIO_DIAG", "TB_J706F_RAM_AUDIT", "CFI_PERMISSIVE",
                 "MODULE_FORCE_LOAD", "MODULE_COMPRESS"):
@@ -62,6 +61,12 @@ def read_config(out, release, profile):
     require(b"CONFIG_KALLSYMS=y" in lines and b"CONFIG_KALLSYMS_ALL=y" not in lines,
             "Expected function symbols only on production module builds")
     scan(config, ".config")
+
+
+def read_config(out, release, profile):
+    config = (out / ".config").read_bytes()
+    check_production_config(config, release, profile)
+    row.a17.verify(out, config, "fcm7", True)
     image = (out / "arch/arm64/boot/Image").read_bytes()
     scan(image, "Image")
     require(b"Linux version " + release.encode() + b" (builder@localhost)" in image,
@@ -79,14 +84,14 @@ def modname(path):
 def check_order(plan):
     order = plan["order"]
     deps = plan["dependencies"]
-    require(len(order) == 44 and set(order) == set(deps) == MODULES,
-            "Expected a permutation of the 44 in-tree modules")
+    require(len(order) == len(MODULES) and set(order) == set(deps) == MODULES,
+            "Expected a permutation of the in-tree modules")
     seen = set()
     for item in order:
         require(set(deps[item]) <= seen, f"Missing or late dependency of {item}")
         seen.add(item)
     audio = row.AUDIO_MODULES | row.AMP_MODULES
-    require(set(plan["autoload"]) == audio and len(plan["autoload"]) == 32,
+    require(set(plan["autoload"]) == audio and len(plan["autoload"]) == len(audio),
             "Unexpected audio autoload set")
     seen.clear()
     for item in plan["autoload"]:
@@ -261,14 +266,14 @@ def package(out, profile, release, verify):
         from module_order import verify_order
         from module_signatures import verify_signatures
 
-    require(re.fullmatch(r"4\.14\.357[.-]revanta\.\d{4}\.\d{1,2}\.\d{1,9}(?:-zui12)?", release),
+    require(RELEASE_RE.fullmatch(release),
             "Invalid release")
     require((out / "include/config/kernel.release").read_text().strip() == release,
             "Kbuild release mismatch")
     read_config(out, release, profile)
     row.trees(out, False, None, release, profile)
     modules = [s.removeprefix("kernel/") for s in (out / "modules.order").read_text().splitlines()]
-    require(len(modules) == 44 and set(modules) == MODULES, "Unexpected modules.order")
+    require(len(modules) == len(MODULES) and set(modules) == MODULES, "Unexpected modules.order")
     signatures = verify_signatures(out, release, modules)
     plan = verify_order(out, release, modules)
     check_order(plan)
@@ -285,8 +290,9 @@ def package(out, profile, release, verify):
                         "Refusing to replace an unrelated path")
                 dest.rename(Path(tmp) / "previous")
             expected.rename(dest)
-    print("Verified", release, profile, "44 signed modules,",
-          sum(v["imports"] for v in checks.values()), "imports, 44 load plans and 32 audio modules")
+    print("Verified", release, profile, len(modules), "signed modules,",
+          sum(v["imports"] for v in checks.values()), "imports,", len(checks),
+          "load plans and", len(plan["autoload"]), "audio modules")
 
 
 if __name__ == "__main__":

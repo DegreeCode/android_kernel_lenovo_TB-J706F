@@ -14,30 +14,12 @@ else:
     import row
 
 
-# Composite objects from techpack/audio/Kbuild, in its initialization order.
-AUDIO_ORDER = tuple(
-    f"techpack/audio/{name}_dlkm.ko"
-    for name in """
-    wglink q6_pdr q6_notifier snd_event apr adsp_loader q6 usf
-    pinctrl_wcd pinctrl_lpi swr swr_ctrl platform native hdmi wcd_spi
-    stub wcd_core wcd9xxx wsa881x mbhc wcd934x bolero_cdc wsa_macro
-    va_macro rx_macro tx_macro wcd937x wcd937x_slave machine
-    """.split()
-)
-# sound/ precedes techpack/ in the top-level link order.  Keep the WM ADSP
-# library ahead of the CS35L41 codec and both ahead of the SM6150 machine.
-AMP_ORDER = (
-    "sound/soc/codecs/cs35l41/cirrus_wm_adsp.ko",
-    "sound/soc/codecs/cs35l41/cirrus_cs35l41.ko",
-)
+# sound/ precedes techpack/ in the top-level link order.
+AMP_ORDER = row.AMP_ORDER
+AUDIO_ORDER = row.AUDIO_ORDER
 AUTOLOAD_ORDER = AMP_ORDER + AUDIO_ORDER
 AUTOLOAD_SET = frozenset(AUTOLOAD_ORDER)
-EXPECTED_MODULES = (
-    frozenset(row.REVANTA_MODULES)
-    | {row.WLAN_MODULE}
-    | frozenset(row.AUDIO_MODULES)
-    | frozenset(row.AMP_MODULES)
-)
+EXPECTED_MODULES = row.MODULAR_MODULES
 
 _MODINFO = re.compile(rb"(?:\A|[\x00\n])(depends|name|softdep|alias)=([^\x00\n]*)")
 

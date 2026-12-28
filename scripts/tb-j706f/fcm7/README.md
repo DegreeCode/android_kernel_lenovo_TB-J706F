@@ -72,7 +72,10 @@ bash "$kit/virt/check.sh" "$out/arch/arm64/boot/Image"
 bash "$kit/virt/check-fs22.sh" "$out/arch/arm64/boot/Image"
 ```
 
-The core guest loads a version 33 policy and checks the named memfd and
+The core guest runs the native arm64 tests and a static ARM32 executable
+built with the same NDK. The latter checks openat2 structure sizes and
+epoll_pwait2 time64 padding, timeout validation and signal mask size.
+The guest then loads a version 33 policy and checks the named memfd and
 userfaultfd transitions. The filesystem guest needs erofs-utils 1.8 or
 newer with LZ4 and Zstd, and f2fs-tools with compression and casefold
 support. It uses a disposable F2FS image for IncFS v2, fs-verity and
@@ -83,6 +86,9 @@ It checks both peer handshakes and bidirectional payload delivery. Binder
 stress freezes the receiver for 32 rounds and checks coalescing, descriptor
 contents, queue drainage and descriptor counts. The memory test runs 64
 iterations each of UFFDIO_MOVE, UFFDIO_CONTINUE and MREMAP_DONTUNMAP.
+The separate two-page MOVE test checks partial completion at a source
+hole, retry with ALLOW_SRC_HOLES and DONTWAKE, then a real page move into
+the skipped destination. It does not measure wakeups of blocked readers.
 
 For a locking audit, build a separate kernel with the toolchain and
 release variables above. Run the two guest commands in the same shell

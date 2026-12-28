@@ -45,3 +45,45 @@ class TestStatus(unittest.TestCase):
             self.check(good.replace("seeded=1", "seeded=0"), mode)
             self.check(good + "Kernel panic\n", mode)
             self.check(good + "WARNING: CPU: other record to omit\n", mode)
+
+
+class ModuleStatus(unittest.TestCase):
+    script = Path(__file__).with_name("check-modules.sh").read_text()
+
+    def test_inventory(self):
+        kit = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(kit))
+        try:
+            import phase4
+        finally:
+            sys.path.pop(0)
+        paths = sorted(phase4.MODULES)
+        parser = self.script.split("<<'INVENTORY'\n")[1].split("\nINVENTORY")[0]
+        for inventory, valid in ((paths, True), (paths[1:], False),
+                                 (paths[1:] + [paths[1]], False),
+                                 (paths[1:] + ["other.ko"], False)):
+            result = subprocess.run([sys.executable, "-IB", "-", str(kit), VERSION, *inventory],
+                                    input=parser, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+            if valid:
+                self.assertEqual(int(result.stdout), len(paths))
+
+    def test_module_status(self):
+        parser = self.script.split("<<'PY'\n")[1].split("\nPY")[0]
+        prefix = ("VIRT UNSIGNED rejected=ENOKEY\n"
+                  f"VIRT START modules release={VERSION} count=1\nVIRT BEGIN wlan.ko\n")
+        failure = ("Fail to register snoc driver\ninitcall fn [wlan] returned -22 after 5 usecs\n"
+                   "VIRT MODULE wlan.ko errno=22\nVIRT DONE modules=1 loaded=0\n")
+        success = "VIRT MODULE wlan.ko errno=0\nVIRT DONE modules=1 loaded=1\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "order").write_text("wlan.ko\n")
+            for body, status in ((success, 0), (failure, 3), (failure.partition("\n")[2], 1),
+                                 (success + "Kernel panic\n", 1), ("", 1)):
+                (Path(tmp) / "guest.log").write_text(prefix + body)
+                result = subprocess.run([sys.executable, "-IB", "-", "0", VERSION, "1"],
+                                        input=parser, cwd=tmp, text=True, capture_output=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual("MODULES PASS" in result.stdout, status == 0)
+                if status == 3:
+                    self.assertIn("INCOMPLETE loaded=0 failed=1", result.stdout)
+                    self.assertNotIn("UNAVAILABLE", result.stdout)

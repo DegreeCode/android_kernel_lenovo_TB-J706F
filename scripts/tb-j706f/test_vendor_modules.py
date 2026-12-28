@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import struct
 from tempfile import TemporaryDirectory
 import unittest
@@ -82,6 +83,9 @@ class VendorModulesTest(unittest.TestCase):
         self.write_fixture()
 
     def write_fixture(self, modules=None):
+        for root in (self.bundle, self.vendor):
+            if root.exists():
+                shutil.rmtree(root)
         modules = {path: signed_module(path) for path in MODULES} \
             if modules is None else modules
         hashes = {
@@ -158,7 +162,8 @@ class VendorModulesTest(unittest.TestCase):
         result = vendor_modules.verify(self.bundle, self.vendor)
         self.assertEqual(result["release"], RELEASE)
         self.assertEqual(result["module_count"], 44)
-        self.assertEqual(result["signed_count"], 44)
+        self.assertEqual(result["signature_trailer_count"], 44)
+        self.assertNotIn("signed_count", result)
         self.assertEqual(result["sha256_count"], 44)
         self.assertEqual(result["metadata_count"], 4)
         self.assertEqual(result["autoload_count"], 32)
@@ -221,7 +226,7 @@ class VendorModulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale dependency edge"):
             vendor_modules.verify(self.bundle, self.vendor)
 
-    def test_vendor_module_tamper_missing_extra_and_nested(self):
+    def test_vendor_module_tamper_and_missing(self):
         name = Path(MODULES[0]).name
         path = self.vendor / "lib/modules" / name
         data = bytearray(path.read_bytes())
@@ -233,22 +238,17 @@ class VendorModulesTest(unittest.TestCase):
         path.unlink()
         with self.assertRaisesRegex(ValueError, "Unexpected vendor .ko set"):
             vendor_modules.verify(self.bundle, self.vendor)
-        self.write_fixture()
-        (self.vendor / "lib/modules/extra.ko").write_bytes(signed_module("x"))
-        with self.assertRaisesRegex(ValueError, "Unexpected vendor .ko set"):
-            vendor_modules.verify(self.bundle, self.vendor)
-        self.write_fixture()
-        nested = self.vendor / "lib/modules/sub/extra.ko"
-        nested.parent.mkdir()
-        nested.write_bytes(signed_module("x"))
-        with self.assertRaisesRegex(ValueError, "Unexpected vendor .ko set"):
-            vendor_modules.verify(self.bundle, self.vendor)
-        self.write_fixture()
-        elsewhere = self.vendor / "etc/extra.ko"
-        elsewhere.parent.mkdir()
-        elsewhere.write_bytes(signed_module("x"))
-        with self.assertRaisesRegex(ValueError, "Unexpected vendor .ko set"):
-            vendor_modules.verify(self.bundle, self.vendor)
+
+    def test_extra_module_paths(self):
+        for relative in ("lib/modules/extra.ko", "lib/modules/sub/extra.ko", "etc/extra.ko"):
+            with self.subTest(path=relative):
+                self.write_fixture()
+                path = self.vendor / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(signed_module("x"))
+                with self.assertRaisesRegex(ValueError, "Unexpected vendor .ko set") as ctx:
+                    vendor_modules.verify(self.bundle, self.vendor)
+                self.assertIn(relative, str(ctx.exception))
 
     def test_metadata_must_be_identical_regular_and_within_roots(self):
         (self.vendor / "lib/modules/modules.alias").write_text("changed\n")
@@ -347,7 +347,6 @@ class VendorModulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected bundle .ko set"):
             vendor_modules.verify(self.bundle, self.vendor)
         self.write_fixture()
-        extra.unlink(missing_ok=True)
         name = Path(MODULES[0]).name
         target = self.root / "outside.ko"
         target.write_bytes(signed_module(MODULES[0]))

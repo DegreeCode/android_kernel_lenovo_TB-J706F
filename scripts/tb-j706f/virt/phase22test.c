@@ -560,33 +560,46 @@ static void test_uffd_move(void)
 
 	REQUIRE(!ioctl(uffd, UFFDIO_API, &api));
 	REQUIRE(api.features & UFFD_FEATURE_MOVE);
-	dst = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE,
+	dst = mmap(NULL, 2 * PAGE_BYTES, PROT_READ | PROT_WRITE,
 		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	REQUIRE(dst != MAP_FAILED);
 	reg = (struct uffdio_register){
-		.range = { .start = (uint64_t)(uintptr_t)dst, .len = PAGE_BYTES },
+		.range = { .start = (uint64_t)(uintptr_t)dst, .len = 2 * PAGE_BYTES },
 		.mode = UFFDIO_REGISTER_MODE_MISSING,
 	};
 	REQUIRE(!ioctl(uffd, UFFDIO_REGISTER, &reg));
 	REQUIRE(reg.ioctls & (1ULL << _UFFDIO_MOVE));
 
-	src = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE,
+	src = mmap(NULL, 2 * PAGE_BYTES, PROT_READ | PROT_WRITE,
 		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	REQUIRE(src != MAP_FAILED);
 	memset(src, 0x5a, PAGE_BYTES);
 	move = (struct uffdio_move){
 		.dst = (uint64_t)(uintptr_t)dst,
 		.src = (uint64_t)(uintptr_t)src,
-		.len = PAGE_BYTES,
+		.len = 2 * PAGE_BYTES,
 		.mode = 0,
 	};
 	move.src = move.dst;
 	move.mode = UFFDIO_MOVE_MODE_ALLOW_SRC_HOLES;
 	REQUIRE(ioctl(uffd, UFFDIO_MOVE, &move) < 0 && errno == EINVAL);
 	move.src = (uintptr_t)src;
+	/* Only the first page has a PTE. The ioctl reports the moved prefix. */
 	move.mode = 0;
+	REQUIRE(ioctl(uffd, UFFDIO_MOVE, &move) < 0 && errno == EAGAIN);
+	REQUIRE(move.move == (ssize_t)PAGE_BYTES);
+	move.src += PAGE_BYTES;
+	move.dst += PAGE_BYTES;
+	move.len = PAGE_BYTES;
+	REQUIRE(ioctl(uffd, UFFDIO_MOVE, &move) < 0 && errno == ENOENT);
+	move.mode = UFFDIO_MOVE_MODE_ALLOW_SRC_HOLES | UFFDIO_MOVE_MODE_DONTWAKE;
 	REQUIRE(!ioctl(uffd, UFFDIO_MOVE, &move));
 	REQUIRE(move.move == (ssize_t)PAGE_BYTES);
+	/* A skipped hole must still accept a real page at the same address. */
+	src[PAGE_BYTES] = 0x33;
+	move.mode = 0;
+	REQUIRE(!ioctl(uffd, UFFDIO_MOVE, &move));
+	REQUIRE(move.move == (ssize_t)PAGE_BYTES && dst[PAGE_BYTES] == 0x33);
 	REQUIRE(dst[0] == 0x5a && dst[PAGE_BYTES - 1] == 0x5a);
 	REQUIRE(src[0] == 0 && src[PAGE_BYTES - 1] == 0);
 	src[0] = 0x11;
@@ -595,7 +608,7 @@ static void test_uffd_move(void)
 	REQUIRE(src[0] == 0x11);
 
 	REQUIRE(!ioctl(uffd, UFFDIO_UNREGISTER, &reg.range));
-	REQUIRE(!munmap(dst, PAGE_BYTES) && !munmap(src, PAGE_BYTES));
+	REQUIRE(!munmap(dst, 2 * PAGE_BYTES) && !munmap(src, 2 * PAGE_BYTES));
 	REQUIRE(!close(uffd));
 }
 
@@ -776,7 +789,8 @@ int phase22test(bool after_policy)
 		test_mremap_dontunmap();
 		test_binderfs();
 		test_wireguard();
-		_exit(0);
+		execl("/compat32", "compat32", (char *)NULL);
+		_exit(126);
 	}
 	if (child < 0)
 		return 1;

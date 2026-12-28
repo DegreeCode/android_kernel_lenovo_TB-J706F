@@ -34,8 +34,22 @@ order=$(realpath "${2:?Expected ORDER file}") ||
 [[ -f $out/include/config/kernel.release ]] ||
     fail 2 "Missing Kbuild kernel release"
 release=$(tr -d '\n' < "$out/include/config/kernel.release")
-[[ $release =~ ^4\.14\.357[.-]revanta\.[0-9]{4}\.[0-9]{1,2}\.[0-9]+(-zui12)?$ ]] ||
-    fail 2 "Invalid Revanta kernel release: $release"
+# Compare the requested paths with the source inventory before copying them.
+mapfile -t paths < "$order" || fail 2 "Cannot read ORDER file"
+count=$(python3 -IB - "$here/.." "$release" "${paths[@]}" <<'INVENTORY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import phase4
+
+if not phase4.RELEASE_RE.fullmatch(sys.argv[2]):
+    raise SystemExit("Invalid Revanta kernel release")
+paths = sys.argv[3:]
+if len(paths) != len(phase4.MODULES) or set(paths) != phase4.MODULES:
+    raise SystemExit("ORDER must contain every expected module exactly once")
+print(len(phase4.MODULES))
+INVENTORY
+) || exit 2
 
 grep -qx 'CONFIG_MODULE_SIG_FORCE=y' "$out/.config"
 grep -qx '# CONFIG_SERIAL_AMBA_PL011 is not set' "$out/.config"
@@ -47,23 +61,7 @@ image="$out/arch/arm64/boot/Image"
 [[ -f $image ]] || fail 2 "Missing uncompressed ARM64 Image"
 image=$(realpath "$image")
 
-mapfile -t paths < "$order" || fail 2 "Cannot read ORDER file"
-[[ ${#paths[@]} -eq 44 ]] ||
-    fail 2 "ORDER must contain 44 paths (found ${#paths[@]})"
-declare -A seen=()
-for i in "${!paths[@]}"; do
-    path=${paths[$i]}
-    [[ -n $path && ${#path} -le 200 ]] ||
-        fail 2 "Invalid module path on ORDER line $((i + 1))"
-    [[ $path =~ ^[A-Za-z0-9][A-Za-z0-9._/@+-]*\.ko$ ]] ||
-        fail 2 "Unsafe module path on ORDER line $((i + 1)): $path"
-    case "/$path/" in
-        *"/../"*|*"/./"*|*"//"*)
-            fail 2 "Unsafe module path on ORDER line $((i + 1)): $path" ;;
-    esac
-    [[ -z ${seen[$path]+x} ]] ||
-        fail 2 "Duplicate module path on ORDER line $((i + 1)): $path"
-    seen[$path]=1
+for path in "${paths[@]}"; do
     resolved=$(realpath -e -- "$modules_root/$path" 2>/dev/null) ||
         fail 1 "Missing installed module: $path"
     [[ $resolved == "$modules_root/"* ]] ||
@@ -77,7 +75,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 
 "$cc" -std=c11 -Wall -Wextra -Werror -O2 -static \
-    "-DEXPECT_RELEASE=\"$release\"" -DEXPECT_MODULES=44 \
+    "-DEXPECT_RELEASE=\"$release\"" "-DEXPECT_MODULES=$count" \
     "$here/module23.c" -o init
 
 mkdir m
@@ -112,16 +110,17 @@ gcc -O2 "$tools/usr/gen_init_cpio.c" -o gen_init_cpio
 ./gen_init_cpio init.list | gzip -cn > initrd.gz
 
 status=0
-sha256sum "$image" "$order"
+sha256sum "$image" order
 bash "$here/run-module-guest.sh" "$image" initrd.gz >guest.log || status=$?
-python3 - "$status" "$release" "$order" <<'PY'
+python3 - "$status" "$release" "$count" <<'PY'
 import errno
 from pathlib import Path
 import re
 import sys
 
-status, release, order = sys.argv[1:]
-paths = Path(order).read_text().splitlines()
+status, release, count = sys.argv[1:]
+count = int(count)
+paths = Path("order").read_text().splitlines()
 lines = Path("guest.log").read_text(errors="replace").splitlines()
 events = [s[s.index("VIRT "):] for s in lines if "VIRT " in s]
 results = [m.groups() for s in events
@@ -138,34 +137,33 @@ for s in events:
         print(s)
 for name, code in failed:
     print("VIRT FAIL", name, errno.errorcode.get(code, code))
-expected = ["VIRT UNSIGNED rejected=ENOKEY", f"VIRT START modules release={release} count=44"]
+expected = ["VIRT UNSIGNED rejected=ENOKEY", f"VIRT START modules release={release} count={count}"]
 for path, (_, code) in zip(paths, results):
     expected += [f"VIRT BEGIN {path}", f"VIRT MODULE {path} errno={code}"]
 live = len(results) - len(failed)
-expected.append(f"VIRT DONE modules=44 loaded={live}")
-if status != "0" or problems or len(results) != 44 or events != expected:
+expected.append(f"VIRT DONE modules={count} loaded={live}")
+if status != "0" or problems or len(paths) != count or len(results) != count or events != expected:
     for line in problems + lines[-24:]:
         print(line)
-    raise SystemExit(f"Module guest failed: QEMU={status} loaded={live}/44")
+    raise SystemExit(f"Module guest failed: QEMU={status} loaded={live}/{count}")
 
-# Only classify a driver as lacking platform hardware if the loader
-# actually reached its init function and the driver identified the missing
-# backend in this exact request. A bare EINVAL is never sufficient.
-missing = {"wil6210": "Context not found", "wlan": "Fail to register snoc driver"}
+# These messages identify the failed initialization step, not its cause.
+# The WLAN module maps multiple driver errors to EINVAL.
+diagnostics = {"wil6210": "Context not found", "wlan": "Fail to register snoc driver"}
 for path, code in failed:
     name = Path(path).stem
     start = next(i for i, line in enumerate(lines) if line.endswith("VIRT BEGIN " + path))
     end = next(i for i, line in enumerate(lines) if line.endswith(f"VIRT MODULE {path} errno={code}"))
     window = lines[start + 1:end]
     init = [line for line in window if "initcall " in line and f"[{name}] returned -{code} " in line]
-    if (name not in missing or code != errno.EINVAL or len(init) != 1 or
-            not any(missing[name] in line for line in window)):
+    if (name not in diagnostics or code != errno.EINVAL or len(init) != 1 or
+            not any(diagnostics[name] in line for line in window)):
         raise SystemExit(f"Unexplained module failure: {name} errno={code}")
     print(init[0])
-    print(f"VIRT UNAVAILABLE {name} platform={missing[name]}")
-print("ORDER VERIFIED attempted=44 unsigned=rejected")
+    print(f"VIRT INIT FAILED {name} errno={code} diagnostic={diagnostics[name]}")
+print(f"ORDER VERIFIED attempted={count} unsigned=rejected")
 if failed:
-    print(f"MODULES INCOMPLETE loaded={live} unavailable={len(failed)}")
+    print(f"MODULES INCOMPLETE loaded={live} failed={len(failed)}")
     sys.exit(3)
-print("MODULES PASS loaded=44 failures=0")
+print(f"MODULES PASS loaded={count} failures=0")
 PY

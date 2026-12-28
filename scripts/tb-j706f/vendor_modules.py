@@ -21,9 +21,6 @@ else:
 MODULES = phase4.MODULES
 MODULE_BY_NAME = {Path(path).name: path for path in MODULES}
 METADATA = ("modules.load", "modules.dep", "modules.alias", "modules.softdep")
-RELEASE_RE = re.compile(
-    r"4\.14\.357[.-]revanta\.\d{4}\.\d{1,2}\.\d{1,9}(?:-zui12)?"
-)
 require = phase4.require
 
 
@@ -152,7 +149,7 @@ def _check_aliases(text, autoload):
 def _validate_report(report):
     require(isinstance(report, dict), "Invalid modules.json")
     release = report.get("release")
-    require(isinstance(release, str) and RELEASE_RE.fullmatch(release)
+    require(isinstance(release, str) and phase4.RELEASE_RE.fullmatch(release)
             and not release.endswith("-zui12"), "Invalid or non-ROW release")
     require(report.get("profile") == "row", "Expected ROW bundle")
     require(report.get("wifi") == row.WLAN_MODULE, "Unexpected Wi-Fi module")
@@ -175,8 +172,6 @@ def _validate_report(report):
     require(isinstance(autoload, list)
             and autoload == list(module_order.AUTOLOAD_ORDER),
             "Unexpected audio autoload order")
-    require(len(autoload) == 32 and row.WLAN_MODULE not in autoload,
-            "Wi-Fi must not be autoloaded")
 
     depmap = {}
     for path in MODULES:
@@ -330,7 +325,6 @@ def verify(bundle: Path, vendor: Path) -> dict:
     require(Path(row.WLAN_MODULE).stem not in load_lines,
             "Wi-Fi must not be autoloaded")
 
-    signed = 0
     for basename, path in sorted(MODULE_BY_NAME.items()):
         bundle_path = bundle_dirs / basename
         vendor_path = vendor_dirs / basename
@@ -347,7 +341,6 @@ def verify(bundle: Path, vendor: Path) -> dict:
                 f"SHA-256 mismatch in trusted bundle for {path}")
         require(vendor_digest == digest,
                 f"Vendor module differs from trusted bundle: {path}")
-        signed += 1
 
     _regular(bundle / "load-order.txt", "load-order.txt")
     order = (bundle / "load-order.txt").read_text().splitlines()
@@ -356,7 +349,7 @@ def verify(bundle: Path, vendor: Path) -> dict:
         "release": release,
         "profile": "row",
         "module_count": len(MODULES),
-        "signed_count": signed,
+        "signature_trailer_count": len(MODULE_BY_NAME),
         "sha256_count": len(MODULES),
         "metadata_count": len(METADATA),
         "modules_dep_count": len(depmap_from_dep),

@@ -36,6 +36,7 @@ if [[ ${J706F_FCM7:-n} == y ]]; then
     mkdir -p include/linux/android
     cp "$tools"/include/uapi/linux/{openat2,time_types,stat,userfaultfd,wireguard}.h include/linux/
     cp "$tools"/include/uapi/linux/android/{binder,binderfs}.h include/linux/android/
+    "${cc%/*}/armv7a-linux-androideabi30-clang" "${flags[@]}" "$here/compat32.c" -o compat32
     units+=("$here/phase22test.c" "$here/binderstress.c" "$here/mmstress.c" "$here/wgtunnel.c")
     flags+=(-DJ706F_FCM7)
     if [[ ${J706F_HEADLESS:-n} == y ]]; then
@@ -88,6 +89,7 @@ file /expected expected 0644 0 0
 file /erofs.img erofs.img 0644 0 0
 LIST
 if [[ ${J706F_FCM7:-n} == y ]]; then
+    echo 'file /compat32 compat32 0755 0 0' >>init.list
     echo 'file /guest.policy guest.policy 0400 0 0' >>init.list
 fi
 # No PL011 console in the production image. Route the disposable
@@ -129,6 +131,7 @@ if [[ ${J706F_FCM7:-n} == y ]]; then
         grep -q "^VIRT PASS $test " guest.log
     done
     grep -q '^VIRT PHASE22 policy=33 memfd_class=13 write=ok read=denied' guest.log
+    grep -q '^VIRT COMPAT32 openat2 epoll_pwait2 ok' guest.log
     grep -q '^VIRT PHASE22 uffd_move=tested' guest.log
     grep -q '^VIRT WGTUNNEL .*handshakes=2 .*step=ok errno=0' guest.log
     grep -q '^VIRT BINDERSTRESS rounds=32 ' guest.log
