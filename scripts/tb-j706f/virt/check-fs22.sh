@@ -37,7 +37,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 
-"$cc" -std=c11 -Wall -Wextra -Werror -O2 -static \
+flags=()
+if [[ ${J706F_LOCKDEP:-n} == y ]]; then flags+=(-DJ706F_LOCKDEP); fi
+"$cc" "${flags[@]}" -std=c11 -Wall -Wextra -Werror -O2 -static \
     "$here/fs22.c" "$here/fuse22.c" -o init
 
 mkdir -p tree fixtures
@@ -148,18 +150,32 @@ for name in alpha.txt beta.dat tiny.txt frag.bin; do
     echo "file /fixtures/$name tree/$name 0644 0 0" >>init.list
 done
 
+# No PL011 console in the production image. Route the disposable
+# guest's standard streams to devkmsg before starting PID 1.
+if [[ ${J706F_HEADLESS:-n} == y ]]; then
+    echo 'nod /dev/guest-kmsg 0200 0 0 c 1 11' >>init.list
+fi
 gcc -O2 "$tools/usr/gen_init_cpio.c" -o gen_init_cpio
 ./gen_init_cpio init.list | gzip -cn >initrd.gz
 sha256sum "$image"
 
 status=0
-timeout 240 qemu-system-aarch64 \
-    -machine virt,gic-version=2,virtualization=on -cpu cortex-a57 \
-    -smp 2 -m 1536 -monitor none -serial stdio -display none -no-reboot \
-    -nic none -kernel "$image" -initrd initrd.gz \
-    -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M enforcing=1' \
-    | tee guest.log || status=$?
+if [[ ${J706F_HEADLESS:-n} == y ]]; then
+    bash "$here/run-module-guest.sh" "$image" initrd.gz |
+        sed -E 's/^\[ *[0-9]+[.][0-9]+\] //' | tee guest.log || status=$?
+else
+    timeout 240 qemu-system-aarch64 \
+        -machine virt,gic-version=2,virtualization=on -cpu cortex-a57 \
+        -smp 2 -m 1536 -monitor none -serial stdio -display none -no-reboot \
+        -nic none -kernel "$image" -initrd initrd.gz \
+        -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M enforcing=1' \
+        | tee guest.log || status=$?
+fi
 
+if [[ ${J706F_LOCKDEP:-n} == y ]]; then
+    grep -q '^VIRT PASS lockdep_start ' guest.log
+    grep -q '^VIRT PASS lockdep_end ' guest.log
+fi
 python3 - "$status" <<'PY'
 import re
 import sys
@@ -194,7 +210,7 @@ warnings = [
 fatal = [
     s for s in lines
     if re.search(r"BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|"
-                 r"CFI failure", s)
+                 r"CFI failure|possible circular locking|inconsistent lock state|releasing a pinned lock", s)
 ]
 okay = (
     int(sys.argv[1]) == 0

@@ -178,6 +178,30 @@ esac
         subprocess.run(cmd, env=self.env | env, capture_output=True, text=True, check=True)
         return log.read_text()
 
+    def test_lockdep_isolation(self):
+        cfg = dict(A17_STAGE='fcm7', BOOT_AUDIT='y', LOCKDEP_TEST='y')
+        for override in ({'WLAN_MODE': 'm'}, {'AUDIO_MODE': 'n'},
+                         {'A17_STAGE': 'core'}, {'BOOT_AUDIT': 'n'},
+                         {'DT_PROFILE': 'zui12'}, {'CFI_PERMISSIVE': 'y'},
+                         {'AUDIO_DIAG': 'y'}, {'LOCKDEP_TEST': 'yes'}):
+            with self.assertRaises(subprocess.CalledProcessError) as rejected:
+                self.build('verify', **(cfg | override))
+            self.assertEqual(rejected.exception.returncode, 2)
+
+        # Emulate Kconfig's hidden selections for the verify-only path.
+        output = self.work / 'out-lockdep'
+        output.mkdir()
+        config = output / '.config'
+        entries = ['CONFIG_' + name + '=y' for name in (
+            'TB_J706F_RAM_AUDIT', 'LOCKDEP', 'PROVE_LOCKING', 'TRACE_IRQFLAGS',
+            'DEBUG_ATOMIC_SLEEP', 'DEBUG_LOCK_ALLOC')]
+        config.write_text('\n'.join(entries) + '\n')
+        self.assertIn('out-lockdep', self.build('verify', **cfg))
+        for entry in entries:
+            config.write_text('\n'.join(e for e in entries if e != entry) + '\n')
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.build('verify', **cfg)
+
     def test_fcm7_fragments_and_rollback(self):
         log = self.build(A17_STAGE='fcm7', BOOT_AUDIT='y', CFI_PERMISSIVE='y', RELEASE_SEP='-')
         self.assertIn(f'CC={self.work}/tools/clang-r416183b/bin/clang.real', log)

@@ -109,6 +109,51 @@ static int charge_child(void)
     return munmap((void *)data, size) == 0 ? 0 : 5;
 }
 
+#ifdef J706F_LOCKDEP
+/* Each descriptor owns a trigger. Exercise concurrent last-close and
+ * recreation as well as clean teardown when the timer has just expired.
+ * The subsequent memory test checks actual notifications independently.
+ */
+static int churn(void)
+{
+    for (int i = 0; i < 32; i++) {
+        int ep = epoll_create1(EPOLL_CLOEXEC);
+        if (ep < 0)
+            return 1;
+        int fd = monitor(ep, "/proc/pressure/cpu", "some 1 500000\n", 1);
+        if (fd < 0) {
+            close(ep);
+            return 1;
+        }
+        if (i % 2)
+            usleep(5000);
+        close(ep);
+        close(fd);
+    }
+    return 0;
+}
+
+int psi_reopen(void)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return 1;
+    if (!pid) {
+        alarm(30);
+        _exit(churn());
+    }
+    int result = churn(), status = 0;
+    pid_t got;
+    do {
+        got = waitpid(pid, &status, 0);
+    } while (got < 0 && errno == EINTR);
+    if (result || got != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+        return 1;
+    puts("VIRT PSI reopen=64 workers=2");
+    return 0;
+}
+#endif
+
 int mmtest(void)
 {
     char buf[256];

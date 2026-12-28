@@ -36,8 +36,15 @@ if [[ ${J706F_FCM7:-n} == y ]]; then
     mkdir -p include/linux/android
     cp "$tools"/include/uapi/linux/{openat2,time_types,stat,userfaultfd,wireguard}.h include/linux/
     cp "$tools"/include/uapi/linux/android/{binder,binderfs}.h include/linux/android/
-    units+=("$here/phase22test.c")
+    units+=("$here/phase22test.c" "$here/binderstress.c" "$here/mmstress.c" "$here/wgtunnel.c")
     flags+=(-DJ706F_FCM7)
+    if [[ ${J706F_HEADLESS:-n} == y ]]; then
+        [[ ${J706F_LOCKDEP:-n} == n ]] || exit 2
+        flags+=(-DJ706F_HEADLESS)
+    fi
+    if [[ ${J706F_LOCKDEP:-n} == y ]]; then
+        flags+=(-DJ706F_LOCKDEP)
+    fi
     units+=("$memory"/{movetest,sampling,mmtest,uffdtest,unix_dgram}.c)
     secilc -c 33 -U deny -o guest.policy -f /dev/null "$memory/guest.cil"
     # Older host secilc lacks the name of Android's memfd_class bit.
@@ -83,13 +90,23 @@ LIST
 if [[ ${J706F_FCM7:-n} == y ]]; then
     echo 'file /guest.policy guest.policy 0400 0 0' >>init.list
 fi
+# No PL011 console in the production image. Route the disposable
+# guest's standard streams to devkmsg before starting PID 1.
+if [[ ${J706F_HEADLESS:-n} == y ]]; then
+    echo 'nod /dev/guest-kmsg 0200 0 0 c 1 11' >>init.list
+fi
 gcc -O2 "$tools/usr/gen_init_cpio.c" -o gen_init_cpio
 ./gen_init_cpio init.list | gzip -cn >initrd.gz
 sha256sum "$image"
-timeout 240 qemu-system-aarch64 -machine virt,gic-version=2,virtualization=on -cpu cortex-a57 \
-    -smp 2 -m 1536 -monitor none -serial stdio -display none -no-reboot -nic none \
-    -kernel "$image" -initrd initrd.gz \
-    -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M enforcing=1' | tee guest.log
+if [[ ${J706F_HEADLESS:-n} == y ]]; then
+    bash "$here/run-module-guest.sh" "$image" initrd.gz |
+        sed -E 's/^\[ *[0-9]+[.][0-9]+\] //' | tee guest.log
+else
+    timeout 240 qemu-system-aarch64 -machine virt,gic-version=2,virtualization=on -cpu cortex-a57 \
+        -smp 2 -m 1536 -monitor none -serial stdio -display none -no-reboot -nic none \
+        -kernel "$image" -initrd initrd.gz \
+        -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init loglevel=5 panic=5 cma=32M enforcing=1' | tee guest.log
+fi
 grep -q '^VIRT DONE failures=0 skips=0' guest.log
 grep -q '^VIRT PASS phase3 ' guest.log
 if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
@@ -101,11 +118,29 @@ if [[ -n "${J706F_BPF_OBJECTS:-}" ]]; then
     grep -q '^VIRT CONNECTIVITY attached=14 detached=14' guest.log
 fi
 if [[ ${J706F_FCM7:-n} == y ]]; then
-    for test in memory_pressure move_tables kfence uffd unix_dgram phase22 phase22_uffd; do
+    audit=(move_tables kfence)
+    if [[ ${J706F_HEADLESS:-n} == y ]]; then
+        audit=(move_data)
+        grep -q '^kfence: initialized - using ' guest.log
+        grep -q '^VIRT AUDIT_ONLY move_counters kfence_counters' guest.log
+    fi
+    for test in memory_pressure "${audit[@]}" uffd unix_dgram phase22 wgtunnel \
+                binderstress mmstress phase22_uffd; do
         grep -q "^VIRT PASS $test " guest.log
     done
     grep -q '^VIRT PHASE22 policy=33 memfd_class=13 write=ok read=denied' guest.log
     grep -q '^VIRT PHASE22 uffd_move=tested' guest.log
+    grep -q '^VIRT WGTUNNEL .*handshakes=2 .*step=ok errno=0' guest.log
+    grep -q '^VIRT BINDERSTRESS rounds=32 ' guest.log
+    grep -q '^VIRT MMSTRESS move=64 continue=64 dontunmap=64 total=192 failures=0' guest.log
+    if [[ ${J706F_LOCKDEP:-n} == y ]]; then
+        grep -q '^VIRT PASS psi_reopen ' guest.log
+        grep -q '^VIRT PASS lockdep_start ' guest.log
+        grep -q '^VIRT PASS lockdep_end ' guest.log
+        if grep -Eiq 'possible circular locking|inconsistent lock state|sleeping function called from invalid context|turning off the locking correctness validator' guest.log; then
+            exit 1
+        fi
+    fi
 fi
 if grep -Eq 'BUG:|Oops:|refcount_t:|Kernel panic|Internal error:|VIRT FAIL|VIRT SKIP|CFI failure' guest.log; then
     echo "Guest kernel or functional failure" >&2

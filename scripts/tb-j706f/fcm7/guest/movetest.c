@@ -16,6 +16,7 @@
 #define PUD_BYTES (512 * PMD_BYTES)
 #define RESERVE_FLAGS (MAP_ANONYMOUS | MAP_NORESERVE)
 
+#ifndef J706F_HEADLESS
 /* The FCM 7 development profile uses BOOT_AUDIT=y. Data preservation
  * alone would also succeed with the unmodified PTE-by-PTE implementation.
  */
@@ -39,6 +40,8 @@ static int counters(struct counts *c)
     fclose(f);
     return ok ? 0 : -1;
 }
+
+#endif
 
 /* Visit the first and last words of every page, or of every 2 MiB
  * interval for the sparse 1 GiB mapping. Each interval is distinct.
@@ -99,7 +102,9 @@ static int trial(const char *name, size_t span, int shared, int shifted)
     size_t length = shifted ? 2 * span + 3 * PAGE_BYTES : span;
     size_t gap = shifted ? 3 * span : 2 * span;
     size_t bytes = span + 2 * gap;
+#ifndef J706F_HEADLESS
     struct counts before = {0}, after = {0};
+#endif
     int step = 10;
     unsigned char *base = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | RESERVE_FLAGS, -1, 0);
     if (base == MAP_FAILED)
@@ -130,9 +135,11 @@ static int trial(const char *name, size_t span, int shared, int shifted)
     step = 12;
     if (pattern(src, length, 1, 1))
         goto finish;
+#ifndef J706F_HEADLESS
     step = 17;
     if (counters(&before))
         goto finish;
+#endif
     step = 13;
     pid_t pid = fork();
     if (pid < 0)
@@ -153,6 +160,7 @@ static int trial(const char *name, size_t span, int shared, int shifted)
     /* The child's writes stay private after COW and propagate for shmem. */
     if (!step && pattern(src, length, shared ? 2 : 1, 0))
         step = 15;
+#ifndef J706F_HEADLESS
     if (!step) {
         if (counters(&after) || after.pmd < before.pmd || after.pud < before.pud) {
             step = 18;
@@ -164,6 +172,7 @@ static int trial(const char *name, size_t span, int shared, int shifted)
         if (shifted ? (pmd || pud) : !(span == PUD_BYTES ? pud : pmd))
             step = 19;
     }
+#endif
 finish:
     if (base != MAP_FAILED && munmap(base, bytes) && !step)
         step = 16;

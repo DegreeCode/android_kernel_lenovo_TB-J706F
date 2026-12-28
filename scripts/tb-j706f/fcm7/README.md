@@ -78,6 +78,35 @@ newer with LZ4 and Zstd, and f2fs-tools with compression and casefold
 support. It uses a disposable F2FS image for IncFS v2, fs-verity and
 FUSE passthrough AIO and NOWAIT tests.
 
+The core suite exercises a pair of WireGuard interfaces inside the guest.
+It checks both peer handshakes and bidirectional payload delivery. Binder
+stress freezes the receiver for 32 rounds and checks coalescing, descriptor
+contents, queue drainage and descriptor counts. The memory test runs 64
+iterations each of UFFDIO_MOVE, UFFDIO_CONTINUE and MREMAP_DONTUNMAP.
+
+For a locking audit, build a separate kernel with the toolchain and
+release variables above. Run the two guest commands in the same shell
+after selecting this output.
+
+```sh
+export A17_STAGE=fcm7 DT_PROFILE=row BOOT_AUDIT=y LOCKDEP_TEST=y
+export WLAN_MODE=y AUDIO_MODE=y AMP_MODE=y AUDIO_DIAG=n CFI_PERMISSIVE=n
+"$kit/build.sh" --a17 "$build" full
+out="$build/out-lockdep"
+export J706F_LOCKDEP=y J706F_HEADLESS=n
+```
+
+Both guests require live lock validation at entry and exit. The core
+guest also stresses concurrent PSI trigger teardown and reopening.
+Keep the diagnostic kernel and its modules separate from device builds.
+
+To check a [modular kernel](../PHASE4.md), use a clean shell with the
+same guest prerequisites. Set `J706F_HEADLESS=y`, `J706F_LOCKDEP=n` and
+`out="$build/out-wlan-module"` before running the two guest commands.
+This mode reads the guest console from RAM through ramoops. It checks
+remapped data and KFENCE initialization. The page-table and allocation
+counters require the audit build. Run the module load test separately.
+
 For the signed module test use an external job directory containing
 `Image` (byte-identical to the output above), `passed` (the kernel release)
 and `stage/lib/modules` from modules_install. Verify every module signature

@@ -4,6 +4,7 @@
  * No physical disks, host mounts, network or persistent files are used.
  */
 #define _GNU_SOURCE
+#include "console.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -989,6 +990,8 @@ int main(void)
 
 	if (getpid() != 1)
 		return 2;
+	if (guest_console())
+		return 3;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	puts("VIRT START fs22");
 
@@ -1007,6 +1010,9 @@ int main(void)
 	}
 	if (!directory("/proc") || mount("proc", "/proc", "proc", 0, NULL))
 		report("proc", "FAIL", errno);
+#ifdef J706F_LOCKDEP
+	report("lockdep_start", check_lockdep() == 0 ? "PASS" : "FAIL", 0);
+#endif
 	if (!directory("/dev")) {
 		report("devices", "FAIL", errno);
 		goto done;
@@ -1035,6 +1041,9 @@ int main(void)
 	erofs_test("erofs_fragments", "erofs-fragments.img");
 	erofs_test("erofs_chunked", "erofs-chunked.img");
 	f2fs_test();
+#ifdef J706F_LOCKDEP
+	report("lockdep_end", check_lockdep() == 0 ? "PASS" : "FAIL", 0);
+#endif
 
 done:
 	printf("VIRT DONE failures=%u skips=%u\n", failures, skips);

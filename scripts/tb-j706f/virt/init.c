@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Disposable QEMU ARM64 virt initramfs only. No physical block devices. */
 #define _GNU_SOURCE
+#include "console.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/loop.h>
@@ -374,9 +375,15 @@ extern int phase3test(void);
 extern int movetest(void);
 extern int kfence_test(void);
 extern int mmtest(void);
+extern int psi_reopen(void);
 extern int uffdtest(void);
 extern int unix_dgram_test(void);
 extern int phase22test(bool after_policy);
+extern int binderstress(void);
+extern int mmstress(void);
+extern int wgtunnel(void);
+
+
 #endif
 
 static void reclaim_test(void)
@@ -397,6 +404,8 @@ int main(void)
 {
     if (getpid() != 1)
         return 2;
+    if (guest_console())
+        return 3;
     setvbuf(stdout, NULL, _IONBF, 0);
     puts("VIRT START");
     char dt[256];
@@ -411,6 +420,9 @@ int main(void)
         report("proc", "FAIL", errno);
         goto done;
     }
+#ifdef J706F_LOCKDEP
+    report("lockdep_start", check_lockdep() == 0 ? "PASS" : "FAIL", 0);
+#endif
     directory("/dev");
     devices();
     report("phase3", phase3test() == 0 ? "PASS" : "FAIL", 0);
@@ -432,9 +444,17 @@ int main(void)
         } else {
             reclaim_test();
 #ifdef J706F_FCM7
+#ifdef J706F_LOCKDEP
+            report("psi_reopen", psi_reopen() == 0 ? "PASS" : "FAIL", 0);
+#endif
             report("memory_pressure", mmtest() == 0 ? "PASS" : "FAIL", 0);
+#ifdef J706F_HEADLESS
+            report("move_data", movetest() == 0 ? "PASS" : "FAIL", 0);
+            puts("VIRT AUDIT_ONLY move_counters kfence_counters");
+#else
             report("move_tables", movetest() == 0 ? "PASS" : "FAIL", 0);
             report("kfence", kfence_test() == 0 ? "PASS" : "FAIL", 0);
+#endif
 #endif
             run_probe(1);
 #ifdef J706F_ANDROID17_OBJECTS
@@ -463,11 +483,17 @@ int main(void)
     erofs_test();
 #ifdef J706F_FCM7
     report("phase22", phase22test(false) == 0 ? "PASS" : "FAIL", 0);
+    report("wgtunnel", wgtunnel() == 0 ? "PASS" : "FAIL", 0);
+    report("binderstress", binderstress() == 0 ? "PASS" : "FAIL", 0);
     /* The private policy is deliberately last and only exists in this VM. */
     int policy_ready = uffdtest() == 0;
     report("uffd", policy_ready ? "PASS" : "FAIL", 0);
     if (policy_ready) {
         report("phase22_uffd", phase22test(true) == 0 ? "PASS" : "FAIL", 0);
+        report("mmstress", mmstress() == 0 ? "PASS" : "FAIL", 0);
+#ifdef J706F_LOCKDEP
+        report("lockdep_end", check_lockdep() == 0 ? "PASS" : "FAIL", 0);
+#endif
         int error = unix_dgram_test();
         report("unix_dgram", error ? "FAIL" : "PASS", error);
     }
