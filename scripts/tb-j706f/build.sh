@@ -8,6 +8,7 @@ usage() {
     echo "       $0 --a17 BUILD_DIR [dtbs|full|verify]" >&2
     echo "       --a17 uses WLAN_MODE=y (built-in), m (wlan.ko) or n (baseline)" >&2
     echo "       A17_STAGE=row (default), net, core or fcm7, BOOT_AUDIT=y for private RAM tests" >&2
+    echo "       DT_PROFILE=row (default) or zui12 (separate FCM 7 output and release)" >&2
     echo "       AUDIO_MODE follows WLAN_MODE, or set it to n for a WLAN-only build" >&2
     echo "       AMP_MODE follows AUDIO_MODE, or set it to n for no CS35L41" >&2
     echo "       AUDIO_DIAG=y enables --solo speaker diagnostics (default n)" >&2
@@ -15,6 +16,7 @@ usage() {
     exit 2
 }
 
+profile=${DT_PROFILE:-row}
 a17=false
 stage=row
 if [ "${1-}" = --a17 ]; then
@@ -109,13 +111,25 @@ if "$a17"; then
         }
     ' "$src/Makefile") || { echo "Invalid kernel version in Makefile" >&2; exit 1; }
     suffix="${sep}revanta.${REVANTA_YEAR}.${REVANTA_MONTH}.${REVANTA_BUILD}"
+    case "$profile" in
+        row) ;;
+        zui12)
+            [ "$stage" = fcm7 ] || { echo "ZUI12 requires A17_STAGE=fcm7" >&2; exit 2; }
+            out="$out-zui12"
+            suffix="$suffix-zui12" ;;
+        *) echo "Unknown DT_PROFILE" >&2; exit 2 ;;
+    esac
     EXPECTED_RELEASE="$version$suffix"
-    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" --amps "$amps" --stage "$stage" "$out"
+    set -- --revanta "$EXPECTED_RELEASE" --wlan "$wlan" --audio "$audio" --amps "$amps" --stage "$stage" --dt-profile "$profile" "$out"
     if [ "$cfi_permissive" = y ]; then set -- "$@" --cfi-permissive; fi
 elif [ "$#" -eq 3 ]; then
     set -- "$out" --stock "$3"
 else
     set -- "$out"
+fi
+if ! "$a17" && [ "$profile" != row ]; then
+    echo "The stock reference build is ROW only" >&2
+    exit 2
 fi
 check_audio_diag() {
     actual=n
@@ -128,8 +142,28 @@ if "$a17" && [ "$mode" = verify ]; then
     [ "$actual" = "$audit" ] || { echo "Unexpected BOOT_AUDIT setting" >&2; exit 1; }
     check_audio_diag
 fi
+distribution=false
+if "$a17" && [ "$mode" != dtbs ] &&
+   [ "$stage:$wlan:$audio:$amps:$audit:$audio_diag:$cfi_permissive" = fcm7:m:m:m:n:n:n ]; then
+    distribution=true
+    for tool in openssl depmod modinfo modprobe; do
+        command -v "$tool" >/dev/null || { echo "Missing module tool: $tool" >&2; exit 1; }
+    done
+fi
+
+verify_outputs() {
+    python3 "$here/row.py" verify "$@"
+    if "$distribution"; then
+        if [ "$mode" = verify ]; then
+            python3 "$here/phase4.py" "$out" "$EXPECTED_RELEASE" --dt-profile "$profile" --verify
+        else
+            python3 "$here/phase4.py" "$out" "$EXPECTED_RELEASE" --dt-profile "$profile"
+        fi
+    fi
+}
 if [ "$mode" = verify ]; then
-    exec python3 "$here/row.py" verify "$@"
+    verify_outputs "$@"
+    exit 0
 fi
 
 export TMPDIR="$work/tmp"
@@ -211,6 +245,9 @@ configure_a17() {
     if [ "$#" -gt 0 ]; then
         (cd "$out" && KCONFIG_CONFIG=.config "$src/scripts/kconfig/merge_config.sh" -m .config "$@")
     fi
+    if [ "$profile" = zui12 ]; then
+        "$src/scripts/config" --file "$out/.config" --enable TB_J706F_ZUI12
+    fi
     # Preserve WLAN-only, no-amplifier and baseline combinations.
     "$src/scripts/config" --file "$out/.config" --set-str LOCALVERSION "" \
         --disable LOCALVERSION_AUTO "$wlan_action" QCA_CLD_WLAN \
@@ -244,5 +281,5 @@ python3 "$here/row.py" trees "$@"
 if [ "$mode" = full ]; then
     kmake Image.gz modules
     kmake INSTALL_MOD_PATH="$out/modinst" INSTALL_MOD_STRIP=1 modules_install
-    python3 "$here/row.py" verify "$@"
+    verify_outputs "$@"
 fi

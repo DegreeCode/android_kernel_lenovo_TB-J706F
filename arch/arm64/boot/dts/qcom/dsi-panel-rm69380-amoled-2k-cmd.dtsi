@@ -15,6 +15,9 @@
 		qcom,mdss_dsi_rm69380_edo_amoled_cmd {
 		qcom,mdss-dsi-panel-name =
 		"rm69380 amoled wqxga cmd mode dsi edo panel";
+#ifdef TB_J706F_ZUI12
+		qcom,cmd-sync-wait-broadcast;
+#endif
 		qcom,mdss-dsi-panel-type = "dsi_cmd_mode";
 		qcom,mdss-dsi-virtual-channel-id = <0>;
 		qcom,mdss-dsi-stream = <0>;

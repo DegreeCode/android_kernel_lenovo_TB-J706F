@@ -99,6 +99,7 @@ def main():
     if not re.fullmatch(r"4\.14\.[0-9]+[.-]revanta\.[0-9]{4}\.[0-9]{1,2}\.[0-9]+", release):
         parser.error("Expected a Revanta build")
     config = (out / ".config").read_bytes()
+    row.check_profile(config, "row", release)
     row.check_revanta_config(config, "y", args.audio, amps)
     row.a17.verify(out, config, args.stage, True, args.cfi_permissive)
     row.trees(out, False, None, release)

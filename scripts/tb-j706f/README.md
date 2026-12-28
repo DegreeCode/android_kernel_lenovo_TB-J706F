@@ -29,6 +29,10 @@ The example produces `4.14.357.revanta.2026.12.4` from the Makefile version.
 Set `RELEASE_SEP=-` for a checkvintf release such as `4.14.357-revanta.2026.12.4`.
 Use identical settings for building and verifying.
 
+For the complete signed 44-module workflow, use the
+[Phase 4 build and verification instructions](PHASE4.md). The ZUI
+comparison profile has its own output and release suffix.
+
 A17 uses AOSP Clang 12.0.5 (r416183b, android-12.0.0_r1) by default.
 Use `toolchain.py --profile all` to prepare both compilers. Select a revision
 with `CLANG_TOOLCHAIN=clang-r377782d` or set `CLANG_DIR` to a toolchain

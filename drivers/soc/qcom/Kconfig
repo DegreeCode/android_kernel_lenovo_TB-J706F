@@ -1104,6 +1104,13 @@ config RENAME_BLOCK_DEVICE
 
 source "drivers/soc/qcom/wcnss/Kconfig"
 
+config TB_J706F_ZUI12
+	bool "TB-J706F Android 12 ZUI 14.0.280 device trees"
+	depends on ARCH_QCOM && ARCH_SDMMAGPIE
+	help
+	  Select ZUI panel and camera overlay properties for a separate
+	  comparison build. Leave disabled for S630601 ROW devices.
+
 config TB_J706F_RAM_AUDIT
 	bool "TB-J706F temporary boot fault summary"
 	depends on PRINTK && SYSFS && ARCH_QCOM && CRC32

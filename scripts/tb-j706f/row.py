@@ -90,6 +90,22 @@ prairie-iot-usbc-idp
 """.split()
 
 
+# Android 12 ZUI 14.0.280 uses a distinct DT table order. Its four Pearl
+# base DTBs match the ROW hashes above. Never include the stock RTIC tail.
+REVANTA_BASE_HASH = "a50375fd4fd8f427e35e35cf5b89b508439e121be4aaf258d07b64db229fef4e"
+ZUI12_TABLE_HASH = "541a3d9ebc2e9b951f41afc4b7e40151e36bb97d6ae07cca78cede30b0274560"
+ZUI12_OVERLAYS = """
+sm6150p-qrd prairie-iot-external-codec-idp sa6155p-adp-air sm6150-usbc-minidp-idp
+sdmmagpie-external-codec-idp prairie-iot-usbc-minidp-idp sm6150-qrd sdmmagpie-rumi
+sdmmagpiep-qrd sdmmagpie-atp qcs610-ipc sdmmagpie-usbc-idp sdmmagpie-dual-display-idp
+sdmmagpiep-idp sa6155-adp-air prairie-iot-usbc-idp sdmmagpiep-atp qcs410-iot
+sm6150-external-codec-idp sdmmagpie-idp prairie-iot-idp sm6150-rumi
+sa6155p-v2-adp-star sm6150-idp sdmmagpie-qrd sm6150-usbc-idp
+sm6150-cmd-mode-display-idp qcs610-iot sm6150p-idp sa6155p-v2-adp-air sa6155-adp-star
+sa6155p-adp-star
+""".split()
+
+
 def expect(data, digest, label):
     if sha256(data).hexdigest() != digest:
         raise ValueError(f"{label} differs from S630601")
@@ -174,10 +190,12 @@ def references(archive):
     return config, boot[off:off + length], dtbo
 
 
-def compile_dts(stem, output):
+def compile_dts(stem, output, profile="row"):
     data = subprocess.check_output([
         "clang.real", "-E", "-nostdinc", "-I", INCLUDES, "-undef",
-        "-D__DTS__", "-DTB_J706F_S630601", "-x", "assembler-with-cpp",
+        "-D__DTS__", "-DTB_J706F_S630601",
+        *(["-DTB_J706F_ZUI12"] if profile == "zui12" else []),
+        "-x", "assembler-with-cpp",
         QCOM / (stem + ".dts"),
     ])
     subprocess.run(["dtc", "-q", "-@", "-H", "epapr", "-b", "0",
@@ -196,26 +214,42 @@ def overlay_table(blobs):
     return header + entries + b"".join(blobs)
 
 
-def trees(out, rebuild, reference, revanta=None):
-    directory = out / "row-trees"
+def check_profile(config, profile, release):
+    zui = profile == "zui12"
+    if profile not in ("row", "zui12") or zui != (b"CONFIG_TB_J706F_ZUI12=y" in config.splitlines()):
+        raise ValueError("DT profile differs from kernel configuration")
+    if zui != bool(release and release.endswith("-zui12")):
+        raise ValueError("DT profile differs from kernel release")
+
+
+def trees(out, rebuild, reference, revanta=None, profile="row"):
+    if profile not in ("row", "zui12") or (profile == "zui12" and (reference or not revanta)):
+        raise ValueError("Invalid DT reference profile")
+    order = ZUI12_OVERLAYS if profile == "zui12" else OVERLAYS
+    directory = out / (profile + "-trees")
     directory.mkdir(exist_ok=True)
     bases = []
     overlays = []
-    for names, suffix, blobs in [(BASES, ".dtb", bases), (OVERLAYS, ".dtbo", overlays)]:
+    for names, suffix, blobs in [(BASES, ".dtb", bases), (order, ".dtbo", overlays)]:
         for name in names:
             stem = name if suffix == ".dtb" else name + "-overlay"
             path = directory / (stem + suffix)
             if rebuild:
-                compile_dts(stem, path)
+                compile_dts(stem, path, profile)
             blobs.append(path.read_bytes())
     base = b"".join(bases)
     table = overlay_table(overlays)
     if revanta is None:
         expect(base, BASE_HASH, "base trees")
     else:
+        if sha256(base).hexdigest() != REVANTA_BASE_HASH:
+            raise ValueError("Revanta base tree contents or order differ")
         for name, digest in PEARL_BASE_HASHES.items():
             expect(bases[BASES.index(name)], digest, f"{name}.dtb")
-    expect(table, TABLE_HASH, "overlay table")
+    # The table hash binds every header, entry, overlay and position.
+    table_hash = ZUI12_TABLE_HASH if profile == "zui12" else TABLE_HASH
+    if sha256(table).hexdigest() != table_hash:
+        raise ValueError(f"Unexpected {profile} overlay table or entry order")
     if reference:
         _, stock, dtbo = reference
         # The last FDT is kernel-specific RTIC data. Never copy it to another kernel.
@@ -422,6 +456,7 @@ def main():
     parser.add_argument("--stage", choices=("row", "net", "core", "fcm7"), default="row")
     parser.add_argument("--cfi-permissive", action="store_true",
                         help="expect permissive CFI for an fcm7 bringup build")
+    parser.add_argument("--dt-profile", choices=("row", "zui12"), default="row")
     args = parser.parse_args()
     if (any((args.wlan, args.audio, args.amps)) or args.stage != "row") and args.revanta is None:
         parser.error("--wlan, --audio and --amps require --revanta")
@@ -446,7 +481,8 @@ def main():
     else:
         check_revanta_config(config, wlan, audio, amps)
         a17.verify(out, config, args.stage, args.action == "verify", args.cfi_permissive)
-    trees(out, args.action == "trees", reference, args.revanta)
+    check_profile(config, args.dt_profile, args.revanta)
+    trees(out, args.action == "trees", reference, args.revanta, args.dt_profile)
     if args.action == "verify":
         kernel_image(out, config, args.revanta, wlan, audio, amps)
 

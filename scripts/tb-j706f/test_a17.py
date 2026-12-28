@@ -117,6 +117,20 @@ class ProfileTest(unittest.TestCase):
 class BuildTest(unittest.TestCase):
     kit = Path(__file__).resolve().parent
 
+    def test_zui12_separate_build(self):
+        log = self.build('dtbs', A17_STAGE='fcm7', DT_PROFILE='zui12', WLAN_MODE='m')
+        self.assertIn('--dt-profile zui12', log)
+        self.assertIn('LOCALVERSION=.revanta.2026.12.18-zui12', log)
+        out = self.work / 'out-wlan-module-zui12'
+        self.assertIn('CONFIG_TB_J706F_ZUI12=y', (out / '.config').read_text().splitlines())
+        self.assertFalse((self.work / 'out-wlan-module').exists())
+
+    def test_reject_mixed_dt_profile(self):
+        for env in ({'DT_PROFILE': 'zui12'}, {'DT_PROFILE': 'zui'},
+                    {'DT_PROFILE': 'zui12', 'stock': True}):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.build('dtbs', **env)
+
     def test_toolchain_profiles(self):
         for profile, revisions in [('a17', {'clang-r416183b'}), ('row', {'clang-r377782d'}),
                                    ('all', {'clang-r416183b', 'clang-r377782d'})]:

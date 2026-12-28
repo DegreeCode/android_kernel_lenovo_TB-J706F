@@ -146,6 +146,15 @@ static struct module *new_module(const char *modname)
 	if (strends(p, ".o")) {
 		p[strlen(p) - 2] = '\0';
 		mod->is_dot_o = 1;
+#ifdef CONFIG_LTO_CLANG
+		/*
+		 * Kbuild feeds modpost a native <module>.lto.o instead of
+		 * the bitcode <module>.o. Keep the temporary suffix out of
+		 * MODULE_INFO(depends) and Module.symvers.
+		 */
+		if (strends(p, ".lto"))
+			p[strlen(p) - 4] = '\0';
+#endif
 	}
 
 	/* add to list */
