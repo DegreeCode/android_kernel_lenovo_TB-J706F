@@ -96,3 +96,51 @@ positions. The ordered 32-entry overlay tables differ. ZUI changes the
 panel synchronization, initial brightness, camera flash wiring and
 Goodix axis mapping. A matching table does not qualify a different
 firmware stack for ROW deployment.
+
+## Verify modules in a ROW vendor image
+
+Use `verify_vendor.py` with the **ROM build** of the kernel. The
+checkvintf release suffix begins with `-revanta` and the kernel must
+support the XZ ramdisk. Use the matching bundle from the same build,
+including the public module certificate and the final Android module
+indexes. Verify the bundle checksum against the original build record
+before extracting it.
+
+Run offline on an isolated build host with Python 3.9+, OpenSSL 3 and
+e2fsprogs. For a sparse Android image use `simg2img` to obtain a raw
+ext4 copy first. The following example uses an unsparsed `vendor.img`
+and a new temporary directory. Keep the extracted files private.
+
+```bash
+set -e
+umask 077
+scratch=$(mktemp -d)
+mkdir "$scratch/vendor"
+python3 -IB "$ANDROID_BUILD_TOP/external/avb/avbtool.py" verify_image --image "$IMAGE_DIR/vendor.img"
+e2fsck -fn "$IMAGE_DIR/vendor.img"
+debugfs -R "rdump / $scratch/vendor" "$IMAGE_DIR/vendor.img"
+python3 -IB scripts/tb-j706f/verify_vendor.py "$BUNDLE" "$scratch/vendor" \
+    --platform-init "$ANDROID_BUILD_TOP/system/core/rootdir/init.rc"
+```
+
+The verifier compares the flat vendor modules and indexes with the
+bundle, checks each module's signature against the certificate in
+the kernel, and checks the ROW init actions. The first-stage mount
+makes the vendor partition available for a synchronous `early-init`
+modprobe. The 32 audio entries include the Cirrus library and codec,
+APR, the ADSP loader and the machine driver. Wi-Fi stays outside
+`modules.load`. The `fs` and `late-fs` actions precede the single
+`early-boot` request to `/sys/kernel/boot_adsp/boot`.
+
+The init check covers the declared ROW actions. A successful sysfs
+write queues asynchronous work. Firmware availability, DSP service
+startup, the Wi-Fi HAL and SELinux enforcement need separate runtime
+checks. Verify the complete AVB chain and logical partition sizes
+before any device deployment.
+
+Android reads the dependencies in each `modules.dep` line from right
+to left. The checker allows different orders for independent modules
+and rejects late prerequisites. Review `android_ignored_aliases` in the
+JSON report. Android's toolbox ignores alias records with embedded
+spaces, including four legacy Tabla I²C names in the ROW build. Their
+owner `wcd_core_dlkm` is requested explicitly by `modules.load`.
