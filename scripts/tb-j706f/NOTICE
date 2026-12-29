@@ -1,0 +1,748 @@
+Revanta kernel and module notices for TB-J706F
+
+Retain the license and copyright notices from the corresponding source.
+Distribute this file alongside the kernel COPYING file. Identical wireless
+permission terms are printed once per component group below. Source files
+identify individual contributions. All retained attribution blocks for
+cds_regdomain.c and cds_regdomain.h follow the general wireless notices.
+
+Components common to the .1 and .25 ROW builds
+
+lib/lz4/lz4_decompress.c
+lib/lz4/lz4_compress.c (.25 only)
+
+/*
+ * LZ4 - Fast LZ compression algorithm
+ * Copyright (C) 2011 - 2016, Yann Collet.
+ * BSD 2 - Clause License (http://www.opensource.org/licenses/bsd - license.php)
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *	* Redistributions of source code must retain the above copyright
+ *	  notice, this list of conditions and the following disclaimer.
+ *	* Redistributions in binary form must reproduce the above
+ * copyright notice, this list of conditions and the following disclaimer
+ * in the documentation and/or other materials provided with the
+ * distribution.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+lib/lz4/lz4defs.h
+
+/*
+ * lz4defs.h -- common and architecture specific defines for the kernel usage
+
+ * LZ4 - Fast LZ compression algorithm
+ * Copyright (C) 2011-2016, Yann Collet.
+ * BSD 2-Clause License (http://www.opensource.org/licenses/bsd-license.php)
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *	* Redistributions of source code must retain the above copyright
+ *	  notice, this list of conditions and the following disclaimer.
+ *	* Redistributions in binary form must reproduce the above
+ * copyright notice, this list of conditions and the following disclaimer
+ * in the documentation and/or other materials provided with the
+ * distribution.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+drivers/net/wireless/ath/wil6210 (ISC notices)
+
+Copyright (c) 2006-2012 Wilocity
+Copyright (c) 2012-2015 Qualcomm Atheros, Inc.
+Copyright (c) 2012-2015,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2012-2016 Qualcomm Atheros, Inc.
+Copyright (c) 2012-2016,2018-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2012-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013 Qualcomm Atheros, Inc.
+Copyright (c) 2013,2016 Qualcomm Atheros, Inc.
+Copyright (c) 2013-2016 Qualcomm Atheros, Inc.
+Copyright (c) 2014 Qualcomm Atheros, Inc.
+Copyright (c) 2014,2016 Qualcomm Atheros, Inc.
+Copyright (c) 2014,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2014-2015,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2014-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2015 Qualcomm Atheros, Inc.
+Copyright (c) 2015,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2016,2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2018, The Linux Foundation. All rights reserved.
+Copyright (c) 2018, The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2019, The Linux Foundation. All rights reserved.
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+crypto/ecc.c and crypto/ecc.h
+
+/*
+ * Copyright (c) 2013, Kenneth MacKay
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *  * Redistributions of source code must retain the above copyright
+ *   notice, this list of conditions and the following disclaimer.
+ *  * Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+Additional components in the .25 ROW build
+
+drivers/staging/qcacld-3.0, qca-wifi-host-cmn and fw-api/fw (ISC notices)
+
+Copyright (c) 2002-2006, Atheros Communications Inc.
+Copyright (c) 2002-2010, Atheros Communications Inc.
+Copyright (c) 2005-2006 Atheros Communications, Inc.
+Copyright (c) 2006-2007, 2014-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2008 Atheros Communications, Inc.
+Copyright (c) 2010, 2016-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2010, Atheros Communications Inc. All Rights Reserved.
+Copyright (c) 2010-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2010-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2010-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2013-2017, 2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2015 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2017, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2014-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2015-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2016-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2016-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, 2017-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011, Atheros Communications Inc.
+Copyright (c) 2011,2013-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011,2014-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011,2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011,2017-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014, 2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014, 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2015, 2017-2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2014-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012, 2016-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012,2014-2015,2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2012,2016-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2014 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2014, 2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2014, 2016-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2014, 2017-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2014, 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2014,2016-2017,2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2015, 2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2015, 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2015, 2017-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2016, 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2016,2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2019,2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2011-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2012 - 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2012 - 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012 - 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014, 2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014, 2016-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014-2016, 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014-2017, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2014-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2016-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2016-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012, 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2013, 2016-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014, 2016-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014, 2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014, 2017, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014, 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014, 2017-2019, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014, 2017-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2014,2016-2017,2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2015, 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2015, 2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2016, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2017, 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2017, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2018,2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
+Copyright (c) 2012-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013, 2016-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2013, 2016-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013, 2016-2020 The Linux Foundation.  All rights reserved.
+Copyright (c) 2013, 2016-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2013,2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2013,2016,2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016-2017, 2019-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2016-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2014, 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2016, 2018, 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2016, 2018-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2016, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2016,2018-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2017,2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2018, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2018,2020-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2020, The Linux Foundation. All rights reserved.
+Copyright (c) 2013-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2014, 2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2014, 2016-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2014, 2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2014, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2016, 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2016, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2017, 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2017,2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2014-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2015 The Linux Foundation. All rights reserved.
+Copyright (c) 2015,2016,2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2015,2017-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2015,2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016, 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016, 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016, 2018-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016,2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2016,2018,2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2015-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2016 The Linux Foundation. All rights reserved.
+Copyright (c) 2016, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2016,2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2017, 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2017,2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2018,2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2018,2020-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2017 The Linux Foundation. All rights reserved.
+Copyright (c) 2017, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2017, 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2017, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2018, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2018, The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2018,2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
+Copyright (c) 2017-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2018, 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2018, 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2018,2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2019, 2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2019, The Linux Foundation. All rights reserved.
+Copyright (c) 2019,2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2019-2020, The Linux Foundation. All rights reserved.
+Copyright (c) 2019-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2020, The Linux Foundation. All rights reserved.
+Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2021 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2022 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022, Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022,2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+drivers/staging/fw-api/fw/wmi_unified.h
+
+/*
+ * Copyright (c) 2010-2021 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ *
+ * Previously licensed under the ISC license by Qualcomm Atheros, Inc.
+ *
+ *
+ * Permission to use, copy, modify, and/or distribute this software for
+ * any purpose with or without fee is hereby granted, provided that the
+ * above copyright notice and this permission notice appear in all
+ * copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+ * WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+ * AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+ * DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+ * PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+ * PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * This file was originally distributed by Qualcomm Atheros, Inc.
+ * under proprietary terms before Copyright ownership was assigned
+ * to the Linux Foundation.
+ */
+
+drivers/staging/qca-wifi-host-cmn/umac/dfs/core/src/misc/dfs_cac.c
+drivers/staging/qca-wifi-host-cmn/umac/dfs/core/src/dfs_zero_cac.h
+
+/*
+ * Copyright (c) 2016-2020 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2007-2008 Sam Leffler, Errno Consulting
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+drivers/staging/qca-wifi-host-cmn/utils/sys/queue.h
+
+/*
+* Copyright (c) 1991, 1993
+*    The Regents of the University of California.  All rights reserved.
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions
+* are met:
+* 1. Redistributions of source code must retain the above copyright
+*    notice, this list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright
+*    notice, this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 4. Neither the name of the University nor the names of its contributors
+*    may be used to endorse or promote products derived from this software
+*    without specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+* IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+* ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+* OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+* HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+* LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+* OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+* SUCH DAMAGE.
+*
+*    @(#)queue.h    8.5 (Berkeley) 8/20/94
+* $FreeBSD: src/sys/sys/queue.h,v 1.58 2004/04/07 04:19:49 imp Exp $
+*/
+
+drivers/staging/qcacld-3.0/core/dp/txrx/ol_rx_defrag.c
+
+/*
+ * Copyright (c) 2011-2019,2021 The Linux Foundation. All rights reserved.
+ *
+ * Permission to use, copy, modify, and/or distribute this software for
+ * any purpose with or without fee is hereby granted, provided that the
+ * above copyright notice and this permission notice appear in all
+ * copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+ * WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+ * AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+ * DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+ * PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+ * PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*-
+ * Copyright (c) 2002-2007 Sam Leffler, Errno Consulting
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+drivers/staging/qcacld-3.0/core/cds/src/cds_regdomain.c
+
+/*
+ * Copyright (c) 2011,2013-2019 The Linux Foundation. All rights reserved.
+ *
+ * Permission to use, copy, modify, and/or distribute this software for
+ * any purpose with or without fee is hereby granted, provided that the
+ * above copyright notice and this permission notice appear in all
+ * copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+ * WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+ * AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+ * DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+ * PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+ * PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * Notifications and licenses are retained for attribution purposes only.
+ */
+
+/*
+ * Copyright (c) 2002-2006 Sam Leffler, Errno Consulting
+ * Copyright (c) 2005-2006 Atheros Communications, Inc.
+ * Copyright (c) 2010, Atheros Communications Inc.
+ *
+ * Redistribution and use in source and binary forms are permitted
+ * provided that the following conditions are met:
+ * 1. The materials contained herein are unmodified and are used
+ *    unmodified.
+ * 2. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following NO
+ *    ''WARRANTY'' disclaimer below (''Disclaimer''), without
+ *    modification.
+ * 3. Redistributions in binary form must reproduce at minimum a
+ *    disclaimer similar to the Disclaimer below and any redistribution
+ *    must be conditioned upon including a substantially similar
+ *    Disclaimer requirement for further binary redistribution.
+ * 4. Neither the names of the above-listed copyright holders nor the
+ *    names of any contributors may be used to endorse or promote
+ *    product derived from this software without specific prior written
+ *    permission.
+ *
+ * NO WARRANTY
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * ''AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF NONINFRINGEMENT,
+ * MERCHANTIBILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE
+ * FOR SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF
+ * USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGES.
+ */
+
+drivers/staging/qcacld-3.0/core/cds/inc/cds_regdomain.h
+
+/*
+ * Copyright (c) 2011, 2014-2018, 2020 The Linux Foundation. All rights reserved.
+ *
+ * Permission to use, copy, modify, and/or distribute this software for
+ * any purpose with or without fee is hereby granted, provided that the
+ * above copyright notice and this permission notice appear in all
+ * copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+ * WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+ * AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+ * DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+ * PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+ * PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * Notifications and licenses are retained for attribution purposes only.
+ */
+
+/*
+ * Copyright (c) 2002-2006 Sam Leffler, Errno Consulting
+ * Copyright (c) 2005-2006 Atheros Communications, Inc.
+ * Copyright (c) 2010, Atheros Communications Inc.
+ *
+ * Redistribution and use in source and binary forms are permitted
+ * provided that the following conditions are met:
+ * 1. The materials contained herein are unmodified and are used
+ *    unmodified.
+ * 2. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following NO
+ *    ''WARRANTY'' disclaimer below (''Disclaimer''), without
+ *    modification.
+ * 3. Redistributions in binary form must reproduce at minimum a
+ *    disclaimer similar to the Disclaimer below and any redistribution
+ *    must be conditioned upon including a substantially similar
+ *    Disclaimer requirement for further binary redistribution.
+ * 4. Neither the names of the above-listed copyright holders nor the
+ *    names of any contributors may be used to endorse or promote
+ *    product derived from this software without specific prior written
+ *    permission.
+ *
+ * NO WARRANTY
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * ''AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF NONINFRINGEMENT,
+ * MERCHANTIBILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE
+ * FOR SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF
+ * USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGES.
+ *
+ * This module contains the regulatory domain private structure definitions .
+ *
+ */
+
+techpack/audio/NOTICE
+
+Copyright (c) 2009-2017, The Linux Foundation. All rights reserved.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License version 2 and
+only version 2 as published by the Free Software Foundation.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+________________________________________
+
+Copyright (C) 2008 Google, Inc.
+Copyright (C) 2008 HTC Corporation
+Copyright (c) 2010-2017, The Linux Foundation. All rights reserved.
+
+This software is licensed under the terms of the GNU General Public
+License version 2, as published by the Free Software Foundation, and
+may be copied, distributed, and modified under those terms.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+sound/soc/codecs/cs35l41/cs35l41.c
+
+Copyright 2018 Cirrus Logic, Inc.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License version 2 as
+published by the Free Software Foundation.
+
+techpack/audio/dsp/q6lsm.c
+
+Copyright (c) 2013-2019, Linux Foundation. All rights reserved.
+Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+The file header carries only the two copyright notices above and contains
+no per-file license grant. The source comes from CodeLinaro (CLO)
+audio-kernel, revision 0bee762563a44d3a824360c4bb7359ae039ad793.
+
+techpack/audio/Kbuild links dsp/q6lsm.o into q6_dlkm.ko.
+
+techpack/audio/NOTICE, reproduced above, is the directory-level GPLv2
+notice in that subtree. It does not enumerate the 2023-2024 additions.
+
+Inherited Berkeley networking notices
+
+This product includes software developed by the University of California,
+Berkeley and its contributors. Preserve the original notices together
+with the upstream note about the retroactive change to the Berkeley terms
+in drivers/net/ppp/bsd_comp.c.
+
+/*
+ * Update: The Berkeley copyright was changed, and the change
+ * is retroactive to all "true" BSD software (ie everything
+ * from UCB as opposed to other peoples code that just carried
+ * the same license). The new copyright doesn't clash with the
+ * GPL, so the module-only restriction has been removed..
+ */
+
+/* Because this code is derived from the 4.3BSD compress source:
+ *
+ * Copyright (c) 1985, 1986 The Regents of the University of California.
+ * All rights reserved.
+ *
+ * This code is derived from software contributed to Berkeley by
+ * James A. Woods, derived from original work by Spencer Thomas
+ * and Joseph Orost.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. All advertising materials mentioning features or use of this software
+ *    must display the following acknowledgement:
+ *	This product includes software developed by the University of
+ *	California, Berkeley and its contributors.
+ * 4. Neither the name of the University nor the names of its contributors
+ *    may be used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+drivers/net/slip/slhc.c and include/net/slhc_vj.h include software
+developed by the University of California, Berkeley. Retain the following
+notice with distributions containing that code.
+
+Copyright (c) 1989 Regents of the University of California.
+All rights reserved.
+
+Redistribution and use in source and binary forms are permitted
+provided that the above copyright notice and this paragraph are
+duplicated in all such forms and that any documentation,
+advertising materials, and other materials related to such
+distribution and use acknowledge that the software was developed
+by the University of California, Berkeley.  The name of the
+University may not be used to endorse or promote products derived
+from this software without specific prior written permission.
+THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, WITHOUT LIMITATION, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.

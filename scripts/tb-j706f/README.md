@@ -14,6 +14,8 @@ OpenSSL development headers, Perl, cpio, xz, gzip, flex, bison, m4, bc
 and dtc 1.7.2.
 From the checkout root, use an output directory outside the source tree.
 
+See [release files and redistribution notices](RELEASE.md) for the ROW builds.
+
 ## Revanta (`next`, Android 17)
 
 ```sh
@@ -64,6 +66,29 @@ and verifies the ARM64 image, embedded config and each module in
 checks installed vermagic and signature trailers when `MODULE_SIG_ALL=y`.
 `verify` rechecks existing outputs without rebuilding.
 Use a separate build directory for stock builds.
+
+### Pearl ramoops guest checks
+
+Both fcm7 profiles enable `CONFIG_TB_J706F_RAMOOPS`. The stock Pearl
+reservation supplies four 256 KiB regions for records, console, ftrace
+and pmsg. Only `BOOT_AUDIT=y` enables the diagnostic markers.
+
+With NDK r25c, QEMU system ARM and the device tree tools, run from the
+kernel root with the uncompressed Image and its exact release.
+
+```sh
+for mode in dt params pearl reusable mapped wrong-size override zero; do
+    bash scripts/tb-j706f/virt/check-ramoops.sh . "$image" "$release" "$mode" production || exit 1
+done
+```
+
+Omit the final argument for an audit kernel. The default mode is `dt`.
+The `pearl` guest uses a synthetic 3584 MiB virt machine with no ramoops
+arguments. The next three modes reject a reusable, mapped or undersized
+pool. The last two check explicit address and zero-size overrides.
+Headless production guests check the kernel release and prior run marker
+internally. QEMU reports a reset followed by poweroff for a round trip
+and only poweroff for an unclaimed pool. A timeout fails the check.
 
 ### Phase 1C amplifiers, audio and Wi-Fi on the ROW kernel
 

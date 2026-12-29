@@ -4,6 +4,9 @@ This is a source integration for the **J706F ARM64 ROW** development
 profile. It keeps the actual kernel release. The Android checkout and
 generated APEX are separate from this kernel tree.
 
+The [Apache License 2.0](LICENSE) applies to files marked Apache-2.0.
+Other files retain their own license terms.
+
 ## Reproduce the source integration
 
 Use these specific LineageOS 24.0 sources.
