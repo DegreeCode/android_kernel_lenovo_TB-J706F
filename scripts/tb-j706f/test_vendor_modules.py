@@ -176,6 +176,12 @@ class VendorModulesTest(unittest.TestCase):
         self.assertNotIn(str(self.root), rendered)
         self.assertEqual(json.loads(rendered), result)
 
+    def test_bundle_notices_stay_out_of_vendor(self):
+        expected = vendor_modules.verify(self.bundle, self.vendor)
+        for name in ("COPYING", "NOTICE"):
+            (self.bundle / name).write_text(name)
+        self.assertEqual(vendor_modules.verify(self.bundle, self.vendor), expected)
+
     def test_lineage_modules_dep_order_and_relative_paths_accepted(self):
         lines = []
         for path in reversed(MODULES):

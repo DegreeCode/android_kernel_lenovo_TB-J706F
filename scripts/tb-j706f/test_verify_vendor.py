@@ -158,11 +158,48 @@ class BundleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "signature inventory"):
                 verify_vendor.check_signatures(self.bundle, self.vendor, report)
 
+    def test_legacy_cutoff(self):
+        for suffix in ("2026.12.9", "2026.12.25"):
+            self.release = "4.14.357-revanta." + suffix
+            report = self.report(self.config)
+            with self.subTest(release=self.release), patch.object(
+                    verify_vendor.module_signatures, "verify_signatures",
+                    return_value=report["signatures"]):
+                verify_vendor.check_signatures(self.bundle, self.vendor, report)
+        for suffix in ("2026.12.26", "2026.12.100", "2027.1.1"):
+            self.release = "4.14.357-revanta." + suffix
+            with self.subTest(release=self.release), self.assertRaisesRegex(ValueError, "RAMOOPS"):
+                verify_vendor.check_signatures(self.bundle, self.vendor, self.report(self.config))
+            config = self.config + b"CONFIG_TB_J706F_RAMOOPS=y\n"
+            with self.subTest(release=self.release), self.assertRaisesRegex(ValueError, "COPYING"):
+                verify_vendor.check_signatures(self.bundle, self.vendor, self.report(config))
+
+    def test_bundle_notices(self):
+        for name in ("COPYING", "NOTICE"):
+            (self.bundle / name).write_text(name)
+        with self.assertRaisesRegex(ValueError, "TB_J706F_RAMOOPS"):
+            verify_vendor.check_signatures(self.bundle, self.vendor, self.report(self.config))
+        config = self.config + b"CONFIG_TB_J706F_RAMOOPS=y\n"
+        report = self.report(config)
+        with patch.object(verify_vendor.module_signatures, "verify_signatures",
+                          return_value=report["signatures"]):
+            verify_vendor.check_signatures(self.bundle, self.vendor, report)
+            (self.bundle / "NOTICE").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Stale kernel bundle"):
+                verify_vendor.check_signatures(self.bundle, self.vendor, report)
+
+        (self.bundle / "NOTICE").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing or linked NOTICE"):
+            verify_vendor.check_signatures(self.bundle, self.vendor, self.report(config))
+
     def test_rom_config(self):
         for config in (self.config.replace(b"CONFIG_RD_XZ=y", b""),
                        self.config + b"CONFIG_CFI_PERMISSIVE=y\n",
+                       self.config + b"CONFIG_TB_J706F_RAM_AUDIT=y\n",
+                       self.config + b"# CONFIG_TB_J706F_RAMOOPS is not set\n",
                        self.config.replace(b"CONFIG_MODULE_SIG_FORCE=y", b"")):
-            with self.assertRaisesRegex(ValueError, "configuration mismatch|CFI_PERMISSIVE|MODULE_SIG_FORCE"):
+            with self.assertRaisesRegex(ValueError, "configuration mismatch|CFI_PERMISSIVE|"
+                                                   "MODULE_SIG_FORCE|RAM_AUDIT|RAMOOPS"):
                 verify_vendor.check_signatures(self.bundle, self.vendor, self.report(config))
 
 

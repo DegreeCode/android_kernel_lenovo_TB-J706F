@@ -448,15 +448,16 @@ static int open_uffd(void)
 	return fd;
 }
 
-struct minor_reader {
+struct page_reader {
 	unsigned char *addr;
 	const unsigned char *expected;
+	int notify;
 	int mismatch;
 };
 
-static void *read_minor_page(void *arg)
+static void *read_fault_page(void *arg)
 {
-	struct minor_reader *reader = arg;
+	struct page_reader *reader = arg;
 	volatile unsigned char *page = reader->addr;
 
 	for (size_t i = 0; i < PAGE_BYTES; ++i) {
@@ -465,6 +466,8 @@ static void *read_minor_page(void *arg)
 			break;
 		}
 	}
+	if (reader->notify >= 0)
+		REQUIRE(write(reader->notify, "x", 1) == 1);
 	return NULL;
 }
 
@@ -483,7 +486,7 @@ static void test_uffd_minor(void)
 	struct uffdio_register reg;
 	struct uffdio_continue cont;
 	struct uffd_msg msg;
-	struct minor_reader reader;
+	struct page_reader reader;
 	struct pollfd pfd;
 	pthread_t worker;
 	size_t len = PAGE_BYTES;
@@ -522,10 +525,10 @@ static void test_uffd_minor(void)
 	REQUIRE(!ioctl(uffd, UFFDIO_REGISTER, &reg));
 	REQUIRE(reg.ioctls & (1ULL << _UFFDIO_CONTINUE));
 
-	reader = (struct minor_reader){
-		.addr = map, .expected = expected, .mismatch = 0,
+	reader = (struct page_reader){
+		.addr = map, .expected = expected, .notify = -1,
 	};
-	REQUIRE(!pthread_create(&worker, NULL, read_minor_page, &reader));
+	REQUIRE(!pthread_create(&worker, NULL, read_fault_page, &reader));
 	pfd = (struct pollfd){ .fd = uffd, .events = POLLIN };
 	REQUIRE(poll(&pfd, 1, 5000) == 1);
 	REQUIRE(pfd.revents & POLLIN);
@@ -556,6 +559,13 @@ static void test_uffd_move(void)
 	struct uffdio_api api = { .api = UFFD_API, .features = UFFD_FEATURE_MOVE };
 	struct uffdio_register reg;
 	struct uffdio_move move;
+	struct uffdio_range wake;
+	struct uffd_msg msg;
+	struct page_reader reader;
+	unsigned char expected[PAGE_BYTES];
+	struct pollfd pfd;
+	pthread_t worker;
+	int done[2];
 	int uffd = open_uffd();
 
 	REQUIRE(!ioctl(uffd, UFFDIO_API, &api));
@@ -606,6 +616,50 @@ static void test_uffd_move(void)
 	REQUIRE(dst[0] == 0x5a);
 	dst[0] = 0x22;
 	REQUIRE(src[0] == 0x11);
+
+	/* Fault a real reader on the first page and defer only its wakeup. */
+	REQUIRE(!madvise(dst, PAGE_BYTES, MADV_DONTNEED));
+	memset(expected, 0x6b, sizeof(expected));
+	memcpy(src, expected, sizeof(expected));
+	REQUIRE(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, done));
+	reader = (struct page_reader){
+		.addr = dst, .expected = expected, .notify = done[1],
+	};
+	REQUIRE(!pthread_create(&worker, NULL, read_fault_page, &reader));
+	pfd = (struct pollfd){ .fd = uffd, .events = POLLIN };
+	REQUIRE(poll(&pfd, 1, 5000) == 1 && pfd.revents == POLLIN);
+	REQUIRE(read(uffd, &msg, sizeof(msg)) == (ssize_t)sizeof(msg));
+	REQUIRE(msg.event == UFFD_EVENT_PAGEFAULT);
+	REQUIRE(msg.arg.pagefault.address == (uintptr_t)dst);
+	REQUIRE(!msg.arg.pagefault.flags);
+
+	move = (struct uffdio_move){
+		.dst = (uintptr_t)dst, .src = (uintptr_t)src,
+		.len = PAGE_BYTES, .mode = UFFDIO_MOVE_MODE_DONTWAKE,
+	};
+	/* Drain transient LRU pagevec references on either guest CPU. */
+	for (unsigned int retry = 0; ; ++retry) {
+		unsigned long cpu = 1UL << (retry & 1);
+		unsigned long both = 3; /* two vCPUs in virt/check.sh */
+
+		if (!ioctl(uffd, UFFDIO_MOVE, &move)) {
+			if (retry)
+				REQUIRE(!syscall(__NR_sched_setaffinity, 0,
+						 sizeof(both), &both));
+			break;
+		}
+		REQUIRE((errno == EBUSY || errno == EAGAIN) && retry < 8);
+		REQUIRE(!syscall(__NR_sched_setaffinity, 0, sizeof(cpu), &cpu));
+		usleep(1000);
+	}
+	REQUIRE(move.move == (ssize_t)PAGE_BYTES);
+	pfd = (struct pollfd){ .fd = done[0], .events = POLLIN };
+	REQUIRE(poll(&pfd, 1, 200) == 0);
+	wake = (struct uffdio_range){ .start = move.dst, .len = move.len };
+	REQUIRE(!ioctl(uffd, UFFDIO_WAKE, &wake));
+	REQUIRE(poll(&pfd, 1, 5000) == 1 && pfd.revents == POLLIN);
+	REQUIRE(!pthread_join(worker, NULL) && !reader.mismatch);
+	REQUIRE(!close(done[0]) && !close(done[1]));
 
 	REQUIRE(!ioctl(uffd, UFFDIO_UNREGISTER, &reg.range));
 	REQUIRE(!munmap(dst, 2 * PAGE_BYTES) && !munmap(src, 2 * PAGE_BYTES));

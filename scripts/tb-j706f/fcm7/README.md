@@ -84,11 +84,14 @@ FUSE passthrough AIO and NOWAIT tests.
 The core suite exercises a pair of WireGuard interfaces inside the guest.
 It checks both peer handshakes and bidirectional payload delivery. Binder
 stress freezes the receiver for 32 rounds and checks coalescing, descriptor
-contents, queue drainage and descriptor counts. The memory test runs 64
-iterations each of UFFDIO_MOVE, UFFDIO_CONTINUE and MREMAP_DONTUNMAP.
+contents, queue drainage and descriptor counts. A timed freeze of a
+synchronous caller must wait for the reply and finish before the timeout.
+The memory test runs 64 iterations each of UFFDIO_MOVE, UFFDIO_CONTINUE
+and MREMAP_DONTUNMAP.
 The separate two-page MOVE test checks partial completion at a source
 hole, retry with ALLOW_SRC_HOLES and DONTWAKE, then a real page move into
-the skipped destination. It does not measure wakeups of blocked readers.
+the skipped destination. A missing-page reader must stay blocked after
+MOVE with DONTWAKE and see the full page after UFFDIO_WAKE.
 
 For a locking audit, build a separate kernel with the toolchain and
 release variables above. Run the two guest commands in the same shell

@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <linux/android/binder.h>
 #include <linux/android/binderfs.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define STRESS_ROUNDS 32u
@@ -389,6 +392,160 @@ out:
 	return status;
 }
 
+static int receive_sync(int fd, uint32_t expected, pid_t sender)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint8_t response[256];
+
+	for (unsigned int i = 0; i < 8; i++) {
+		struct binder_write_read wr = {
+			.read_size = sizeof(response),
+			.read_buffer = (uintptr_t)response,
+		};
+		size_t off = 0;
+
+		if (poll(&pfd, 1, 8000) != 1 || !(pfd.revents & POLLIN) ||
+		    ioctl(fd, BINDER_WRITE_READ, &wr) ||
+		    wr.read_consumed > sizeof(response))
+			return -1;
+		while (off + sizeof(uint32_t) <= wr.read_consumed) {
+			struct binder_transaction_data tx;
+			uint32_t cmd;
+
+			memcpy(&cmd, response + off, sizeof(cmd));
+			off += sizeof(cmd);
+			if (cmd == BR_NOOP || cmd == BR_TRANSACTION_COMPLETE ||
+			    cmd == BR_SPAWN_LOOPER)
+				continue;
+			if (cmd != expected ||
+			    wr.read_consumed - off != sizeof(tx))
+				return -1;
+			memcpy(&tx, response + off, sizeof(tx));
+			if (tx.code != STRESS_CODE || tx.flags ||
+			    tx.sender_pid != sender)
+				return -1;
+			return transfer_cmd(fd, BC_FREE_BUFFER,
+					    &tx.data.ptr.buffer,
+					    sizeof(tx.data.ptr.buffer));
+		}
+	}
+	return -1;
+}
+
+struct freeze_test {
+	struct binder_freeze_info info;
+	int fd;
+	int events;
+	int result;
+};
+
+static void *freeze_caller(void *arg)
+{
+	struct freeze_test *test = arg;
+
+	if (eventfd_write(test->events, 1))
+		return NULL;
+	test->result = ioctl(test->fd, BINDER_FREEZE, &test->info);
+	eventfd_write(test->events, 1);
+	return NULL;
+}
+
+static int wait_for_freezer(int fd, struct binder_freeze_info *thaw,
+			    struct pollfd *events)
+{
+	struct timespec deadline, now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline))
+		return -1;
+	deadline.tv_sec += 2;
+	for (;;) {
+		/* A successful thaw just means the worker has yet to enter. */
+		if (poll(events, 1, 10) || clock_gettime(CLOCK_MONOTONIC, &now))
+			return -1;
+		if (now.tv_sec > deadline.tv_sec ||
+		    (now.tv_sec == deadline.tv_sec &&
+		     now.tv_nsec >= deadline.tv_nsec))
+			return -1;
+		if (ioctl(fd, BINDER_FREEZE, thaw) == -1) {
+			if (errno != EAGAIN || poll(events, 1, 0))
+				return -1;
+			return 0;
+		}
+	}
+}
+
+static int test_outgoing_freeze(const char *path, int fd)
+{
+	struct binder_transaction_data tx = { .code = STRESS_CODE };
+	struct freeze_test test = {
+		.info = { .enable = 1, .timeout_ms = 5000 },
+		.fd = fd,
+	};
+	struct binder_frozen_status_info state = { 0 };
+	struct binder_freeze_info thaw = { 0 };
+	struct pollfd pfd;
+	pthread_t worker;
+	int release, status;
+	int ok = 0;
+	pid_t child;
+
+	release = eventfd(0, EFD_CLOEXEC);
+	if (release < 0)
+		return -1;
+	child = fork();
+	if (!child) {
+		int caller;
+
+		alarm(12);
+		close(fd);
+		caller = open(path, O_RDWR | O_CLOEXEC);
+		if (caller < 0 || mmap(NULL, BINDER_MAP_SIZE, PROT_READ,
+				       MAP_PRIVATE, caller, 0) == MAP_FAILED ||
+		    transfer_cmd(caller, BC_TRANSACTION, &tx, sizeof(tx)) ||
+		    receive_sync(caller, BR_REPLY, 0) ||
+		    read_eventfd_value(release, 1))
+			_exit(1);
+		_exit(0);
+	}
+	if (child < 0) {
+		close(release);
+		return -1;
+	}
+	state.pid = thaw.pid = test.info.pid = child;
+	test.events = eventfd(0, EFD_CLOEXEC | EFD_SEMAPHORE);
+	if (test.events < 0 || receive_sync(fd, BR_TRANSACTION, child) ||
+	    ioctl(fd, BINDER_GET_FROZEN_INFO, &state) ||
+	    !(state.sync_recv & 2) ||
+	    pthread_create(&worker, NULL, freeze_caller, &test))
+		goto out;
+
+	/*
+	 * The caller has only an outgoing stack entry. A competing thaw
+	 * must find the freeze busy before we let the reply drain it.
+	 */
+	pfd = (struct pollfd){ .fd = test.events, .events = POLLIN };
+	ok = poll(&pfd, 1, 2000) == 1 && !read_eventfd_value(test.events, 1) &&
+	     !wait_for_freezer(fd, &thaw, &pfd) &&
+	     poll(&pfd, 1, 50) == 0 &&
+	     !transfer_cmd(fd, BC_REPLY, &tx, sizeof(tx)) &&
+	     poll(&pfd, 1, 2000) == 1 && pfd.revents == POLLIN;
+	if (pthread_join(worker, NULL) || test.result ||
+	    ioctl(fd, BINDER_FREEZE, &thaw))
+		ok = 0;
+out:
+	if (!ok || eventfd_write(release, 1)) {
+		ok = 0;
+		kill(child, SIGKILL);
+	}
+	close(release);
+	if (test.events >= 0)
+		close(test.events);
+	while (waitpid(child, &status, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	return ok && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -1;
+}
+
 int binderstress(void)
 {
 	struct stress_counts counts = { 0 };
@@ -497,6 +654,8 @@ int binderstress(void)
 		}
 		counts.rounds++;
 	}
+	if (test_outgoing_freeze(path, fd))
+		error = EPROTO;
 
 out:
 	if (ctl >= 0)

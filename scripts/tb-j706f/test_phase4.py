@@ -7,11 +7,12 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import module_order, phase4, row
+    from . import module_order, phase4, row, test_row
 else:
     import module_order
     import phase4
     import row
+    import test_row
 
 
 class Phase4Test(unittest.TestCase):
@@ -28,6 +29,65 @@ class Phase4Test(unittest.TestCase):
                                          (b"", "row", "revanta-zui12")]:
             with self.assertRaises(ValueError):
                 row.check_profile(config, profile, release)
+
+    def test_production_config(self):
+        base = test_row.config("m", "m", "m") + b"".join(
+            f"CONFIG_{key}=y\n".encode() for key in
+            ("MODVERSIONS", "MODULES", "MODULE_UNLOAD", "MODULE_SIG_FORCE",
+             "MODULE_SIG_ALL", "MODULE_SIG_SHA512", "IKCONFIG", "KALLSYMS"))
+        config = base + b"CONFIG_TB_J706F_RAMOOPS=y\n"
+        phase4.check_production_config(config, test_row.RELEASE, "row")
+        for bad in (base, base + b"CONFIG_TB_J706F_RAMOOPS=m\n"):
+            with self.assertRaisesRegex(ValueError, "TB_J706F_RAMOOPS"):
+                phase4.check_production_config(bad, test_row.RELEASE, "row")
+        with self.assertRaisesRegex(ValueError, "TB_J706F_RAM_AUDIT"):
+            phase4.check_production_config(config + b"CONFIG_TB_J706F_RAM_AUDIT=y\n",
+                                           test_row.RELEASE, "row")
+
+    def test_package_notices(self):
+        kit = Path(__file__).resolve().parent
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            dest = out / "phase4"
+            stage = out / "modinst/lib/modules" / test_row.RELEASE
+            for path in (stage / "modules.alias", stage / "modules.softdep",
+                         out / ".config", out / "certs/signing_key.x509", out / "modules.order",
+                         out / "row-trees/base-trees.bin", out / "row-trees/overlay-table.bin",
+                         out / "arch/arm64/boot/Image"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            (out / "arch/arm64/boot/Image.gz").write_bytes(gzip.compress(b"fixture"))
+            plan = {"order": [], "autoload": [], "dependencies": {}}
+            phase4.write_package(out, dest, "row", test_row.RELEASE, plan, {}, {})
+            listing = (dest / "SHA256SUMS").read_text()
+            self.assertEqual(listing, phase4.manifest(dest))
+            for source in (kit.parents[1] / "COPYING", kit / "NOTICE"):
+                self.assertEqual((dest / source.name).read_bytes(), source.read_bytes())
+                self.assertIn(f"{phase4.sha(source)}  {source.name}\n", listing)
+
+    def test_invalid_package_notices(self):
+        for name in ("COPYING", "NOTICE"):
+            for problem in ("empty", "private", "directory", "symlink", "missing"):
+                with self.subTest(name=name, problem=problem), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    kit = root / "scripts/tb-j706f"
+                    kit.mkdir(parents=True)
+                    for path in (root / "COPYING", kit / "NOTICE"):
+                        if path.name != name:
+                            path.write_bytes(b"valid")
+                        elif problem == "empty":
+                            path.touch()
+                        elif problem == "private":
+                            path.write_bytes(b"pearl_boot_audit")
+                        elif problem == "directory":
+                            path.mkdir()
+                        elif problem == "symlink":
+                            (root / "target").write_bytes(b"valid")
+                            path.symlink_to(root / "target")
+                    with patch.object(phase4, "__file__", str(kit / "phase4.py")), self.assertRaisesRegex(
+                            ValueError, name):
+                        phase4.write_package(root, root / "phase4", "row", test_row.RELEASE, {}, {}, {})
+                    self.assertFalse((root / "phase4" / name).exists())
 
     def test_payload_policy(self):
         phase4.scan(b"Linux version 4.14.357", "test")

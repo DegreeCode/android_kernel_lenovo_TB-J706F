@@ -48,7 +48,7 @@ def scan(data, name):
     require(not PRIVACY.search(data), f"Private or diagnostic content in {name}")
 
 
-def check_production_config(config, release, profile):
+def check_module_config(config, release, profile):
     row.check_profile(config, profile, release)
     row.check_revanta_config(config, "m", "m", "m")
     lines = set(config.splitlines())
@@ -61,6 +61,11 @@ def check_production_config(config, release, profile):
     require(b"CONFIG_KALLSYMS=y" in lines and b"CONFIG_KALLSYMS_ALL=y" not in lines,
             "Expected function symbols only on production module builds")
     scan(config, ".config")
+
+
+def check_production_config(config, release, profile):
+    check_module_config(config, release, profile)
+    require(b"CONFIG_TB_J706F_RAMOOPS=y" in config.splitlines(), "Missing TB_J706F_RAMOOPS")
 
 
 def read_config(out, release, profile):
@@ -224,6 +229,13 @@ def package_image(boot, dest):
 
 def write_package(out, dest, profile, release, plan, checks, signatures):
     dest.mkdir()
+    kit = Path(__file__).resolve().parent
+    for path in (kit.parents[1] / "COPYING", kit / "NOTICE"):
+        require(path.is_file() and not path.is_symlink(), f"Missing or invalid {path.name}")
+        data = path.read_bytes()
+        require(data, f"Empty {path.name}")
+        scan(data, path.name)
+        (dest / path.name).write_bytes(data)
     stage = out / "modinst/lib/modules" / release
     directory = dest / VENDOR
     directory.mkdir(parents=True)
