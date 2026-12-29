@@ -1,0 +1,88 @@
+name: Kernel bug report
+description: Report a Revanta crash, driver issue or regression on hardware or in QEMU.
+title: '[Bug] '
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |-
+        Identify the exact kernel and test environment. A guest result alone cannot establish physical peripheral support.
+        For security or data-loss risks, follow the [Security policy](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/next/SECURITY.md).
+        Share short, redacted excerpts only. Omit identifiers, personal paths, credentials, keys and proprietary files.
+  - type: input
+    id: release
+    attributes:
+      label: Kernel release or commit
+      description: Use the exact uname -r string, release tag or commit. Preserve the dot or hyphen before revanta.
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Test environment
+      options:
+        - Physical TB-J706F, temporary RAM boot
+        - Physical TB-J706F, installed ROM
+        - QEMU virt guest
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Firmware and kernel profile
+      description: Give the ROM or guest setup, ROW or ZUI base, and built-in or modular drivers. For loaded modules,
+        say whether they came from this kernel build.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Subsystem
+      options:
+        - Early boot, panic or reboot
+        - Display, DRM or SDE
+        - Wi-Fi or networking
+        - Audio or DSP
+        - Binder, PSI or memory
+        - DMA-BUF or graphics
+        - Storage or filesystem
+        - Module loading or signatures
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: last_good
+    attributes:
+      label: Last known working version
+      description: For a regression, give the last good build and the first affected one tested under the same conditions.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Describe the workload, power state or guest command. Include how often it happens and the last
+        successful step.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and observed behavior
+      description: Describe what you expected, what happened instead and any workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted diagnostic excerpts
+      description: Provide a short dmesg, pstore or guest excerpt. For a module failure, include the module name, errno
+        and first initialization error.
+      render: text
+  - type: checkboxes
+    id: review
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked existing issues and removed sensitive data from this report.
+          required: true

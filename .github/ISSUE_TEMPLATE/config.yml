@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security and device safety
+    url: https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/next/SECURITY.md
+    about: Read the private reporting instructions before sharing sensitive details.
+  - name: LineageOS device integration
+    url: https://github.com/DegreeCode/android_device_lenovo_TB-J706F/issues/new/choose
+    about: Report Android startup, HAL, product packaging or OTA problems on the TB-J706F.
+  - name: Source sync and platform patches
+    url: https://github.com/DegreeCode/android_local_manifests_TB-J706F/issues/new/choose
+    about: Report repo sync errors, revision mismatches or failures in prepare.py and apply_platform.py.

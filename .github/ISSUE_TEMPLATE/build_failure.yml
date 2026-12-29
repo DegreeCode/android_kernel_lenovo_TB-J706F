@@ -1,0 +1,70 @@
+name: Kernel build or verification failure
+description: Report a Revanta compile, signing, packaging or guest verification failure.
+title: '[Build] '
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |-
+        Check the [build guide](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/next/scripts/tb-j706f/README.md) for the selected profile. Keep signing material private.
+        For security or data-loss risks, follow the [Security policy](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/next/SECURITY.md).
+        Share short, redacted excerpts only. Omit identifiers, personal paths, credentials, keys and proprietary files.
+  - type: input
+    id: release
+    attributes:
+      label: Target release and source revision
+      description: Give the commit, release suffix and any local patches.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Build environment
+      description: OS, architecture, tool versions and clean or incremental build.
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Toolchain and configuration
+      description: Include the Clang revision, defconfig, DT_PROFILE, A17_STAGE, WLAN_MODE, AUDIO_MODE, AMP_MODE and
+        any diagnostic flags.
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: First failing stage
+      options:
+        - Configuration or DTBs
+        - Compilation or linking
+        - Module installation or signing
+        - Image size or packaging
+        - FCM or host verification
+        - QEMU guest checks
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: failure
+    attributes:
+      label: Failing command and first error
+      description: Include the target and the first actionable error with a few surrounding lines. Replace local paths
+        and private URLs.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted diagnostic excerpts
+      description: For packaging, include the final compressed size and limit. For QEMU, include the guest command, exit
+        code, result and any module errors.
+      render: text
+  - type: checkboxes
+    id: review
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked existing issues and removed sensitive data from this report.
+          required: true
