@@ -6,6 +6,16 @@ permission terms are printed once per component group below. Source files
 identify individual contributions. All retained attribution blocks for
 cds_regdomain.c and cds_regdomain.h follow the general wireless notices.
 
+Kernel source and build tools
+
+The Revanta kernel incorporates OpenELA Linux v4.14.357-openela
+(1e6347375d08). See COPYING and the individual source notices.
+
+kernel_headers.py
+Copyright 2019 Google Inc. All rights reserved.
+Licensed under the Apache License, Version 2.0. See the license text in
+scripts/tb-j706f/lineage24/LICENSE in the source tree.
+
 Components common to the .1 and .25 ROW builds
 
 lib/lz4/lz4_decompress.c

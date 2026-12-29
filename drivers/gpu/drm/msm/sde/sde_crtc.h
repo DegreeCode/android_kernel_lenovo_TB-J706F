@@ -370,6 +370,7 @@ struct sde_crtc_respool {
  * @num_connectors: Number of associated drm connectors
  * @rsc_client    : sde rsc client when mode is valid
  * @is_ppsplit    : Whether current topology requires PPSplit special handling
+ * @bw_vote_mask  : explicitly set, nonzero clock and bandwidth properties
  * @bw_control    : true if bw/clk controlled by core bw/clk properties
  * @bw_split_vote : true if bw controlled by llcc/dram bw properties
  * @crtc_roi      : Current CRTC ROI. Possibly sub-rectangle of mode.
@@ -407,6 +408,7 @@ struct sde_crtc_state {
 	int num_connectors;
 	struct sde_rsc_client *rsc_client;
 	bool rsc_update;
+	u32 bw_vote_mask;
 	bool bw_control;
 	bool bw_split_vote;
 

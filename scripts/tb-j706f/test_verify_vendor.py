@@ -131,14 +131,14 @@ class BundleTest(unittest.TestCase):
         for path in phase4.MODULES:
             (modules / Path(path).name).write_bytes(b"module")
         (self.bundle / "signing_key.x509").write_bytes(b"public fixture")
-        self.release = "4.14.357-revanta.2026.12.25"
+        self.release = phase4.VERSION + "-revanta.2026.12.25"
         self.config = test_row.config("m", "m", "m") + b"".join(
             f"CONFIG_{key}=y\n".encode() for key in
             ("RD_XZ", "MODVERSIONS", "MODULES", "MODULE_UNLOAD", "MODULE_SIG_FORCE",
              "MODULE_SIG_ALL", "MODULE_SIG_SHA512", "IKCONFIG", "KALLSYMS"))
 
     def report(self, config):
-        image = (f"Linux version {self.release} (builder@localhost)".encode() +
+        image = (f"Linux version {self.release} (builder@j706f.local)".encode() +
                  b"IKCFG_ST" + gzip.compress(config) + b"IKCFG_ED")
         (self.bundle / ".config").write_bytes(config)
         (self.bundle / "Image.gz").write_bytes(gzip.compress(image))
@@ -147,7 +147,9 @@ class BundleTest(unittest.TestCase):
                     signatures=dict(cert_sha256="fixture", modules={p: "digest" for p in phase4.MODULES}))
 
     def test_vendor_cms_inventory(self):
-        report = self.report(self.config)
+        for name in ("COPYING", "NOTICE"):
+            (self.bundle / name).write_text(name)
+        report = self.report(self.config + b"CONFIG_TB_J706F_RAMOOPS=y\n")
         # Real CMS verification has separate signed ELF fixtures in test_module_signatures.
         with patch.object(verify_vendor.module_signatures, "verify_signatures",
                           return_value=report["signatures"]) as verify:
@@ -158,16 +160,9 @@ class BundleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "signature inventory"):
                 verify_vendor.check_signatures(self.bundle, self.vendor, report)
 
-    def test_legacy_cutoff(self):
-        for suffix in ("2026.12.9", "2026.12.25"):
-            self.release = "4.14.357-revanta." + suffix
-            report = self.report(self.config)
-            with self.subTest(release=self.release), patch.object(
-                    verify_vendor.module_signatures, "verify_signatures",
-                    return_value=report["signatures"]):
-                verify_vendor.check_signatures(self.bundle, self.vendor, report)
-        for suffix in ("2026.12.26", "2026.12.100", "2027.1.1"):
-            self.release = "4.14.357-revanta." + suffix
+    def test_requirements_do_not_depend_on_build_date(self):
+        for suffix in ("2026.12.9", "2026.12.25", "2026.12.26", "2027.1.1"):
+            self.release = phase4.VERSION + "-revanta." + suffix
             with self.subTest(release=self.release), self.assertRaisesRegex(ValueError, "RAMOOPS"):
                 verify_vendor.check_signatures(self.bundle, self.vendor, self.report(self.config))
             config = self.config + b"CONFIG_TB_J706F_RAMOOPS=y\n"

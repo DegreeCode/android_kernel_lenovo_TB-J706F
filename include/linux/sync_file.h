@@ -51,6 +51,9 @@ struct sync_file {
 
 #define POLL_ENABLED 0
 
+/* Internal to dma-buf and sync_file. Returns a new reference or ERR_PTR. */
+struct dma_fence *dma_buf_proxy_create(struct dma_fence *inner);
+
 struct sync_file *sync_file_create(struct dma_fence *fence);
 struct dma_fence *sync_file_get_fence(int fd);
 char *sync_file_get_name(struct sync_file *sync_file, char *buf, int len);

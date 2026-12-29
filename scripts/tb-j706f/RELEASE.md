@@ -10,6 +10,7 @@ boot image. Never distribute a test ramdisk assembled from stock images.
 | 4.14.357.revanta.2026.12.1 | [bb2b4b7b1](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.1) | [Baseline build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.1/scripts/tb-j706f/README.md) with REVANTA_BUILD=1 and the bundled config. The eleven raw modules are unsigned. |
 | 4.14.357.revanta.2026.12.25 | [638830393](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.25) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.25/scripts/tb-j706f/PHASE4.md) with REVANTA_BUILD=25, DT_PROFILE=row and `RELEASE_SEP=.`. Use the bundled .config. All 44 modules are signed. |
 | 4.14.357.revanta.2026.12.26 | [4.14.357.revanta.2026.12.26](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.26) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.26/scripts/tb-j706f/PHASE4.md) with REVANTA_BUILD=26, DT_PROFILE=row and `RELEASE_SEP=.`. Use the bundled .config. All 44 modules are signed; bundle includes `COPYING` and `NOTICE`. |
+| 4.14.357.revanta.2026.12.27 | [4.14.357.revanta.2026.12.27](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.27) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.27/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=27`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
 
 For these builds set REVANTA_YEAR=2026 and REVANTA_MONTH=12.
 The .25 binary build used the tree at 8e21afa3e with build number 25.
@@ -22,6 +23,37 @@ Its Q6, SM6150 audio and WLAN messages and shutdown time do not match the
 candidate run. A DropBox header alone cannot identify that boot. Leave
 the warning count unverified until the image digest, release, per-boot
 identifier and timestamps agree.
+
+## Build 27 verification
+
+Use the packaged `Image.gz` (16,452,029 bytes). Kbuild's initial gzip
+stream exceeded the ROW limit. The package uses `libdeflate-gzip -12`
+and decompresses to the same ARM64 Image. The embedded header archive
+uses numeric UID/GID 0, empty owner names and timestamps of zero.
+
+Both .26 and .27 booted on QEMU virt and loaded 42 of 44 modules.
+The module check exits 3. The guest had no platform devices bound to
+`msm_11ad` or `icnss`, and `wil6210` and `wlan` failed initialization.
+All 44 signatures verified. Display stability and Wi-Fi on Android 17
+still require a physical device test.
+
+## Corrections for existing downloads
+
+The original .1 and .25 SHA256SUMS files cover the image and module
+archive only. Verify the separately attached COPYING and NOTICE against
+the corresponding four-file checksum list when available. Do not
+substitute a newer NOTICE for the one attached to those releases.
+
+The .26 ownership statement does not cover the embedded headers correctly.
+All 8,723 entries in its embedded kheaders archive carry UID/GID
+1000:1000. The .1 image also has 5,272 such entries. New modular builds
+check ownership, names and timestamps on the archive embedded in Image.
+
+The .26 Android 17 T5 boot showed screen corruption and repeated DSI
+FIFO underflows. The diagnostic console also recorded repeated
+vendor.media.omx aborts and a WLAN startup timeout followed by unload.
+Android 17 runtime and display stability remain unverified. The .25
+stock Android 11 RAM test does not qualify this combination.
 
 ## Materials for redistribution
 

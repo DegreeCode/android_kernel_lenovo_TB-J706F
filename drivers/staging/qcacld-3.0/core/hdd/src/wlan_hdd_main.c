@@ -15715,7 +15715,12 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 		rc = wait_for_completion_timeout(&wlan_start_comp,
 				msecs_to_jiffies(HDD_WLAN_START_WAIT_TIME));
 		if (!rc) {
-			pr_err("Timed-out!!");
+			pr_err_ratelimited("wlan: ON timed out after %u ms (loaded=%d loading=%d recovering=%d bad_state=%d)\n",
+					   HDD_WLAN_START_WAIT_TIME,
+					   cds_is_driver_loaded(),
+					   cds_is_driver_loading(),
+					   cds_is_driver_recovering(),
+					   cds_is_driver_in_bad_state());
 			ret = -EINVAL;
 			return ret;
 		}

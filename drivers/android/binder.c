@@ -481,6 +481,8 @@ struct binder_priority {
  * @deferred_work:        bitmap of deferred work to perform
  *                        (protected by binder_deferred_lock)
  * @outstanding_txns:     pending transactions, protected by @inner_lock
+ * @outstanding_sync_txns: pending synchronous transactions, protected by
+ *                        @inner_lock
  * @freeze_wait:          waitqueue for draining pending transactions
  * @is_frozen:            reject sync traffic and track incoming calls
  * @freeze_busy:          a freeze/thaw ioctl holds this context
@@ -538,6 +540,7 @@ struct binder_proc {
 	struct hlist_node deferred_work_node;
 	int deferred_work;
 	int outstanding_txns;
+	int outstanding_sync_txns;
 	wait_queue_head_t freeze_wait;
 	bool is_dead;
 	bool is_frozen;
@@ -2003,13 +2006,13 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 	return ret;
 }
 
-static bool binder_txns_pending_ilocked(struct binder_proc *proc)
+static bool binder_sync_txns_pending_ilocked(struct binder_proc *proc)
 {
 	struct rb_node *n;
 	struct binder_thread *thread;
 
 	assert_spin_locked(&proc->inner_lock);
-	if (proc->outstanding_txns > 0)
+	if (proc->outstanding_sync_txns > 0)
 		return true;
 
 	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
@@ -2018,6 +2021,14 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 			return true;
 	}
 	return false;
+}
+
+/* Freeze must drain one-way work too, unlike the sync status bit. */
+static bool binder_txns_pending_ilocked(struct binder_proc *proc)
+{
+	assert_spin_locked(&proc->inner_lock);
+	return proc->outstanding_txns > 0 ||
+		binder_sync_txns_pending_ilocked(proc);
 }
 
 static bool binder_txns_pending(struct binder_proc *proc)
@@ -2154,10 +2165,14 @@ static struct binder_thread *binder_get_txn_from_and_acq_inner(
 	return NULL;
 }
 
-static void binder_transaction_done_ilocked(struct binder_proc *proc)
+static void binder_transaction_done_ilocked(struct binder_proc *proc,
+					    struct binder_transaction *t)
 {
 	if (WARN_ON_ONCE(!proc->outstanding_txns))
 		return;
+	if (!(t->flags & TF_ONE_WAY) &&
+	    !WARN_ON_ONCE(!proc->outstanding_sync_txns))
+		proc->outstanding_sync_txns--;
 	if (!--proc->outstanding_txns)
 		binder_wake_freezer_ilocked(proc);
 }
@@ -2197,7 +2212,7 @@ static void binder_free_transaction(struct binder_transaction *t)
 		binder_inner_proc_lock(target_proc);
 		/* Thread exit may have detached and counted this call already. */
 		if (t->to_proc)
-			binder_transaction_done_ilocked(target_proc);
+			binder_transaction_done_ilocked(target_proc, t);
 		if (t->buffer)
 			t->buffer->transaction = NULL;
 		binder_inner_proc_unlock(target_proc);
@@ -3087,8 +3102,11 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	}
 
 	/* A replacement inherits the pending transaction's count. */
-	if (!outdated)
+	if (!outdated) {
 		proc->outstanding_txns++;
+		if (!oneway)
+			proc->outstanding_sync_txns++;
+	}
 	if (!pending_async)
 		binder_wakeup_thread_ilocked(proc, thread, !oneway /* sync */);
 
@@ -3740,6 +3758,8 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_pop_transaction_ilocked(target_thread, in_reply_to);
 		binder_enqueue_thread_work_ilocked(target_thread, &t->work);
 		target_proc->outstanding_txns++;
+		if (!(t->flags & TF_ONE_WAY))
+			target_proc->outstanding_sync_txns++;
 		binder_inner_proc_unlock(target_proc);
 		wake_up_interruptible_sync(&target_thread->wait);
 		binder_restore_priority(current, in_reply_to->saved_priority);
@@ -5171,6 +5191,7 @@ static void binder_free_proc(struct binder_proc *proc)
 	BUG_ON(!list_empty(&proc->delivered_death));
 	WARN_ON(!list_empty(&proc->delivered_freeze));
 	WARN_ON(proc->outstanding_txns);
+	WARN_ON(proc->outstanding_sync_txns);
 	device = container_of(proc->context, struct binder_device, context);
 	if (refcount_dec_and_test(&device->ref)) {
 		kfree(proc->context->name);
@@ -5232,7 +5253,7 @@ static int binder_thread_release(struct binder_proc *proc,
 			     (t->to_thread == thread) ? "in" : "out");
 
 		if (t->to_thread == thread) {
-			binder_transaction_done_ilocked(proc);
+			binder_transaction_done_ilocked(proc, t);
 			t->to_proc = NULL;
 			t->to_thread = NULL;
 			if (t->buffer) {
@@ -5691,7 +5712,7 @@ static int binder_ioctl_get_freezer_info(
 {
 	struct binder_proc *target_proc;
 	bool found = false;
-	__u32 txns_pending;
+	bool sync_pending;
 
 	info->sync_recv = 0;
 	info->async_recv = 0;
@@ -5701,9 +5722,10 @@ static int binder_ioctl_get_freezer_info(
 		if (target_proc->pid == info->pid) {
 			found = true;
 			binder_inner_proc_lock(target_proc);
-			txns_pending = binder_txns_pending_ilocked(target_proc);
+			sync_pending =
+				binder_sync_txns_pending_ilocked(target_proc);
 			info->sync_recv |= target_proc->sync_recv |
-					(txns_pending << 1);
+					(sync_pending << 1);
 			info->async_recv |= target_proc->async_recv;
 			binder_inner_proc_unlock(target_proc);
 		}

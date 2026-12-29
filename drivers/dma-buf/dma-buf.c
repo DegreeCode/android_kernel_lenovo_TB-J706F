@@ -519,7 +519,7 @@ static void dma_buf_proxy_signal(struct dma_fence *inner,
 	dma_fence_put(&proxy->base);
 }
 
-static struct dma_fence *dma_buf_proxy_create(struct dma_fence *inner)
+struct dma_fence *dma_buf_proxy_create(struct dma_fence *inner)
 {
 	struct dma_buf_proxy *proxy;
 	int ret;

@@ -148,10 +148,13 @@ check_audio_diag() {
     if grep -qx 'CONFIG_TB_J706F_AUDIO_DIAG=y' "$out/.config"; then actual=y; fi
     [ "$actual" = "$audio_diag" ] || { echo "Unexpected AUDIO_DIAG setting" >&2; exit 1; }
 }
-if "$a17" && [ "$mode" = verify ]; then
+check_boot_audit() {
     actual=n
     if grep -qx 'CONFIG_TB_J706F_RAM_AUDIT=y' "$out/.config"; then actual=y; fi
     [ "$actual" = "$audit" ] || { echo "Unexpected BOOT_AUDIT setting" >&2; exit 1; }
+}
+if "$a17" && [ "$mode" = verify ]; then
+    check_boot_audit
     check_audio_diag
 fi
 distribution=false
@@ -203,7 +206,7 @@ if [ "$stage" = fcm7 ]; then
     done
 fi
 rel=$(realpath --relative-to="$out" "$src")
-export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=localhost
+export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=j706f.local
 export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 export KBUILD_BUILD_TIMESTAMP='Mon Aug 28 13:45:16 CST 2023'
 kmake() {
@@ -285,6 +288,7 @@ elif [ ! -f "$out/.config" ]; then
 fi
 kmake olddefconfig
 if "$a17"; then
+    check_boot_audit
     check_audio_diag
     # Generate auto.conf up front so make need not restart with a relative -f path.
     kmake silentoldconfig

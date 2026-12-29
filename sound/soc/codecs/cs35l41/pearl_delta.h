@@ -41,6 +41,9 @@ static int cs35l41_load_delta(struct cs35l41_private *amp, unsigned int index,
 	s32 value;
 	int ret;
 
+	if (amp->speaker < 1 ||
+	    amp->speaker > ARRAY_SIZE(cs35l41_delta_sha256))
+		return -EINVAL;
 	if (index >= ARRAY_SIZE(amp->fast_files))
 		return -EINVAL;
 	if (index >= ARRAY_SIZE(cs35l41_delta_sha256[0]))

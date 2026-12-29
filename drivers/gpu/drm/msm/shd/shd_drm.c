@@ -280,7 +280,7 @@ static int shd_crtc_atomic_check(struct drm_crtc *crtc,
 
 	/* disable bw voting if not full size in vertical */
 	if (shd_crtc->display->roi.h != shd_crtc->display->base->mode.vdisplay)
-		sde_crtc_state->bw_control = false;
+		sde_crtc_state->bw_vote_mask = 0;
 
 	rc = shd_crtc->orig_helper_funcs->atomic_check(crtc, state);
 	if (rc)

@@ -14,8 +14,7 @@ include/
 arch/$SRCARCH/include/
 "
 
-# Support incremental builds by skipping archive generation
-# if timestamps of files being archived are not changed.
+# Skip generation when headers, generator and archive are unchanged.
 
 # This block is useful for debugging the incremental builds.
 # Uncomment it for debugging.
@@ -27,20 +26,23 @@ arch/$SRCARCH/include/
 # include/generated/compile.h is ignored because it is touched even when none
 # of the source files changed. This causes pointless regeneration, so let us
 # ignore them for md5 calculation.
-pushd $srctree > /dev/null
-src_files_md5="$(find $dir_list -name "*.h"			   |
-		grep -v "include/generated/compile.h"		   |
-		grep -v "include/generated/autoconf.h"		   |
-		xargs ls -l | md5sum | cut -d ' ' -f1)"
+headers_md5() {
+	find $dir_list -name "*.h" -print0			   |
+		grep -zv "include/generated/compile.h"		   |
+		grep -zv "include/generated/autoconf.h"		   |
+		LC_ALL=C sort -z				   |
+		xargs -0 -r md5sum				   |
+		md5sum | cut -d ' ' -f1
+}
+pushd "$srctree" > /dev/null
+src_files_md5="$(headers_md5)"
 popd > /dev/null
-obj_files_md5="$(find $dir_list -name "*.h"			   |
-		grep -v "include/generated/compile.h"		   |
-		grep -v "include/generated/autoconf.h"		   |
-		xargs ls -l | md5sum | cut -d ' ' -f1)"
+obj_files_md5="$(headers_md5)"
 # Any changes to this script will also cause a rebuild of the archive.
-this_file_md5="$(ls -l $sfile | md5sum | cut -d ' ' -f1)"
-if [ -f $tarfile ]; then tarfile_md5="$(md5sum $tarfile | cut -d ' ' -f1)"; fi
-if [ -f kernel/kheaders.md5 ] &&
+this_file_md5="$(md5sum "$sfile" | cut -d ' ' -f1)"
+tarfile_md5=""
+if [ -f "$tarfile" ]; then tarfile_md5="$(md5sum "$tarfile" | cut -d ' ' -f1)"; fi
+if [ -f "$tarfile" ] && [ -f kernel/kheaders.md5 ] &&
 	[ "$(cat kernel/kheaders.md5|head -1)" == "$src_files_md5" ] &&
 	[ "$(cat kernel/kheaders.md5|head -2|tail -1)" == "$obj_files_md5" ] &&
 	[ "$(cat kernel/kheaders.md5|head -3|tail -1)" == "$this_file_md5" ] &&
@@ -72,11 +74,12 @@ done | cpio --quiet -pd $cpio_dir >/dev/null 2>&1
 find $cpio_dir -type f -print0 |
 	xargs -0 -P8 -n256 perl -pi -e 'BEGIN {undef $/;}; s/\/\*((?!SPDX).)*?\*\///smg;'
 
-tar -Jcf $tarfile -C $cpio_dir/ . > /dev/null
+LC_ALL=C tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+	--mode='u=rwX,go=rX' -Jcf "$tarfile" -C "$cpio_dir/" . > /dev/null
 
 echo "$src_files_md5" >  kernel/kheaders.md5
 echo "$obj_files_md5" >> kernel/kheaders.md5
 echo "$this_file_md5" >> kernel/kheaders.md5
-echo "$(md5sum $tarfile | cut -d ' ' -f1)" >> kernel/kheaders.md5
+echo "$(md5sum "$tarfile" | cut -d ' ' -f1)" >> kernel/kheaders.md5
 
 rm -rf $cpio_dir

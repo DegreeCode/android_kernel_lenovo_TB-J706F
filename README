@@ -16,3 +16,19 @@ See Documentation/00-INDEX for a list of what is contained in each file.
 Please read the Documentation/process/changes.rst file, as it contains the
 requirements for building and running the kernel, and information about
 the problems which may result by upgrading your kernel.
+
+TB-J706F (Pearl)
+================
+
+Use next for Revanta development and scripts/tb-j706f/README.md for the
+board build. This repository uses SHA-256 Git objects. Use a Git client
+with SHA-256 support and allow 64 hexadecimal digits for object IDs.
+Check with git rev-parse --show-object-format. Keep this clone separate
+from SHA-1-only Android repo clients and export the pinned sources using
+the companion local_manifests/prepare.py workflow.
+
+android10, android11 and android11-zui-backports are reference archives.
+Those branches and early Revanta tags through .25 retain historical
+copy restrictions in drivers/staging/sm750fb/ddk750* headers. Pearl does
+not build that driver. The next branch includes the upstream header
+cleanup (81e0da703fdb).

@@ -88,67 +88,46 @@ static bool _sde_core_perf_crtc_is_power_on(struct drm_crtc *crtc)
 	return sde_crtc_is_enabled(crtc);
 }
 
+static u64 sde_bw_vote(struct sde_crtc_state *cstate, int idx)
+{
+	if (!(cstate->bw_vote_mask & BIT(idx)))
+		return 0;
+
+	return sde_crtc_get_property(cstate, idx);
+}
+
 static void _sde_core_perf_calc_doze_suspend(struct drm_crtc *crtc,
 		struct drm_crtc_state *state,
 		struct sde_core_perf_params *perf)
 {
-	struct sde_crtc_state *new_cstate, *old_cstate;
-	struct sde_core_perf_params *old_perf;
-	struct drm_connector *conn = NULL;
-	struct sde_connector *c_conn = NULL;
-	bool is_doze_suspend = false;
+	struct sde_crtc_state *cstate = to_sde_crtc_state(state);
+	const struct sde_core_perf_params *old_perf;
+	struct drm_connector *conn;
 	int i;
 
-	if (!crtc || !crtc->state || !state)
+	if (!state->plane_mask || !crtc->state || !crtc->state->active)
 		return;
 
-	old_cstate = to_sde_crtc_state(crtc->state);
-	new_cstate = to_sde_crtc_state(state);
-	old_perf = &old_cstate->new_perf;
-
-	if (!old_perf)
-		return;
-
-	if (!perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_MNOC] &&
-		!perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_MNOC] &&
-		state->plane_mask) {
-
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_MNOC] =
-			old_perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_MNOC];
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_MNOC] =
-			old_perf->max_per_pipe_ib
-					[SDE_POWER_HANDLE_DBUS_ID_MNOC];
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
-			old_perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_LLCC];
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
-		  old_perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_LLCC];
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_EBI] =
-			old_perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_EBI];
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI] =
-		  old_perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI];
-
-		if (!old_perf->core_clk_rate)
-			perf->core_clk_rate = old_perf->core_clk_rate;
-
-		for (i = 0; i < new_cstate->num_connectors; i++) {
-			conn = new_cstate->connectors[i];
-			if (!conn)
-				continue;
-			c_conn = to_sde_connector(conn);
-			if ((c_conn->dpms_mode == DRM_MODE_DPMS_ON) &&
-			   (sde_connector_get_lp(conn) == SDE_MODE_DPMS_LP2))
-				is_doze_suspend = true;
+	old_perf = &to_sde_crtc_state(crtc->state)->new_perf;
+	/* Only LP2 may keep the last frame's bandwidth across a zero vote. */
+	if (!cstate->bw_control) {
+		for (i = 0; i < cstate->num_connectors; i++) {
+			conn = cstate->connectors[i];
+			if (conn && to_sde_connector(conn)->dpms_mode ==
+			    DRM_MODE_DPMS_ON &&
+			    sde_connector_get_lp(conn) == SDE_MODE_DPMS_LP2)
+				break;
 		}
+		if (i == cstate->num_connectors)
+			return;
 
-		if (!is_doze_suspend && conn && c_conn)
-			SDE_ERROR("No BW, planes:%x dpms_mode:%d lpmode:%d\n",
-				state->plane_mask, c_conn->dpms_mode,
-				sde_connector_get_lp(conn));
-		if (conn && c_conn)
-			SDE_EVT32(state->plane_mask, c_conn->dpms_mode,
-				sde_connector_get_lp(conn), is_doze_suspend,
-				SDE_EVTLOG_ERROR);
+		memcpy(perf->bw_ctl, old_perf->bw_ctl, sizeof(perf->bw_ctl));
+		memcpy(perf->max_per_pipe_ib, old_perf->max_per_pipe_ib,
+		       sizeof(perf->max_per_pipe_ib));
 	}
+
+	if (old_perf->core_clk_rate && !perf->core_clk_rate)
+		perf->core_clk_rate = old_perf->core_clk_rate;
 }
 
 static void _sde_core_perf_calc_crtc(struct sde_kms *kms,
@@ -156,7 +135,7 @@ static void _sde_core_perf_calc_crtc(struct sde_kms *kms,
 		struct drm_crtc_state *state,
 		struct sde_core_perf_params *perf)
 {
-	struct sde_crtc_state *sde_cstate;
+	struct sde_crtc_state *cs;
 	int i;
 
 	if (!kms || !kms->catalog || !crtc || !state || !perf) {
@@ -164,53 +143,50 @@ static void _sde_core_perf_calc_crtc(struct sde_kms *kms,
 		return;
 	}
 
-	sde_cstate = to_sde_crtc_state(state);
+	cs = to_sde_crtc_state(state);
 	memset(perf, 0, sizeof(struct sde_core_perf_params));
 
-	perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_MNOC] =
-		sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_AB);
-	perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_MNOC] =
-		sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_IB);
+	perf->core_clk_rate = sde_bw_vote(cs, CRTC_PROP_CORE_CLK);
+	_sde_core_perf_calc_doze_suspend(crtc, state, perf);
+	if (!perf->core_clk_rate)
+		perf->core_clk_rate = kms->perf.max_core_clk_rate;
 
-	if (sde_cstate->bw_split_vote) {
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_LLCC_AB);
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_LLCC_IB);
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_EBI] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_DRAM_AB);
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_DRAM_IB);
+	if (!cs->bw_control) {
+		u64 max_bw = kms->catalog->perf.max_bw_high * 1000ULL;
+
+		/* LP2 can already have a valid vote from the last frame. */
+		if (!perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_MNOC] &&
+		    !perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_MNOC]) {
+			for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
+				perf->bw_ctl[i] = max_bw;
+				perf->max_per_pipe_ib[i] = max_bw;
+			}
+		}
+	} else if (kms->perf.perf_tune.mode == SDE_PERF_MODE_MINIMUM) {
+		perf->core_clk_rate = 0;
 	} else {
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_AB);
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_IB);
-		perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_EBI] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_AB);
-		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI] =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_IB);
+		u64 ab = sde_bw_vote(cs, CRTC_PROP_CORE_AB);
+		u64 ib = sde_bw_vote(cs, CRTC_PROP_CORE_IB);
+
+		/* Start with a common vote, then override each split field. */
+		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
+			perf->bw_ctl[i] = ab;
+			perf->max_per_pipe_ib[i] = ib;
+		}
+		if (cs->bw_split_vote) {
+			perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
+				sde_bw_vote(cs, CRTC_PROP_LLCC_AB) ?: ab;
+			perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_LLCC] =
+				sde_bw_vote(cs, CRTC_PROP_LLCC_IB) ?: ib;
+			perf->bw_ctl[SDE_POWER_HANDLE_DBUS_ID_EBI] =
+				sde_bw_vote(cs, CRTC_PROP_DRAM_AB) ?: ab;
+			perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI] =
+				sde_bw_vote(cs, CRTC_PROP_DRAM_IB) ?: ib;
+		}
 	}
 
-	perf->core_clk_rate =
-			sde_crtc_get_property(sde_cstate, CRTC_PROP_CORE_CLK);
-
-	_sde_core_perf_calc_doze_suspend(crtc, state, perf);
-
-	if (!sde_cstate->bw_control) {
-		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
-			perf->bw_ctl[i] = kms->catalog->perf.max_bw_high *
-					1000ULL;
-			perf->max_per_pipe_ib[i] = perf->bw_ctl[i];
-		}
-		perf->core_clk_rate = kms->perf.max_core_clk_rate;
-	} else if (kms->perf.perf_tune.mode == SDE_PERF_MODE_MINIMUM) {
-		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
-			perf->bw_ctl[i] = 0;
-			perf->max_per_pipe_ib[i] = 0;
-		}
-		perf->core_clk_rate = 0;
-	} else if (kms->perf.perf_tune.mode == SDE_PERF_MODE_FIXED) {
+	if (cs->bw_control &&
+	    kms->perf.perf_tune.mode == SDE_PERF_MODE_FIXED) {
 		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
 			perf->bw_ctl[i] = max(kms->perf.fix_core_ab_vote,
 						perf->bw_ctl[i]);

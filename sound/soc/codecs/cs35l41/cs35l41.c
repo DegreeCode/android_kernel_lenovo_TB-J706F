@@ -1768,7 +1768,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 				struct cs35l41_platform_data *pdata)
 {
 	int ret;
-	u32 regid, reg_revid, i, mtl_revid, int_status, chipid_match;
+	u32 addr, regid, reg_revid, i, mtl_revid, int_status, chipid_match;
 	int timeout = 100;
 	int irq_pol = 0;
 
@@ -1777,6 +1777,16 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 						       "cirrus,runtime-channel-switch");
 	if (!cs35l41->runtime_switch)
 		return -EINVAL;
+	/*
+	 * The DT address selects the tuning and the I2C address selects
+	 * the SPK1..SPK4 route. Reject a mapping mismatch.
+	 */
+	if (of_property_read_u32(cs35l41->dev->of_node, "reg", &addr) ||
+	    addr < 0x40 || addr > 0x43 ||
+	    addr - 0x3f != cs35l41->speaker) {
+		dev_err(cs35l41->dev, "Invalid amplifier address mapping\n");
+		return -EINVAL;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(cs35l41_supplies); i++)
 		cs35l41->supplies[i].supply = cs35l41_supplies[i];

@@ -18,7 +18,7 @@ else:
     import vendor_modules
 
 
-RELEASE = "4.14.357-revanta.2026.12.25"
+RELEASE = phase4.VERSION + "-revanta.2026.12.25"
 MODULES = sorted(phase4.MODULES)
 AUDIO = list(module_order.AUTOLOAD_ORDER)
 DEPS = {
@@ -161,15 +161,15 @@ class VendorModulesTest(unittest.TestCase):
     def test_success_returns_counts_order_and_no_paths(self):
         result = vendor_modules.verify(self.bundle, self.vendor)
         self.assertEqual(result["release"], RELEASE)
-        self.assertEqual(result["module_count"], 44)
-        self.assertEqual(result["signature_trailer_count"], 44)
+        self.assertEqual(result["module_count"], len(MODULES))
+        self.assertEqual(result["signature_trailer_count"], len(MODULES))
         self.assertNotIn("signed_count", result)
-        self.assertEqual(result["sha256_count"], 44)
+        self.assertEqual(result["sha256_count"], len(MODULES))
         self.assertEqual(result["metadata_count"], 4)
-        self.assertEqual(result["autoload_count"], 32)
+        self.assertEqual(result["autoload_count"], len(AUDIO))
         self.assertFalse(result["wlan_autoload"])
         self.assertEqual(result["autoload"], AUDIO)
-        self.assertEqual(len(result["order"]), 44)
+        self.assertEqual(len(result["order"]), len(MODULES))
         self.assertEqual(set(result["order"]), set(MODULES))
         self.assertNotIn(row.WLAN_MODULE, result["autoload"])
         rendered = json.dumps(result)
@@ -194,7 +194,7 @@ class VendorModulesTest(unittest.TestCase):
         metadata = "\n".join(lines) + "\n"
         self.rewrite_both("modules.dep", metadata)
         result = vendor_modules.verify(self.bundle, self.vendor)
-        self.assertEqual(result["module_count"], 44)
+        self.assertEqual(result["module_count"], len(MODULES))
 
     def test_prerequisite_must_load_before_its_consumer(self):
         lines = (self.vendor / "lib/modules/modules.dep").read_text().splitlines()

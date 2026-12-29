@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Host-only checks for the modular deployment rules."""
 import gzip
+import io
+import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,6 +18,26 @@ else:
 
 
 class Phase4Test(unittest.TestCase):
+    def test_embedded_header_metadata(self):
+        def archive(**metadata):
+            result = io.BytesIO()
+            with tarfile.open(fileobj=result, mode="w:xz") as tar:
+                entry = tarfile.TarInfo("include/linux/example.h")
+                for key, value in metadata.items():
+                    setattr(entry, key, value)
+                tar.addfile(entry)
+            return result.getvalue()
+
+        clean = archive()
+        phase4.check_kheaders(b"Image" + clean, clean)
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            phase4.check_kheaders(b"Image", clean)
+        for key, value in (("uid", 1), ("gid", 1), ("uname", "root"),
+                           ("gname", "root"), ("mtime", 1)):
+            data = archive(**{key: value})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "kheaders"):
+                phase4.check_kheaders(data, data)
+
     def test_profile_identity(self):
         self.assertEqual(len(row.ZUI12_OVERLAYS), 32)
         self.assertEqual(set(row.ZUI12_OVERLAYS), set(row.OVERLAYS))

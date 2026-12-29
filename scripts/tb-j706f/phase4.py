@@ -4,12 +4,14 @@
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 
 if __package__:
@@ -18,8 +20,16 @@ else:
     import row
 
 
+def kernel_version():
+    makefile = (Path(__file__).resolve().parents[2] / "Makefile").read_text()
+    fields = dict(re.findall(r"^(VERSION|PATCHLEVEL|SUBLEVEL)[ \t]*=[ \t]*([0-9]+)[ \t]*$",
+                             makefile, re.MULTILINE))
+    return ".".join(fields[k] for k in ("VERSION", "PATCHLEVEL", "SUBLEVEL"))
+
+
 MODULES = row.MODULAR_MODULES
-RELEASE_RE = re.compile(r"4\.14\.357[.-]revanta\.\d{4}\.\d{1,2}\.\d{1,9}(?:-zui12)?")
+VERSION = kernel_version()
+RELEASE_RE = re.compile(re.escape(VERSION) + r"[.-]revanta\.\d{4}\.\d{1,2}\.\d{1,9}(?:-zui12)?")
 VENDOR = Path("vendor/lib/modules")
 PRIVACY = re.compile(
     rb"/(?:home|Users)/|j706f-rtc|-----BEGIN [A-Z0-9 ]*PRIVATE KEY|"
@@ -48,7 +58,7 @@ def scan(data, name):
     require(not PRIVACY.search(data), f"Private or diagnostic content in {name}")
 
 
-def check_module_config(config, release, profile):
+def check_production_config(config, release, profile):
     row.check_profile(config, profile, release)
     row.check_revanta_config(config, "m", "m", "m")
     lines = set(config.splitlines())
@@ -60,12 +70,27 @@ def check_module_config(config, release, profile):
         require(b"CONFIG_" + key.encode() + b"=y" in lines, f"Missing {key}")
     require(b"CONFIG_KALLSYMS=y" in lines and b"CONFIG_KALLSYMS_ALL=y" not in lines,
             "Expected function symbols only on production module builds")
+    require(b"CONFIG_TB_J706F_RAMOOPS=y" in lines, "Missing TB_J706F_RAMOOPS")
     scan(config, ".config")
 
 
-def check_production_config(config, release, profile):
-    check_module_config(config, release, profile)
-    require(b"CONFIG_TB_J706F_RAMOOPS=y" in config.splitlines(), "Missing TB_J706F_RAMOOPS")
+def check_image(image, config, release):
+    scan(image, "Image")
+    require(f"Linux version {release} (builder@j706f.local)".encode() in image,
+            "Unexpected build identity or release")
+    require(row.config_of(image) == config, "Embedded configuration mismatch")
+
+
+def check_kheaders(image, archive):
+    require(archive and archive in image, "Embedded kheaders mismatch")
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:xz") as headers:
+        has_header = False
+        for entry in headers:
+            require(entry.uid == entry.gid == 0 and not entry.uname and not entry.gname,
+                    "Non-numeric or non-root kheaders owner")
+            require(entry.mtime == 0, "Unexpected kheaders timestamp")
+            has_header |= entry.isfile() and entry.name.endswith(".h")
+        require(has_header, "Missing kernel headers")
 
 
 def read_config(out, release, profile):
@@ -73,10 +98,8 @@ def read_config(out, release, profile):
     check_production_config(config, release, profile)
     row.a17.verify(out, config, "fcm7", True)
     image = (out / "arch/arm64/boot/Image").read_bytes()
-    scan(image, "Image")
-    require(b"Linux version " + release.encode() + b" (builder@localhost)" in image,
-            "Unexpected build identity or release")
-    require(row.config_of(image) == config, "Embedded configuration mismatch")
+    check_image(image, config, release)
+    check_kheaders(image, (out / "kernel/kheaders_data.tar.xz").read_bytes())
     require(gzip.decompress((out / "arch/arm64/boot/Image.gz").read_bytes()) == image,
             "Compressed image mismatch")
     return image

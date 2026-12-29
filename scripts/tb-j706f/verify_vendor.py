@@ -161,28 +161,19 @@ def init_order(vendor, platform):
 def check_signatures(bundle, vendor, report):
     release = report["release"]
     require(report["profile"] == "row" and
-            phase4.RELEASE_RE.fullmatch(release) and release.startswith("4.14.357-") and
+            phase4.RELEASE_RE.fullmatch(release) and release.startswith(phase4.VERSION + "-") and
             not release.endswith("-zui12"),
             "Expected the ROW ROM kernel")
     require(phase4.manifest(bundle) == regular(bundle, "SHA256SUMS").read_text(),
             "Stale kernel bundle")
     image = gzip.decompress(regular(bundle, "Image.gz").read_bytes())
-    require(hashlib.sha256(image).hexdigest() == report["image_sha256"] and
-            f"Linux version {release} (builder@localhost)".encode() in image,
-            "Kernel image mismatch")
+    require(hashlib.sha256(image).hexdigest() == report["image_sha256"], "Kernel image mismatch")
     config = regular(bundle, ".config").read_bytes()
-    require(row.config_of(image) == config and b"CONFIG_RD_XZ=y" in config.splitlines(),
-            "Kernel configuration mismatch")
-    # Older ROM bundles predate both the notices and the Pearl defaults.
-    notices = ("COPYING", "NOTICE")
-    version = tuple(map(int, release.rsplit(".", 3)[1:]))
-    if (version <= (2026, 12, 25) and b"CONFIG_TB_J706F_RAMOOPS" not in config
-            and not any((bundle / name).exists() for name in notices)):
-        phase4.check_module_config(config, release, "row")
-    else:
-        phase4.check_production_config(config, release, "row")
-        for name in notices:
-            require(regular(bundle, name).stat().st_size, f"Empty {name}")
+    phase4.check_image(image, config, release)
+    require(b"CONFIG_RD_XZ=y" in config.splitlines(), "Kernel configuration mismatch")
+    phase4.check_production_config(config, release, "row")
+    for name in ("COPYING", "NOTICE"):
+        require(regular(bundle, name).stat().st_size, f"Empty {name}")
     with tempfile.TemporaryDirectory() as temp:
         out = Path(temp)
         boot = out / "arch/arm64/boot"

@@ -5034,6 +5034,7 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 	sde_crtc->mixers_swapped = false;
 
 	/* disable clk & bw control until clk & bw properties are set */
+	cstate->bw_vote_mask = 0;
 	cstate->bw_control = false;
 	cstate->bw_split_vote = false;
 
@@ -5399,6 +5400,12 @@ static int sde_crtc_atomic_check(struct drm_crtc *crtc,
 		SDE_ERROR("Invalid kms\n");
 		return -EINVAL;
 	}
+
+	/* Duplicated state retains votes for properties omitted this commit. */
+	cstate->bw_control = !!(cstate->bw_vote_mask &
+				GENMASK(CRTC_PROP_CORE_IB, CRTC_PROP_CORE_AB));
+	cstate->bw_split_vote = !!(cstate->bw_vote_mask &
+				GENMASK(CRTC_PROP_DRAM_IB, CRTC_PROP_LLCC_AB));
 
 	if (!state->enable || !state->active) {
 		SDE_DEBUG("crtc%d -> enable %d, active %d, skip atomic_check\n",
@@ -6088,14 +6095,15 @@ static int sde_crtc_atomic_set_property(struct drm_crtc *crtc,
 	case CRTC_PROP_CORE_CLK:
 	case CRTC_PROP_CORE_AB:
 	case CRTC_PROP_CORE_IB:
-		cstate->bw_control = true;
-		break;
 	case CRTC_PROP_LLCC_AB:
 	case CRTC_PROP_LLCC_IB:
 	case CRTC_PROP_DRAM_AB:
 	case CRTC_PROP_DRAM_IB:
-		cstate->bw_control = true;
-		cstate->bw_split_vote = true;
+		/* Untouched properties default to the hardware maximum. */
+		if (val)
+			cstate->bw_vote_mask |= BIT(idx);
+		else
+			cstate->bw_vote_mask &= ~BIT(idx);
 		break;
 	case CRTC_PROP_OUTPUT_FENCE:
 		if (val)
@@ -6218,6 +6226,11 @@ int sde_crtc_helper_reset_custom_properties(struct drm_crtc *crtc,
 			continue;
 		}
 	}
+
+	/* Restoring nonzero hardware defaults is not a userspace vote. */
+	cstate->bw_vote_mask = 0;
+	cstate->bw_control = false;
+	cstate->bw_split_vote = false;
 
 	return 0;
 }

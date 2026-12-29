@@ -118,7 +118,10 @@ build and recheck the complete module set with these commands.
 ```sh
 WLAN_MODE=m scripts/tb-j706f/build.sh --a17 "$build" full
 WLAN_MODE=m scripts/tb-j706f/build.sh --a17 "$build" verify
-python3 -B -m unittest discover -s scripts/tb-j706f
+# Separate processes keep the two different check_elf modules isolated.
+for suite in . fcm7 virt lineage24/objects/qa lineage24/objects/runtime lineage24/platform; do
+    python3 -B -m unittest discover -s "scripts/tb-j706f/$suite" || exit 1
+done
 ```
 
 #### Cirrus CS35L41 quad speakers
@@ -251,6 +254,11 @@ testing. Never flash or publish this file.
 
 For an authorized single-speaker RAM test use `--solo N` (1 through 4).
 This appends only `cirrus_cs35l41.solo=N` to the ROW command line.
+The diagnostic driver rejects invalid selectors and keeps all outputs
+muted if a built-in driver still probes after a parse error. The DT
+address must match the I2C speaker index. The HAL must preserve the
+factory channel order. In-range resistance values carry no channel ID,
+so the kernel cannot detect a swap between two such values.
 The selector is fixed at boot. It can only exclude other amplifiers.
 Their `isolated_off` markers require both hardware mute and global
 power disabled. Verify all three markers and the intended `solo`
@@ -296,3 +304,38 @@ out-row/row-trees/ for the resulting files.
 The raw device tree payloads exclude kernel-specific RTIC data, partition
 padding and AVB metadata. These are build and comparison outputs only.
 Matching them does not establish binary identity or successful hardware boot.
+
+### Android 17 display and service checks
+
+Use a saved console-ramoops file from the matching boot. This offline
+summary omits raw messages and identifiers. Compare captures over the
+same boot interval. A short or wrapped console cannot prove success.
+
+```sh
+awk '
+/dsi FIFO UNDERFLOW/ { underflow++ }
+/failed wait_for_idle/ { idle++ }
+/ESD recovery already pending/ { esd++ }
+/vendor\.media\.omx.*received SIGABRT/ { omx++ }
+/wlan: ON timed out/ { timeout++ }
+/wlan: Unloading driver/ { unload++ }
+/bad ioctl: -1072934383/ { rpc++ }
+END {
+    printf "underflow=%d idle=%d esd=%d omx_abort=%d wlan_timeout=%d wlan_unload=%d rpc_probe=%d\n", \
+           underflow, idle, esd, omx, timeout, unload, rpc
+}' "$console"
+```
+
+- Check splash handoff, first composition, rotation and suspend/resume on
+  the panel. Correlate DSI errors with SDE performance votes and frame
+  events. QEMU cannot exercise these paths.
+- For OMX, compare the abort message and backtrace with the VIDC/HFI log.
+  With DEBUG_FS disabled, failure to create the VIDC debugfs directory
+  does not abort instance creation. Property denials alone do not identify
+  the failing call.
+- The older generic `Timed-out!!` line immediately before WLAN unload
+  can indicate the `/dev/wlan` ON wait. New logs report the wait length
+  and driver state. Check probe, firmware and recovery messages before
+  this point. Confirm association and data transfer after startup.
+- Rate limiting the FastRPC probe message changes the number of lines,
+  not ioctl support. Check successful client operations separately.

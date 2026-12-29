@@ -13,29 +13,36 @@
 	CS35L41_BST_DCM_UVP_ERR)
 
 /* Optional RAM-boot isolation. No sysfs parameter or runtime override.
- * A nonzero selector can only remove outputs from the normal route.
+ * An invalid selector disables all four outputs.
  */
 #ifdef CONFIG_TB_J706F_AUDIO_DIAG
 static unsigned int cs35l41_solo;
-module_param_named(solo, cs35l41_solo, uint, 0);
-MODULE_PARM_DESC(solo, "ROW isolation: 0 normal, 1..4 allow only this SPK");
-#endif
 
-static unsigned int cs35l41_solo_speaker(void)
+static int cs35l41_set_solo(const char *val, const struct kernel_param *kp)
 {
-#ifdef CONFIG_TB_J706F_AUDIO_DIAG
-	if (cs35l41_solo <= 4)
-		return cs35l41_solo;
-	pr_warn_once("cs35l41: ignoring invalid solo=%u\n", cs35l41_solo);
-#endif
-	return 0;
+	int ret = param_set_uint_minmax(val, kp, 0, 4);
+
+	/* Built-in drivers can still probe after a command line error. */
+	if (ret)
+		cs35l41_solo = UINT_MAX;
+	return ret;
 }
+
+static const struct kernel_param_ops cs35l41_solo_ops = {
+	.set = cs35l41_set_solo,
+	.get = param_get_uint,
+};
+
+module_param_cb(solo, &cs35l41_solo_ops, &cs35l41_solo, 0);
+__MODULE_PARM_TYPE(solo, "uint");
+MODULE_PARM_DESC(solo, "ROW isolation: 0 normal, 1..4 allow only this SPK");
+#else
+#define cs35l41_solo 0
+#endif
 
 static bool cs35l41_excluded(struct cs35l41_private *amp)
 {
-	unsigned int solo = cs35l41_solo_speaker();
-
-	return solo && amp->speaker != solo;
+	return cs35l41_solo && amp->speaker != cs35l41_solo;
 }
 
 enum pearl_amp_stat {
@@ -427,7 +434,7 @@ static void cs35l41_monitor(struct work_struct *work)
 		flags |= BIT(PEARL_EXCLUDED);
 		if (amp->stream_ready)
 			delay = 100;
-	} else if (cs35l41_solo_speaker()) {
+	} else if (cs35l41_solo) {
 		flags |= BIT(PEARL_SOLO);
 	}
 

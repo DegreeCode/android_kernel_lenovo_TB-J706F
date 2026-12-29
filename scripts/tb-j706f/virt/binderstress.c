@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/types.h>
 #include <linux/android/binder.h>
 #include <linux/android/binderfs.h>
 #include <poll.h>
@@ -18,7 +19,6 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -367,6 +367,19 @@ static int sender_round(const char *path, int manager_fd,
 			rc = -1;
 		if (rc)
 			goto out;
+	}
+
+	{
+		struct binder_frozen_status_info info = {
+			.pid = freeze.pid,
+		};
+
+		if (ioctl(sender, BINDER_GET_FROZEN_INFO, &info))
+			goto out;
+		if (!(info.async_recv & 1u) || (info.sync_recv & 2u)) {
+			errno = EPROTO;
+			goto out;
+		}
 	}
 
 	freeze.enable = 0u;

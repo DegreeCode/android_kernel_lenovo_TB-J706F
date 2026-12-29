@@ -175,6 +175,21 @@ static int sync_file_set_fence(struct sync_file *sync_file,
 		sync_file->fence = fences[0];
 		kfree(fences);
 	} else {
+		int i;
+
+		/* Avoid nesting array locks when arming the outer fence. */
+		for (i = 0; i < num_fences; i++) {
+			struct dma_fence *proxy;
+
+			if (!dma_fence_is_array(fences[i]))
+				continue;
+			proxy = dma_buf_proxy_create(fences[i]);
+			if (IS_ERR(proxy))
+				return PTR_ERR(proxy);
+			dma_fence_put(fences[i]);
+			fences[i] = proxy;
+		}
+
 		array = dma_fence_array_create(num_fences, fences,
 					       dma_fence_context_alloc(1),
 					       1, false);
@@ -189,11 +204,14 @@ static int sync_file_set_fence(struct sync_file *sync_file,
 }
 
 static struct dma_fence **get_fences(struct sync_file *sync_file,
-				     int *num_fences)
+				     int *num_fences, bool merge)
 {
-	if (dma_fence_is_array(sync_file->fence)) {
-		struct dma_fence_array *array = to_dma_fence_array(sync_file->fence);
+	struct dma_fence_array *array = to_dma_fence_array(sync_file->fence);
 
+	/* FILE_INFO lists the children, but MERGE must keep an OR intact. */
+	if (array && array->signal_on_any)
+		dma_fence_enable_sw_signaling(&array->base);
+	if (array && (!merge || !array->signal_on_any)) {
 		*num_fences = array->num_fences;
 		return array->fences;
 	}
@@ -231,8 +249,8 @@ static struct sync_file *sync_file_merge(const char *name, struct sync_file *a,
 	if (!sync_file)
 		return NULL;
 
-	a_fences = get_fences(a, &a_num_fences);
-	b_fences = get_fences(b, &b_num_fences);
+	a_fences = get_fences(a, &a_num_fences, true);
+	b_fences = get_fences(b, &b_num_fences, true);
 	if (a_num_fences > INT_MAX - b_num_fences)
 		goto err;
 
@@ -452,7 +470,7 @@ static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 	if (info.flags || info.pad)
 		return -EINVAL;
 
-	fences = get_fences(sync_file, &num_fences);
+	fences = get_fences(sync_file, &num_fences, false);
 
 	/*
 	 * Passing num_fences = 0 means that userspace doesn't want to

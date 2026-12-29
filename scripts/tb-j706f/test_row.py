@@ -503,10 +503,6 @@ class RamBootTest(unittest.TestCase):
                     ramboot.pack(stock, image, b"dtb")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LtoInitcallTest(unittest.TestCase):
     def test_distinct_level_and_counter(self):
         symbols = (b"ff10 t hdd_module_init.cfi.llvm.12345\n"
@@ -521,3 +517,7 @@ class LtoInitcallTest(unittest.TestCase):
                         symbols.replace(b'.llvm.444', b'.llvm.other')):
             with self.assertRaises(ValueError):
                 row.initcall_address(invalid, 'hdd_module_init', 7, 'WLAN')
+
+
+if __name__ == "__main__":
+    unittest.main()

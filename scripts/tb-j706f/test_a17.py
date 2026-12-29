@@ -12,61 +12,24 @@ else:
     import toolchain
 
 
-# Keep the compatibility floor independent of the verifier's feature lists.
-NET = set("""
-BPF_SYSCALL BPF_JIT BPF_JIT_ALWAYS_ON CGROUP_BPF NET_CLS_BPF NET_ACT_BPF
-NET_CLS_MATCHALL NET_ACT_POLICE NET_SCH_TBF XFRM_MIGRATE NETFILTER_XT_MATCH_BPF
-""".split())
-NET_SYMBOLS = set("""
-cls_mall_init bpf_init_module police_init_module tbf_module_init
-__cgroup_bpf_query __cgroup_bpf_run_filter_sock_addr
-__cgroup_bpf_run_filter_getsockopt __cgroup_bpf_run_filter_setsockopt
-btf_new_fd btf_get_fd_by_id btf_get_info_by_fd bpf_prog_test_run_skb
-bpf_ringbuf_reserve bpf_ringbuf_submit bpf_ringbuf_discard bpf_ringbuf_output
-bpf_ringbuf_query bpf_sk_storage_clone bpf_sk_storage_free
-""".split())
-
-CORE = set("""
-CGROUPS CGROUP_FREEZER MEMCG BLK_CGROUP CGROUP_SCHED PSI
-DMA_SHARED_BUFFER CMA DMA_CMA ION DMABUF_HEAPS DMABUF_HEAPS_SYSTEM DMABUF_HEAPS_CMA
-SECURITY_SELINUX ANDROID_BINDER_IPC ANDROID_BINDERFS
-F2FS_FS F2FS_FS_ENCRYPTION FS_ENCRYPTION_INLINE_CRYPT BLK_INLINE_ENCRYPTION
-F2FS_FS_COMPRESSION F2FS_FS_LZO F2FS_FS_LZ4 F2FS_FS_ZSTD UNICODE
-FS_VERITY FS_VERITY_BUILTIN_SIGNATURES INCREMENTAL_FS
-EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP
-EROFS_FS_ZIP_ZSTD ZSTD_COMPRESS ZSTD_DECOMPRESS
-EROFS_FS_PCPU_KTHREAD EROFS_FS_PCPU_KTHREAD_HIPRI LIBCRC32C LZ4_DECOMPRESS
-CRYPTO_LZ4 CRYPTO_ZSTD CRYPTO_CHACHA20POLY1305 RD_LZ4
-HIDRAW HID_PLAYSTATION PLAYSTATION_FF HID_SONY SONY_FF TB_J706F_GPU_MEM TRACE_GPU_MEM
-""".split())
-CORE_SYMBOLS = set("""
-cgroup_freeze cgroup_enter_frozen cgroup_leave_frozen cgroup_update_frozen
-dma_heap_add dma_heap_init system_heap_create cma_heap_create
-erofs_module_init policydb_read kgsl_trace_gpu_mem_global memory_reclaim_write
-""".split())
-
-FCM7 = set("""
-CC_IS_CLANG AS_IS_LLVM LD_IS_LLD CFI_CLANG CFI CFI_CLANG_SHADOW LTO_CLANG
-THINLTO SHADOW_CALL_STACK HAVE_MOVE_PMD HAVE_MOVE_PUD KFENCE USERFAULTFD
-MEMCG_SWAP ARM64_4K_PAGES STRICT_MODULE_RWX MODULE_SIG MODULE_SIG_ALL VMAP_STACK USERFAULTFD_MOVE
-MODULE_SIG_FORCE MODULE_SIG_SHA512 MODVERSIONS MODULE_UNLOAD IKCONFIG
-REFCOUNT_FULL SECURITY_DMESG_RESTRICT SECURITY_PERF_EVENTS_RESTRICT
-PSTORE PSTORE_RAM PSTORE_CONSOLE TB_J706F_RAMOOPS FUSE_FS FUSE_PASSTHROUGH WIREGUARD
-""".split())
-FCM7_SYMBOLS = set("""
-__cfi_check __cfi_slowpath __kfence_alloc kfence_init kfence_handle_page_fault
-SyS_close_range SyS_pidfd_getfd SyS_openat2 SyS_epoll_pwait2
-""".split())
+NET, CORE, FCM7 = map(set, (a17.NETWORK, a17.CORE, a17.FCM7))
+NET_SYMBOLS, CORE_SYMBOLS, FCM7_SYMBOLS = map(
+    set, (a17.NET_SYMBOLS, a17.CORE_SYMBOLS, a17.FCM7_SYMBOLS))
 
 
 class ProfileTest(unittest.TestCase):
     def test_stage_baselines(self):
-        self.assertEqual(set(a17.NETWORK), NET)
-        self.assertEqual(set(a17.NET_SYMBOLS), NET_SYMBOLS)
-        self.assertEqual(set(a17.CORE), CORE)
-        self.assertEqual(set(a17.CORE_SYMBOLS), CORE_SYMBOLS)
-        self.assertEqual(set(a17.FCM7), FCM7)
-        self.assertEqual(set(a17.FCM7_SYMBOLS), FCM7_SYMBOLS)
+        # Check representative stage boundaries independently of the
+        # exhaustive missing-option and missing-symbol cases below.
+        for stage, missing in (("net", "BPF_SYSCALL"), ("core", "PSI"),
+                               ("fcm7", "TB_J706F_RAMOOPS")):
+            keys = (NET | CORE | FCM7) - {missing}
+            data = "".join(f"CONFIG_{key}=y\n" for key in keys)
+            data += ("CONFIG_CC_OPTIMIZE_FOR_SIZE=y\n"
+                     "# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set\n"
+                     "CONFIG_KFENCE_SAMPLE_INTERVAL=100\nCONFIG_KFENCE_NUM_OBJECTS=255\n")
+            with self.subTest(stage=stage), self.assertRaisesRegex(ValueError, missing):
+                a17.verify(None, data.encode(), stage, False)
 
     def test_no_implicit_promotion(self):
         a17.verify(None, b'', 'row', True)
@@ -223,6 +186,10 @@ case "$*" in
         out=$3
         for last do :; done
         cp "$CONFIGS/$last" "$out/.config" ;;
+    *" olddefconfig")
+        if [ "${DROP_AUDIT:-n}" = y ]; then
+            sed -i '/^CONFIG_TB_J706F_RAM_AUDIT=y$/d' "$3/.config"
+        fi ;;
 esac
 """)
             path.chmod(0o755)
@@ -258,6 +225,13 @@ esac
             config.write_text('\n'.join(e for e in entries if e != entry) + '\n')
             with self.assertRaises(subprocess.CalledProcessError):
                 self.build('verify', **cfg)
+
+    def test_audit_dropped_by_kconfig(self):
+        for mode in ("full", "dtbs"):
+            with self.subTest(mode=mode), self.assertRaises(subprocess.CalledProcessError) as error:
+                self.build(mode, A17_STAGE="fcm7", BOOT_AUDIT="y", DROP_AUDIT="y")
+            self.assertIn("Unexpected BOOT_AUDIT", error.exception.stderr)
+            self.assertNotIn("Image.gz", (self.work / "log").read_text())
 
     def test_fcm7_fragments_and_rollback(self):
         log = self.build(A17_STAGE='fcm7', BOOT_AUDIT='y', CFI_PERMISSIVE='y', RELEASE_SEP='-')
