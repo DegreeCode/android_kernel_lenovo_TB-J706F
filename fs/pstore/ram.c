@@ -43,7 +43,7 @@
 #define RAMOOPS_KERNMSG_HDR "===="
 #define MIN_MEM_SIZE 4096UL
 
-#ifdef CONFIG_TB_J706F_RAM_AUDIT
+#ifdef CONFIG_TB_J706F_RAMOOPS
 /* An explicit zero or a value equal to the default still overrides Pearl. */
 static bool ramoops_geometry_set;
 
@@ -86,7 +86,7 @@ __MODULE_PARM_TYPE(pmsg_size, "ulong");
 MODULE_PARM_DESC(pmsg_size, "size of user space message log");
 
 static unsigned long long mem_address;
-#ifdef CONFIG_TB_J706F_RAM_AUDIT
+#ifdef CONFIG_TB_J706F_RAMOOPS
 static int ramoops_set_address(const char *val, const struct kernel_param *kp)
 {
 	int ret = param_set_ullong(val, kp);
@@ -1012,7 +1012,7 @@ static void ramoops_register_dummy(void)
 	}
 }
 
-#ifdef CONFIG_TB_J706F_RAM_AUDIT
+#ifdef CONFIG_TB_J706F_RAMOOPS
 /*
  * S630601 supplies these defaults in its kernel. The stock overlay leaves
  * a no-map pool, not a ramoops node. Use only that reservation on Pearl,
@@ -1067,7 +1067,7 @@ static void __init pearl_ramoops_defaults(void)
 
 static int __init ramoops_init(void)
 {
-#ifdef CONFIG_TB_J706F_RAM_AUDIT
+#ifdef CONFIG_TB_J706F_RAMOOPS
 	pearl_ramoops_defaults();
 #endif
 	ramoops_register_dummy();

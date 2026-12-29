@@ -485,6 +485,7 @@ struct binder_priority {
  * @is_frozen:            reject sync traffic and track incoming calls
  * @freeze_busy:          a freeze/thaw ioctl holds this context
  * @is_freezing:          draining calls before announcing a freeze
+ * @was_frozen:           committed state while a freeze is in progress
  * @sync_recv:            sync traffic received since freezing
  * @async_recv:           async traffic received since freezing
  * @oneway_spam_detection_enabled: report suspected one-way spam to sender
@@ -542,6 +543,7 @@ struct binder_proc {
 	bool is_frozen;
 	bool freeze_busy;
 	bool is_freezing;
+	bool was_frozen;
 	bool sync_recv;
 	bool async_recv;
 	bool oneway_spam_detection_enabled;
@@ -2001,6 +2003,39 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 	return ret;
 }
 
+static bool binder_txns_pending_ilocked(struct binder_proc *proc)
+{
+	struct rb_node *n;
+	struct binder_thread *thread;
+
+	assert_spin_locked(&proc->inner_lock);
+	if (proc->outstanding_txns > 0)
+		return true;
+
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		if (thread->transaction_stack)
+			return true;
+	}
+	return false;
+}
+
+static bool binder_txns_pending(struct binder_proc *proc)
+{
+	bool pending;
+
+	binder_inner_proc_lock(proc);
+	pending = binder_txns_pending_ilocked(proc);
+	binder_inner_proc_unlock(proc);
+	return pending;
+}
+
+static void binder_wake_freezer_ilocked(struct binder_proc *proc)
+{
+	if (proc->is_freezing && !binder_txns_pending_ilocked(proc))
+		wake_up_interruptible_all(&proc->freeze_wait);
+}
+
 static void binder_pop_transaction_ilocked(struct binder_thread *target_thread,
 					   struct binder_transaction *t)
 {
@@ -2011,6 +2046,7 @@ static void binder_pop_transaction_ilocked(struct binder_thread *target_thread,
 	target_thread->transaction_stack =
 		target_thread->transaction_stack->from_parent;
 	t->from = NULL;
+	binder_wake_freezer_ilocked(target_thread->proc);
 }
 
 /**
@@ -2122,8 +2158,8 @@ static void binder_transaction_done_ilocked(struct binder_proc *proc)
 {
 	if (WARN_ON_ONCE(!proc->outstanding_txns))
 		return;
-	if (!--proc->outstanding_txns && proc->is_freezing)
-		wake_up_interruptible_all(&proc->freeze_wait);
+	if (!--proc->outstanding_txns)
+		binder_wake_freezer_ilocked(proc);
 }
 
 /**
@@ -3199,6 +3235,7 @@ static void binder_transaction(struct binder_proc *proc,
 			goto err_bad_call_stack;
 		}
 		thread->transaction_stack = in_reply_to->to_parent;
+		binder_wake_freezer_ilocked(proc);
 		binder_inner_proc_unlock(proc);
 		target_thread = binder_get_txn_from_and_acq_inner(in_reply_to);
 		if (target_thread == NULL) {
@@ -3876,9 +3913,12 @@ static int binder_request_freeze_notification(
 	ref->freeze = freeze;
 	binder_stats_created(BINDER_STAT_FREEZE);
 	if (ref->node->proc) {
-		binder_inner_proc_lock(ref->node->proc);
-		freeze->is_frozen = ref->node->proc->is_frozen;
-		binder_inner_proc_unlock(ref->node->proc);
+		struct binder_proc *owner = ref->node->proc;
+
+		binder_inner_proc_lock(owner);
+		freeze->is_frozen = owner->is_freezing ?
+			owner->was_frozen : owner->is_frozen;
+		binder_inner_proc_unlock(owner);
 
 		binder_inner_proc_lock(proc);
 		binder_enqueue_work_ilocked(&freeze->work, &proc->todo);
@@ -5210,6 +5250,9 @@ static int binder_thread_release(struct binder_proc *proc,
 			spin_lock(&t->lock);
 	}
 
+	thread->transaction_stack = NULL;
+	binder_wake_freezer_ilocked(proc);
+
 	/*
 	 * If this thread used poll, make sure we remove the waitqueue from any
 	 * poll data structures holding it.
@@ -5436,22 +5479,6 @@ static int binder_ioctl_get_node_debug_info(struct binder_proc *proc,
 	return 0;
 }
 
-static bool binder_txns_pending_ilocked(struct binder_proc *proc)
-{
-	struct rb_node *n;
-	struct binder_thread *thread;
-
-	if (proc->outstanding_txns > 0)
-		return true;
-
-	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
-		thread = rb_entry(n, struct binder_thread, rb_node);
-		if (thread->transaction_stack)
-			return true;
-	}
-	return false;
-}
-
 /*
  * Publish committed state only. The node reference keeps the iterator
  * alive while we drop the owner's inner lock and take the subscriber's
@@ -5508,6 +5535,13 @@ static void binder_add_freeze_work(struct binder_proc *proc, bool is_frozen)
 		binder_put_node(prev);
 }
 
+static int binder_freeze_status_ilocked(struct binder_proc *proc)
+{
+	if (proc->is_dead)
+		return -EINVAL;
+	return binder_txns_pending_ilocked(proc) ? -EAGAIN : 0;
+}
+
 /*
  * A PID can own multiple Binder contexts. Pin and reserve each one before
  * waiting, so a timeout on one device cannot leave another one frozen.
@@ -5515,7 +5549,11 @@ static void binder_add_freeze_work(struct binder_proc *proc, bool is_frozen)
  */
 static int binder_ioctl_freeze(const struct binder_freeze_info *info)
 {
-	struct binder_proc **targets;
+	struct {
+		struct binder_proc *proc;
+		bool was_sync_recv;
+		bool was_async_recv;
+	} *targets;
 	struct binder_proc *proc;
 	unsigned int count = 0, nr = 0, i;
 	long timeout = msecs_to_jiffies(info->timeout_ms);
@@ -5548,29 +5586,34 @@ static int binder_ioctl_freeze(const struct binder_freeze_info *info)
 		}
 		proc->freeze_busy = true;
 		atomic_inc(&proc->tmp_ref);
-		targets[nr++] = proc;
+		targets[nr++].proc = proc;
 		binder_inner_proc_unlock(proc);
 	}
 	mutex_unlock(&binder_procs_lock);
 	if (ret)
 		goto release;
 
-	/* Block new sync calls on every device before draining any one. */
+	/* Block incoming sync calls on every device before draining. */
 	if (info->enable) {
 		for (i = 0; i < nr; i++) {
-			proc = targets[i];
+			proc = targets[i].proc;
 			binder_inner_proc_lock(proc);
-			proc->sync_recv = false;
-			proc->async_recv = false;
+			proc->was_frozen = proc->is_frozen;
+			if (!proc->was_frozen) {
+				targets[i].was_sync_recv = proc->sync_recv;
+				targets[i].was_async_recv = proc->async_recv;
+				proc->sync_recv = false;
+				proc->async_recv = false;
+			}
 			proc->is_freezing = true;
 			binder_inner_proc_unlock(proc);
 		}
 		for (i = 0; i < nr; i++) {
-			proc = targets[i];
+			proc = targets[i].proc;
 			if (timeout > 0) {
 				timeout = wait_event_interruptible_timeout(
 					proc->freeze_wait,
-					!READ_ONCE(proc->outstanding_txns) ||
+					!binder_txns_pending(proc) ||
 					READ_ONCE(proc->is_dead), timeout);
 				if (timeout < 0) {
 					ret = timeout;
@@ -5578,29 +5621,53 @@ static int binder_ioctl_freeze(const struct binder_freeze_info *info)
 				}
 			}
 			binder_inner_proc_lock(proc);
-			if (proc->is_dead)
-				ret = -EINVAL;
-			else if (binder_txns_pending_ilocked(proc))
-				ret = -EAGAIN;
+			ret = binder_freeze_status_ilocked(proc);
+			if (!ret && nr == 1) {
+				proc->is_frozen = true;
+				proc->is_freezing = false;
+			}
 			binder_inner_proc_unlock(proc);
 			if (ret)
 				break;
+		}
+
+		/*
+		 * Never nest an arbitrary number of inner locks: that can
+		 * overflow lockdep. Multiple contexts rely on cgroup freeze
+		 * plus per-context revalidation and rollback.
+		 */
+		for (i = 0; nr > 1 && !ret && i < nr; i++) {
+			proc = targets[i].proc;
+			binder_inner_proc_lock(proc);
+			ret = binder_freeze_status_ilocked(proc);
+			if (!ret)
+				proc->is_frozen = true;
+			binder_inner_proc_unlock(proc);
 		}
 	}
 
 	for (i = 0; i < nr; i++) {
 		bool changed = false;
 
-		proc = targets[i];
+		proc = targets[i].proc;
 		binder_inner_proc_lock(proc);
-		proc->is_freezing = false;
-		if (!ret && !proc->is_dead) {
-			changed = proc->is_frozen != !!info->enable;
-			proc->is_frozen = !!info->enable;
-			if (!info->enable) {
-				proc->sync_recv = false;
-				proc->async_recv = false;
+		if (info->enable) {
+			if (ret && !proc->is_dead) {
+				proc->is_frozen = proc->was_frozen;
+				if (!proc->was_frozen) {
+					proc->sync_recv =
+						targets[i].was_sync_recv;
+					proc->async_recv =
+						targets[i].was_async_recv;
+				}
 			}
+			changed = !ret && !proc->is_dead && !proc->was_frozen;
+			proc->is_freezing = false;
+		} else if (!proc->is_dead) {
+			changed = proc->is_frozen;
+			proc->is_frozen = false;
+			proc->sync_recv = false;
+			proc->async_recv = false;
 		}
 		binder_inner_proc_unlock(proc);
 		if (changed)
@@ -5609,7 +5676,7 @@ static int binder_ioctl_freeze(const struct binder_freeze_info *info)
 
 release:
 	for (i = 0; i < nr; i++) {
-		proc = targets[i];
+		proc = targets[i].proc;
 		binder_inner_proc_lock(proc);
 		proc->freeze_busy = false;
 		binder_inner_proc_unlock(proc);

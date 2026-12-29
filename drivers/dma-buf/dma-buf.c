@@ -453,6 +453,96 @@ static struct dma_fence *dma_buf_shared_fence(struct reservation_object *resv,
 					 reservation_object_held(resv));
 }
 
+/* Only all-of arrays can be split into independent dependencies. */
+static struct dma_fence_array *dma_buf_all_fences(struct dma_fence *fence)
+{
+	struct dma_fence_array *array = to_dma_fence_array(fence);
+
+	return array && !array->signal_on_any ? array : NULL;
+}
+
+/*
+ * An outer array arms each child under its array lock. Give an any-of
+ * dependency a separate lock class and arm it up front so FILE_INFO also
+ * sees completion before the first poll.
+ */
+struct dma_buf_proxy {
+	struct dma_fence base;
+	spinlock_t lock;
+	struct dma_fence *inner;
+	struct dma_fence_cb cb;
+};
+
+static const char *dma_buf_proxy_name(struct dma_fence *fence)
+{
+	return "dma_buf_proxy";
+}
+
+static bool dma_buf_proxy_enable_signaling(struct dma_fence *fence)
+{
+	/* Already armed. Never take the inner lock under the proxy lock. */
+	return true;
+}
+
+static void dma_buf_proxy_release(struct dma_fence *fence)
+{
+	struct dma_buf_proxy *proxy = container_of(fence, struct dma_buf_proxy,
+						  base);
+
+	/* Synchronize with the callback if the last user left early. */
+	if (!dma_fence_is_signaled(fence))
+		dma_fence_remove_callback(proxy->inner, &proxy->cb);
+	dma_fence_put(proxy->inner);
+	dma_fence_free(fence);
+}
+
+static const struct dma_fence_ops dma_buf_proxy_ops = {
+	.get_driver_name = dma_buf_proxy_name,
+	.get_timeline_name = dma_buf_proxy_name,
+	.enable_signaling = dma_buf_proxy_enable_signaling,
+	.wait = dma_fence_default_wait,
+	.release = dma_buf_proxy_release,
+};
+
+static void dma_buf_proxy_signal(struct dma_fence *inner,
+				 struct dma_fence_cb *cb)
+{
+	struct dma_buf_proxy *proxy = container_of(cb, struct dma_buf_proxy,
+						  cb);
+
+	/* The inner lock excludes removal. Pin across signal and callbacks. */
+	if (!dma_fence_get_rcu(&proxy->base))
+		return;
+	if (inner->error)
+		dma_fence_set_error(&proxy->base, inner->error);
+	dma_fence_signal(&proxy->base);
+	dma_fence_put(&proxy->base);
+}
+
+static struct dma_fence *dma_buf_proxy_create(struct dma_fence *inner)
+{
+	struct dma_buf_proxy *proxy;
+	int ret;
+
+	proxy = kzalloc(sizeof(*proxy), GFP_KERNEL);
+	if (!proxy)
+		return ERR_PTR(-ENOMEM);
+
+	spin_lock_init(&proxy->lock);
+	dma_fence_init(&proxy->base, &dma_buf_proxy_ops, &proxy->lock,
+		       inner->context, inner->seqno);
+	proxy->inner = dma_fence_get(inner);
+	INIT_LIST_HEAD(&proxy->cb.node);
+	ret = dma_fence_add_callback(inner, &proxy->cb, dma_buf_proxy_signal);
+	if (ret == -ENOENT)
+		dma_buf_proxy_signal(inner, &proxy->cb);
+	else if (ret) {
+		dma_fence_put(&proxy->base);
+		return ERR_PTR(ret);
+	}
+	return &proxy->base;
+}
+
 /*
  * 4.14 has one exclusive slot. Replacing it also drops all shared fences.
  * Merge outstanding dependencies with the incoming writer, or just take
@@ -467,6 +557,7 @@ static struct dma_fence *dma_buf_write_fence(struct reservation_object *resv,
 	};
 	struct dma_fence_array *array;
 	struct dma_fence **fences = NULL;
+	struct dma_fence *err = ERR_PTR(-ENOMEM);
 	unsigned int count, pass, i, j, nr, n;
 
 	/* Count, then copy borrowed pointers while holding the reservation. */
@@ -481,7 +572,7 @@ static struct dma_fence *dma_buf_write_fence(struct reservation_object *resv,
 					writers[i - count];
 			if (!f)
 				continue;
-			array = to_dma_fence_array(f);
+			array = dma_buf_all_fences(f);
 			n = array ? array->num_fences : 1;
 			if (!pass && n > INT_MAX - nr)
 				return ERR_PTR(-ENOMEM);
@@ -519,16 +610,27 @@ static struct dma_fence *dma_buf_write_fence(struct reservation_object *resv,
 		kfree(fences);
 		return dma_fence_get(f);
 	}
-	for (i = 0; i < j; i++)
-		dma_fence_get(fences[i]);
+	for (i = 0; i < j; i++) {
+		array = to_dma_fence_array(fences[i]);
+		if (array && array->signal_on_any) {
+			fences[i] = dma_buf_proxy_create(fences[i]);
+			if (IS_ERR(fences[i])) {
+				err = fences[i];
+				goto fail;
+			}
+		} else {
+			dma_fence_get(fences[i]);
+		}
+	}
 	array = dma_fence_array_create(j, fences, dma_fence_context_alloc(1),
 				       1, false);
 	if (array)
 		return &array->base;
-	while (j)
-		dma_fence_put(fences[--j]);
+fail:
+	while (i)
+		dma_fence_put(fences[--i]);
 	kfree(fences);
-	return ERR_PTR(-ENOMEM);
+	return err;
 }
 
 static long dma_buf_export_sync_file(struct dma_buf *dmabuf, void __user *arg)
@@ -657,7 +759,7 @@ static long dma_buf_import_sync_file(struct dma_buf *dmabuf, void __user *arg)
 			dma_fence_put(writer);
 		}
 	} else {
-		struct dma_fence_array *array = to_dma_fence_array(fence);
+		struct dma_fence_array *array = dma_buf_all_fences(fence);
 		struct dma_fence **readers = array ? array->fences : &fence;
 		unsigned int i, nr = array ? array->num_fences : 1;
 

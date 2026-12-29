@@ -1111,9 +1111,21 @@ config TB_J706F_ZUI12
 	  Select ZUI panel and camera overlay properties for a separate
 	  comparison build. Leave disabled for S630601 ROW devices.
 
+config TB_J706F_RAMOOPS
+	bool "TB-J706F Pearl ramoops defaults"
+	depends on ARCH_QCOM && ARCH_SDMMAGPIE && OF && PSTORE_RAM
+	help
+	  Use the stock Pearl no-map reservation for persistent logs when
+	  neither a ramoops node nor explicit geometry is supplied. Split
+	  the reserved MiB equally between crash records, console, ftrace
+	  and pmsg. Leave the temporary boot fault summary disabled for
+	  production builds.
+
 config TB_J706F_RAM_AUDIT
 	bool "TB-J706F temporary boot fault summary"
 	depends on PRINTK && SYSFS && ARCH_QCOM && CRC32
+	depends on ARCH_SDMMAGPIE && OF && PSTORE_RAM
+	select TB_J706F_RAMOOPS
 	help
 	  During board bring-up, publish only the presence of kernel fault
 	  markers and any loss of log coverage. No log text, addresses or
