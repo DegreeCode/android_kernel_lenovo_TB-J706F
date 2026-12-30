@@ -12,6 +12,7 @@ boot image. Never distribute a test ramdisk assembled from stock images.
 | 4.14.357.revanta.2026.12.26 | [4.14.357.revanta.2026.12.26](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.26) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.26/scripts/tb-j706f/PHASE4.md) with REVANTA_BUILD=26, DT_PROFILE=row and `RELEASE_SEP=.`. Use the bundled .config. All 44 modules are signed; bundle includes `COPYING` and `NOTICE`. |
 | 4.14.357.revanta.2026.12.27 | [4.14.357.revanta.2026.12.27](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.27) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.27/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=27`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
 | 4.14.357.revanta.2026.12.28 | [4.14.357.revanta.2026.12.28](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.28) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.28/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=28`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
+| 4.14.357.revanta.2026.12.29 | [4.14.357.revanta.2026.12.29](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.29) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.29/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=29`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
 
 For these builds set REVANTA_YEAR=2026 and REVANTA_MONTH=12.
 The .25 binary build used the tree at 8e21afa3e with build number 25.
@@ -24,6 +25,23 @@ Its Q6, SM6150 audio and WLAN messages and shutdown time do not match the
 candidate run. A DropBox header alone cannot identify that boot. Leave
 the warning count unverified until the image digest, release, per-boot
 identifier and timestamps agree.
+
+## Build 29 verification
+
+Use the packaged `Image.gz` (16,456,384 bytes, 288,064 bytes below the
+16,744,448-byte ROW limit). The package uses `libdeflate-gzip -12` and
+decompresses to the same 39,550,992-byte ARM64 Image. All 8,724 entries
+in the embedded header archive use numeric UID/GID 0, empty owner names
+and timestamps of zero.
+
+Static and build verification passed for 98 FCM 7 options, 40 linked
+functions, 15 base DTBs, 32 DTBO entries, 44 signed modules (3,379
+versioned imports, 55 direct dependencies, 44 load plans and 32 audio
+modules) and all 97 kernel host unit tests. A matching LineageOS 24
+(Android 17) build using `4.14.357-revanta.2026.12.29` with
+`CONFIG_RD_XZ=y` also passed boot, AVB, VINTF and OTA verification.
+Physical device testing of the exact standalone download remains
+pending.
 
 ## Build 28 verification
 

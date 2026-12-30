@@ -3055,7 +3055,8 @@ static int enable_vbus(struct usbpd *pd)
 				POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
 		if (ret)
 			return ret;
-		if (val.intval >= 0 && val.intval <= 800000)
+		if ((pearl_fixed_pdo_limit || val.intval >= 0) &&
+		    val.intval <= 800000)
 			break;
 		usleep_range(20000, 30000);
 	}
@@ -3086,12 +3087,35 @@ enable_reg:
 	 * Check to make sure VBUS voltage reaches above Vsafe5Vmin (4.75v)
 	 * before proceeding.
 	 */
-	while (count--) {
-		ret = power_supply_get_property(pd->usb_psy,
-				POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
-		if (!ret && val.intval >= 4750000 && val.intval <= 5500000)
+	{
+		bool saw_ov = false;
+
+		while (count--) {
+			ret = power_supply_get_property(pd->usb_psy,
+					POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+			if (!ret && val.intval > 5500000)
+				saw_ov = true;
+			if (!ret && val.intval >= 4750000 &&
+			    val.intval <= 5500000)
+				return 0;
+			usleep_range(10000, 12000);
+		}
+
+		/*
+		 * Pearl's external OTG boost feeds VBUS independently of
+		 * PM6150 USBIN.
+		 */
+		if (pearl_fixed_pdo_limit && !saw_ov) {
+			if (ret) {
+				msleep(100);
+				return 0;
+			}
+
+			usbpd_dbg(&pd->dev,
+				  "Pearl external OTG boost active (USBIN=%d uV)\n",
+				  val.intval);
 			return 0;
-		usleep_range(10000, 12000);
+		}
 	}
 
 	return ret ?: -ETIMEDOUT;

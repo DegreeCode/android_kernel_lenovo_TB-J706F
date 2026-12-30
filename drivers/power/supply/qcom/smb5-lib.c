@@ -1928,8 +1928,10 @@ int smblib_vbus_regulator_enable(struct regulator_dev *rdev)
 
 	smblib_dbg(chg, PR_OTG, "enabling OTG\n");
 
-	rc = gpio_direction_output(boost_en,1);
-	//rc = smblib_masked_write(chg, DCDC_CMD_OTG_REG, OTG_EN_BIT, OTG_EN_BIT);
+	if (!gpio_is_valid(boost_en))
+		return -ENODEV;
+
+	rc = gpio_direction_output(boost_en, 1);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't enable OTG rc=%d\n", rc);
 		return rc;
@@ -1944,8 +1946,11 @@ int smblib_vbus_regulator_disable(struct regulator_dev *rdev)
 	int rc;
 
 	smblib_dbg(chg, PR_OTG, "disabling OTG\n");
-	rc = gpio_direction_output(boost_en,0);
-	//rc = smblib_masked_write(chg, DCDC_CMD_OTG_REG, OTG_EN_BIT, 0);
+
+	if (!gpio_is_valid(boost_en))
+		return -ENODEV;
+
+	rc = gpio_direction_output(boost_en, 0);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't disable OTG regulator rc=%d\n", rc);
 		return rc;
@@ -1959,6 +1964,13 @@ int smblib_vbus_regulator_is_enabled(struct regulator_dev *rdev)
 	struct smb_charger *chg = rdev_get_drvdata(rdev);
 	int rc = 0;
 	u8 cmd;
+
+	if (gpio_is_valid(boost_en)) {
+		rc = gpio_get_value_cansleep(boost_en);
+		if (rc < 0)
+			return rc;
+		return rc ? 1 : 0;
+	}
 
 	rc = smblib_read(chg, DCDC_CMD_OTG_REG, &cmd);
 	if (rc < 0) {

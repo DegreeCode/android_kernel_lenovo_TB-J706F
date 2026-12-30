@@ -33,7 +33,7 @@
 #include "schgm-flash.h"
 #include <linux/of_gpio.h>
 
-int boost_en;
+int boost_en = -EINVAL;
 EXPORT_SYMBOL(boost_en);
 int typec_det;
 int pogo_det;
@@ -694,22 +694,30 @@ static int smb5_parse_dt(struct smb5 *chip)
 			&tmp);
 	if (!rc && tmp < DCIN_ICL_MAX_UA)
 		chg->wls_icl_ua = tmp;
-	boost_en = of_get_named_gpio(node,"qcom,boost_en", 0);
-	if(boost_en < 0){
-		pr_err( "no gpio boost_en\n");
-		return -1;
+
+	boost_en = of_get_named_gpio(node, "qcom,boost_en", 0);
+	if (boost_en < 0) {
+		pr_err("no gpio boost_en\n");
+		return boost_en;
 	}
-	typec_det = of_get_named_gpio(node,"qcom,typec_det-gpio", 0);
-	if(typec_det < 0){
-		pr_err( "no gpio typec_det\n");
-		return -1;
+	typec_det = of_get_named_gpio(node, "qcom,typec_det-gpio", 0);
+	if (typec_det < 0) {
+		pr_err("no gpio typec_det\n");
+		return typec_det;
 	}
-	pogo_det = of_get_named_gpio(node,"qcom,pogo_det-gpio", 0);
-	if(pogo_det < 0){
-		pr_err( "no gpio pogo_det\n");
-		return -1;
+	pogo_det = of_get_named_gpio(node, "qcom,pogo_det-gpio", 0);
+	if (pogo_det < 0) {
+		pr_err("no gpio pogo_det\n");
+		return pogo_det;
 	}
-	pr_err( "boost_en :%d\n",boost_en);
+
+	rc = devm_gpio_request_one(chg->dev, boost_en, GPIOF_OUT_INIT_LOW,
+				   "smb5_boost_en");
+	if (rc < 0) {
+		pr_err("Couldn't request boost_en rc=%d\n", rc);
+		return rc;
+	}
+
 	return 0;
 }
 
