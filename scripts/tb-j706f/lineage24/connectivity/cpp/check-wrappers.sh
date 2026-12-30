@@ -6,8 +6,8 @@ umask 077
 root=$(realpath "${1:?Patched Connectivity root}")
 here=$(cd "$(dirname "$0")" && pwd)
 hdr=$(realpath "${2:?Directory populated by fetch-headers.py}")
-ndk=${NDK:-/content/ndkfull/android-ndk-r25c}
-cxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+: "${NDK:?Set NDK to the Android NDK r25c root}"
+cxx="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
 test -x "$cxx"
 (cd "$hdr"; awk '{print $1 "  " $2}' "$here/headers.sha256" | sha256sum --quiet -c -)
 tmp=$(mktemp -d)

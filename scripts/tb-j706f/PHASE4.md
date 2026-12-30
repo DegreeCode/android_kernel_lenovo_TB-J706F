@@ -13,12 +13,12 @@ kmod 31 (including modinfo, depmod and modprobe), libdeflate-gzip,
 dtc 1.7.2 with fdtget and
 fdtput, QEMU system arm64 and Android NDK r25c. Use an isolated Linux
 builder with enough temporary space for the kernel and a 1536 MiB guest.
+Export `NDK` with the path to your Android NDK r25c installation.
 
 ```sh
 kit=scripts/tb-j706f
 export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=23
 export DT_PROFILE=row RELEASE_SEP=. JOBS=8
-export NDK=/opt/android-ndk-r25c
 python3 -B "$kit/toolchain.py" "$build"
 bash "$kit/phase4.sh" "$build" "$base" full
 ```

@@ -3,7 +3,7 @@
 These are kernel development profiles for TB-J706F ROW. They do not build
 an Android system, change the reported kernel version for BPF, or replace
 a VINTF or SELinux policy. Keep the stock ROW defconfig as the starting
-point. Build on the existing Colab VM with the toolchain in [README](README.md).
+point. Use the toolchain described in [README](README.md).
 
 ```sh
 export A17_STAGE=core BOOT_AUDIT=y WLAN_MODE=y
@@ -51,10 +51,10 @@ Enforcing or grant capabilities to the shell for diagnostics.
 The optional [virt test](virt/check.sh) uses only disposable RAM and a
 synthetic EROFS payload. It requires an Android NDK, GCC, erofs-utils,
 Python 3 and QEMU system ARM on the build VM. Pass the path to the
-verified uncompressed Image in the built-in output directory.
+verified uncompressed Image in the built-in output directory. Export
+`NDK` with the path to your Android NDK r25c installation.
 
 ```sh
-export NDK=/content/ndkfull/android-ndk-r25c
 scripts/tb-j706f/virt/check.sh "$build/out-wlan-builtin/arch/arm64/boot/Image"
 ```
 

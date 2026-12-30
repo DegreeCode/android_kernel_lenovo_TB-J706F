@@ -1,16 +1,17 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Run on Colab. The generated header and ELF belong only in the build directory.
+# Run on the build VM. The generated header and ELF belong only in the build directory.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "${1:?pass a disposable build directory}")
 src=${2:-}
 : "${NDK:?set NDK to Android NDK r25c root}"
-cc=${BPF_CLANG:-/usr/bin/clang}
+cc=${BPF_CLANG:-clang}
+if [[ $cc == */* ]]; then cc=$(realpath -s "$cc"); fi
 inc=${BPF_INCLUDE_DIR:-/usr/include}
 test -s "$inc/bpf/bpf_helpers.h"
 test -s "$inc/bpf/bpf_helper_defs.h"
-sysroot="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+sysroot="$(realpath "$NDK")/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
 test -s "$sysroot/linux/bpf.h"
 mkdir -p "$out"
 temp=$(mktemp -d)

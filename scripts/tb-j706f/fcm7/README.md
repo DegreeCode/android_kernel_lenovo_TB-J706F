@@ -29,7 +29,12 @@ python3 -B "$kit/fcm7/cfi/verify.py" "$out"
 For a detached configuration add `--release` with the built kernel release.
 The matrix checker exits 1 on a difference and 2 on invalid input. Use
 `check-tool-profiles.sh` to exercise the tool selection in a disposable
-output directory. Set `TOOLCHAIN_ROOT` and pass the kernel source root.
+output directory. It uses the kernel tree containing the script unless
+you pass another source root as its first argument. Set `TOOLCHAIN_ROOT`
+to the prepared tools directory or put AOSP `clang.real`, LLD and the
+cross tools on `PATH`. A revision such as `CLANG_TOOLCHAIN=clang-r416183b`
+requires `TOOLCHAIN_ROOT`. To select a directory directly, set `CLANG_DIR`
+to an absolute path or a relative path such as `./my-clang`.
 
 Clang, its integrated assembler and LLD are probed by Kbuild. Use a matching
 llvm-ar and llvm-nm. The ARM64 path enables ThinLTO and enforced cross-DSO
