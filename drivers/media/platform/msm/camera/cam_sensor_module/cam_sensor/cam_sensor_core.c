@@ -12,6 +12,7 @@
  */
 
 #include <linux/module.h>
+#include <soc/qcom/pearl.h>
 #include <cam_sensor_cmn_header.h>
 #include "cam_sensor_core.h"
 #include "cam_sensor_util.h"
@@ -546,6 +547,19 @@ void cam_sensor_query_cap(struct cam_sensor_ctrl_t *s_ctrl,
 	query_cap->pos_roll = s_ctrl->sensordata->pos_roll;
 	query_cap->pos_pitch = s_ctrl->sensordata->pos_pitch;
 	query_cap->pos_yaw = s_ctrl->sensordata->pos_yaw;
+	/*
+	 * J706F uses a landscape-native panel with the camera edge on top.
+	 * The stock DTBO sensor mounts describe the portrait frame, so
+	 * rotate the rigid-body frame by -90 degrees: back sensors
+	 * (yaw 180, roll 90) and front sensors (yaw 0, roll 270) report
+	 * roll 0, matching the display/sensor axes mapping in axes.patch.
+	 */
+	if (of_machine_is_pearl()) {
+		if (query_cap->pos_yaw == 180 && query_cap->pos_roll == 90)
+			query_cap->pos_roll = 0;
+		if (query_cap->pos_yaw == 0 && query_cap->pos_roll == 270)
+			query_cap->pos_roll = 0;
+	}
 	query_cap->secure_camera = 0;
 	query_cap->actuator_slot_id =
 		s_ctrl->sensordata->subdev_id[SUB_MODULE_ACTUATOR];

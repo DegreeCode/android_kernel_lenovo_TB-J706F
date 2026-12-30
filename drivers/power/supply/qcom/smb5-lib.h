@@ -70,6 +70,7 @@ enum print_reason {
 #define FORCE_RECHARGE_VOTER		"FORCE_RECHARGE_VOTER"
 #define LPD_VOTER			"LPD_VOTER"
 #define FCC_STEPPER_VOTER		"FCC_STEPPER_VOTER"
+#define FAST_CHARGE_MODE_VOTER		"FAST_CHARGE_MODE_VOTER"
 #define SW_THERM_REGULATION_VOTER	"SW_THERM_REGULATION_VOTER"
 #define JEITA_ARB_VOTER			"JEITA_ARB_VOTER"
 #define MOISTURE_VOTER			"MOISTURE_VOTER"
@@ -563,6 +564,7 @@ struct smb_charger {
 	bool			lpd_disabled;
 	enum lpd_reason		lpd_reason;
 	bool			fcc_stepper_enable;
+	int			fast_charge_mode;
 	int			die_temp;
 	int			smb_temp;
 	int			skin_temp;

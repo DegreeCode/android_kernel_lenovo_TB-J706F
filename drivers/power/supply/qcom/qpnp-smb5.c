@@ -246,6 +246,7 @@ struct smb5 {
 	bool			retry_stop;
 	int			maintenance_fv_uv;
 	int			gauge_fv_uv;
+	bool			fast_charge_mode_sysfs;
 };
 
 static int __debug_mask;
@@ -2116,6 +2117,94 @@ static const struct power_supply_desc batt_psy_desc = {
 	.property_is_writeable = smb5_batt_prop_is_writeable,
 };
 
+#define FAST_CHARGE_MODE_SLOW		0
+#define FAST_CHARGE_MODE_FAST		1
+#define FAST_CHARGE_MODE_STOCK		2
+#define FAST_CHARGE_MODE_DEFAULT	FAST_CHARGE_MODE_STOCK
+#define FAST_CHARGE_SLOW_UA		1500000
+#define FAST_CHARGE_FAST_UA		2500000
+
+static ssize_t fast_charge_mode_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", chg->fast_charge_mode);
+}
+
+static ssize_t fast_charge_mode_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct votable *cp_disable;
+	int mode, fcc_ua, rc = 0, tmp;
+
+	if (kstrtoint(buf, 10, &mode) < 0)
+		return -EINVAL;
+	if (mode < FAST_CHARGE_MODE_SLOW || mode > FAST_CHARGE_MODE_STOCK)
+		return -EINVAL;
+
+	cp_disable = chg->cp_disable_votable;
+	if (!cp_disable)
+		cp_disable = find_votable("CP_DISABLE");
+
+	if (mode == FAST_CHARGE_MODE_STOCK) {
+		if (chg->fcc_votable) {
+			tmp = vote(chg->fcc_votable,
+				   FAST_CHARGE_MODE_VOTER, false, 0);
+			rc = rc ?: tmp;
+		}
+		if (chg->fcc_main_votable) {
+			tmp = vote(chg->fcc_main_votable,
+				   FAST_CHARGE_MODE_VOTER, false, 0);
+			rc = rc ?: tmp;
+		}
+		if (cp_disable) {
+			tmp = vote(cp_disable, FAST_CHARGE_MODE_VOTER,
+				   false, 0);
+			rc = rc ?: tmp;
+		}
+		if (chg->pl_disable_votable) {
+			tmp = vote(chg->pl_disable_votable,
+				   FAST_CHARGE_MODE_VOTER, false, 0);
+			rc = rc ?: tmp;
+		}
+	} else {
+		fcc_ua = (mode == FAST_CHARGE_MODE_FAST) ?
+			 FAST_CHARGE_FAST_UA : FAST_CHARGE_SLOW_UA;
+		if (chg->fcc_votable) {
+			tmp = vote(chg->fcc_votable,
+				   FAST_CHARGE_MODE_VOTER, true, fcc_ua);
+			rc = rc ?: tmp;
+		}
+		if (chg->fcc_main_votable) {
+			tmp = vote(chg->fcc_main_votable,
+				   FAST_CHARGE_MODE_VOTER, true, fcc_ua);
+			rc = rc ?: tmp;
+		}
+		if (cp_disable) {
+			tmp = vote(cp_disable, FAST_CHARGE_MODE_VOTER,
+				   true, 0);
+			rc = rc ?: tmp;
+		}
+		if (chg->pl_disable_votable) {
+			tmp = vote(chg->pl_disable_votable,
+				   FAST_CHARGE_MODE_VOTER, true, 0);
+			rc = rc ?: tmp;
+		}
+	}
+
+	if (!rc)
+		chg->fast_charge_mode = mode;
+
+	return rc < 0 ? rc : count;
+}
+static DEVICE_ATTR(fast_charge_mode, 0664, fast_charge_mode_show,
+		   fast_charge_mode_store);
+
 static int smb5_init_batt_psy(struct smb5 *chip)
 {
 	struct power_supply_config batt_cfg = {};
@@ -2131,7 +2220,26 @@ static int smb5_init_batt_psy(struct smb5 *chip)
 		return PTR_ERR(chg->batt_psy);
 	}
 
+	rc = device_create_file(&chg->batt_psy->dev,
+				&dev_attr_fast_charge_mode);
+	if (rc) {
+		pr_err("Couldn't create fast_charge_mode sysfs rc=%d\n", rc);
+		return rc;
+	}
+	chip->fast_charge_mode_sysfs = true;
+
 	return rc;
+}
+
+static void smb5_remove_fast_charge_sysfs(struct smb5 *chip)
+{
+	struct smb_charger *chg = &chip->chg;
+
+	if (chip->fast_charge_mode_sysfs && chg->batt_psy) {
+		device_remove_file(&chg->batt_psy->dev,
+				   &dev_attr_fast_charge_mode);
+		chip->fast_charge_mode_sysfs = false;
+	}
 }
 
 /********************************
@@ -3850,6 +3958,7 @@ static int smb5_probe(struct platform_device *pdev)
 	mutex_init(&chip->profile_lock);
 	mutex_init(&chip->recharge_lock);
 	chg->debug_temp = 250;
+	chg->fast_charge_mode = FAST_CHARGE_MODE_DEFAULT;
 
 	chg->regmap = dev_get_regmap(chg->dev->parent, NULL);
 	if (!chg->regmap) {
@@ -4033,6 +4142,7 @@ static int smb5_probe(struct platform_device *pdev)
 free_irq:
 	smb5_free_interrupts(chg);
 cleanup:
+	smb5_remove_fast_charge_sysfs(chip);
 	if (chg->wa_flags & PEARL_POWER_WA)
 		smb1390_set_charger_online(false);
 	smblib_deinit(chg);
@@ -4046,6 +4156,8 @@ static int smb5_remove(struct platform_device *pdev)
 {
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
+
+	smb5_remove_fast_charge_sysfs(chip);
 
 	/* force enable APSD */
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
