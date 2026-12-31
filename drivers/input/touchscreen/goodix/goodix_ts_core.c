@@ -2072,7 +2072,7 @@ out:
 	if (atomic_read(&core_data->irq_enabled))
 		synchronize_irq(core_data->irq);
 	goodix_ts_release_connects(core_data);
-	reset_delay_time=1;
+	reset_delay_time = 1;
 	return ret;
 }
 
@@ -2087,7 +2087,8 @@ static int goodix_ts_do_resume(struct goodix_ts_core *core_data)
 	struct goodix_ts_pm *pm = goodix_pm_state(core_data);
 	int r, ret = 0;
 
-	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->resume)
+	if (!ts_dev || !ts_dev->hw_ops || !ts_dev->hw_ops->resume ||
+	    !ts_dev->hw_ops->reset)
 		return -ENODEV;
 
 	mutex_lock(&goodix_modules.mutex);
@@ -2125,9 +2126,9 @@ static int goodix_ts_do_resume(struct goodix_ts_core *core_data)
 #endif
 
 	ret = ts_dev->hw_ops->resume(ts_dev);
-	/* A slow first wake may need the full reset delay on a bus error. */
+	/* Retry bus errors with the full reset delay, without polling. */
 	if (ret == -EBUS)
-		ret = ts_dev->hw_ops->resume(ts_dev);
+		ret = ts_dev->hw_ops->reset(ts_dev);
 	if (ret) {
 		ts_err("Touch resume failed: %d", ret);
 		goto out;
@@ -2195,9 +2196,10 @@ static void goodix_replay_sleep(struct goodix_ts_pm *pm, bool enable)
 			pinctrl_select_state(core->pinctrl,
 					     core->pin_sta_active);
 #endif
-		ret = dev->hw_ops->resume(dev);
+		/* Screen-off gesture changes retain the fixed reset delays. */
+		ret = dev->hw_ops->reset(dev);
 		if (ret == -EBUS)
-			ret = dev->hw_ops->resume(dev);
+			ret = dev->hw_ops->reset(dev);
 		if (ret) {
 			ts_err("Gesture mode reset failed: %d", ret);
 			pm->restore_irq = false;

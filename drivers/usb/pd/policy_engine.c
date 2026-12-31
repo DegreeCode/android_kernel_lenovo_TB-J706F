@@ -3718,9 +3718,10 @@ static void usbpd_sm(struct work_struct *w)
 			regulator_disable(pd->vconn);
 		pd->vconn_enabled = false;
 
-		if (pd->vbus_enabled)
-			regulator_disable(pd->vbus);
-		pd->vbus_enabled = false;
+		if (disable_vbus(pd)) {
+			usbpd_set_state(pd, PE_ERROR_RECOVERY);
+			break;
+		}
 
 		if (pd->current_dr != DR_DFP) {
 			extcon_set_state_sync(pd->extcon, EXTCON_USB, 0);

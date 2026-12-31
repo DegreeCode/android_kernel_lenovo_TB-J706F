@@ -977,6 +977,8 @@ void pm_system_irq_wakeup(unsigned int irq_number)
 	struct irq_desc *desc;
 	const char *name = "null";
 
+	/* Record every armed IRQ, but request a wake only for the first. */
+	log_irq_wakeup_reason(irq_number);
 	if (pm_wakeup_irq == 0) {
 		if (msm_show_resume_irq_mask) {
 			desc = irq_to_desc(irq_number);

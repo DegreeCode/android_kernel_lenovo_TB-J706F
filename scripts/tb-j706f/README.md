@@ -210,6 +210,16 @@ Verify firmware loading, `wlan0`, HAL startup, traffic on both bands
 and suspend/resume separately on the device. A successful build does
 not establish any of these, or verify signer trust or ROM packaging.
 
+The firmware interface includes `wmi_iface_link_stats.time_slice_duty_cycle`.
+The vendor netlink enum in `qca_vendor.h` ends at attribute 82 and defines
+neither the ID nor the encoding of
+`QCA_WLAN_VENDOR_ATTR_LL_STATS_IFACE_INFO_TS_DUTY_CYCLE`.
+`wlan_hdd_stats.c` therefore omits it. WifiHAL should accept a missing
+value on this driver and retain the other interface statistics. A guessed
+ID could collide with another attribute. A constant percentage would
+misreport time sharing. Check the HAL parser separately before attributing
+`nl_recvmsgs -5` or an ICNSS suspend retry to this missing field.
+
 The source revisions below come from the [CodeLinaro SMxxx0 QSSI14
 manifest](https://git.codelinaro.org/clo/la/la/vendor/manifest/-/blob/35425fcb4cc6e78b649ed522171d2279df8ef6d6/LA.UM.9.1.r1-16400-SMxxx0.QSSI14.0.xml#L72-74).
 Use these revisions when comparing local integration changes against
@@ -306,6 +316,18 @@ padding and AVB metadata. These are build and comparison outputs only.
 Matching them does not establish binary identity or successful hardware boot.
 
 ### Android 17 display and service checks
+
+Revanta ROW and ZUI12 overlays report 248 × 155 mm for all three Pearl
+panel variants. The stock ROW comparison in `row.py` defines
+`TB_J706F_STOCK_DT` to reproduce the original overlay bytes. Check the
+active DRM connector's physical size separately from Android's logical DPI.
+
+For GLINK, `IRQF_NO_SUSPEND` keeps the shared interrupt handler running
+to drain messages and wake blocked writers. `enable_irq_wake()` configures
+hardware wake. Together they trigger the diagnostic in `irq_may_run()`.
+Removing the flag would let the IRQ core defer messages until resume.
+Removing wake enable could lose remote wakeups. Before changing either,
+verify suspend-time traffic and wake delivery for ADSP, CDSP and modem.
 
 Use a saved console-ramoops file from the matching boot. This offline
 summary omits raw messages and identifiers. Compare captures over the

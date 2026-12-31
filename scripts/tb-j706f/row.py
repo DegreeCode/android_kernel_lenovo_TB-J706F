@@ -97,7 +97,9 @@ prairie-iot-usbc-idp
 # Android 12 ZUI 14.0.280 uses a distinct DT table order. Its four Pearl
 # base DTBs match the ROW hashes above. Never include the stock RTIC tail.
 REVANTA_BASE_HASH = "a50375fd4fd8f427e35e35cf5b89b508439e121be4aaf258d07b64db229fef4e"
-ZUI12_TABLE_HASH = "541a3d9ebc2e9b951f41afc4b7e40151e36bb97d6ae07cca78cede30b0274560"
+# Both Revanta profiles include the physical dimensions of the Pearl panels.
+REVANTA_TABLE_HASH = "0f325d72dc219f6fc3901b232bf95b83f9c804209b994ba1dc76aa6183d002d3"
+ZUI12_TABLE_HASH = "d581785cee0d52e516eab5e8b2eabdc236bad417799ae49466ee1d3410f98743"
 ZUI12_OVERLAYS = """
 sm6150p-qrd prairie-iot-external-codec-idp sa6155p-adp-air sm6150-usbc-minidp-idp
 sdmmagpie-external-codec-idp prairie-iot-usbc-minidp-idp sm6150-qrd sdmmagpie-rumi
@@ -194,10 +196,11 @@ def references(archive):
     return config, boot[off:off + length], dtbo
 
 
-def compile_dts(stem, output, profile="row"):
+def compile_dts(stem, output, profile="row", *, stock=False):
     data = subprocess.check_output([
         "clang.real", "-E", "-nostdinc", "-I", INCLUDES, "-undef",
         "-D__DTS__", "-DTB_J706F_S630601",
+        *(["-DTB_J706F_STOCK_DT"] if stock else []),
         *(["-DTB_J706F_ZUI12"] if profile == "zui12" else []),
         "-x", "assembler-with-cpp",
         QCOM / (stem + ".dts"),
@@ -239,19 +242,20 @@ def trees(out, rebuild, reference, revanta=None, profile="row"):
             stem = name if suffix == ".dtb" else name + "-overlay"
             path = directory / (stem + suffix)
             if rebuild:
-                compile_dts(stem, path, profile)
+                compile_dts(stem, path, profile, stock=revanta is None)
             blobs.append(path.read_bytes())
     base = b"".join(bases)
     table = overlay_table(overlays)
     if revanta is None:
         expect(base, BASE_HASH, "base trees")
+        table_hash = TABLE_HASH
     else:
+        table_hash = ZUI12_TABLE_HASH if profile == "zui12" else REVANTA_TABLE_HASH
         if sha256(base).hexdigest() != REVANTA_BASE_HASH:
             raise ValueError("Revanta base tree contents or order differ")
         for name, digest in PEARL_BASE_HASHES.items():
             expect(bases[BASES.index(name)], digest, f"{name}.dtb")
     # The table hash binds every header, entry, overlay and position.
-    table_hash = ZUI12_TABLE_HASH if profile == "zui12" else TABLE_HASH
     if sha256(table).hexdigest() != table_hash:
         raise ValueError(f"Unexpected {profile} overlay table or entry order")
     if reference:

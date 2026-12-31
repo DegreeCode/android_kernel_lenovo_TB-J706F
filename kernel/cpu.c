@@ -22,6 +22,7 @@
 #include <linux/mutex.h>
 #include <linux/gfp.h>
 #include <linux/suspend.h>
+#include <linux/wakeup_reason.h>
 #include <linux/lockdep.h>
 #include <linux/tick.h>
 #include <linux/irq.h>
@@ -1331,6 +1332,11 @@ int freeze_secondary_cpus(int primary)
 
 		if (pm_wakeup_pending()) {
 			pr_info("Wakeup pending. Abort CPU freeze\n");
+			/* An abort string would hide the wake IRQ. */
+			if (pm_suspend_target_state != PM_SUSPEND_ON &&
+			    !pm_wakeup_irq)
+				log_suspend_abort_reason(
+					"Wakeup pending during CPU freeze");
 			error = -EBUSY;
 			break;
 		}
@@ -1342,14 +1348,16 @@ int freeze_secondary_cpus(int primary)
 			cpumask_set_cpu(cpu, frozen_cpus);
 		else {
 			pr_err("Error taking CPU%d down: %d\n", cpu, error);
+			if (pm_suspend_target_state != PM_SUSPEND_ON)
+				log_suspend_abort_reason(
+					"CPU%d failed to go offline (%d)",
+					cpu, error);
 			break;
 		}
 	}
 
 	if (!error)
 		BUG_ON(num_online_cpus() > 1);
-	else
-		pr_err("Non-boot CPUs are not disabled\n");
 
 	/*
 	 * Make sure the CPUs won't be enabled by someone else. We need to do

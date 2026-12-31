@@ -2374,10 +2374,12 @@ struct wmi_soc {
  * struct wmi_process_fw_event_params - fw event parameters
  * @wmi_handle: wmi handle
  * @evt_buf: event buffer
+ * @critical: event holds a reference on critical_events_in_flight
  */
 struct wmi_process_fw_event_params {
 	void *wmi_handle;
 	void *evt_buf;
+	bool critical;
 };
 
 /**

@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/i2c.h>
 #include <linux/platform_device.h>
@@ -223,12 +224,12 @@ static int goodix_parse_dt(struct device_node *node,
 }
 #endif
 
-int goodix_i2c_test(struct goodix_ts_device *dev)
+/* A probe must not incur the normal transfer retries and sleeps. */
+static int goodix_read_once(struct goodix_ts_device *dev, u16 reg,
+			    u8 *data, u16 len)
 {
-#define TEST_ADDR  0x8240
-#define TEST_LEN   1
 	struct i2c_client *client = to_i2c_client(dev->dev);
-	unsigned char test_buf[TEST_LEN + 1], addr_buf[2];
+	u8 addr_buf[TS_ADDR_LENGTH] = { reg >> 8, reg & 0xff };
 	struct i2c_msg msgs[] = {
 		{
 			.addr = client->addr,
@@ -238,19 +239,12 @@ int goodix_i2c_test(struct goodix_ts_device *dev)
 		}, {
 			.addr = client->addr,
 			.flags = I2C_M_RD,
-			.buf = &test_buf[0],
-			.len = TEST_LEN,
+			.buf = data,
+			.len = len,
 		}
 	};
 
-	msgs[0].buf[0] = (TEST_ADDR >> 8) & 0xFF;
-	msgs[0].buf[1] = TEST_ADDR & 0xFF;
-
-	if (likely(i2c_transfer(client->adapter, msgs, 2) == 2))
-		return 0;
-
-	/* test failed */
-	return -EINVAL;
+	return i2c_transfer(client->adapter, msgs, 2) == 2 ? 0 : -EINVAL;
 }
 
 static int goodix_reset_pulse(struct goodix_ts_device *dev, unsigned int usecs)
@@ -272,12 +266,14 @@ int goodix_ts_dev_confirm(struct goodix_ts_device *ts_dev)
 {
 #define DEV_CONFIRM_RETRY 3
 	int retry, ret;
+	u8 data;
 
 	for (retry = 0; retry < DEV_CONFIRM_RETRY; retry++) {
 		ret = goodix_reset_pulse(ts_dev, 12000);
 		msleep(440);
 		if (!ret)
-			ret = goodix_i2c_test(ts_dev);
+			ret = goodix_read_once(ts_dev, TS_REG_VERSION,
+					       &data, 1);
 		if (!ret) {
 			msleep(5);
 			return 0;
@@ -1019,25 +1015,64 @@ int goodix_init_esd(struct goodix_ts_device *dev)
 	return ret ?: dynamic_ret;
 }
 
-/**
- * goodix_hw_reset - reset device
- *
- * @dev: pointer to touch device
- * Returns 0 - succeed,<0 - failed
- */
-int goodix_hw_reset(struct goodix_ts_device *dev)
+static void goodix_wait_resume_ready(struct goodix_ts_device *dev,
+				     unsigned int timeout_ms)
 {
-	int ret;
+	ktime_t start = ktime_get();
+	u8 pid[GOODIX_PID_MAX_LEN], cmd;
+	u8 len = dev->reg.pid_len;
+	bool ready = false;
+	s64 remaining;
 
-	ret = goodix_reset_pulse(dev, 10000);
-	if (reset_delay_time == 1) {
-		msleep(250);
-		reset_delay_time = 0;
-	} else {
-		msleep(440);
+	if (!dev->chip_version.valid || !dev->reg.command || !dev->reg.pid ||
+	    len < 2 || len > sizeof(pid)) {
+		msleep(timeout_ms);
+		return;
 	}
 
+	/*
+	 * Give firmware time to boot. An ACK or a floating 0xff alone is
+	 * insufficient. Require two consecutive idle commands and matching
+	 * product IDs before shortening the original settling interval.
+	 */
+	msleep(100);
+	while (ktime_ms_delta(ktime_get(), start) < timeout_ms) {
+		if (!goodix_read_once(dev, dev->reg.command, &cmd, 1) &&
+		    cmd == TS_CMD_REG_READY &&
+		    !goodix_read_once(dev, dev->reg.pid, pid, len) &&
+		    !memcmp(pid, dev->chip_version.pid, len)) {
+			if (ready)
+				return;
+			ready = true;
+		} else {
+			ready = false;
+		}
+
+		remaining = timeout_ms - ktime_ms_delta(ktime_get(), start);
+		if (remaining <= 0)
+			break;
+		msleep(min_t(s64, remaining, 20));
+	}
+}
+
+static int goodix_reset_and_wait(struct goodix_ts_device *dev, bool poll)
+{
+	unsigned int delay_ms = reset_delay_time ? 250 : 440;
+	int ret;
+
+	reset_delay_time = 0;
+	ret = goodix_reset_pulse(dev, 10000);
+	if (!ret && poll)
+		goodix_wait_resume_ready(dev, delay_ms);
+	else
+		msleep(delay_ms);
+
 	return ret ?: goodix_init_esd(dev);
+}
+
+static int goodix_hw_reset(struct goodix_ts_device *dev)
+{
+	return goodix_reset_and_wait(dev, false);
 }
 
 /**
@@ -1583,7 +1618,7 @@ static int goodix_hw_suspend(struct goodix_ts_device *dev)
  */
 static int goodix_hw_resume(struct goodix_ts_device *dev)
 {
-	return goodix_hw_reset(dev);
+	return goodix_reset_and_wait(dev, true);
 }
 
 static int goodix_esd_check(struct goodix_ts_device *dev)
