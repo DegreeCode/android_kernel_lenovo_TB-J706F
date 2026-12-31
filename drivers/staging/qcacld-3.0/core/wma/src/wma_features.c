@@ -1943,11 +1943,9 @@ wma_wow_get_pkt_proto_subtype(uint8_t *data, uint32_t len)
 			return qdf_nbuf_data_get_icmp_subtype(data);
 
 		case QDF_NBUF_TRAC_UDP_TYPE:
-			if (len < WMA_IS_DHCP_GET_MIN_LEN)
+			if (len < WMA_IS_DHCP_GET_MIN_LEN ||
+			    !qdf_nbuf_data_is_ipv4_dhcp_pkt(data))
 				return QDF_PROTO_IPV4_UDP;
-
-			if (!qdf_nbuf_data_is_ipv4_dhcp_pkt(data))
-				return QDF_PROTO_INVALID;
 
 			if (len < WMA_DHCP_SUBTYPE_GET_MIN_LEN)
 				return QDF_PROTO_INVALID;
@@ -2215,9 +2213,6 @@ static void wma_wow_parse_data_pkt(t_wma_handle *wma,
 		wma_log_pkt_icmpv6(data, length);
 		break;
 
-	case QDF_PROTO_IPV4_UDP:
-		wma_log_pkt_ipv4(data, length);
-		break;
 	case QDF_PROTO_IPV4_TCP:
 		wma_log_pkt_ipv4(data, length);
 		wma_log_pkt_tcpv4(data, length);

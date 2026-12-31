@@ -522,6 +522,7 @@ struct smb_charger {
 
 	/* cached status */
 	bool			system_suspend_supported;
+	bool			dcp_icl_deferred;
 	int			boost_threshold_ua;
 	int			system_temp_level;
 	int			thermal_levels;
@@ -602,6 +603,7 @@ struct smb_charger {
 	bool			dpdm_enabled;
 	bool			apsd_ext_timeout;
 	bool			qc3p5_detected;
+	bool			apsd_pending;
 
 	/* workaround flag */
 	u32			wa_flags;

@@ -19,7 +19,6 @@
 #include <linux/module.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
-#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/i2c.h>
 #include <linux/platform_device.h>
@@ -1015,64 +1014,73 @@ int goodix_init_esd(struct goodix_ts_device *dev)
 	return ret ?: dynamic_ret;
 }
 
-static void goodix_wait_resume_ready(struct goodix_ts_device *dev,
-				     unsigned int timeout_ms)
+static int goodix_check_static_esd(struct goodix_ts_device *dev)
 {
-	ktime_t start = ktime_get();
-	u8 pid[GOODIX_PID_MAX_LEN], cmd;
-	u8 len = dev->reg.pid_len;
-	bool ready = false;
-	s64 remaining;
+	u8 data;
+	int ret;
 
-	if (!dev->chip_version.valid || !dev->reg.command || !dev->reg.pid ||
-	    len < 2 || len > sizeof(pid)) {
-		msleep(timeout_ms);
-		return;
+	ret = dev->hw_ops->read(dev, TS_REG_STATIC_ESD, &data, 1);
+	if (ret < 0) {
+		ts_err("static ESD read failed: %d", ret);
+		return ret;
 	}
-
-	/*
-	 * Give firmware time to boot. An ACK or a floating 0xff alone is
-	 * insufficient. Require two consecutive idle commands and matching
-	 * product IDs before shortening the original settling interval.
-	 */
-	msleep(100);
-	while (ktime_ms_delta(ktime_get(), start) < timeout_ms) {
-		if (!goodix_read_once(dev, dev->reg.command, &cmd, 1) &&
-		    cmd == TS_CMD_REG_READY &&
-		    !goodix_read_once(dev, dev->reg.pid, pid, len) &&
-		    !memcmp(pid, dev->chip_version.pid, len)) {
-			if (ready)
-				return;
-			ready = true;
-		} else {
-			ready = false;
-		}
-
-		remaining = timeout_ms - ktime_ms_delta(ktime_get(), start);
-		if (remaining <= 0)
-			break;
-		msleep(min_t(s64, remaining, 20));
+	if (data != GOODIX_ESD_TICK_WRITE_DATA) {
+		ts_err("static ESD marker 0x%04x lost: 0x%02x",
+		       TS_REG_STATIC_ESD, data);
+		return -EIO;
 	}
+	return 0;
 }
 
-static int goodix_reset_and_wait(struct goodix_ts_device *dev, bool poll)
+/*
+ * On the static-only GT7386, 0x8043 can read back correctly at unblank
+ * and then return zero after the controller's late startup activity.
+ * Only the one-shot resume check may repair that specific transition.
+ * Leave the IRQ live and require an idle command, the probed PID and
+ * successful readback. Any other fault follows normal ESD recovery.
+ */
+int goodix_check_resume_esd(struct goodix_ts_device *dev)
+{
+	u8 marker, cmd, pid[4];
+	int ret;
+
+	ret = dev->hw_ops->read(dev, TS_REG_STATIC_ESD, &marker, 1);
+	if (ret < 0 || marker == GOODIX_ESD_TICK_WRITE_DATA)
+		return ret;
+	if (marker || !dev->reg.command || !dev->reg.pid ||
+	    dev->reg.pid_len < sizeof(pid))
+		return -EIO;
+
+	ret = dev->hw_ops->read(dev, dev->reg.command, &cmd, 1);
+	if (ret < 0 || cmd != TS_CMD_REG_READY)
+		return ret ?: -EIO;
+	ret = dev->hw_ops->read(dev, dev->reg.pid, pid, sizeof(pid));
+	if (ret < 0 || memcmp(pid, dev->chip_version.pid, sizeof(pid)))
+		return ret ?: -EIO;
+
+	ret = goodix_init_esd(dev);
+	if (!ret)
+		ret = goodix_check_static_esd(dev);
+	if (!ret)
+		ts_info("rearmed static ESD after resume");
+	return ret;
+}
+
+static int goodix_hw_reset(struct goodix_ts_device *dev)
 {
 	unsigned int delay_ms = reset_delay_time ? 250 : 440;
 	int ret;
 
 	reset_delay_time = 0;
 	ret = goodix_reset_pulse(dev, 10000);
-	if (!ret && poll)
-		goodix_wait_resume_ready(dev, delay_ms);
-	else
-		msleep(delay_ms);
+	/* Verify the initial write before the core unmasks the touch IRQ. */
+	msleep(delay_ms);
+	if (ret)
+		return ret;
 
-	return ret ?: goodix_init_esd(dev);
-}
-
-static int goodix_hw_reset(struct goodix_ts_device *dev)
-{
-	return goodix_reset_and_wait(dev, false);
+	ret = goodix_init_esd(dev);
+	/* Only the periodic check can judge progress of the dynamic tick. */
+	return ret ?: goodix_check_static_esd(dev);
 }
 
 /**
@@ -1611,27 +1619,14 @@ static int goodix_hw_suspend(struct goodix_ts_device *dev)
 	return r;
 }
 
-/**
- * goodix_hw_resume - Let touch deivce stay in active  mode.
- * @dev: pointer to goodix touch device
- * @return: 0 - succeed, < 0 - failed
- */
-static int goodix_hw_resume(struct goodix_ts_device *dev)
-{
-	return goodix_reset_and_wait(dev, true);
-}
-
 static int goodix_esd_check(struct goodix_ts_device *dev)
 {
 	int r;
 	u8 data = 0;
 
-	//static esd
-	r = dev->hw_ops->read(dev, TS_REG_STATIC_ESD, &data, 1);
-	if(r < 0 || data != GOODIX_ESD_TICK_WRITE_DATA) {
-		ts_err("hw status:Error,static{0x8043}:%d\n",data);
-		return -EIO;		
-	}
+	r = goodix_check_static_esd(dev);
+	if (r < 0)
+		return r;
 
 	/*check dynamic esd*/
 	if (dev->reg.esd == 0) {
@@ -1663,7 +1658,7 @@ static const struct goodix_ts_hw_ops hw_i2c_ops = {
 	.send_cmd = goodix_send_command,
 	.read_version = goodix_read_version,
 	.suspend = goodix_hw_suspend,
-	.resume = goodix_hw_resume,
+	.resume = goodix_hw_reset,
 	.init_esd = goodix_init_esd,
 	.check_hw = goodix_esd_check,
 };

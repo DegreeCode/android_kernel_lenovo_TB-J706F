@@ -4559,115 +4559,25 @@ void wlan_hdd_release_intf_addr(struct hdd_context *hdd_ctx,
 			QDF_MAC_ADDR_REF(releaseAddr));
 }
 
-/**
- * __hdd_set_multicast_list() - set the multicast address list
- * @dev:	Pointer to the WLAN device.
- * @skb:	Pointer to OS packet (sk_buff).
- *
- * This funciton sets the multicast address list.
- *
- * Return: None
- */
-static void __hdd_set_multicast_list(struct net_device *dev)
-{
-	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
-	int i = 0, errno;
-	struct netdev_hw_addr *ha;
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	struct pmo_mc_addr_list_params *mc_list_request = NULL;
-	struct wlan_objmgr_psoc *psoc = hdd_ctx->psoc;
-	int mc_count = 0;
-
-	if (hdd_ctx->hdd_wlan_suspended) {
-		hdd_err_rl("Device is system suspended");
-		return;
-	}
-
-	hdd_enter_dev(dev);
-	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam())
-		return;
-
-	errno = wlan_hdd_validate_context(hdd_ctx);
-	if (errno)
-		return;
-
-	errno = hdd_validate_adapter(adapter);
-	if (errno)
-		return;
-
-	if (hdd_ctx->driver_status == DRIVER_MODULES_CLOSED) {
-		hdd_debug("%s: Driver module is closed", __func__);
-		return;
-	}
-
-	mc_list_request = qdf_mem_malloc(sizeof(*mc_list_request));
-	if (!mc_list_request)
-		return;
-
-	/* Delete already configured multicast address list */
-	if (adapter->mc_addr_list.mc_cnt > 0)
-		hdd_disable_and_flush_mc_addr_list(adapter,
-			pmo_mc_list_change_notify);
-
-	if (dev->flags & IFF_ALLMULTI) {
-		hdd_debug("allow all multicast frames");
-		hdd_disable_and_flush_mc_addr_list(adapter,
-			pmo_mc_list_change_notify);
-	} else {
-		mc_count = netdev_mc_count(dev);
-		if (mc_count > ucfg_pmo_max_mc_addr_supported(psoc)) {
-			hdd_debug("Exceeded max MC filter addresses (%d). Allowing all MC frames by disabling MC address filtering",
-				  ucfg_pmo_max_mc_addr_supported(psoc));
-			hdd_disable_and_flush_mc_addr_list(adapter,
-				pmo_mc_list_change_notify);
-			adapter->mc_addr_list.mc_cnt = 0;
-			goto free_req;
-		}
-		netdev_for_each_mc_addr(ha, dev) {
-			if (i == mc_count)
-				break;
-			memset(&(mc_list_request->mc_addr[i].bytes),
-				0, ETH_ALEN);
-			memcpy(&(mc_list_request->mc_addr[i].bytes),
-				ha->addr, ETH_ALEN);
-			hdd_debug("mlist[%d] = "QDF_MAC_ADDR_FMT, i,
-				  QDF_MAC_ADDR_REF(mc_list_request->mc_addr[i].bytes));
-			i++;
-		}
-	}
-
-	adapter->mc_addr_list.mc_cnt = mc_count;
-	mc_list_request->psoc = psoc;
-	mc_list_request->vdev_id = adapter->vdev_id;
-	mc_list_request->count = mc_count;
-
-	errno = hdd_cache_mc_addr_list(mc_list_request);
-	if (errno) {
-		hdd_debug("Failed to cache MC address list for vdev %u; errno:%d",
-			  adapter->vdev_id, errno);
-		goto free_req;
-	}
-
-	hdd_enable_mc_addr_filtering(adapter, pmo_mc_list_change_notify);
-
-free_req:
-	qdf_mem_free(mc_list_request);
-}
-
-/**
- * hdd_set_multicast_list() - SSR wrapper function for __hdd_set_multicast_list
- * @net_dev: pointer to net_device
- *
- * Return: none
- */
+/* ndo_set_rx_mode runs under netif_addr_lock_bh(). */
 static void hdd_set_multicast_list(struct net_device *net_dev)
 {
+	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
 	struct osif_vdev_sync *vdev_sync;
 
+	/*
+	 * The dirty bit belongs to netdev_priv and is protected by the
+	 * address lock. Preserve this update for the next sync even when
+	 * a vdev transition prevents us from programming firmware now.
+	 */
+	adapter->mc_list_dirty = true;
 	if (osif_vdev_sync_op_start(net_dev, &vdev_sync))
 		return;
 
-	__hdd_set_multicast_list(net_dev);
+	if (hdd_get_conparam() != QDF_GLOBAL_FTM_MODE &&
+	    !hdd_validate_adapter(adapter) &&
+	    hdd_sync_mc_addr_list(adapter, pmo_mc_list_change_notify))
+		hdd_debug("multicast list update deferred");
 
 	osif_vdev_sync_op_stop(vdev_sync);
 }
@@ -5345,6 +5255,11 @@ int hdd_vdev_create(struct hdd_adapter *adapter)
 	adapter->vdev_id = wlan_vdev_get_id(vdev);
 	adapter->vdev = vdev;
 	qdf_spin_unlock_bh(&adapter->vdev_lock);
+
+	/* A restarted firmware has no list even if the netdev survived. */
+	netif_addr_lock_bh(adapter->dev);
+	adapter->mc_list_dirty = true;
+	netif_addr_unlock_bh(adapter->dev);
 
 	/* firmware ready for component communication, raise vdev_ready event */
 	errno = hdd_vdev_ready(adapter);

@@ -133,6 +133,8 @@ struct ac108_priv {
 	int first_unwind_err;
 	bool initialized;
 	bool suspended;
+	/* Pearl's AC108 EN mixer state survives reset and system sleep. */
+	bool route_requested;
 	bool debug_registered;
 	struct delayed_work release_work;
 	struct ac108_result probe;
@@ -1182,6 +1184,7 @@ void ac108_start(void)
 	mutex_lock(&ac108_lock);
 	if (i2c_clt[0]) {
 		ac108 = i2c_get_clientdata(i2c_clt[0]);
+		ac108->route_requested = true;
 		/* A route change can require an explicit reset. */
 		ac108_power_up(ac108, AC108_ALL_RAILS, "start");
 	}
@@ -1198,6 +1201,7 @@ void ac108_stop(void)
 	if (!i2c_clt[0])
 		goto out;
 	ac108 = i2c_get_clientdata(i2c_clt[0]);
+	ac108->route_requested = false;
 	if (ac108->suspended)
 		goto out;
 	if (ac108->pending_release)
@@ -2130,7 +2134,9 @@ static int ac108_i2c_resume(struct device *dev)
 	mutex_lock(&ac108_lock);
 	if (ac108->suspended || !ac108->initialized) {
 		ac108->suspended = false;
-		ret = ac108_power_up(ac108, AC108_ALL_RAILS, "resume");
+		/* Probe validates the ADC but does not request capture. */
+		if (ac108->route_requested)
+			ret = ac108_power_up(ac108, AC108_ALL_RAILS, "resume");
 	}
 	mutex_unlock(&ac108_lock);
 	return ret;

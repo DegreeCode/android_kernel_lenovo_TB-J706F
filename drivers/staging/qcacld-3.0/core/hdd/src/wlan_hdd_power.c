@@ -683,7 +683,10 @@ void hdd_enable_host_offloads(struct hdd_adapter *adapter,
 	hdd_enable_gtk_offload(adapter);
 	hdd_enable_arp_offload(adapter, trigger);
 	hdd_enable_ns_offload(adapter, trigger);
-	hdd_enable_mc_addr_filtering(adapter, trigger);
+	netif_addr_lock_bh(adapter->dev);
+	if (hdd_sync_mc_addr_list(adapter, trigger))
+		hdd_debug("failed to configure multicast list on suspend");
+	netif_addr_unlock_bh(adapter->dev);
 	if (adapter->device_mode != QDF_NDI_MODE)
 		hdd_enable_hw_filter(adapter);
 	hdd_enable_action_frame_patterns(adapter);
@@ -695,6 +698,9 @@ out:
 void hdd_disable_host_offloads(struct hdd_adapter *adapter,
 	enum pmo_offload_trigger trigger)
 {
+	struct hdd_context *ctx = WLAN_HDD_GET_CTX(adapter);
+	QDF_STATUS status;
+
 	hdd_enter();
 
 	if (!ucfg_pmo_is_vdev_supports_offload(adapter->vdev)) {
@@ -712,7 +718,16 @@ void hdd_disable_host_offloads(struct hdd_adapter *adapter,
 	hdd_disable_gtk_offload(adapter);
 	hdd_disable_arp_offload(adapter, trigger);
 	hdd_disable_ns_offload(adapter, trigger);
-	hdd_disable_mc_addr_filtering(adapter, trigger);
+	netif_addr_lock_bh(adapter->dev);
+	status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(ctx->psoc,
+							   adapter->vdev_id,
+							   trigger);
+	if (QDF_IS_STATUS_ERROR(status))
+		hdd_debug("failed to disable multicast list on resume");
+	else if (adapter->mc_list_dirty &&
+		 hdd_sync_mc_addr_list(adapter, pmo_mc_list_change_notify))
+		hdd_debug("multicast update pending after resume");
+	netif_addr_unlock_bh(adapter->dev);
 	if (adapter->device_mode != QDF_NDI_MODE)
 		hdd_disable_hw_filter(adapter);
 	hdd_disable_action_frame_patterns(adapter);
@@ -1131,76 +1146,97 @@ void hdd_disable_arp_offload(struct hdd_adapter *adapter,
 		hdd_info("fail to disable arp offload");
 }
 
-void hdd_enable_mc_addr_filtering(struct hdd_adapter *adapter,
-				  enum pmo_offload_trigger trigger)
+/*
+ * Filter only IPv4 multicast (01:00:5e/25) when explicitly requested.
+ * A partial list would exclude wanted groups. Leave the filter empty
+ * for all-multicast, promiscuous or oversized lists.
+ */
+static void hdd_collect_mc_addrs(struct hdd_adapter *adapter,
+				 struct pmo_mc_addr_list_params *req)
 {
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
+	struct net_device *dev = adapter->dev;
+	struct netdev_hw_addr *ha;
+
+	if (dev->flags & (IFF_ALLMULTI | IFF_PROMISC) ||
+	    netdev_mc_count(dev) > ucfg_pmo_max_mc_addr_supported(req->psoc))
+		return;
+
+	netdev_for_each_mc_addr(ha, dev) {
+		if (adapter->filter_ipv4_multicast && ha->addr[0] == 0x01 &&
+		    ha->addr[1] == 0 && ha->addr[2] == 0x5e &&
+		    !(ha->addr[3] & 0x80))
+			continue;
+		qdf_mem_copy(req->mc_addr[req->count].bytes, ha->addr,
+			     ETH_ALEN);
+		req->count++;
+	}
+}
+
+int hdd_sync_mc_addr_list(struct hdd_adapter *adapter,
+			  enum pmo_offload_trigger trigger)
+{
+	struct hdd_context *ctx = WLAN_HDD_GET_CTX(adapter);
+	struct pmo_mc_addr_list_params req = {0};
 	QDF_STATUS status;
 
-	if (wlan_hdd_validate_context(hdd_ctx))
-		return;
+	if (trigger == pmo_mc_list_change_notify)
+		adapter->mc_list_dirty = true;
 
-	if (!hdd_adapter_is_connected_sta(adapter))
-		return;
+	if (wlan_hdd_validate_context(ctx) || ctx->hdd_wlan_suspended ||
+	    ctx->driver_status == DRIVER_MODULES_CLOSED)
+		return -EBUSY;
 
-	status = ucfg_pmo_enable_mc_addr_filtering_in_fwr(hdd_ctx->psoc,
+	if (!ucfg_pmo_is_mc_addr_list_enabled(ctx->psoc) ||
+	    !hdd_adapter_is_connected_sta(adapter))
+		return 0;
+
+	if (adapter->mc_list_dirty) {
+		/* Retain the old cache if the firmware clear fails. */
+		status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(
+				ctx->psoc, adapter->vdev_id,
+				pmo_mc_list_change_notify);
+		if (QDF_IS_STATUS_ERROR(status))
+			return qdf_status_to_os_return(status);
+
+		req.psoc = ctx->psoc;
+		req.vdev_id = adapter->vdev_id;
+		hdd_collect_mc_addrs(adapter, &req);
+		status = ucfg_pmo_cache_mc_addr_list(&req);
+		if (QDF_IS_STATUS_ERROR(status))
+			return qdf_status_to_os_return(status);
+
+		adapter->mc_list_dirty = false;
+	}
+
+	status = ucfg_pmo_enable_mc_addr_filtering_in_fwr(ctx->psoc,
 							  adapter->vdev_id,
 							  trigger);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_debug("failed to enable mc list; status:%d", status);
-
-}
-
-void hdd_disable_mc_addr_filtering(struct hdd_adapter *adapter,
-				   enum pmo_offload_trigger trigger)
-{
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	QDF_STATUS status;
-
-	if (wlan_hdd_validate_context(hdd_ctx))
-		return;
-
-	if (!hdd_adapter_is_connected_sta(adapter))
-		return;
-
-	status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(hdd_ctx->psoc,
-							   adapter->vdev_id,
-							   trigger);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_err("failed to disable mc list; status:%d", status);
-}
-
-int hdd_cache_mc_addr_list(struct pmo_mc_addr_list_params *mc_list_config)
-{
-	QDF_STATUS status;
-
-	status = ucfg_pmo_cache_mc_addr_list(mc_list_config);
-
 	return qdf_status_to_os_return(status);
 }
 
 void hdd_disable_and_flush_mc_addr_list(struct hdd_adapter *adapter,
 					enum pmo_offload_trigger trigger)
 {
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
+	struct hdd_context *ctx = WLAN_HDD_GET_CTX(adapter);
 	QDF_STATUS status;
 
-	if (!hdd_adapter_is_connected_sta(adapter))
-		goto flush_mc_list;
+	netif_addr_lock_bh(adapter->dev);
+	adapter->mc_list_dirty = true;
+	if (hdd_adapter_is_connected_sta(adapter)) {
+		status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(
+				ctx->psoc, adapter->vdev_id, trigger);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			hdd_debug("failed to disable mc list; status:%d",
+				  status);
+			goto out;
+		}
+	}
 
-	/* disable mc list first because the mc list is cached in PMO */
-	status = ucfg_pmo_disable_mc_addr_filtering_in_fwr(hdd_ctx->psoc,
-							   adapter->vdev_id,
-							   trigger);
-	if (QDF_IS_STATUS_ERROR(status))
-		hdd_debug("failed to disable mc list; status:%d", status);
-
-flush_mc_list:
-	status = ucfg_pmo_flush_mc_addr_list(hdd_ctx->psoc,
-					     adapter->vdev_id);
+	status = ucfg_pmo_flush_mc_addr_list(ctx->psoc, adapter->vdev_id);
 	if (QDF_IS_STATUS_ERROR(status))
 		hdd_debug("failed to flush mc list; status:%d", status);
-
+out:
+	netif_addr_unlock_bh(adapter->dev);
 }
 
 /**

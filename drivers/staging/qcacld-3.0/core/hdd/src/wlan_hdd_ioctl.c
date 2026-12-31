@@ -6705,92 +6705,29 @@ static int drv_cmd_get_linkspeed(struct hdd_adapter *adapter,
 }
 
 #ifdef WLAN_FEATURE_PACKET_FILTERING
-/**
- * hdd_set_rx_filter() - set RX filter
- * @adapter: Pointer to adapter
- * @action: Filter action
- * @pattern: Address pattern
- *
- * Address pattern is most significant byte of address for example
- * 0x01 for IPV4 multicast address
- * 0x33 for IPV6 multicast address
- * 0xFF for broadcast address
- *
- * Return: 0 for success, non-zero for failure
- */
-static int hdd_set_rx_filter(struct hdd_adapter *adapter, bool action,
-			uint8_t pattern)
+/* RXFILTER-ADD 2 allows IPv4 multicast requested by the network stack. */
+static int hdd_set_rx_filter(struct hdd_adapter *adapter, bool allow)
 {
-	int ret;
-	uint8_t i, j;
-	tSirRcvFltMcAddrList *filter;
 	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	mac_handle_t mac_handle;
+	int ret;
 
 	ret = wlan_hdd_validate_context(hdd_ctx);
-	if (0 != ret)
+	if (ret)
 		return ret;
 
-	mac_handle = hdd_ctx->mac_handle;
-	if (!mac_handle) {
-		hdd_err("MAC Handle is NULL");
+	if (!ucfg_pmo_is_mc_addr_list_enabled(hdd_ctx->psoc))
 		return -EINVAL;
-	}
 
-	if (!ucfg_pmo_is_mc_addr_list_enabled(hdd_ctx->psoc)) {
-		hdd_warn("mc addr ini is disabled");
-		return -EINVAL;
-	}
+	if (adapter->device_mode != QDF_STA_MODE &&
+	    adapter->device_mode != QDF_P2P_CLIENT_MODE)
+		return 0;
 
-	/*
-	 * If action is false it means start dropping packets
-	 * Set addr_filter_pattern which will be used when sending
-	 * MC/BC address list to target
-	 */
-	if (!action)
-		adapter->addr_filter_pattern = pattern;
-	else
-		adapter->addr_filter_pattern = 0;
+	netif_addr_lock_bh(adapter->dev);
+	adapter->filter_ipv4_multicast = !allow;
+	ret = hdd_sync_mc_addr_list(adapter, pmo_mc_list_change_notify);
+	netif_addr_unlock_bh(adapter->dev);
 
-	if (((adapter->device_mode == QDF_STA_MODE) ||
-		(adapter->device_mode == QDF_P2P_CLIENT_MODE)) &&
-		adapter->mc_addr_list.mc_cnt &&
-		hdd_conn_is_connected(WLAN_HDD_GET_STATION_CTX_PTR(adapter))) {
-
-
-		filter = qdf_mem_malloc(sizeof(*filter));
-		if (!filter) {
-			hdd_err("Could not allocate Memory");
-			return -ENOMEM;
-		}
-		filter->action = action;
-		for (i = 0, j = 0; i < adapter->mc_addr_list.mc_cnt; i++) {
-			if (!memcmp(adapter->mc_addr_list.addr[i],
-				&pattern, 1)) {
-				memcpy(filter->multicastAddr[j].bytes,
-					adapter->mc_addr_list.addr[i],
-					sizeof(adapter->mc_addr_list.addr[i]));
-
-				hdd_debug("%s RX filter : addr ="
-				    QDF_MAC_ADDR_FMT,
-				    action ? "setting" : "clearing",
-				    QDF_MAC_ADDR_REF(filter->multicastAddr[j].bytes));
-				j++;
-			}
-			if (j == SIR_MAX_NUM_MULTICAST_ADDRESS)
-				break;
-		}
-		filter->ulMulticastAddrCnt = j;
-		/* Set rx filter */
-		sme_8023_multicast_list(mac_handle, adapter->vdev_id,
-					filter);
-		qdf_mem_free(filter);
-	} else {
-		hdd_debug("mode %d mc_cnt %d",
-			  adapter->device_mode, adapter->mc_addr_list.mc_cnt);
-	}
-
-	return 0;
+	return ret;
 }
 
 /**
@@ -6842,7 +6779,7 @@ static int hdd_driver_rxfilter_command_handler(uint8_t *command,
 	switch (type) {
 	case 2:
 		/* Set rx filter for IPV4 multicast data packets */
-		ret = hdd_set_rx_filter(adapter, action, 0x01);
+		ret = hdd_set_rx_filter(adapter, action);
 		break;
 	default:
 		hdd_debug("Unsupported RXFILTER type %d", type);

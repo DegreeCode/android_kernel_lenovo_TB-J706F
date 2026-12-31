@@ -93,7 +93,6 @@ struct wlan_pmo_ctx {
  * @vdev_arp_req: place holder for arp request for vdev
  * @vdev_ns_req: place holder for ns request for vdev
  * @vdev_mc_list_req: place holder for mc addr list for vdev
- * @addr_filter_pattern: addr filter pattern for vdev
  * @vdev_gtk_params: place holder for gtk request for vdev
  * @gtk_err_enable: gtk error is enabled or not
  * @vdev_bpf_req: place holder for apf/bpf for vdev
@@ -116,7 +115,6 @@ struct pmo_vdev_priv_obj {
 	struct pmo_arp_offload_params vdev_arp_req;
 	struct pmo_ns_offload_params vdev_ns_req;
 	struct pmo_mc_addr_list vdev_mc_list_req;
-	uint8_t addr_filter_pattern;
 	struct pmo_gtk_req vdev_gtk_req;
 	struct pmo_gtk_rsp_req vdev_gtk_rsp_req;
 	qdf_atomic_t gtk_err_enable;

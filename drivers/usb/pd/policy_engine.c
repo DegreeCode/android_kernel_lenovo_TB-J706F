@@ -262,6 +262,7 @@ static void *usbpd_ipc_log;
 #define PD_MAX_DATA_OBJ		7
 
 #define PD_SRC_CAP_EXT_DB_LEN	24
+#define PD_SRC_CAP_EXT_DB_LEN_31	25
 #define PD_STATUS_DB_LEN	5
 #define PD_BATTERY_CAP_DB_LEN	9
 
@@ -803,6 +804,39 @@ static void pd_query_reply(struct usbpd *pd, bool *flag)
 	mutex_lock(&port->selection_lock);
 	if (port->query == flag && !READ_ONCE(*flag))
 		pd_finish_query_locked(port, 0);
+	mutex_unlock(&port->selection_lock);
+}
+
+/*
+ * USB PD 3.1, table 6-54, appends an EPR PDP byte to the 24-byte
+ * Source Capabilities Extended block. Keep the SPR sysfs response
+ * unchanged. This optional query must never select a PDO.
+ */
+static void pd_src_cap_ext_reply(struct usbpd *pd, const struct rx_msg *msg)
+{
+	struct usbpd_port *port = to_usbpd_port(pd);
+	int ret = 0;
+
+	mutex_lock(&port->selection_lock);
+	if (port->query != &pd->send_get_src_cap_ext ||
+	    READ_ONCE(pd->send_get_src_cap_ext))
+		goto out;
+
+	if (IS_CTRL(msg, MSG_NOT_SUPPORTED)) {
+		ret = -EOPNOTSUPP;
+	} else if (msg->data_len != PD_SRC_CAP_EXT_DB_LEN &&
+		   msg->data_len != PD_SRC_CAP_EXT_DB_LEN_31) {
+		usbpd_err(&pd->dev, "Invalid src cap ext length %u\n",
+			  msg->data_len);
+		ret = -EPROTO;
+	} else {
+		memcpy(pd->src_cap_ext_db, msg->payload,
+		       sizeof(pd->src_cap_ext_db));
+	}
+
+	/* Release the sysfs waiter on errors as well as on success. */
+	pd_finish_query_locked(port, ret);
+out:
 	mutex_unlock(&port->selection_lock);
 }
 
@@ -1420,6 +1454,11 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 		usbpd_warn(&pd->dev, "not enough bytes in chunk, expected:%u received:%lu\n",
 			bytes_to_copy, len - sizeof(ext_hdr));
 		bytes_to_copy = len - sizeof(ext_hdr);
+		/* A short SCEDB must not be returned with zero padding. */
+		if (IS_EXT(rx_msg, MSG_SOURCE_CAPABILITIES_EXTENDED)) {
+			rx_msg->data_len = 0;
+			goto queue_rx;
+		}
 	}
 
 	memcpy(rx_msg->payload + chunk_num * PD_MAX_EXT_MSG_LEGACY_LEN, buf + 2,
@@ -3969,13 +4008,7 @@ static void usbpd_sm(struct work_struct *w)
 			kick_sm(pd, 150);
 			break;
 		} else if (IS_EXT(rx_msg, MSG_SOURCE_CAPABILITIES_EXTENDED)) {
-			if (rx_msg->data_len != PD_SRC_CAP_EXT_DB_LEN) {
-				usbpd_err(&pd->dev, "Invalid src cap ext db\n");
-				break;
-			}
-			memcpy(&pd->src_cap_ext_db, rx_msg->payload,
-				sizeof(pd->src_cap_ext_db));
-			pd_query_reply(pd, &pd->send_get_src_cap_ext);
+			pd_src_cap_ext_reply(pd, rx_msg);
 			break;
 		} else if (IS_EXT(rx_msg, MSG_PPS_STATUS)) {
 			if (rx_msg->data_len != sizeof(pd->pps_status_db)) {
@@ -4027,7 +4060,9 @@ static void usbpd_sm(struct work_struct *w)
 			usbpd_warn(&pd->dev, "Unexpected message\n");
 			usbpd_set_state(pd, PE_SEND_SOFT_RESET);
 			break;
-		} else if (rx_msg && !IS_CTRL(rx_msg, MSG_NOT_SUPPORTED)) {
+		} else if (IS_CTRL(rx_msg, MSG_NOT_SUPPORTED)) {
+			pd_src_cap_ext_reply(pd, rx_msg);
+		} else if (rx_msg) {
 			usbpd_dbg(&pd->dev, "Unsupported message\n");
 			ret = pd_send_msg(pd, pd->spec_rev == USBPD_REV_30 ?
 					MSG_NOT_SUPPORTED : MSG_REJECT,
@@ -4040,7 +4075,7 @@ static void usbpd_sm(struct work_struct *w)
 		/* handle outgoing requests */
 		if (is_sink_tx_ok(pd)) {
 			if (pd->send_get_src_cap_ext) {
-				pd->send_get_src_cap_ext = false;
+				WRITE_ONCE(pd->send_get_src_cap_ext, false);
 				ret = pd_send_msg(pd,
 						MSG_GET_SOURCE_CAP_EXTENDED,
 						NULL, 0, SOP_MSG);

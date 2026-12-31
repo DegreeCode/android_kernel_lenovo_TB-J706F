@@ -4386,19 +4386,31 @@ static int get_rp_based_dcp_current(struct smb_charger *chg, int typec_mode)
  * USB PSY SETTERS *
  * *****************/
 
+/* Never revive a detached Type-C input from a late ICL callback. */
+static bool smblib_typec_detached(struct smb_charger *chg)
+{
+	lockdep_assert_held(&chg->ps_change_lock);
+	return (chg->wa_flags & PEARL_POWER_WA) &&
+		chg->connector_type == POWER_SUPPLY_CONNECTOR_TYPEC &&
+		chg->sink_src_mode == UNATTACHED_MODE;
+}
+
 int smblib_set_prop_pd_current_max(struct smb_charger *chg,
 				    const union power_supply_propval *val)
 {
 	int rc, icl;
 
-	if (chg->pd_active) {
-		icl = get_client_vote(chg->usb_icl_votable, PD_VOTER);
-		rc = smblib_vote_icl_limit(chg, PD_VOTER, true, val->intval);
-		if (val->intval != icl)
-			power_supply_changed(chg->usb_psy);
-	} else {
-		rc = -EPERM;
+	mutex_lock(&chg->ps_change_lock);
+	if (!chg->pd_active || smblib_typec_detached(chg)) {
+		mutex_unlock(&chg->ps_change_lock);
+		return -EPERM;
 	}
+
+	icl = get_client_vote(chg->usb_icl_votable, PD_VOTER);
+	rc = smblib_vote_icl_locked(chg, PD_VOTER, true, val->intval);
+	mutex_unlock(&chg->ps_change_lock);
+	if (val->intval != icl)
+		power_supply_changed(chg->usb_psy);
 
 	return rc;
 }
@@ -4497,12 +4509,16 @@ int smblib_set_prop_sdp_current_max(struct smb_charger *chg,
 	union power_supply_propval pval;
 	int rc = 0;
 
+	mutex_lock(&chg->ps_change_lock);
+	if (smblib_typec_detached(chg))
+		goto out;
+
 	if (!chg->pd_active) {
 		rc = smblib_get_prop_usb_present(chg, &pval);
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't get usb present rc = %d\n",
 						rc);
-			return rc;
+			goto out;
 		}
 
 		/* handle the request only when USB is present */
@@ -4516,6 +4532,8 @@ int smblib_set_prop_sdp_current_max(struct smb_charger *chg,
 			rc = vote(chg->usb_icl_votable,
 				PD_SUSPEND_SUPPORTED_VOTER, false, 0);
 	}
+out:
+	mutex_unlock(&chg->ps_change_lock);
 	return rc;
 }
 
@@ -4758,15 +4776,57 @@ int smblib_set_prop_pd_voltage_max(struct smb_charger *chg,
 	return rc;
 }
 
+/*
+ * With the cable present at boot, APSD can time out as a plain DCP
+ * before PD starts. USB_ICL is a minimum election, so leaving that
+ * fallback vote in place would also cap a later explicit PD contract.
+ * Serialize the handoff with late APSD timeout IRQs and detach.
+ */
+static int smblib_set_pd_icl_locked(struct smb_charger *chg, bool active)
+{
+	int rc;
+
+	lockdep_assert_held(&chg->ps_change_lock);
+	if (!active && chg->dcp_icl_deferred) {
+		/* Restore this cable's BC1.2 ceiling before dropping PD. */
+		if (chg->sink_src_mode == SINK_MODE) {
+			rc = smblib_vote_icl_locked(chg, DCP_VOTER, true,
+						    chg->dcp_icl_ua);
+			if (rc < 0)
+				return rc;
+		}
+		chg->dcp_icl_deferred = false;
+	}
+
+	rc = smblib_vote_icl_locked(chg, PD_VOTER, active,
+				    active ? USBIN_100MA : 0);
+	if (rc < 0 || !active || !(chg->wa_flags & PEARL_POWER_WA) ||
+	    chg->sink_src_mode != SINK_MODE)
+		return rc;
+
+	/* Only the negotiated PD limit may replace the 100 mA guard. */
+	if (is_client_vote_enabled(chg->usb_icl_votable, DCP_VOTER)) {
+		chg->dcp_icl_deferred = true;
+		rc = smblib_vote_icl_locked(chg, DCP_VOTER, false, 0);
+	}
+	return rc;
+}
+
 int smblib_set_prop_pd_active(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
-	const struct apsd_result *apsd = smblib_get_apsd_result(chg);
+	const struct apsd_result *apsd;
 	bool pearl = chg->wa_flags & PEARL_POWER_WA;
 	int rc = 0, tmp, sec_charger;
 	u8 allowance;
 
-	chg->pd_active = val->intval;
+	mutex_lock(&chg->ps_change_lock);
+	if (val->intval && smblib_typec_detached(chg)) {
+		mutex_unlock(&chg->ps_change_lock);
+		return -ENODEV;
+	}
+	apsd = smblib_get_apsd_result(chg);
+	WRITE_ONCE(chg->pd_active, val->intval);
 
 	smblib_apsd_enable(chg, !chg->pd_active);
 
@@ -4783,27 +4843,31 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		 * It is guaranteed that pd_active is set prior to
 		 * pd_current_max
 		 */
-		rc = smblib_vote_icl_limit(chg, PD_VOTER, true, USBIN_100MA);
+		rc = smblib_set_pd_icl_locked(chg, true);
 		if (pearl && rc < 0)
-			goto update_type;
+			goto unlock;
 
 		/* A stricter vote can defer applying 100 mA until removal. */
 		rc = vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 		if (pearl && rc < 0)
-			goto update_type;
+			goto unlock;
 		rc = vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, false, 0);
 		if (pearl && rc < 0)
-			goto update_type;
+			goto unlock;
 		rc = 0;
 	} else {
-		tmp = smblib_vote_icl_limit(chg, PD_VOTER, false, 0);
+		tmp = smblib_set_pd_icl_locked(chg, false);
 		if (pearl)
 			rc = tmp;
 		vote(chg->limited_irq_disable_votable, CHARGER_TYPE_VOTER,
 				true, 0);
 		vote(chg->hdc_irq_disable_votable, CHARGER_TYPE_VOTER,
 				true, 0);
+	}
+unlock:
+	mutex_unlock(&chg->ps_change_lock);
 
+	if (!val->intval) {
 		sec_charger = chg->sec_pl_present ?
 						POWER_SUPPLY_CHARGER_SEC_PL :
 						POWER_SUPPLY_CHARGER_SEC_NONE;
@@ -4822,7 +4886,6 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		}
 	}
 
-update_type:
 	/* Keep the 5 V restriction and allow the PD hard reset to suspend. */
 	allowance = chg->pd_active ? FORCE_5V : FORCE_NULL;
 	tmp = smblib_usb_pd_adapter_allowance_override(chg, allowance);
@@ -5875,25 +5938,29 @@ static void smblib_handle_hvdcp_3p0_auth_done(struct smb_charger *chg,
 static void smblib_handle_hvdcp_check_timeout(struct smb_charger *chg,
 					      bool rising, bool qc_charger)
 {
-	if (rising) {
+	int rc;
 
-		if (qc_charger) {
-			/* enable HDC and ICL irq for QC2/3 charger */
-			vote(chg->limited_irq_disable_votable,
-					CHARGER_TYPE_VOTER, false, 0);
-			vote(chg->hdc_irq_disable_votable,
-					CHARGER_TYPE_VOTER, false, 0);
-			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
-				HVDCP_CURRENT_UA);
-		} else {
-			/* A plain DCP, enforce DCP ICL if specified */
-			vote(chg->usb_icl_votable, DCP_VOTER,
-				chg->dcp_icl_ua != -EINVAL, chg->dcp_icl_ua);
-		}
-	}
-
+	lockdep_assert_held(&chg->ps_change_lock);
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s %s\n", __func__,
 		   rising ? "rising" : "falling");
+	if (!rising)
+		return;
+
+	if (qc_charger) {
+		/* Enable HDC and ICL IRQs for a QC2/3 charger. */
+		vote(chg->limited_irq_disable_votable, CHARGER_TYPE_VOTER,
+		     false, 0);
+		vote(chg->hdc_irq_disable_votable, CHARGER_TYPE_VOTER,
+		     false, 0);
+		rc = smblib_vote_icl_locked(chg, SW_ICL_MAX_VOTER, true,
+					    HVDCP_CURRENT_UA);
+	} else {
+		rc = smblib_vote_icl_locked(chg, DCP_VOTER,
+					    chg->dcp_icl_ua != -EINVAL,
+					    chg->dcp_icl_ua);
+	}
+	if (rc < 0)
+		smblib_err(chg, "APSD ICL vote failed rc=%d\n", rc);
 }
 
 /* triggers when HVDCP is detected */
@@ -5909,6 +5976,7 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	int typec_mode;
 	int rp_ua;
 
+	lockdep_assert_held(&chg->ps_change_lock);
 	/* while PD is active it should have complete ICL control */
 	if(chg->real_charger_type == POWER_SUPPLY_TYPE_POGO){
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, POGO_CURRENT_UA);
@@ -5916,6 +5984,12 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	}
 	if (chg->pd_active)
 		return;
+	if (smblib_typec_detached(chg)) {
+		/* PD may withdraw its vote before detach cleanup completes. */
+		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
+		     SDP_100_MA);
+		return;
+	}
 
 	if (chg->typec_mode == POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER) {
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, 500000);
@@ -5986,17 +6060,9 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	}
 }
 
-static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
+static void smblib_notify_apsd_done(struct smb_charger *chg,
+				    const struct apsd_result *apsd_result)
 {
-	const struct apsd_result *apsd_result;
-
-	if (!rising)
-		return;
-
-	apsd_result = smblib_update_usb_type(chg);
-
-	update_sw_icl_max(chg, apsd_result->pst);
-
 	switch (apsd_result->bit) {
 	case SDP_CHARGER_BIT:
 	case CDP_CHARGER_BIT:
@@ -6019,6 +6085,7 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
+	const struct apsd_result *apsd = NULL;
 	int rc = 0;
 	u8 stat;
 	u8 result_stat = 0;
@@ -6027,14 +6094,22 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 #endif
-	/* PD session is ongoing, ignore BC1.2 and QC detection */
+	/*
+	 * Serialize the entire APSD sample and votes with the PD handoff.
+	 * Re-sample an early source IRQ on attach, never replay old status.
+	 */
+	mutex_lock(&chg->ps_change_lock);
+	if (smblib_typec_detached(chg)) {
+		chg->apsd_pending = true;
+		goto unlock;
+	}
 	if (chg->pd_active)
-		return IRQ_HANDLED;
+		goto unlock;
 
 	rc = smblib_read(chg, APSD_STATUS_REG, &stat);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read APSD_STATUS rc=%d\n", rc);
-		return IRQ_HANDLED;
+		goto unlock;
 	}
 	smblib_dbg(chg, PR_INTERRUPT, "APSD_STATUS = 0x%02x\n", stat);
 
@@ -6053,18 +6128,25 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 		 * charger-mis-detection.
 		 */
 		chg->uusb_apsd_rerun_done = true;
+		mutex_unlock(&chg->ps_change_lock);
 		smblib_rerun_apsd_if_required(chg);
 		return IRQ_HANDLED;
 	}
 
-	smblib_handle_apsd_done(chg,
-		(bool)(stat & APSD_DTC_STATUS_DONE_BIT));
-
-	smblib_handle_hvdcp_detect_done(chg,
-		(bool)(stat & QC_CHARGER_BIT));
+	if (stat & APSD_DTC_STATUS_DONE_BIT) {
+		apsd = smblib_update_usb_type(chg);
+		update_sw_icl_max(chg, apsd->pst);
+	}
 
 	smblib_handle_hvdcp_check_timeout(chg,
 		(bool)(stat & HVDCP_CHECK_TIMEOUT_BIT),
+		(bool)(stat & QC_CHARGER_BIT));
+	mutex_unlock(&chg->ps_change_lock);
+
+	/* Extcon and charger callbacks can in turn update USB properties. */
+	if (apsd)
+		smblib_notify_apsd_done(chg, apsd);
+	smblib_handle_hvdcp_detect_done(chg,
 		(bool)(stat & QC_CHARGER_BIT));
 
 	smblib_handle_hvdcp_3p0_auth_done(chg,
@@ -6089,6 +6171,9 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 	}
 	smblib_dbg(chg, PR_INTERRUPT, "APSD_STATUS = 0x%02x\n", stat);
 
+	return IRQ_HANDLED;
+unlock:
+	mutex_unlock(&chg->ps_change_lock);
 	return IRQ_HANDLED;
 }
 
@@ -6342,11 +6427,14 @@ static void typec_src_removal(struct smb_charger *chg)
 	cancel_delayed_work_sync(&chg->pl_enable_work);
 
 	/* reset input current limit voters */
+	mutex_lock(&chg->ps_change_lock);
 	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
 			is_flash_active(chg) ? SDP_CURRENT_UA : SDP_100_MA);
 	vote(chg->usb_icl_votable, PD_VOTER, false, 0);
 	vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+	chg->dcp_icl_deferred = false;
 	vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
+	mutex_unlock(&chg->ps_change_lock);
 	vote(chg->usb_icl_votable, SW_QC3_VOTER, false, 0);
 	vote(chg->usb_icl_votable, CTM_VOTER, false, 0);
 	vote(chg->usb_icl_votable, HVDCP2_ICL_VOTER, false, 0);
@@ -6550,13 +6638,17 @@ irqreturn_t typec_state_change_irq_handler(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
+	mutex_lock(&chg->ps_change_lock);
 	typec_mode = smblib_get_prop_typec_mode(chg);
-	if (typec_mode < 0)
+	if (typec_mode < 0) {
+		mutex_unlock(&chg->ps_change_lock);
 		return IRQ_HANDLED;
+	}
 	if (chg->sink_src_mode != UNATTACHED_MODE
 			&& (typec_mode != chg->typec_mode))
 		smblib_handle_rp_change(chg, typec_mode);
 	chg->typec_mode = typec_mode;
+	mutex_unlock(&chg->ps_change_lock);
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: cc-state-change; Type-C %s detected\n",
 				smblib_typec_mode_name[chg->typec_mode]);
@@ -6603,8 +6695,10 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
+	enum sink_src_mode mode;
 	u8 stat;
 	bool attached = false;
+	bool recheck_apsd;
 	int rc;
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s\n", irq_data->name);
@@ -6632,17 +6726,29 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 		if (rc < 0)
 			return IRQ_HANDLED;
 		if (rc == POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER) {
-			chg->sink_src_mode = AUDIO_ACCESS_MODE;
-			typec_ra_ra_insertion(chg);
+			mode = AUDIO_ACCESS_MODE;
 		} else if (stat & SNK_SRC_MODE_BIT) {
 			if (smblib_src_lpd(chg))
 				return IRQ_HANDLED;
-			chg->sink_src_mode = SRC_MODE;
-			typec_sink_insertion(chg);
+			mode = SRC_MODE;
 		} else {
-			chg->sink_src_mode = SINK_MODE;
-			typec_src_insertion(chg);
+			mode = SINK_MODE;
 		}
+
+		mutex_lock(&chg->ps_change_lock);
+		chg->sink_src_mode = mode;
+		recheck_apsd = chg->apsd_pending && mode == SINK_MODE;
+		chg->apsd_pending = false;
+		mutex_unlock(&chg->ps_change_lock);
+		if (mode == AUDIO_ACCESS_MODE)
+			typec_ra_ra_insertion(chg);
+		else if (mode == SRC_MODE)
+			typec_sink_insertion(chg);
+		else
+			typec_src_insertion(chg);
+
+		if (recheck_apsd)
+			usb_source_change_irq_handler(irq, data);
 
 		if (chg->typec_role_swap_failed) {
 			rc = smblib_role_switch_failure(chg);
@@ -6652,7 +6758,15 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 			chg->typec_role_swap_failed = false;
 		}
 	} else {
-		switch (chg->sink_src_mode) {
+		/* Close the cable to new APSD/Rp votes before clearing ICL. */
+		mutex_lock(&chg->ps_change_lock);
+		mode = chg->sink_src_mode;
+		if (!chg->pr_swap_in_progress) {
+			chg->sink_src_mode = UNATTACHED_MODE;
+			chg->apsd_pending = false;
+		}
+		mutex_unlock(&chg->ps_change_lock);
+		switch (mode) {
 		case SRC_MODE:
 			typec_sink_removal(chg);
 			break;
@@ -6668,7 +6782,6 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 
 		if (!chg->pr_swap_in_progress) {
 			chg->ok_to_pd = false;
-			chg->sink_src_mode = UNATTACHED_MODE;
 			chg->early_usb_attach = false;
 			smblib_apsd_enable(chg, true);
 

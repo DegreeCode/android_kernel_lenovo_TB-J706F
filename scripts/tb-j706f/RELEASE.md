@@ -14,6 +14,7 @@ boot image. Never distribute a test ramdisk assembled from stock images.
 | 4.14.357.revanta.2026.12.28 | [4.14.357.revanta.2026.12.28](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.28) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.28/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=28`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
 | 4.14.357.revanta.2026.12.29 | [4.14.357.revanta.2026.12.29](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.29) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.29/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=29`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
 | 4.14.357.revanta.2026.12.30 | [4.14.357.revanta.2026.12.30](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.30) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.30/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=30`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
+| 4.14.357.revanta.2026.12.31 | [4.14.357.revanta.2026.12.31](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/tree/4.14.357.revanta.2026.12.31) | [Modular build](https://github.com/DegreeCode/android_kernel_lenovo_TB-J706F/blob/4.14.357.revanta.2026.12.31/scripts/tb-j706f/PHASE4.md) with `REVANTA_BUILD=31`, `DT_PROFILE=row` and `RELEASE_SEP=.`. Use the bundled `.config` and all 44 matching signed modules. |
 
 For these builds set REVANTA_YEAR=2026 and REVANTA_MONTH=12.
 The .25 binary build used the tree at 8e21afa3e with build number 25.
@@ -26,6 +27,36 @@ Its Q6, SM6150 audio and WLAN messages and shutdown time do not match the
 candidate run. A DropBox header alone cannot identify that boot. Leave
 the warning count unverified until the image digest, release, per-boot
 identifier and timestamps agree.
+
+## Build 31 verification
+
+The standalone ROW release is `4.14.357.revanta.2026.12.31`. The package
+uses `Image.gz` (16,455,210 bytes, 289,238 bytes below the 16,744,448-byte
+ROW limit). It decompresses to the same 39,550,992-byte ARM64 Image.
+The 8,724 embedded header entries have numeric UID/GID 0, empty owner
+names and timestamps of zero.
+
+Static and build checks passed for 98 FCM 7 options, 40 linked
+functions, 15 base DTBs, 32 DTBO entries, 44 signed modules (3,381
+versioned imports, 55 direct dependencies, 44 load plans and 32 audio
+modules) and all 112 kernel host unit tests.
+
+The GT7386 gets a one-time delayed check for a cleared static watchdog
+marker after resume. A live controller with the expected ID and idle
+command can rearm the marker without masking input. Normal watchdog
+recovery remains active. The WLAN changes synchronize multicast filters
+and notify system PM early of a pending SNOC wake. AC108 stays idle
+unless a microphone route requests it.
+
+The SMB5 driver releases a stale BC1.2 DCP vote after a guarded PD
+handoff and restores the fallback on the same cable if PD stops.
+Extended source capability queries retain the 24-byte userspace format.
+
+A separate LineageOS 24 (Android 17) build using
+`4.14.357-revanta.2026.12.31` with `CONFIG_RD_XZ=y` passed boot, AVB,
+VINTF and OTA verification and booted on a TB-J706F after a system
+update. Both builds require their own 44 signed modules. Physical testing
+of the exact standalone download remains pending.
 
 ## Build 30 verification
 

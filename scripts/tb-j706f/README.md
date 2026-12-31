@@ -21,14 +21,14 @@ See [release files and redistribution notices](RELEASE.md) for the ROW builds.
 ```sh
 build=../build-revanta
 python3 scripts/tb-j706f/toolchain.py "$build"
-export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=4
+export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=31
 scripts/tb-j706f/build.sh --a17 "$build" full
 scripts/tb-j706f/build.sh --a17 "$build" verify
 ```
 
 Set a four-digit year, month 1–12 and positive build number for each mode.
-The example produces `4.14.357.revanta.2026.12.4` from the Makefile version.
-Set `RELEASE_SEP=-` for a checkvintf release such as `4.14.357-revanta.2026.12.4`.
+The example produces `4.14.357.revanta.2026.12.31` from the Makefile version.
+Set `RELEASE_SEP=-` for the checkvintf release `4.14.357-revanta.2026.12.31`.
 Use identical settings for building and verifying.
 
 For the complete signed 44-module workflow, use the

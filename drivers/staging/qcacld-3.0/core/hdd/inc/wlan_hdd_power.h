@@ -230,32 +230,14 @@ void hdd_disable_host_offloads(struct hdd_adapter *adapter,
 			       enum pmo_offload_trigger trigger);
 
 /**
- * hdd_enable_mc_addr_filtering() - enable MC address list in FW
- * @adapter: adapter whose MC list is being set
- * @trigger: trigger reason for request
+ * hdd_sync_mc_addr_list() - synchronize netdev memberships with firmware
+ * @adapter: adapter with the netdev address lock held
+ * @trigger: address change or system suspend
  *
- * Return: nothing
+ * Return: 0 on success or a negative errno
  */
-void hdd_enable_mc_addr_filtering(struct hdd_adapter *adapter,
-				  enum pmo_offload_trigger trigger);
-
-/**
- * hdd_disable_mc_addr_filtering() - disable MC address list in FW
- * @adapter: adapter whose MC list is being set
- * @trigger: trigger reason for request
- *
- * Return: nothing
- */
-void hdd_disable_mc_addr_filtering(struct hdd_adapter *adapter,
-				   enum pmo_offload_trigger trigger);
-
-/**
- * hdd_cache_mc_addr_list() - API to cache MC address list
- * @mc_list_config: set of mc address list configurations
- *
- * Return: 0 on success else error code
- */
-int hdd_cache_mc_addr_list(struct pmo_mc_addr_list_params *mc_list_config);
+int hdd_sync_mc_addr_list(struct hdd_adapter *adapter,
+			  enum pmo_offload_trigger trigger);
 
 /**
  * hdd_disable_and_flush_mc_addr_list() - API to Disable & Flush cached MC list

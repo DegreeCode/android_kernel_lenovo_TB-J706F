@@ -1044,13 +1044,6 @@ struct hdd_scan_info {
 	tSirScanType scan_mode;
 };
 
-#define WLAN_HDD_MAX_MC_ADDR_LIST CFG_TGT_MAX_MULTICAST_FILTER_ENTRIES
-
-struct hdd_multicast_addr_list {
-	uint8_t mc_cnt;
-	uint8_t addr[WLAN_HDD_MAX_MC_ADDR_LIST][ETH_ALEN];
-};
-
 #define WLAN_HDD_MAX_HISTORY_ENTRY 25
 
 /**
@@ -1345,8 +1338,9 @@ struct hdd_adapter {
 #endif /* WLAN_FEATURE_TSF_PLUS */
 #endif
 
-	struct hdd_multicast_addr_list mc_addr_list;
-	uint8_t addr_filter_pattern;
+	/* Protected by dev->addr_list_lock, also held by ndo_set_rx_mode. */
+	bool filter_ipv4_multicast;
+	bool mc_list_dirty;
 
 	struct hdd_scan_info scan_info;
 

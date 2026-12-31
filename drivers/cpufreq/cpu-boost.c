@@ -237,6 +237,27 @@ static void cpuboost_input_event(struct input_handle *handle,
 	if (!input_boost_enabled)
 		return;
 
+	/*
+	 * Don't spend the next boost window on a release, sync or sensor
+	 * report. Keep key presses, contact starts and pointer motion.
+	 */
+	if (type == EV_KEY) {
+		if (value != 1)
+			return;
+	} else if (type == EV_ABS) {
+		if (code == ABS_MT_TRACKING_ID) {
+			if (value < 0)
+				return;
+		} else if (code != ABS_MT_POSITION_X &&
+			   code != ABS_MT_POSITION_Y &&
+			   code != ABS_X && code != ABS_Y) {
+			return;
+		}
+	} else if (type != EV_REL || (code != REL_X && code != REL_Y &&
+				    code != REL_WHEEL && code != REL_HWHEEL)) {
+		return;
+	}
+
 	now = ktime_to_us(ktime_get());
 	if (now - last_input_time < MIN_INPUT_INTERVAL)
 		return;
@@ -245,7 +266,7 @@ static void cpuboost_input_event(struct input_handle *handle,
 		return;
 
 	queue_work(cpu_boost_wq, &input_boost_work);
-	last_input_time = ktime_to_us(ktime_get());
+	last_input_time = now;
 }
 
 static int cpuboost_input_connect(struct input_handler *handler,

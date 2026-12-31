@@ -826,6 +826,15 @@ pmo_core_enable_wow_in_fw(struct wlan_objmgr_psoc *psoc,
 		param.flags |= WMI_WOW_FLAG_MOD_DTIM_ON_SYS_SUSPEND;
 	}
 
+	/*
+	 * SNOC reports the first wake on HTC instead of a dedicated PCI
+	 * wake IRQ. Arm before the command since the event can precede ACK.
+	 */
+	if (type == QDF_SYSTEM_SUSPEND && !wow_params->is_unit_test &&
+	    psoc_ctx->hif_hdl &&
+	    hif_get_bus_type(psoc_ctx->hif_hdl) == QDF_BUS_TYPE_SNOC)
+		qdf_atomic_set_bit(0, &psoc_ctx->wow.system_wake_armed);
+
 	status = pmo_tgt_psoc_send_wow_enable_req(psoc, &param);
 	if (status != QDF_STATUS_SUCCESS) {
 		pmo_err("Failed to enable wow in fw");
@@ -868,6 +877,8 @@ pmo_core_enable_wow_in_fw(struct wlan_objmgr_psoc *psoc,
 	pmo_core_update_wow_enable_cmd_sent(psoc_ctx, true);
 
 out:
+	if (QDF_IS_STATUS_ERROR(status))
+		qdf_atomic_clear_bit(0, &psoc_ctx->wow.system_wake_armed);
 	pmo_exit();
 
 	return status;
@@ -1495,6 +1506,12 @@ void pmo_core_psoc_handle_initial_wake_up(void *cb_ctx)
 
 	psoc_ctx = pmo_psoc_get_priv(psoc);
 	pmo_core_update_wow_initial_wake_up(psoc_ctx, 1);
+	/*
+	 * Let PM stop suspending other devices now. Preserve the initial
+	 * wake latch for the noirq check and do not extend any wake lock.
+	 */
+	if (qdf_atomic_test_and_clear_bit(0, &psoc_ctx->wow.system_wake_armed))
+		qdf_pm_system_wakeup();
 
 out:
 	pmo_exit();

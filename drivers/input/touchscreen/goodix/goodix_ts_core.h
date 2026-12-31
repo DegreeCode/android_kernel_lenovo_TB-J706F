@@ -744,6 +744,7 @@ int goodix_ts_irq_setup(struct goodix_ts_core *core_data);
 void goodix_reset_contact_history(void);
 
 int goodix_ts_esd_init(struct goodix_ts_core *core);
+int goodix_check_resume_esd(struct goodix_ts_device *dev);
 
 void goodix_ts_esd_on(struct goodix_ts_core *core);
 void goodix_ts_esd_off(struct goodix_ts_core *core);

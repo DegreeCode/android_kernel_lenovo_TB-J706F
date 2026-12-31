@@ -495,6 +495,8 @@ static inline
 void pmo_core_update_wow_initial_wake_up(struct pmo_psoc_priv_obj *psoc_ctx,
 	int value)
 {
+	if (!value)
+		qdf_atomic_clear_bit(0, &psoc_ctx->wow.system_wake_armed);
 	qdf_atomic_set(&psoc_ctx->wow.wow_initial_wake_up, value);
 }
 

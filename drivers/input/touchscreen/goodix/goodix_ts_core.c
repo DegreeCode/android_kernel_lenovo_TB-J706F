@@ -67,6 +67,8 @@ DEFINE_MUTEX(goodix_tp_reset_lock);
 struct goodix_ts_core *tp_core;
 
 #define GOODIX_RESUME_RETRIES 3
+/* GT7386 raises a late interrupt ~340 ms after the first readback. */
+#define GOODIX_RESUME_ESD_DELAY msecs_to_jiffies(500)
 
 /* Keep private PM state out of the exported extension module ABI. */
 struct goodix_ts_pm {
@@ -83,6 +85,7 @@ struct goodix_ts_pm {
 	bool tool_irq_blocked;
 	bool tool_esd_disabled;
 	bool esd_disabled;
+	bool resume_esd_pending;
 	bool restore_irq;
 	bool ready;
 	bool sysfs_ready;
@@ -135,7 +138,7 @@ bool goodix_ts_io_put(struct goodix_ts_core *core)
 }
 
 static int goodix_ts_set_irq(struct goodix_ts_core *core, bool enable);
-static void goodix_ts_restore_esd(struct goodix_ts_pm *pm);
+static void goodix_ts_restore_esd(struct goodix_ts_pm *pm, bool resumed);
 
 /**
  * __do_register_ext_module - register external module
@@ -592,7 +595,7 @@ void goodix_ts_command_end(struct goodix_ts_core *core)
 
 	if (!pm->irq_blocked && !pm->tool_irq_blocked) {
 		goodix_ts_set_irq(core, true);
-		goodix_ts_restore_esd(pm);
+		goodix_ts_restore_esd(pm, false);
 	}
 	mutex_unlock(&goodix_esd_io_lock);
 	mutex_unlock(&goodix_tp_reset_lock);
@@ -1709,16 +1712,29 @@ static void goodix_ts_esd_work(struct work_struct *work)
 			struct goodix_ts_esd, esd_work);
 	struct goodix_ts_core *core = container_of(ts_esd,
 			struct goodix_ts_core, ts_esd);
+	struct goodix_ts_pm *pm = goodix_pm_state(core);
 	struct goodix_ts_board_data *ts_bdata = board_data(core);
 	const struct goodix_ts_hw_ops *hw_ops = ts_hw_ops(core);
+	unsigned long delay = 2 * HZ;
 	int r = 0;
 
 	mutex_lock(&goodix_esd_io_lock);
 	if (!atomic_read(&ts_esd->esd_on))
 		goto out;
 
-	if (hw_ops->check_hw)
+	if (pm->resume_esd_pending) {
+		/* Never give a second marker loss another grace period. */
+		pm->resume_esd_pending = false;
+		r = goodix_check_resume_esd(core->ts_dev);
+		if (!r) {
+			/* Keep the original two-second watchdog deadline. */
+			delay -= GOODIX_RESUME_ESD_DELAY;
+			goto requeue;
+		}
+		ts_err("post-resume ESD verification failed: %d", r);
+	} else if (hw_ops->check_hw) {
 		r = hw_ops->check_hw(core->ts_dev);
+	}
 	if (r < 0) {
 #ifdef gipoenavdd
 		r = gpio_direction_output(ts_bdata->avdden_gpio, 0);
@@ -1753,7 +1769,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
 
 requeue:
 	if (atomic_read(&ts_esd->esd_on))
-		schedule_delayed_work(&ts_esd->esd_work, 2 * HZ);
+		schedule_delayed_work(&ts_esd->esd_work, delay);
 out:
 	mutex_unlock(&goodix_esd_io_lock);
 }
@@ -1764,11 +1780,12 @@ out:
 void goodix_ts_esd_on(struct goodix_ts_core *core)
 {
 	struct goodix_ts_esd *ts_esd = &core->ts_esd;
+	unsigned long delay = goodix_pm_state(core)->resume_esd_pending ?
+			      GOODIX_RESUME_ESD_DELAY : 2 * HZ;
 
 	atomic_set(&ts_esd->esd_on, 1);
-	if (!schedule_delayed_work(&ts_esd->esd_work, 2 * HZ)) {
+	if (!schedule_delayed_work(&ts_esd->esd_work, delay))
 		ts_info("esd work already in workqueue");
-	}
 	ts_info("esd on");
 }
 
@@ -1782,11 +1799,12 @@ void goodix_ts_esd_off(struct goodix_ts_core *core)
 
 	atomic_set(&ts_esd->esd_on, 0);
 	ret = cancel_delayed_work_sync(&ts_esd->esd_work);
+	goodix_pm_state(core)->resume_esd_pending = false;
 	ts_info("Esd off, esd work state %d", ret);
 }
 
 /* Caller holds the PM and lid reset locks. */
-static void goodix_ts_restore_esd(struct goodix_ts_pm *pm)
+static void goodix_ts_restore_esd(struct goodix_ts_pm *pm, bool resumed)
 {
 	struct goodix_ts_core *core = &pm->core;
 
@@ -1799,8 +1817,12 @@ static void goodix_ts_restore_esd(struct goodix_ts_pm *pm)
 
 	if (pm->resume_confirmed)
 		WRITE_ONCE(esd_flag, NOTIFY_RESUME);
-	if (!atomic_read(&core->ts_esd.esd_on))
+	if (!atomic_read(&core->ts_esd.esd_on)) {
+		pm->resume_esd_pending = resumed && !core->ts_dev->reg.esd &&
+			core->ts_dev->chip_version.valid &&
+			!memcmp(core->ts_dev->chip_version.pid, "7386", 4);
 		goodix_ts_esd_on(core);
+	}
 }
 
 /* Tools and irq_info set policy. PM and the watchdog only mask temporarily. */
@@ -1837,7 +1859,7 @@ static int goodix_ts_irq_policy(struct goodix_ts_core *core, bool enable,
 	} else if (pm->screen_on && !pm->resume_pending && !pm->fw_updating &&
 		   !atomic_read(&core->suspended)) {
 		goodix_ts_set_irq(core, true);
-		goodix_ts_restore_esd(pm);
+		goodix_ts_restore_esd(pm, false);
 	}
 	mutex_unlock(&goodix_tp_reset_lock);
 	/* The suspend notifier takes goodix_tp_reset_lock again. */
@@ -1908,7 +1930,7 @@ static int goodix_esd_notifier_callback(struct notifier_block *nb,
 			else
 				pm->esd_disabled = false;
 		}
-		goodix_ts_restore_esd(pm);
+		goodix_ts_restore_esd(pm, action == NOTIFY_RESUME);
 		break;
 	default:
 		break;
@@ -2126,8 +2148,8 @@ static int goodix_ts_do_resume(struct goodix_ts_core *core_data)
 #endif
 
 	ret = ts_dev->hw_ops->resume(ts_dev);
-	/* Retry bus errors with the full reset delay, without polling. */
-	if (ret == -EBUS)
+	/* Retry transfer errors or a lost ESD marker before enabling IRQs. */
+	if (ret == -EBUS || ret == -EIO)
 		ret = ts_dev->hw_ops->reset(ts_dev);
 	if (ret) {
 		ts_err("Touch resume failed: %d", ret);
@@ -2196,9 +2218,9 @@ static void goodix_replay_sleep(struct goodix_ts_pm *pm, bool enable)
 			pinctrl_select_state(core->pinctrl,
 					     core->pin_sta_active);
 #endif
-		/* Screen-off gesture changes retain the fixed reset delays. */
+		/* Screen-off gesture changes also require a verified reset. */
 		ret = dev->hw_ops->reset(dev);
-		if (ret == -EBUS)
+		if (ret == -EBUS || ret == -EIO)
 			ret = dev->hw_ops->reset(dev);
 		if (ret) {
 			ts_err("Gesture mode reset failed: %d", ret);
