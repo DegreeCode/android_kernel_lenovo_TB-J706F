@@ -17,7 +17,7 @@ Export `NDK` with the path to your Android NDK r25c installation.
 
 ```sh
 kit=scripts/tb-j706f
-export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=31
+export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=32
 export DT_PROFILE=row RELEASE_SEP=. JOBS=8
 python3 -B "$kit/toolchain.py" "$build"
 bash "$kit/phase4.sh" "$build" "$base" full

@@ -21,14 +21,14 @@ See [release files and redistribution notices](RELEASE.md) for the ROW builds.
 ```sh
 build=../build-revanta
 python3 scripts/tb-j706f/toolchain.py "$build"
-export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=31
+export REVANTA_YEAR=2026 REVANTA_MONTH=12 REVANTA_BUILD=32
 scripts/tb-j706f/build.sh --a17 "$build" full
 scripts/tb-j706f/build.sh --a17 "$build" verify
 ```
 
 Set a four-digit year, month 1–12 and positive build number for each mode.
-The example produces `4.14.357.revanta.2026.12.31` from the Makefile version.
-Set `RELEASE_SEP=-` for the checkvintf release `4.14.357-revanta.2026.12.31`.
+The example produces `4.14.357.revanta.2026.12.32` from the Makefile version.
+Set `RELEASE_SEP=-` for the checkvintf release `4.14.357-revanta.2026.12.32`.
 Use identical settings for building and verifying.
 
 For the complete signed 44-module workflow, use the
@@ -66,6 +66,59 @@ and verifies the ARM64 image, embedded config and each module in
 checks installed vermagic and signature trailers when `MODULE_SIG_ALL=y`.
 `verify` rechecks existing outputs without rebuilding.
 Use a separate build directory for stock builds.
+
+### Foreground rendering on TB-J706F
+
+The FCM 7 board profile enables two demand-based policies. Neither names
+individual apps or requires polling from userspace.
+
+* `TB_J706F_RENDER_WALT` uses a CPU's previous WALT related-thread-group
+  demand before schedtune margin. The board colocates top-app tasks.
+  A maximum-capacity CPU can request 1,555,200 kHz at 60% load or more
+  during the 1,209,600 kHz interaction minimum, or 1,209,600 kHz at
+  45% or more during the 806,400 kHz fling minimum. The
+  regular governor can request higher clocks. Existing policy limits,
+  stale sample handling, rate limits and thermal limits still apply.
+  When the board's placement value (1) drops, EAS may retain a
+  per-task preference for up to 180 ms only on a boost 1 exit
+  (covering 1 -> 0 and 1 -> 10 -> 0 timed fling tails). A 15 -> 0
+  tap instead relies on the interaction window below, and 30 -> 0
+  or 20 -> 0 does not arm this timed tail. This is limited to waking
+  process leaders and RenderThread in the colocated, prefer-idle
+  group with a sleep of at most 40 ms and at least 2.5 ms of scaled
+  CPU work across the current and previous WALT windows. It does not
+  change the CPU frequency floors. Wakeups cannot extend the
+  deadline.
+  Within the colocated group, a 1500 ms interaction window supports
+  independent corroborated placement after the timed tail is
+  inactive or expires. The window is refreshed only when boost 1 or
+  a value >= 15 is involved as the previous or next boost, never on
+  DISPLAY_UPDATE_IMMINENT boost 10. Because the deadline uses boot
+  time, a long suspend can expire the window, while a short suspend
+  preserves the remaining boot-time headroom. The UI process leader
+  and RenderThread of the same thread group must both wake with at
+  least 3.0 ms of scaled CPU work within 50 ms of each other;
+  single-thread UI or video wakes do not qualify. The same
+  colocate, prefer-idle, boost-enabled and WALT preconditions apply.
+  At placement and utilization-margin boosts from 1 through 15
+  (INTERACTION_PLACEMENT=1, DISPLAY_UPDATE_IMMINENT=10,
+  INTERACTION=15), colocated non-leader non-kernel ART
+  `Jit thread pool` and `Profile Saver` threads are exempted. The
+  exemption removes the per-task schedtune margin and forced
+  big-core placement checks in fair.c, while CPU-wide schedtune
+  boost, normal unboosted WALT capacity placement and migration
+  remain intact. LAUNCH=30 and EXPENSIVE_RENDERING=20 stay boosted,
+  as do `HeapTaskDaemon` (UFFD GC mutators can fault on compacting
+  pages and block on it), `FinalizerDaemon`, process leaders,
+  `RenderThread` and `ComponentLayout`.
+The `gpubw_mon` governor accumulates samples below `LONG_FLOOR`; once
+`total_time >= LONG_FLOOR`, zero `ram_time` or a 32-bit-wrapped
+`total_time` avoids division by zero, still resets all four accumulators,
+and updates AB only according to the width/hint rules. Suspend also
+clears `ram_wait` with the other three bus accumulators so stale wait
+time cannot cause a spurious `FAST_HINT` on the first completed window
+after resume. `test_gpubw_mon.py` compiles the extracted governor
+functions and checks these cases on the host.
 
 ### Pearl ramoops guest checks
 

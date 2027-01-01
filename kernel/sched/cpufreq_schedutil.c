@@ -73,6 +73,9 @@ struct sugov_cpu {
 	u64 last_update;
 
 	struct sched_walt_cpu_load walt_load;
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+	u64 group_demand;
+#endif
 
 	/* The fields below are only needed when sharing a policy. */
 	unsigned long util;
@@ -392,6 +395,72 @@ static inline bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu) { return false; }
 
 #define NL_RATIO 75
 #define DEFAULT_HISPEED_LOAD 90
+
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+/*
+ * The board colocates top-app threads. Sample local WALT group work
+ * under the rq and policy locks. A shared-policy decision can subsequently
+ * use this snapshot without dereferencing a sibling's runqueue. Use the
+ * same capacity scaling as cpu_util_freq_walt(), before schedtune margin.
+ */
+static void sugov_record_group_demand(struct sugov_cpu *sg_cpu)
+{
+	int cpu = sg_cpu->cpu;
+	struct rq *rq = cpu_rq(cpu);
+
+	sg_cpu->group_demand = 0;
+	/* The local rq can roll over ahead of the global WALT notification. */
+	if (use_pelt() || !is_max_capacity_cpu(cpu) ||
+	    !sg_cpu->walt_load.prev_window_util ||
+	    rq->window_start != sg_cpu->walt_load.ws)
+		return;
+
+	sg_cpu->group_demand = rq->grp_time.prev_runnable_sum *
+				(100 + per_cpu(sched_load_boost, cpu));
+}
+
+static void sugov_adjust_for_rendering(struct sugov_cpu *sg_cpu,
+				      unsigned long *util)
+{
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+	unsigned long cap = sg_policy->avg_cap;
+	unsigned int load, target;
+
+	if (!sg_cpu->group_demand || !cap || use_pelt() ||
+	    !sg_policy->last_ws || !walt_cpu_util_freq_divisor ||
+	    sg_cpu->walt_load.ws != sg_policy->last_ws)
+		return;
+
+	/* Match the two Power HAL floors. A vote never prolongs a hint. */
+	switch (sg_policy->policy->min) {
+	case 806400:	/* INTERACTION_PLACEMENT */
+		load = 45;
+		target = 1209600;
+		break;
+	case 1209600:	/* INTERACTION */
+		load = 60;
+		target = 1555200;
+		break;
+	default:
+		return;
+	}
+
+	/* Compare against the last window's capacity without rounding. */
+	if (sg_cpu->group_demand * 100 >=
+	    (u64)cap * load * walt_cpu_util_freq_divisor) {
+		unsigned long vote = freq_to_util(sg_policy, target);
+
+		/* get_next_freq() adds the normal 25% headroom. */
+		vote = mult_frac(vote, TARGET_LOAD, 100);
+		*util = max(*util, vote);
+	}
+}
+#else
+static inline void sugov_record_group_demand(struct sugov_cpu *sg_cpu) {}
+static inline void sugov_adjust_for_rendering(struct sugov_cpu *sg_cpu,
+					     unsigned long *util) {}
+#endif
+
 static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 			      unsigned long *max)
 {
@@ -415,6 +484,10 @@ static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 
 	if (is_hiload && nl && nl >= mult_frac(cpu_util, NL_RATIO, 100))
 		*util = *max;
+
+	/* Group pressure must never turn into an NL vote for maximum clock. */
+	if (!is_migration && cpu_util)
+		sugov_adjust_for_rendering(sg_cpu, util);
 
 	if (sg_policy->tunables->pl) {
 		if (conservative_pl())
@@ -462,6 +535,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		sg_cpu->util = util;
 		sg_cpu->max = max;
 		sg_cpu->flags = flags;
+		sugov_record_group_demand(sg_cpu);
 
 		sugov_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
 				   sg_policy->policy->cur);
@@ -563,6 +637,7 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	sg_cpu->util = util;
 	sg_cpu->max = max;
 	sg_cpu->flags = flags;
+	sugov_record_group_demand(sg_cpu);
 
 	sugov_set_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;

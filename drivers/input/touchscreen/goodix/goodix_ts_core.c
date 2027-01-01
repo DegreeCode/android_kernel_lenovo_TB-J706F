@@ -2098,6 +2098,30 @@ out:
 	return ret;
 }
 
+/*
+ * GT7386 uses a falling edge. A contact that asserted INT during the
+ * masked reset interval need not generate another edge. Let any pending
+ * hardware IRQ finish first. Only replay a still asserted line through
+ * the normal threaded handler, including its checksum and gesture checks.
+ */
+static void goodix_recheck_resume_irq(struct goodix_ts_core *core)
+{
+	const struct goodix_ts_board_data *bd = board_data(core);
+	struct goodix_ts_device *dev = core->ts_dev;
+
+	if (!dev->chip_version.valid || memcmp(dev->chip_version.pid, "7386", 4) ||
+	    bd->irq_flags != IRQF_TRIGGER_FALLING || !gpio_is_valid(bd->irq_gpio) ||
+	    !atomic_read(&core->irq_enabled) || atomic_read(&core->suspended) ||
+	    gpio_get_value_cansleep(bd->irq_gpio) != 0)
+		return;
+
+	synchronize_irq(core->irq);
+	if (gpio_get_value_cansleep(bd->irq_gpio) == 0) {
+		ts_debug("INT still asserted after resume");
+		irq_wake_thread(core->irq, core);
+	}
+}
+
 /**
  * goodix_ts_do_resume - Touchscreen resume function
  * Called by PM/FB/EARLYSUSPEN module to wakeup device
@@ -2179,8 +2203,10 @@ static int goodix_ts_do_resume(struct goodix_ts_core *core_data)
 	pm->resume_pending = false;
 	pm->resume_confirmed = true;
 	pm->restore_irq = false;
-	if (!pm->irq_blocked && !pm->tool_irq_blocked)
+	if (!pm->irq_blocked && !pm->tool_irq_blocked) {
 		goodix_ts_set_irq(core_data, true);
+		goodix_recheck_resume_irq(core_data);
+	}
 
 	/*
 	 * notify resume event, inform the esd protector
