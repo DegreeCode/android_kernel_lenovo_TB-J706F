@@ -256,7 +256,14 @@ esac
         values = (self.work / 'out-wlan-module/.config').read_text().splitlines()
         base = Path(self.env['CONFIGS']) / 'vendor/pearl_a17_wifi-perf_defconfig'
         self.assertEqual(values, base.read_text().splitlines())
-        self.assertIn('CONFIG_TB_J706F_RAMOOPS=y', values)
+        for key in ('QCOM_RUN_QUEUE_STATS', 'DRM_SDE_EVTLOG_DEBUG',
+                    'MSM_SDE_ROTATOR_EVTLOG_DEBUG', 'DRM_MSM_REGISTER_LOGGING',
+                    'IOMMU_DEBUG', 'IOMMU_DEBUG_TRACKING', 'IOMMU_TESTS',
+                    'MSM_DEBUGCC_SM8150', 'MSM_DEBUGCC_SM6150', 'MSM_DEBUGCC_SDMMAGPIE'):
+            self.assertFalse(any(line.startswith(f'CONFIG_{key}=') for line in values), key)
+        for name in ('TB_J706F_RAMOOPS', 'TB_J706F_RENDER_WALT'):
+            self.assertIn(f'CONFIG_{name}=y', values)
+            self.assertIn(name, FCM7)
         self.assertNotIn('CONFIG_TB_J706F_RAM_AUDIT=y', values)
         for key in ('QCA_CLD_WLAN', 'TB_J706F_AUDIO', 'SND_SOC_CS35L41'):
             self.assertIn(f'CONFIG_{key}=m', values)

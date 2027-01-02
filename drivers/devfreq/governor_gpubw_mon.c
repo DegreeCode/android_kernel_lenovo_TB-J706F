@@ -70,6 +70,8 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	int norm_cycles;
 	int wait_active_percent;
 	int gpu_percent;
+	unsigned int total_time;
+	unsigned int ram_time;
 	/*
 	 * Normalized AB should at max usage be the gpu_bimc frequency in MHz.
 	 * Start with a reasonable value and let the system push it up to max.
@@ -97,14 +99,17 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	if (priv->bus.total_time < LONG_FLOOR)
 		return result;
 
-	norm_max_cycles = (unsigned int)(priv->bus.ram_time) /
-			(unsigned int) priv->bus.total_time;
-	norm_cycles = (unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
-			(unsigned int) priv->bus.total_time;
-	wait_active_percent = (100 * (unsigned int)priv->bus.ram_wait) /
-			(unsigned int) priv->bus.ram_time;
-	gpu_percent = (100 * (unsigned int)priv->bus.gpu_time) /
-			(unsigned int) priv->bus.total_time;
+	total_time = (unsigned int)priv->bus.total_time;
+	ram_time = (unsigned int)priv->bus.ram_time;
+
+	norm_max_cycles = total_time ? ram_time / total_time : 0;
+	norm_cycles = total_time ?
+			(unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
+			total_time : 0;
+	wait_active_percent = ram_time ?
+			(100 * (unsigned int)priv->bus.ram_wait) / ram_time : 0;
+	gpu_percent = total_time ?
+			(100 * (unsigned int)priv->bus.gpu_time) / total_time : 0;
 
 	/*
 	 * If there's a new high watermark, update the cutoffs and send the
@@ -131,15 +136,13 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 
 	/* Calculate the AB vote based on bus width if defined */
 	if (priv->bus.width) {
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
+		norm_ab = norm_max_cycles;
 		/* Calculate AB in Mega Bytes and roundup in BW_STEP */
 		ab_mbytes = (norm_ab * priv->bus.width * 1000000ULL) >> 20;
 		bus_profile->ab_mbytes = roundup(ab_mbytes, BW_STEP);
 	} else if (bus_profile->flag) {
 		/* Re-calculate the AB percentage for a new IB vote */
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
+		norm_ab = norm_max_cycles;
 		if (norm_ab > norm_ab_max)
 			norm_ab_max = norm_ab;
 		bus_profile->percent_ab = (100 * norm_ab) / norm_ab_max;
@@ -236,6 +239,7 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				priv->bus.total_time = 0;
 				priv->bus.gpu_time = 0;
 				priv->bus.ram_time = 0;
+				priv->bus.ram_wait = 0;
 			}
 		}
 		break;

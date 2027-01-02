@@ -5,6 +5,9 @@
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+#include <linux/timekeeping.h>
+#endif
 
 #include <trace/events/sched.h>
 
@@ -31,6 +34,12 @@ struct schedtune {
 
 	/* Boost value for tasks on that SchedTune CGroup */
 	int boost;
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+	u64 render_until;
+	u64 interact_until;
+	u64 ui_render_mark;
+	u64 rt_render_mark;
+#endif
 
 #ifdef CONFIG_SCHED_WALT
 	/* Toggle ability to override sched boost enabled */
@@ -553,6 +562,190 @@ int schedtune_cpu_boost(int cpu)
 	return bg->boost_max;
 }
 
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+#define RENDER_MARK_SHIFT 42
+#define RENDER_MARK_TICK_MASK ((1ULL << 42) - 1)
+#define RENDER_MARK_MAX_TGID (1U << 22)
+#define RENDER_CORROBORATE_TICKS ((50ULL * NSEC_PER_MSEC) >> 10)
+
+static bool comm_equals(const struct task_struct *p, const char *name,
+			size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		if (READ_ONCE(p->comm[i]) != name[i])
+			return false;
+
+	return true;
+}
+
+static bool is_art_bg_thread(const struct task_struct *p)
+{
+	static const char jit[] = "Jit thread pool";
+	static const char profile[] = "Profile Saver";
+
+	if ((p->flags & PF_KTHREAD) || p == p->group_leader)
+		return false;
+
+	/*
+	 * Keep HeapTaskDaemon boosted: under UFFD GC, mutators can fault
+	 * on compacting pages and block on HeapTaskDaemon.
+	 */
+	return comm_equals(p, jit, sizeof(jit)) ||
+	       comm_equals(p, profile, sizeof(profile));
+}
+
+static u64 pack_render_mark(pid_t tgid, u64 tick)
+{
+	if (tgid <= 0 || (u32)tgid >= RENDER_MARK_MAX_TGID || !tick)
+		return 0;
+
+	return ((u64)(u32)tgid << RENDER_MARK_SHIFT) |
+	       (tick & RENDER_MARK_TICK_MASK);
+}
+
+/*
+ * The board reserves boost 1 for the timed fling placement hint. Carry
+ * only its EAS preference across the final frames, never the CPU floor.
+ * No wakeup can renew the window. Boot time includes system suspend.
+ */
+static void update_render_tail(struct schedtune *st, int next)
+{
+	int prev = READ_ONCE(st->boost);
+	bool coloc = READ_ONCE(st->colocate);
+	u64 boot;
+
+	if (!coloc) {
+		if (next >= 15 || next == 1)
+			WRITE_ONCE(st->render_until, 0);
+		return;
+	}
+
+	boot = ktime_get_boot_fast_ns();
+	/*
+	 * Only real interaction boosts refresh the window; boost 10
+	 * (DISPLAY_UPDATE_IMMINENT) must not extend it. Boot time
+	 * advances across suspend, so a long suspend can expire it.
+	 */
+	if (next == 1 || next >= 15 || prev == 1 || prev >= 15)
+		WRITE_ONCE(st->interact_until, boot + 1500 * NSEC_PER_MSEC);
+
+	if (next >= 15 || next == 1)
+		WRITE_ONCE(st->render_until, 0);
+	else if (prev == 1)
+		WRITE_ONCE(st->render_until, boot + 180 * NSEC_PER_MSEC);
+}
+
+static bool render_tail_active(struct schedtune *st, struct task_struct *p)
+{
+	static const char render[] = "RenderThread";
+	u64 sleep, work, boot, until, interact_until, tick, mark, peer;
+	u64 peer_tick, now;
+	long state = READ_ONCE(p->state);
+	pid_t tgid, peer_tgid;
+	bool is_ui, is_rt;
+
+	if ((p->flags & PF_KTHREAD) || !READ_ONCE(st->colocate) ||
+	    !READ_ONCE(st->prefer_idle) ||
+	    !READ_ONCE(st->sched_boost_enabled) ||
+	    READ_ONCE(walt_disabled))
+		return false;
+
+	is_ui = (p == p->group_leader);
+	is_rt = comm_equals(p, render, sizeof(render));
+	if (!is_ui && !is_rt)
+		return false;
+
+	/* Rescue only the current Little task within the original tail. */
+	if (state == TASK_RUNNING) {
+		u64 sum, prev;
+
+		if (p != current || !READ_ONCE(p->se.on_rq) ||
+		    !is_min_capacity_cpu(task_cpu(p)))
+			return false;
+		until = READ_ONCE(st->render_until);
+		if (!until || ktime_get_boot_fast_ns() >= until)
+			return false;
+
+		sum = READ_ONCE(p->se.sum_exec_runtime);
+		prev = READ_ONCE(p->se.prev_sum_exec_runtime);
+		return sum >= prev && sum - prev >= 8 * NSEC_PER_MSEC;
+	}
+
+	if (state != TASK_WAKING)
+		return false;
+
+	/* WALT updates these frequency-scaled execution windows before
+	 * select_task_rq(). Ignore stale demand and cheap periodic wakeups.
+	 */
+	work = (u64)READ_ONCE(p->ravg.prev_window) +
+		READ_ONCE(p->ravg.curr_window);
+	sleep = READ_ONCE(p->last_sleep_ts);
+	if (!sleep || work < 2500 * NSEC_PER_USEC)
+		return false;
+	now = sched_ktime_clock();
+	if (now < sleep || now - sleep > 40 * NSEC_PER_MSEC)
+		return false;
+
+	boot = ktime_get_boot_fast_ns();
+	until = READ_ONCE(st->render_until);
+	tgid = READ_ONCE(p->tgid);
+	tick = (boot >> 10) & RENDER_MARK_TICK_MASK;
+	mark = pack_render_mark(tgid, tick);
+
+	/* Path 1: timed tail. A wakeup never renews render_until. */
+	if (until && boot < until) {
+		if (mark && work >= 3000 * NSEC_PER_USEC) {
+			if (is_ui)
+				WRITE_ONCE(st->ui_render_mark, mark);
+			else
+				WRITE_ONCE(st->rt_render_mark, mark);
+		}
+		return true;
+	}
+
+	/* Path 2: independent corroborated placement during interaction. */
+	interact_until = READ_ONCE(st->interact_until);
+	if (!interact_until || boot >= interact_until || !mark ||
+	    work < 3000 * NSEC_PER_USEC)
+		return false;
+
+	if (is_ui) {
+		peer = READ_ONCE(st->rt_render_mark);
+		WRITE_ONCE(st->ui_render_mark, mark);
+	} else {
+		peer = READ_ONCE(st->ui_render_mark);
+		WRITE_ONCE(st->rt_render_mark, mark);
+	}
+
+	if (is_rt && in_task() && current == p->group_leader &&
+	    READ_ONCE(current->tgid) == tgid)
+		return true;
+
+	peer_tgid = (pid_t)(peer >> RENDER_MARK_SHIFT);
+	peer_tick = peer & RENDER_MARK_TICK_MASK;
+	return peer && peer_tgid == tgid && tick >= peer_tick &&
+	       tick - peer_tick <= RENDER_CORROBORATE_TICKS;
+}
+
+static int adjust_render_task_boost(struct schedtune *st,
+				    struct task_struct *p, int task_boost)
+{
+	if (task_boost > 0 && task_boost <= 15 &&
+	    READ_ONCE(st->colocate) && is_art_bg_thread(p))
+		return 0;
+
+	if (!task_boost) {
+		smp_rmb();
+		if (render_tail_active(st, p))
+			return 1;
+	}
+
+	return task_boost;
+}
+#endif
+
 int schedtune_task_boost(struct task_struct *p)
 {
 	struct schedtune *st;
@@ -564,7 +757,10 @@ int schedtune_task_boost(struct task_struct *p)
 	/* Get task boost value */
 	rcu_read_lock();
 	st = task_schedtune(p);
-	task_boost = st->boost;
+	task_boost = READ_ONCE(st->boost);
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+	task_boost = adjust_render_task_boost(st, p, task_boost);
+#endif
 	rcu_read_unlock();
 
 	return task_boost;
@@ -645,7 +841,11 @@ boost_write(struct cgroup_subsys_state *css, struct cftype *cft,
 	if (boost < 0 || boost > 100)
 		return -EINVAL;
 
-	st->boost = boost;
+#ifdef CONFIG_TB_J706F_RENDER_WALT
+	update_render_tail(st, boost);
+	smp_wmb();
+#endif
+	WRITE_ONCE(st->boost, boost);
 
 	/* Update CPU boost */
 	schedtune_boostgroup_update(st->idx, st->boost);

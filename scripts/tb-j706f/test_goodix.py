@@ -47,7 +47,7 @@ static void ts_info(const char *format, ...) {}
 #define gipoenavdd 1
 #define ts_hw_ops(core) ((core)->ts_dev->hw_ops)
 #define board_data(core) (&board)
-struct goodix_ts_board_data { int avdden_gpio; } board;
+struct goodix_ts_board_data { int avdden_gpio, irq_gpio, irq_flags; } board;
 struct goodix_ext_module;
 struct goodix_ts_core;
 typedef int (*resume_cb)(struct goodix_ts_core *, struct goodix_ext_module *);
@@ -76,7 +76,7 @@ struct goodix_ts_esd {
 };
 struct goodix_ts_core {
     struct goodix_ts_device *ts_dev;
-    int suspended, irq_enabled;
+    int suspended, irq_enabled, irq;
     struct goodix_ts_esd ts_esd;
 };
 struct goodix_ts_pm {
@@ -85,6 +85,16 @@ struct goodix_ts_pm {
     bool irq_blocked, tool_irq_blocked, esd_disabled, tool_esd_disabled;
     bool screen_on, removing, fw_updating, resume_esd_pending;
 } state;
+#define IRQF_TRIGGER_FALLING 2
+#define gpio_is_valid(g) ((g) >= 0)
+static int line = 1, pending, replay, syncs;
+static int gpio_get_value_cansleep(int gpio) { return line; }
+static void synchronize_irq(int irq) { ++syncs; if (pending) line = 1; }
+static void irq_wake_thread(int irq, void *cookie) {
+    assert(cookie == &state.core && irq == state.core.irq && !line);
+    assert(state.core.irq_enabled && !state.core.suspended && !state.resume_pending);
+    ++replay;
+}
 static int reset_delay_time, pulses, writes, reads, delay;
 static int drop_writes, read_error, write_error, esd_flag, power_cycles;
 static unsigned long queued_ms;
@@ -195,6 +205,20 @@ int main(void)
         .chip_version = { .valid = true, .pid = "7386" },
     };
 
+    board.irq_flags = IRQF_TRIGGER_FALLING;
+    board.irq_gpio = 9;
+    line = 0;
+    pending = 1;
+    assert(!resume(&dev) && syncs == 1 && !replay);
+    line = pending = 0;
+    assert(!resume(&dev) && syncs == 2 && replay == 1);
+    line = -EIO;
+    assert(!resume(&dev) && syncs == 2 && replay == 1);
+    line = 0;
+    board.irq_flags = 1;
+    assert(!resume(&dev) && syncs == 2 && replay == 1);
+    board.irq_flags = IRQF_TRIGGER_FALLING;
+    line = 1;
     assert(!resume(&dev) && pulses == 1 && reads == 1 && writes == 1);
     assert(!goodix_esd_check(&dev));
     marker = 0;
@@ -284,10 +308,45 @@ class GoodixTest(unittest.TestCase):
             "goodix_hw_reset", "goodix_esd_check")]
         functions.extend(function(core, name) for name in (
             "goodix_ts_esd_work", "goodix_ts_esd_on", "goodix_ts_esd_off",
-            "goodix_ts_restore_esd", "goodix_ts_do_resume"))
+            "goodix_ts_restore_esd", "goodix_recheck_resume_irq", "goodix_ts_do_resume"))
         source = "\n".join([STUBS, *constants, *functions, CASES])
         with TemporaryDirectory() as tmp:
             binary = Path(tmp) / "goodix"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c",
+                            "-", "-o", binary], input=source, text=True, check=True)
+            subprocess.run([binary], check=True, timeout=5, cwd=tmp)
+
+    def test_resume_clears_tracking_ids(self):
+        i2c = (DRIVER / "goodix_ts_i2c.c").read_text()
+        core = (DRIVER / "goodix_ts_core.c").read_text()
+        resume_fn = function(core, "goodix_ts_do_resume")
+        self.assertLess(resume_fn.index("goodix_ts_set_irq(core_data, false)"),
+                        resume_fn.index("goodix_reset_contact_history()"))
+        self.assertLess(resume_fn.index("goodix_reset_contact_history()"),
+                        resume_fn.index("goodix_ts_set_irq(core_data, true)"))
+        self.assertLess(resume_fn.index("goodix_ts_set_irq(core_data, true)"),
+                        resume_fn.index("goodix_recheck_resume_irq(core_data)"))
+        source = """
+#include <string.h>
+#include <assert.h>
+static unsigned char remap_array[10];
+static unsigned pre_finger_num, pre_pen_num, pre_finger_map;
+static unsigned pen_key_map_prev, panel_key_map_prev;
+""" + function(i2c, "goodix_reset_contact_history") + """
+int main(void) {
+    pre_finger_num = 2;
+    pre_pen_num = 1;
+    pre_finger_map = 3;
+    pen_key_map_prev = panel_key_map_prev = 1;
+    goodix_reset_contact_history();
+    assert(!pre_finger_num && !pre_pen_num && !pre_finger_map);
+    assert(!panel_key_map_prev && !pen_key_map_prev);
+    for (int i = 0; i < 10; ++i) assert(remap_array[i] == 0xff);
+    return 0;
+}
+"""
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "contacts"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c",
                             "-", "-o", binary], input=source, text=True, check=True)
             subprocess.run([binary], check=True, timeout=5, cwd=tmp)

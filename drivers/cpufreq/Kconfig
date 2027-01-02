@@ -230,6 +230,14 @@ config CPU_FREQ_GOV_SCHEDUTIL
 
 	  If in doubt, say N.
 
+config TB_J706F_RENDER_WALT
+	bool "TB-J706F foreground load response during interaction"
+	depends on ARCH_SDMMAGPIE && CPU_FREQ_GOV_SCHEDUTIL && SCHED_WALT && SCHED_TUNE
+	help
+	  Use recent work from the colocated foreground group to request a
+	  higher CPU frequency during the board's bounded interaction hints.
+	  Leave the normal idle policy, rate limits and thermal limits intact.
+
 config CPU_FREQ_GOV_INTERACTIVE
 	tristate "'interactive' cpufreq policy governor"
 	depends on CPU_FREQ

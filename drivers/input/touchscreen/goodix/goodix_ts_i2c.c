@@ -1158,12 +1158,17 @@ static int goodix_request_handler(struct goodix_ts_device *dev)
 	return r;
 }
 
+/* One panel. The IRQ thread owns these until it is drained on reset. */
+static u8 remap_array[GOODIX_MAX_TOUCH] = {
+	[0 ... GOODIX_MAX_TOUCH - 1] = 0xff
+};
+static u32 pre_finger_map;
+static u8 panel_key_map_prev;
+static u8 pen_key_map_prev;
+
 static int goodix_remap_trace_id(struct goodix_touch_data *touch_data,
 				 u8 *coor_buf, u32 coor_buf_len, int touch_num)
 {
-	static u8 remap_array[GOODIX_MAX_TOUCH] = {
-		[0 ... GOODIX_MAX_TOUCH - 1] = 0xff
-	};
 	int i, j;
 	int offset = 0;
 	bool need_leave = false;
@@ -1305,7 +1310,6 @@ static void goodix_parse_key(struct goodix_ts_device *dev,
 	struct goodix_ts_event *ts_event,
 	struct goodix_touch_data *touch_data, unsigned char *buf)
 {
-	static u8 pre_key_map;
 	u8 cur_key_map = 0;
 	int i;
 	int touch_num = 0;
@@ -1332,20 +1336,19 @@ static void goodix_parse_key(struct goodix_ts_device *dev,
 
 	/* process key release */
 	for (i = 0; i < GOODIX_MAX_TP_KEY; i++) {
-		if (cur_key_map & (1 << i) || !(pre_key_map & (1 << i)))
+		if (cur_key_map & (1 << i) || !(panel_key_map_prev & (1 << i)))
 			continue;
 		ts_event->event_type |= EVENT_TOUCH;
 		touch_data->keys[i].status = TS_RELEASE;
 		touch_data->keys[i].code = dev->board_data.panel_key_map[i];
 	}
-	pre_key_map = cur_key_map;
+	panel_key_map_prev = cur_key_map;
 }
 
 static void goodix_parse_finger(struct goodix_ts_device *dev,
 	struct goodix_touch_data *touch_data, unsigned char *buf, int touch_num)
 {
 	unsigned int id = 0, x = 0, y = 0, w = 0;
-	static u32 pre_finger_map = 0;
 	u32 cur_finger_map = 0;
 	int touch_num_valid = 0;
 	u8 *coor_data;
@@ -1397,7 +1400,6 @@ static void goodix_parse_pen(struct goodix_ts_device *dev,
 	struct goodix_pen_data *pen_data, unsigned char *buf, int touch_num)
 {
 	unsigned int id = 0;
-	static u8 pre_key_map;
 	u8 cur_key_map = 0;
 	u8 *coor_data;
 	s16 x_angle = 0, y_angle = 0;
@@ -1436,12 +1438,12 @@ PEN_KEY_PROCESS:
 		pen_data->keys[i].code = goodix_pen_btn_code[i];
 	}
 	for (i = 0; i < GOODIX_MAX_PEN_KEY; i++) {
-		if (cur_key_map & (1 << i) || !(pre_key_map & (1 << i)))
+		if (cur_key_map & (1 << i) || !(pen_key_map_prev & (1 << i)))
 			continue;
 		pen_data->keys[i].status = TS_RELEASE;
 		pen_data->keys[i].code = goodix_pen_btn_code[i];
 	}
-	pre_key_map = cur_key_map;
+	pen_key_map_prev = cur_key_map;
 }
 
 static u8 pre_finger_num;
@@ -1450,6 +1452,10 @@ static u8 pre_pen_num;
 /* Called before IRQ setup or with the IRQ drained on display resume. */
 void goodix_reset_contact_history(void)
 {
+	memset(remap_array, 0xff, sizeof(remap_array));
+	pre_finger_map = 0;
+	panel_key_map_prev = 0;
+	pen_key_map_prev = 0;
 	pre_finger_num = 0;
 	pre_pen_num = 0;
 }

@@ -7586,4 +7586,4 @@ void sched_exit(struct task_struct *p)
 }
 #endif /* CONFIG_SCHED_WALT */
 
-__read_mostly bool sched_predl = 1;
+__read_mostly bool sched_predl = 0;
