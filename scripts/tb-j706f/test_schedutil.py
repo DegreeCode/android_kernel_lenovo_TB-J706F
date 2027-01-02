@@ -297,6 +297,16 @@ int main(void)
 
 
 class SchedutilTest(unittest.TestCase):
+    def test_predicted_load_defaults_off(self):
+        core = SOURCE.with_name("core.c").read_text()
+        walt = SOURCE.with_name("walt.c").read_text()
+        self.assertIn("__read_mostly bool sched_predl = 0;", core.splitlines())
+        self.assertIn('early_param("sched_predl", set_sched_predl);', walt.splitlines())
+        # Fresh tunables are zeroed. Only a cached policy restores pl.
+        source = SOURCE.read_text()
+        self.assertIn("tunables = kzalloc(sizeof(*tunables), GFP_KERNEL);", source)
+        self.assertEqual(re.findall(r"\btunables->pl\s*=\s*([^;]+);", source), ["cached->pl"])
+
     def test_repeated_targets_sibling_expiry_and_empty_walt_window(self):
         self.run_cases(CASES)
 
