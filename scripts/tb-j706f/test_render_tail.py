@@ -30,6 +30,10 @@ class RenderTail(unittest.TestCase):
         self.check("arming")
     def test_corroborated_placement(self):
         self.check("corroboration")
+    def test_running_little_rescue(self):
+        self.check("running")
+    def test_direct_ui_wake(self):
+        self.check("direct")
     def test_rejections(self):
         self.check("rejections")
     def test_art_boost(self):
@@ -48,6 +52,8 @@ typedef uint64_t u64; typedef uint32_t u32; typedef int32_t pid_t;
 #define smp_rmb() do { } while (0)
 #define NSEC_PER_MSEC 1000000LL
 #define NSEC_PER_USEC 1000LL
+#define TASK_RUNNING 0
+#define TASK_INTERRUPTIBLE 1
 #define TASK_WAKING 0x0200
 #define PF_KTHREAD 0x00200000
 #define CHECK(x) do { if (!(x)) { \
@@ -62,10 +68,16 @@ struct schedtune {
     int boost, colocate, prefer_idle, sched_boost_enabled;
 };
 struct task_struct {
-    int state, flags; char comm[16]; pid_t tgid;
-    struct task_struct *group_leader; u64 last_sleep_ts;
+    int state, flags, cpu; char comm[16]; pid_t tgid;
+    struct task_struct *group_leader; u64 last_sleep_ts, last_wake_ts;
     struct { unsigned int curr_window, prev_window; } ravg;
+    struct { u64 sum_exec_runtime, prev_sum_exec_runtime; int on_rq; } se;
 };
+static struct task_struct *current;
+static bool task_context = true;
+static bool in_task(void) { return task_context; }
+static int task_cpu(const struct task_struct *p) { return p->cpu; }
+static bool is_min_capacity_cpu(int cpu) { return cpu < 6; }
 """
 TESTS = r"""
 static void reset_time(void) { now = 1000000000ULL; boot = 2000000000ULL; walt_disabled = 0; }
@@ -97,6 +109,7 @@ static void pair(struct schedtune *st, struct task_struct *ui,
                  struct task_struct *rt, pid_t tgid)
 {
     reset_time(); *st = make_st(1); init_ui(ui, tgid); init_render(rt, ui, tgid);
+    current = NULL; task_context = true;
     set_work(ui, 3000 * NSEC_PER_USEC); set_work(rt, 3000 * NSEC_PER_USEC);
 }
 static void tap(struct schedtune *st, int boost)
@@ -202,6 +215,102 @@ static void test_corroboration(void)
     ui.tgid = rt.tgid = (pid_t)(RENDER_MARK_MAX_TGID + 5); boot += 10 * NSEC_PER_MSEC;
     CHECK(!render_tail_active(&st, &ui) && !render_tail_active(&st, &rt));
 }
+static void setup_running(struct schedtune *st, struct task_struct *ui, struct task_struct *rt)
+{
+    pair(st, ui, rt, 320); tap(st, 1);
+    boot = st->render_until - 1;
+    st->ui_render_mark = pack_render_mark(ui->tgid, (boot >> 10) - 1);
+    st->rt_render_mark = pack_render_mark(rt->tgid, (boot >> 10) - 2);
+    CHECK(st->interact_until > st->render_until);
+    ui->state = rt->state = TASK_RUNNING;
+    ui->last_wake_ts = rt->last_wake_ts = now - 8 * NSEC_PER_MSEC;
+    ui->se.prev_sum_exec_runtime = rt->se.prev_sum_exec_runtime = 100 * NSEC_PER_MSEC;
+    ui->se.sum_exec_runtime = rt->se.sum_exec_runtime = 108 * NSEC_PER_MSEC;
+    ui->se.on_rq = rt->se.on_rq = 1;
+    current = rt;
+}
+#define REJECT_RUNNING(stmt) do { \
+    setup_running(&st, &ui, &rt); stmt; CHECK(!render_tail_active(&st, &rt)); \
+} while (0)
+static void test_running(void)
+{
+    struct schedtune st, before; struct task_struct ui, rt;
+    setup_running(&st, &ui, &rt); before = st;
+    for (int i = 0; i < 2; i++) {
+        current = i ? &ui : &rt;
+        current->last_sleep_ts = current->last_wake_ts = 0;
+        task_context = false;
+        set_work(current, 0);
+        CHECK(render_tail_active(&st, current));
+        CHECK(st.render_until == before.render_until && st.interact_until == before.interact_until);
+        CHECK(st.ui_render_mark == before.ui_render_mark && st.rt_render_mark == before.rt_render_mark);
+        task_context = true;
+        CHECK(render_tail_active(&st, current));
+        set_work(current, 2500 * NSEC_PER_USEC);
+        CHECK(render_tail_active(&st, current));
+        CHECK(st.render_until == before.render_until && st.interact_until == before.interact_until);
+        CHECK(st.ui_render_mark == before.ui_render_mark && st.rt_render_mark == before.rt_render_mark);
+    }
+    st.ui_render_mark = st.rt_render_mark = 0;
+    task_context = true;
+    for (int i = 0; i < 2; i++) {
+        current = i ? &ui : &rt;
+        CHECK(render_tail_active(&st, current));
+        CHECK(!st.ui_render_mark && !st.rt_render_mark);
+    }
+    REJECT_RUNNING(current = &ui);
+    REJECT_RUNNING(rt.se.on_rq = 0);
+    REJECT_RUNNING(rt.cpu = 6);
+    REJECT_RUNNING(boot = st.render_until);
+    REJECT_RUNNING(st.render_until = 0);
+    REJECT_RUNNING((rt.last_wake_ts = now - 20 * NSEC_PER_MSEC,
+                    set_work(&rt, 3000 * NSEC_PER_USEC),
+                    rt.se.sum_exec_runtime =
+                        rt.se.prev_sum_exec_runtime + 8 * NSEC_PER_MSEC - 1));
+    REJECT_RUNNING(rt.se.sum_exec_runtime = rt.se.prev_sum_exec_runtime - 1);
+    REJECT_RUNNING(rt.se.sum_exec_runtime = rt.se.prev_sum_exec_runtime = 0);
+    REJECT_RUNNING(strcpy(rt.comm, "VideoThread"));
+    REJECT_RUNNING(rt.flags |= PF_KTHREAD);
+    REJECT_RUNNING(st.colocate = 0);
+    REJECT_RUNNING(st.prefer_idle = 0);
+    REJECT_RUNNING(st.sched_boost_enabled = 0);
+    REJECT_RUNNING(walt_disabled = 1);
+    setup_running(&st, &ui, &rt); rt.state = TASK_INTERRUPTIBLE;
+    CHECK(!render_tail_active(&st, &rt));
+    setup_running(&st, &ui, &rt); ui.state = TASK_INTERRUPTIBLE; current = &ui;
+    CHECK(!render_tail_active(&st, &ui));
+}
+#define REJECT_DIRECT(stmt) do { \
+    pair(&st, &ui, &rt, 330); tap(&st, 15); current = &ui; \
+    stmt; CHECK(!render_tail_active(&st, &rt)); \
+} while (0)
+static void test_direct(void)
+{
+    struct schedtune st; struct task_struct ui, rt, other;
+    pair(&st, &ui, &rt, 330); tap(&st, 15); current = &ui;
+    rt.last_sleep_ts = now - 40 * NSEC_PER_MSEC;
+    CHECK(!st.render_until && !st.ui_render_mark && render_tail_active(&st, &rt));
+    check_mark(st.rt_render_mark, 330, boot);
+    CHECK(!st.render_until && !st.ui_render_mark);
+    boot += 10 * NSEC_PER_MSEC; current = &rt;
+    CHECK(render_tail_active(&st, &ui));
+    check_mark(st.ui_render_mark, 330, boot);
+    pair(&st, &ui, &rt, 331); tap(&st, 15); current = &ui;
+    set_work(&ui, 0); set_work(&rt, 3000 * NSEC_PER_USEC);
+    rt.last_sleep_ts = now - 10 * NSEC_PER_MSEC;
+    CHECK(!st.render_until && !st.ui_render_mark && render_tail_active(&st, &rt));
+    check_mark(st.rt_render_mark, 331, boot);
+    REJECT_DIRECT(task_context = false);
+    init_common(&other, "Worker", 330); other.group_leader = &ui;
+    REJECT_DIRECT(current = &other);
+    init_ui(&other, 331);
+    REJECT_DIRECT(current = &other);
+    REJECT_DIRECT(ui.tgid = 331);
+    REJECT_DIRECT(ui.tgid = rt.tgid = 0);
+    REJECT_DIRECT(set_work(&rt, 3000 * NSEC_PER_USEC - 1));
+    REJECT_DIRECT(rt.last_sleep_ts = now - 40 * NSEC_PER_MSEC - 1);
+    REJECT_DIRECT(boot = st.interact_until);
+}
 #define REJECT(stmt) do { \
     setup_ind(&st, &ui, &rt); stmt; CHECK(!render_tail_active(&st, &rt)); \
 } while (0)
@@ -214,6 +323,10 @@ static void test_rejections(void)
     CHECK(render_tail_active(&st, &rt));
     set_work(&rt, 2500 * NSEC_PER_USEC - 1);
     CHECK(!render_tail_active(&st, &rt));
+    pair(&st, &ui, &rt, 406); tap(&st, 1);
+    set_work(&rt, 3000 * NSEC_PER_USEC - 1);
+    CHECK(render_tail_active(&st, &rt));
+    CHECK(!st.ui_render_mark && !st.rt_render_mark);
     set_work(&rt, 3000 * NSEC_PER_USEC);
     rt.last_sleep_ts = now - 40 * NSEC_PER_MSEC;
     CHECK(render_tail_active(&st, &rt));
@@ -260,14 +373,14 @@ static void test_rejections(void)
 }
 static void check_boost(const char *comm, bool leader, bool kthread, bool col, bool exempt)
 {
-    static const int low[] = { 15, 10, 1 }, high[] = { 20, 30 };
+    static const int low[] = { 15, 10, 1 }, high[] = { 16, 20, 30 };
     struct schedtune st = make_st(col); struct task_struct lt, p;
     reset_time(); init_common(&lt, "com.example.app", 500); lt.group_leader = &lt;
     init_common(&p, comm, 500); p.group_leader = leader ? &p : &lt;
     if (kthread) p.flags |= PF_KTHREAD;
-    for (int i = 0; i < 3; i++)
+    for (size_t i = 0; i < sizeof(low) / sizeof(low[0]); i++)
         CHECK(adjust_render_task_boost(&st, &p, low[i]) == ((exempt && col) ? 0 : low[i]));
-    for (int i = 0; i < 2; i++)
+    for (size_t i = 0; i < sizeof(high) / sizeof(high[0]); i++)
         CHECK(adjust_render_task_boost(&st, &p, high[i]) == high[i]);
 }
 static void test_art_boost(void)
@@ -301,6 +414,8 @@ int main(int argc, char **argv)
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "arming")) test_arming();
     else if (!strcmp(argv[1], "corroboration")) test_corroboration();
+    else if (!strcmp(argv[1], "running")) test_running();
+    else if (!strcmp(argv[1], "direct")) test_direct();
     else if (!strcmp(argv[1], "rejections")) test_rejections();
     else if (!strcmp(argv[1], "art")) test_art_boost();
     else return 2;

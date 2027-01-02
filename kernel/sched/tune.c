@@ -641,12 +641,12 @@ static bool render_tail_active(struct schedtune *st, struct task_struct *p)
 {
 	static const char render[] = "RenderThread";
 	u64 sleep, work, boot, until, interact_until, tick, mark, peer;
-	u64 peer_tick;
+	u64 peer_tick, now;
+	long state = READ_ONCE(p->state);
 	pid_t tgid, peer_tgid;
 	bool is_ui, is_rt;
 
-	if (READ_ONCE(p->state) != TASK_WAKING ||
-	    (p->flags & PF_KTHREAD) || !READ_ONCE(st->colocate) ||
+	if ((p->flags & PF_KTHREAD) || !READ_ONCE(st->colocate) ||
 	    !READ_ONCE(st->prefer_idle) ||
 	    !READ_ONCE(st->sched_boost_enabled) ||
 	    READ_ONCE(walt_disabled))
@@ -657,14 +657,35 @@ static bool render_tail_active(struct schedtune *st, struct task_struct *p)
 	if (!is_ui && !is_rt)
 		return false;
 
+	/* Rescue only the current Little task within the original tail. */
+	if (state == TASK_RUNNING) {
+		u64 sum, prev;
+
+		if (p != current || !READ_ONCE(p->se.on_rq) ||
+		    !is_min_capacity_cpu(task_cpu(p)))
+			return false;
+		until = READ_ONCE(st->render_until);
+		if (!until || ktime_get_boot_fast_ns() >= until)
+			return false;
+
+		sum = READ_ONCE(p->se.sum_exec_runtime);
+		prev = READ_ONCE(p->se.prev_sum_exec_runtime);
+		return sum >= prev && sum - prev >= 8 * NSEC_PER_MSEC;
+	}
+
+	if (state != TASK_WAKING)
+		return false;
+
 	/* WALT updates these frequency-scaled execution windows before
 	 * select_task_rq(). Ignore stale demand and cheap periodic wakeups.
 	 */
-	sleep = READ_ONCE(p->last_sleep_ts);
 	work = (u64)READ_ONCE(p->ravg.prev_window) +
 		READ_ONCE(p->ravg.curr_window);
-	if (!sleep || work < 2500 * NSEC_PER_USEC ||
-	    sched_ktime_clock() - sleep > 40 * NSEC_PER_MSEC)
+	sleep = READ_ONCE(p->last_sleep_ts);
+	if (!sleep || work < 2500 * NSEC_PER_USEC)
+		return false;
+	now = sched_ktime_clock();
+	if (now < sleep || now - sleep > 40 * NSEC_PER_MSEC)
 		return false;
 
 	boot = ktime_get_boot_fast_ns();
@@ -697,6 +718,10 @@ static bool render_tail_active(struct schedtune *st, struct task_struct *p)
 		peer = READ_ONCE(st->ui_render_mark);
 		WRITE_ONCE(st->rt_render_mark, mark);
 	}
+
+	if (is_rt && in_task() && current == p->group_leader &&
+	    READ_ONCE(current->tgid) == tgid)
+		return true;
 
 	peer_tgid = (pid_t)(peer >> RENDER_MARK_SHIFT);
 	peer_tick = peer & RENDER_MARK_TICK_MASK;
